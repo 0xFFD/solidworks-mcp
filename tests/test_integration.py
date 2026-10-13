@@ -2333,3 +2333,24 @@ def test_drawing_scale_and_same_named_files(tmp_path: Path):
             await c.call("close_document", name=str(tmp_path / "a" / "rib_web.sldprt"))
 
     run(tmp_path, body)
+
+
+def test_oversized_fillet_warned(tmp_path: Path):
+    """A fillet wider than the 10 mm face beside its edge swallows the face; SolidWorks builds it, so it is flagged."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [40, 20]}])
+            await c.call("finish_sketch")
+            await c.call("extrude", depth=10)
+            ok = await c.call("fillet", radius=3, edges=["edge@40,10,10"])
+            assert "warning" not in ok and ok["volume_mm3"] == pytest.approx(8000 - (1 - math.pi / 4) * 9 * 20, rel=1e-6)
+            await c.call("feature_action", features=[ok["feature"]], action="delete")
+            big = await c.call("fillet", radius=30, edges=["edge@40,10,10"])
+            assert "swallows that face" in big["warning"] and "10.00 mm" in big["warning"]
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)

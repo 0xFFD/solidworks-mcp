@@ -185,6 +185,8 @@ All notable changes to this project are documented here. The format follows
   titanium, K-factors, flange and hole-to-bend rules and an avionics tray recipe.
 
 ### Fixed
+- A constant fillet with a radius wider than a flat face beside its edge (R30 on a 10 mm thick edge) was built
+  without comment, though SolidWorks then swallows the whole face; `fillet` now warns with the face's width.
 - A section view with no room in line with its parent was put off the sheet, and the isometric view could land on a
   wide side view; both now go to the nearest clear space inside the border (in line with the parent where it can),
   and `section_view` warns when the sheet has none.

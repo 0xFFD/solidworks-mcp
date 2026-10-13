@@ -357,6 +357,37 @@ def _apply_setback(doc: Any, f: Any, setback: list[dict[str, Any]]) -> None:
                       "and the setback plus the radius must fit on the edges.")
 
 
+def _fillet_overflow(edges: list[Any], r: float) -> float | None:
+    """Narrowest flat face beside a straight edge that a fillet of radius r would swallow (metres across, measured
+    from the edge), or None when every face is wider than r."""
+    worst = None
+    for e in edges:
+        e = SW.cast(e, "IEdge")
+        curve = SW.cast(e.GetCurve(), "ICurve")
+        a, b = e.GetStartVertex(), e.GetEndVertex()
+        if not curve.IsLine() or a is None or b is None:
+            continue
+        p0, p1 = (list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (a, b))
+        d = [p1[i] - p0[i] for i in range(3)]
+        n = math.sqrt(sum(c * c for c in d)) or 1.0
+        d = [c / n for c in d]
+        for f in e.GetTwoAdjacentFaces2() or []:
+            f = SW.cast(f, "IFace2")
+            if f is None or not SW.cast(f.GetSurface(), "ISurface").IsPlane():
+                continue
+            width = 0.0  # farthest the face reaches from the edge's line
+            for fe in SW.cast_all(f.GetEdges() or [], "IEdge"):
+                for v in (fe.GetStartVertex(), fe.GetEndVertex()):
+                    if v is None:
+                        continue
+                    q = [list(SW.cast(v, "IVertex").GetPoint())[i] - p0[i] for i in range(3)]
+                    t = sum(q[i] * d[i] for i in range(3))
+                    width = max(width, math.sqrt(max(0.0, sum(c * c for c in q) - t * t)))
+            if 0 < width < r - 1e-7 and (worst is None or width < worst):
+                worst = width
+    return to_mm(worst) if worst is not None else None
+
+
 @tool(WRITES)
 def fillet(
     radius: Annotated[float, Field(description="Radius in mm (constant and face fillets).")] = 0.0,
@@ -407,8 +438,13 @@ def fillet(
             data.ConicTypeForCrossSectionProfile = C.swFeatureFilletConicRho
             data.DefaultConicRhoOrRadius = float(conic_rho)
         data.PropagateToTangentFaces = tangent_propagation and not setback
-        data.Edges = _dispatch_array(_edges_from(doc, edges, faces))
+        edge_objs = _edges_from(doc, edges, faces)
+        too_wide = _fillet_overflow(edge_objs, mm(max(radius, distance2 or 0)))
+        data.Edges = _dispatch_array(edge_objs)
         out = result(doc, fm.CreateFeature(data), "fillet", "The radius may be too large for the adjacent faces.")
+        if too_wide:
+            out["warning"] = (f"The radius is wider than the flat face beside the edge ({too_wide:.2f} mm across), so the fillet "
+                              "swallows that face instead of rounding the edge; check the radius.")
         if setback:
             _apply_setback(doc, g.feature_by_name(doc, out["feature"]), setback)
             out = result(doc, g.feature_by_name(doc, out["feature"]), "fillet")
