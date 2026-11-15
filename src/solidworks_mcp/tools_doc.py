@@ -653,7 +653,7 @@ def equations(
         # Add2 appends for all configurations; Add3 rejects a null configuration list through COM.
         if mgr.Add2(-1, eq, True) < 0:
             errors.append(eq)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     rows = []
     for i in range(mgr.GetCount()):
         rows.append({"i": i, "equation": mgr.Equation(i), "value": round(mgr.Value(i), 6), "global": bool(mgr.GlobalVariable(i))})

@@ -307,7 +307,7 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
         tol.Type = C.swTolSYMMETRIC if abs(plus - minus) < 1e-12 else C.swTolBILAT
         if not tol.SetValues(-conv(minus), conv(plus)):
             raise SwError(f"SolidWorks rejected the tolerance on {name}.")
-    doc.EditRebuild3()
+    doc.ForceRebuild3(False)  # DimXpert takes the tolerance over on a rebuild; a changed tolerance alone does not ask for one
     anns = _dimxpert_annotations(doc, _dimxpert_part(doc))
     got = {r["name"]: r for r in anns}
     for name, spec in tolerances.items():
@@ -2161,7 +2161,7 @@ def view_dimensions(
             raise SwError(f"No dimension '{name}' in {view}. Dimensions: {sorted(by_name)}")
         by_name[name][0].SetPrecision3(int(places), -1, int(places), -1)
     if move or tolerance or decimals or arranged:
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         doc.GraphicsRedraw2()
     names_tol = {v: k for k, v in tol_types.items()}
     rows = []

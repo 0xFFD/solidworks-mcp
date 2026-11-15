@@ -204,6 +204,17 @@ class SolidWorks:
         doc = self.cast(doc, "IModelDoc2")
         self.app.ActivateDoc3(doc.GetPathName() or doc.GetTitle(), False, 0, 0)
 
+    def rebuild(self, doc: Any) -> bool:
+        """Rebuild what has changed in a document. SolidWorks can answer True and still leave the model needing a
+        rebuild (seen on 2026 SP4.1 after a dimension is changed through the API: the value changes, the geometry
+        does not); then a full rebuild is forced."""
+        ok = bool(doc.EditRebuild3())
+        try:
+            stale = self.cast(doc.Extension, "IModelDocExtension").NeedsRebuild2 == self.C.swModelRebuildStatus_NonFrozenFeatureNeedsRebuild
+        except Exception:
+            stale = False
+        return bool(doc.ForceRebuild3(False)) if stale else ok
+
     def part(self, doc: Any) -> Any:
         return self.cast(doc, "IPartDoc")
 

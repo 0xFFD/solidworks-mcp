@@ -500,7 +500,7 @@ def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
             doc.ClearSelection2(True)
             if feat is None:
                 raise SwError(f"SolidWorks could not move the end of {name}.")
-            doc.EditRebuild3()
+            SW.rebuild(doc)
             moved.append({"member": name, "moved_mm": round(d * 1000, 4)})
     out: dict[str, Any] = {"members": moved, "cut_list": _cut_list(doc)}
     if not moved:

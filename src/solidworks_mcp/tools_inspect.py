@@ -216,7 +216,7 @@ def set_dimensions(
     if doc.SketchManager.ActiveSketch is not None:
         doc.GraphicsRedraw2()  # a rebuild would close the open sketch; it solves on its own
         return {"changed": changed, "note": "The open sketch was updated; features update when it is closed."}
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     errs = [{"feature": f.Name, "rebuild": e} for f in g.iter_features(doc) if (e := feature_error(f))]
     return {"changed": changed, "rebuild_errors": errs}
 
@@ -254,7 +254,7 @@ def feature_action(
                 raise SwError(f"Could not {action} {n}.")
         done.append(n)
     doc.ClearSelection2(True)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     return {action: done}
 
 
@@ -273,7 +273,7 @@ def _suppress_components(doc: Any, names: list[str], suppress: bool, configurati
                 comp.SetSuppression2(state)
                 if bool(comp.IsSuppressed()) != suppress:
                     raise SwError(f"SolidWorks did not {'suppress' if suppress else 'unsuppress'} {n} in {cfg}.")
-            doc.EditRebuild3()
+            SW.rebuild(doc)
     finally:
         doc.ShowConfiguration2(start)
 
@@ -325,7 +325,7 @@ def configurations(
             raise SwError(f"No configuration named '{name}'. Configurations: {known}")
         if not doc.ShowConfiguration2(name):
             raise SwError(f"SolidWorks could not activate '{name}'.")
-        doc.EditRebuild3()
+        SW.rebuild(doc)
     elif action == "delete":
         if name not in known:
             raise SwError(f"No configuration named '{name}'. Configurations: {known}")
@@ -359,7 +359,7 @@ def undo(steps: Annotated[int, Field(ge=1, le=50)] = 1) -> dict:
 def rebuild(force: Annotated[bool, Field(description="Rebuild every feature, not only changed ones.")] = False) -> dict:
     """Rebuild the model and report features with errors."""
     doc = SW.active()
-    ok = doc.ForceRebuild3(False) if force else doc.EditRebuild3()
+    ok = doc.ForceRebuild3(False) if force else SW.rebuild(doc)
     errs = [{"feature": f.Name, "rebuild": e} for f in g.iter_features(doc) if (e := feature_error(f))]
     return {"ok": bool(ok) and not errs, "rebuild_errors": errs}
 

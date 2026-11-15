@@ -762,7 +762,7 @@ def _resolve3d(doc: Any, sk: Any) -> None:
     rebuild and reopen it. The ISketch object stays valid."""
     name = sketch_name(doc, sk)
     doc.SketchManager.InsertSketch(True)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     doc.ClearSelection2(True)
     g.select(doc, f"sketch:{name}")
     doc.EditSketch()

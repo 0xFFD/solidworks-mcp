@@ -347,7 +347,7 @@ def _apply_setback(doc: Any, f: Any, setback: list[dict[str, Any]]) -> None:
         data.ReleaseSelectionAccess()
         raise
     ok = f.ModifyDefinition(data, doc, None)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     if not ok or SW.cast(f.GetDefinition(), "ISimpleFilletFeatureData2").GetSetbackVerticesCount() != len(verts):
         name = f.Name
         doc.ClearSelection2(True)
@@ -520,7 +520,7 @@ def fillet(
             data.SetRadius(v, mm(r))
         if not feat.ModifyDefinition(data, doc, None):
             raise SwError("SolidWorks rejected the vertex radii; a radius may be too large for the faces there.")
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         data = SW.cast(feat.GetDefinition(), "IVariableFilletFeatureData2")
         data.AccessSelections(doc, None)
         got = [round(to_mm(data.GetRadius(v)), 4) for _, v, _ in chain_verts]
@@ -638,7 +638,7 @@ def _place_on_curved(doc: Any, feat: Any, sub: Any, sk: Any, p: list[float], raw
     finally:
         sm.AddToDB = False
         sm.InsertSketch(True)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     placed = False
     for f in g.faces(doc):
         ff = f.GetFeature()
@@ -834,7 +834,7 @@ def hole(
     finally:
         sm.AddToDB = False
         sm.InsertSketch(True)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     out = result(doc, feat, "hole")
     out["holes"] = len(pts)
     out["table"] = f"{standard}/{fname}"
@@ -1484,7 +1484,7 @@ def edit_feature(
         dim = SW.cast(doc.Parameter(name), "IDimension")
         if dim.SetSystemValue3(value, C.swSetValue_InAllConfigurations, None) not in (0, None):
             raise SwError(f"SolidWorks rejected the new spacing ({name}).")
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     out = result(doc, f, "feature")
     out["changed"] = changed
     if t == "RefPlane":
@@ -1703,7 +1703,7 @@ def delete_faces(
         g.Ref(f, "face", "face").select(doc, mark=1)
     ok = doc.InsertDeleteFace2(1 if patch else 0)
     doc.ClearSelection2(True)
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     if not ok or len(g.faces(doc)) >= before_faces:
         raise SwError("SolidWorks could not delete and heal those faces; include every face of the feature (all walls and the floor).")
     out: dict[str, Any] = {"deleted_faces": len(picked)}

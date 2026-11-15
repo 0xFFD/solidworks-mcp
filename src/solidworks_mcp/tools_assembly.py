@@ -77,7 +77,7 @@ def insert_component(
     arr = list(SW.cast(comp.Transform2, "IMathTransform").ArrayData)
     arr[9:12] = [x, y, z]
     comp.Transform2 = SW.math().CreateTransform(VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, arr))
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     if fix:
         doc.ClearSelection2(True)
         comp.Select4(False, None, False)
@@ -177,7 +177,7 @@ def _advanced_mate(doc, asm, type: str, refs: list[str], distance: float, angle:
         raise SwError(f"SolidWorks could not add the {type} mate. Check that the entities suit this mate type.")
     if type in ("screw", "rack_pinion"):
         # the lead / pitch diameter in the mate data is replaced by a default; it lives in the mate's dimension
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         dim = doc.Parameter(f"D1@{_last_mate(doc)}")
         if dim is not None:
             SW.cast(dim, "IDimension").SetSystemValue3(mm(distance), C.swSetValue_InAllConfigurations, None)
@@ -278,7 +278,7 @@ def _path_mate(doc, asm, refs: list[str], orientation: str = "free") -> dict:
     doc.ClearSelection2(True)
     if mate is None:
         raise SwError(f"SolidWorks could not put the vertex on the path ({const_name('swAddMateError_', err)}).")
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     out: dict[str, Any] = {"mate": _last_mate(doc), "type": "path"}
     out.update(out_note)
     if orientation == "fixed":
@@ -308,7 +308,7 @@ def _path_mate(doc, asm, refs: list[str], orientation: str = "free") -> dict:
                 locked.append(_last_mate(doc))
         if len(locked) < 2:
             raise SwError(f"{m.group(1)} needs two flat faces square to the assembly axes to lock its orientation.")
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         out["orientation_mates"] = locked
     at = g.Placement(comp).point(vtx.GetPoint())  # the component has moved onto the path
     out["vertex_at_mm"] = [round(to_mm(c), 4) for c in at]
@@ -365,7 +365,7 @@ def add_mate(
     C = SW.C
     if type in ADVANCED:
         _advanced_mate(doc, asm, type, refs, distance, angle, alignment, flip, minimum, maximum, plane, tab, ratio, faces, slot_position, percent)
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         return {"mate": _last_mate(doc), "type": type}
     if type == "path":
         return _path_mate(doc, asm, refs, path_orientation)
@@ -380,7 +380,7 @@ def add_mate(
     doc.ClearSelection2(True)
     if mate is None:
         raise SwError(f"SolidWorks could not add the {type} mate ({const_name('swAddMateError_', err)}). Check that the entities suit this mate type.")
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     return {"mate": _last_mate(doc), "type": type}
 
 
@@ -484,14 +484,14 @@ def exploded_view(
             return {n: _pose(g.find_component(doc, n))[1] for n in moved_names}
 
         asm.ShowExploded2(False, names[0])
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         home = origins()
         asm.ShowExploded2(True, names[0])
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         away = origins()
         out["moved_mm"] = {n: [round(to_mm(a - b), 3) + 0.0 for a, b in zip(away[n], home[n])] for n in moved_names}
     asm.ShowExploded2(show, names[0])
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     return out
 
 
@@ -630,7 +630,7 @@ def subassembly(
             raise SwError("SolidWorks could not move the components into the new sub-assembly (they must be top-level components).")
         if name:
             sub.Name2 = name
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         label = sub.Name2
     else:
         if not name:
@@ -647,7 +647,7 @@ def subassembly(
             raise SwError(f"{target.name} already exists; give another path.")
         if not sub.SaveVirtualComponent(str(target)) or not target.exists():
             raise SwError(f"SolidWorks could not save {label} to {target}.")
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         saved = next((c for c in g.components(doc) if not c.IsVirtual and Path(c.GetPathName()).resolve() == target.resolve()), None)
         if saved is None:
             raise SwError(f"{target.name} was written but the assembly does not reference it.")
@@ -661,7 +661,7 @@ def subassembly(
         if not asm.DissolveSubAssembly():
             doc.ClearSelection2(True)
             raise SwError(f"SolidWorks could not dissolve {name}.")
-        doc.EditRebuild3()
+        SW.rebuild(doc)
     doc.ClearSelection2(True)
     after = _boxes(doc)
     if after != before:
@@ -774,14 +774,14 @@ def motion_study(
         limit_info.append(row)
         f.SetSuppression2(C.swSuppressFeature, C.swThisConfiguration, None)
     if limits:
-        doc.EditRebuild3()
+        SW.rebuild(doc)
     try:
         return _run_study(doc, mgr, build, solve, comps, start, duration, times, limit_info)
     finally:
         for f in limits:
             f.SetSuppression2(C.swUnSuppressFeature, C.swThisConfiguration, None)
         if limits:
-            doc.EditRebuild3()
+            SW.rebuild(doc)
 
 
 # SolidWorks only takes the Model tab by its label, which it translates with its language ('Model' is 'モデル' in

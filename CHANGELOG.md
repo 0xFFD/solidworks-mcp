@@ -203,6 +203,9 @@ All notable changes to this project are documented here. The format follows
   and warns when SolidWorks stayed on the study (edits would otherwise go into the study).
 - `add_view` and `create_drawing` take `model` as the name of an open document too; a bare file name was only looked
   for in the workspace folder, and reported missing there when the model was open from another folder.
+- A changed dimension, equation or DimXpert tolerance could leave the geometry as it was: SolidWorks (seen on 2026
+  SP4.1) can report a rebuild as done and still need one. Every rebuild now checks, and forces a full rebuild when
+  the model is still out of date, so `set_dimensions`, `equations` and `dimxpert(action='set_tolerance')` take effect.
 - A constant fillet with a radius wider than a flat face beside its edge (R30 on a 10 mm thick edge) was built
   without comment, though SolidWorks then swallows the whole face; `fillet` now warns with the face's width.
 - A section view with no room in line with its parent was put off the sheet, and the isometric view could land on a

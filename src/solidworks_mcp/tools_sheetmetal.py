@@ -469,7 +469,7 @@ def convert_to_sheet_metal(
     doc.ClearSelection2(True)
     if not any(f.GetTypeName2() == "SheetMetal" for f in g.iter_features(doc)) or _last_feature(doc).Name == before:
         raise SwError("SolidWorks could not convert the part; give a flat fixed face and the outside corner edges of the bends.")
-    doc.EditRebuild3()
+    SW.rebuild(doc)
     info = flat_pattern("info")
     info["feature"] = _last_feature(doc).Name
     if info.get("bends", 0) < len(bend_edges):
@@ -704,7 +704,7 @@ def forming_tool(
         doc.Extension.MoveOrCopy(False, 1, False, 0, 0, 0, b[0], b[1], 0)
         doc.SketchManager.InsertSketch(True)
         doc.ClearSelection2(True)
-        doc.EditRebuild3()
+        SW.rebuild(doc)
         normal = _unit(list(face.obj.Normal))
         box1 = list(SW.part(doc).GetPartBox(True))
         # the form must stay on the sheet: across the face the part may not grow
