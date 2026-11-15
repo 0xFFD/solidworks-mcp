@@ -14,7 +14,7 @@ from . import shapes
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import TEMPLATE_PREFS, load_failure, new_drawing, paper_size
+from .tools_doc import TEMPLATE_PREFS, find_doc, load_failure, new_drawing, paper_size
 
 # Symbol codes from the SolidWorks symbol library (gtol.sym); IGtol takes them as text.
 GCS = {
@@ -460,6 +460,46 @@ def add_note(
 # ------------------------------------------------------------------------------------------ drawings
 
 
+# swStandardViews_e order (1-9). SolidWorks translates these names with its language ('*Isometric' is '*等角投影' in
+# Japanese) and only knows a view by the translated name, so the English names never reach the API as they are.
+_STANDARD_VIEWS = ("*Front", "*Back", "*Left", "*Right", "*Top", "*Bottom", "*Isometric", "*Trimetric", "*Dimetric")
+_ENGLISH_VIEW: dict[str, str] = {}  # translated standard view name -> English, learned from the models seen
+
+
+def _local_view_names(names: list[str]) -> tuple[str, ...]:
+    """The standard views' names as this SolidWorks spells them, in _STANDARD_VIEWS order, from a model's
+    GetModelViewNames: '*Normal To', then the nine standard views, then the model's own named views."""
+    if "*Front" in names or len(names) < 10:
+        return _STANDARD_VIEWS
+    local = tuple(names[1:10])
+    _ENGLISH_VIEW.update(zip(local, _STANDARD_VIEWS))
+    return local
+
+
+def _model_view_names(model: Any) -> tuple[str, ...]:
+    try:
+        return _local_view_names([str(n) for n in (SW.cast(model, "IModelDoc2").GetModelViewNames() or [])])
+    except Exception:
+        return _STANDARD_VIEWS
+
+
+def _local_view_name(model_path: Path, english: str) -> str:
+    """The name to ask SolidWorks for to get a standard view of a loaded model, e.g. '*Isometric'."""
+    return _model_view_names(SW.app.GetOpenDocumentByName(str(model_path)))[_STANDARD_VIEWS.index(english)]
+
+
+def _orientation(view: Any) -> str:
+    """A drawing view's orientation with standard views under their English names, whatever SolidWorks' language."""
+    name = view.GetOrientationName() or ""
+    if name and name not in _STANDARD_VIEWS and name not in _ENGLISH_VIEW:
+        try:
+            if (model := view.ReferencedDocument) is not None:
+                _model_view_names(model)
+        except Exception:
+            pass
+    return _ENGLISH_VIEW.get(name, name)
+
+
 def _views(drw: Any) -> list[dict]:
     out = []
     v = drw.GetFirstView()  # the sheet itself
@@ -467,7 +507,7 @@ def _views(drw: Any) -> list[dict]:
     while v is not None:
         v = SW.cast(v, "IView")
         o = list(v.GetOutline() or [0, 0, 0, 0])
-        row = {"name": v.Name, "orientation": v.GetOrientationName() or None, "scale": round(v.ScaleDecimal, 6),
+        row = {"name": v.Name, "orientation": _orientation(v) or None, "scale": round(v.ScaleDecimal, 6),
                "outline_mm": [round(to_mm(c), 2) for c in o[:4]]}
         out.append(row)
         v = v.GetNextView()
@@ -513,7 +553,7 @@ def _apply_format(doc: Any, drw: Any, fmt: Path, size: str) -> int:
     p = list(sh.GetProperties2())
     if not fmt.exists():  # SolidWorks would ask for one in a dialog
         raise SwError(f"Sheet format {fmt} does not exist.")
-    if not drw.SetupSheet5(sh.GetName(), paper_size(size), C.swDwgTemplateCustom, p[2], p[3], bool(p[4]), str(fmt), p[5], p[6], "Default", True):
+    if not drw.SetupSheet5(sh.GetName(), paper_size(size), C.swDwgTemplateCustom, p[2], p[3], bool(p[4]), str(fmt), p[5], p[6], sh.CustomPropertyView or "Default", True):
         raise SwError(f"SolidWorks could not apply the sheet format {fmt.name}.")
     sh.SheetFormatVisible = True
     doc.ForceRebuild3(True)
@@ -565,6 +605,11 @@ def _drawing_area(drw: Any) -> tuple[float, float, float, float]:
             min(right) - pad if right else x1, min(top) - pad if top else y1)
 
 
+# a note linked to the drawing's file name; SolidWorks spells the property 'SW-File Name' in English and
+# 'SW-ファイル名(File Name)' and the like in its other languages
+_FILE_NAME_LINK = re.compile(r'\$PRP:"SW-[^"]*File Name[^"]*"')
+
+
 def _link_drawing_number(drw: Any, model: Any) -> str | None:
     """Point the title block's drawing number (linked to the file name in SolidWorks' formats) at the model's part
     number property, as drawings are numbered by part number. Returns the property used, or None."""
@@ -580,8 +625,8 @@ def _link_drawing_number(drw: Any, model: Any) -> str | None:
     while n is not None:
         n = SW.cast(n, "INote")
         text = str(n.PropertyLinkedText or "")
-        if '$PRP:"SW-File Name"' in text:
-            n.PropertyLinkedText = text.replace('$PRP:"SW-File Name"', f'$PRPSHEET:"{prop}"')
+        if _FILE_NAME_LINK.search(text):
+            n.PropertyLinkedText = _FILE_NAME_LINK.sub(lambda _: f'$PRPSHEET:"{prop}"', text)
             linked = True
         n = n.GetNext()
     return prop if linked else None
@@ -609,6 +654,22 @@ def _inherit_settings(drawing_doc: Any, model_path: Path) -> None:
     C = SW.C
     for pref in (C.swDetailingDimensionStandard, C.swUnitSystem, C.swUnitsLinearDecimalPlaces):
         dst.SetUserPreferenceInteger(pref, 0, src.GetUserPreferenceInteger(pref, 0))
+
+
+def _model_path(model: str) -> Path:
+    """A saved part or assembly by path, or by the title or file name of an open document (its file can be anywhere)."""
+    try:
+        return app().path(model, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+    except SwError as not_a_file:
+        if Path(model.strip().strip('"')).parent != Path("."):
+            raise
+        try:
+            doc = find_doc(model)
+        except SwError:
+            raise not_a_file from None
+        if doc_kind(doc) == "drawing" or not doc.GetPathName():
+            raise not_a_file from None
+        return Path(doc.GetPathName())
 
 
 def _load_model(path: Path) -> None:
@@ -710,7 +771,7 @@ def _auto_scale(doc: Any, drw: Any, sheet: Any, isometric: bool) -> str | None:
     vs = [SW.cast(v, "IView") for v in (sheet.GetViews() or [])]
     if not vs:
         return None
-    front = next((v for v in vs if (v.GetOrientationName() or "") in ("*Front", "*Back")), vs[0])
+    front = next((v for v in vs if _orientation(v) in ("*Front", "*Back")), vs[0])
     s0 = front.ScaleDecimal
     o0 = {v.Name: _outline(v) for v in vs}
     s1 = s0 * 2
@@ -892,7 +953,7 @@ def drawing_views() -> dict:
 
 @tool(WRITES)
 def create_drawing(
-    model: Annotated[str | None, Field(description="Saved part or assembly file; default is the active document (it must be saved).")] = None,
+    model: Annotated[str | None, Field(description="Saved part or assembly file (a path, or the name of an open document); default is the active document (it must be saved).")] = None,
     sheet: Annotated[str, Field(description="Paper size: A4, A4V, A3, A2, A1, A0, A, AV, B, C, D, E.")] = "A3",
     projection: Annotated[Literal["third", "first"], Field(description="Third angle (ASME, US) or first angle (ISO, Europe).")] = "third",
     isometric: Annotated[bool, Field(description="Add an isometric view.")] = True,
@@ -911,7 +972,7 @@ def create_drawing(
     a = app()
     sw, C = SW.app, SW.C
     if model:
-        mpath = a.path(model, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+        mpath = _model_path(model)
         _load_model(mpath)
     else:
         src = SW.active()
@@ -944,7 +1005,7 @@ def create_drawing(
     ok = (drw.Create3rdAngleViews2 if projection == "third" else drw.Create1stAngleViews2)(str(mpath))
     if not ok:
         raise SwError(f"SolidWorks could not create views of {mpath.name}.")
-    fit_note = auto = None
+    fit_note = auto = no_iso = None
     if scale:  # the first views auto-scale the sheet; put the requested scale back and keep the views on the sheet
         sh.SetScale(n, d, True, False)
         doc.ForceRebuild3(True)
@@ -953,9 +1014,11 @@ def create_drawing(
         fit_note = _fit_views(drw, w, h)
     _inherit_settings(doc, mpath)
     if isometric:
-        iso = drw.CreateDrawViewFromModelView3(str(mpath), "*Isometric", w * 0.78, h * 0.72, 0)
+        iso = drw.CreateDrawViewFromModelView3(str(mpath), _local_view_name(mpath, "*Isometric"), w * 0.78, h * 0.72, 0)
         if iso is not None:
             _fit_top_right(SW.cast(iso, "IView"), w, h, _drawing_area(drw))
+        else:
+            no_iso = "SolidWorks did not make the isometric view; add it with add_view(orientation='isometric')."
     if annotations:
         types = 0
         for n in ("swInsertDimensionsMarkedForDrawing", "swInsertDatums", "swInsertDatumTargets", "swInsertGTols", "swInsertSFSymbols", "swInsertNotes",
@@ -989,6 +1052,8 @@ def create_drawing(
                 out["warning"] = (out.get("warning", "") + " A view overlaps the title block; move it with view_dimensions or choose a smaller scale.").strip()
     if fit_note:
         out["warning"] = fit_note
+    if no_iso:
+        out["warning"] = (out.get("warning", "") + " " + no_iso).strip()
     if save_as:
         p = a.path(save_as, suffixes=(".slddrw",))
         ok, err, _ = doc.Extension.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent, None, None, 0, 0)
@@ -1074,10 +1139,6 @@ def section_view(
 
 # ------------------------------------------------------------------------------------------ more views, sheets, tables
 
-_ORIENTATIONS = {"front": "*Front", "back": "*Back", "top": "*Top", "bottom": "*Bottom", "left": "*Left", "right": "*Right",
-                 "isometric": "*Isometric", "trimetric": "*Trimetric", "dimetric": "*Dimetric"}
-
-
 def _view(drw: Any, name: str) -> Any:
     """IView by name on the active sheet."""
     v = SW.cast(drw.GetFirstView(), "IView")
@@ -1140,7 +1201,7 @@ def _view_result(view: Any) -> dict:
 @tool(WRITES)
 def add_view(
     orientation: Annotated[Literal["front", "back", "top", "bottom", "left", "right", "isometric", "trimetric", "dimetric", "flat_pattern"], Field(description="Standard model view, or flat_pattern for the flat blank of a sheet metal part (with bend lines and bend notes).")],
-    model: Annotated[str | None, Field(description="Saved part or assembly; default is the model of the first view on the sheet.")] = None,
+    model: Annotated[str | None, Field(description="Saved part or assembly (a path, or the name of an open document); default is the model of the first view on the sheet.")] = None,
     position: Annotated[list[float] | None, Field(description="View centre [x, y] in sheet mm; default is a free area of the sheet.")] = None,
     scale: Annotated[str | None, Field(description="View scale like '1:2'; default is the sheet scale.")] = None,
     configuration: Annotated[str | None, Field(description="Model configuration to show.")] = None,
@@ -1150,7 +1211,7 @@ def add_view(
     doc = SW.active("drawing")
     drw = SW.drawing(doc)
     if model:
-        mpath = app().path(model, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+        mpath = _model_path(model)
     else:
         first = None
         for sheet_name in drw.GetSheetNames() or []:
@@ -1172,7 +1233,7 @@ def add_view(
         if v is None:
             raise SwError(f"SolidWorks could not make a flat pattern view of {mpath.name}; is it sheet metal?")
     else:
-        v = drw.CreateDrawViewFromModelView3(str(mpath), _ORIENTATIONS[orientation], x, y, 0)
+        v = drw.CreateDrawViewFromModelView3(str(mpath), _local_view_name(mpath, f"*{orientation.capitalize()}"), x, y, 0)
         if v is None:
             raise SwError(f"SolidWorks could not make a {orientation} view of {mpath.name}.")
     v = SW.cast(v, "IView")
@@ -1535,7 +1596,7 @@ def _tidy_annotations(doc: Any, drw: Any) -> dict:
     """Show each datum symbol and feature control frame once (in the first orthographic view that has it), and move
     any that sit on a view, on each other, on the title block or off the drawing area into free space nearby."""
     found = _gdt_annotations(drw)
-    iso = {v.Name for v, _, _ in found if (v.GetOrientationName() or "") in ("*Isometric", "*Trimetric", "*Dimetric")}
+    iso = {v.Name for v, _, _ in found if _orientation(v) in ("*Isometric", "*Trimetric", "*Dimetric")}
     ordered = sorted(found, key=lambda r: r[0].Name in iso)  # orthographic views first, sheet order kept
     keep, removed = {}, 0
     for v, a, key in ordered:
@@ -1629,8 +1690,10 @@ def _bom_part_numbers(ta: Any, bt: Any, prop: str) -> None:
     """Show part numbers from a custom property in the BOM's PART NUMBER column instead of file names. The built-in
     column cannot change type, so a property column takes its place."""
     C = SW.C
-    header = [ta.Text2(0, c, True).strip().upper() for c in range(ta.ColumnCount)]
-    col = next((i for i, h in enumerate(header) if "PART" in h and "NUMBER" in h), None)
+    col = next((c for c in range(ta.ColumnCount) if ta.GetColumnType(c) == C.swBomTableColumnType_PartNumber), None)
+    if col is None:  # a template whose column is typed differently: go by its (English) title
+        header = [ta.Text2(0, c, True).strip().upper() for c in range(ta.ColumnCount)]
+        col = next((i for i, h in enumerate(header) if "PART" in h and "NUMBER" in h), None)
     if col is None:
         return
     if not ta.InsertColumn2(C.swTableItemInsertPosition_After, col, ta.Text2(0, col, True), C.swInsertColumn_DefaultWidth):
@@ -1647,6 +1710,22 @@ def _sub_features(f: Any):
     while sub is not None:
         yield sub
         sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
+
+
+def _revision_columns(ta: Any) -> dict[str, int]:
+    """Column index of a revision table's zone, rev, description, date and approved columns, by column type (their
+    titles are translated with SolidWorks' language), or by title for columns a template types differently."""
+    C = SW.C
+    kinds = {C.swRevisionTableColumnType_Zone: "zone", C.swRevisionTableColumnType_Revision: "rev",
+             C.swRevisionTableColumnType_Description: "description", C.swRevisionTableColumnType_Date: "date",
+             C.swRevisionTableColumnType_Approved: "approved"}
+    titles = {"ZONE": "zone", "REV": "rev", "DESCRIPTION": "description", "DATE": "date", "APPROVED": "approved"}
+    cols: dict[str, int] = {}
+    for c in range(ta.ColumnCount):
+        key = kinds.get(ta.GetColumnType(c)) or titles.get(ta.Text2(1, c, True).strip().rstrip(".").upper())
+        if key:
+            cols.setdefault(key, c)
+    return cols
 
 
 def _table_rows(ta: Any, limit: int = 30) -> list[list[str]]:
@@ -1764,8 +1843,7 @@ def drawing_table(
             raise SwError("SolidWorks could not insert the revision table (a sheet holds one).")
         rt = SW.cast(t, "IRevisionTableAnnotation")
         ta = SW.cast(t, "ITableAnnotation")
-        header = [ta.Text2(1, c, True).strip().rstrip(".").upper() for c in range(ta.ColumnCount)]
-        cols = {"rev": "REV", "description": "DESCRIPTION", "date": "DATE", "approved": "APPROVED", "zone": "ZONE"}
+        cols = _revision_columns(ta)
         for row in revisions or []:
             rev = str(row.get("rev", "")).strip()
             if not rev:
@@ -1773,9 +1851,8 @@ def drawing_table(
             rid = rt.AddRevision(rev)
             r = rt.GetRowNumberForId(rid)
             for key, val in row.items():
-                title = cols.get(key.lower())
-                if title in header and key.lower() != "rev":
-                    ta.SetText(r, header.index(title), str(val))
+                if key.lower() in cols and key.lower() != "rev":
+                    ta.SetText(r, cols[key.lower()], str(val))
     else:
         v = _view(drw, view)
         model = _view_model(v)

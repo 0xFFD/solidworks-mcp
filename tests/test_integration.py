@@ -2354,3 +2354,35 @@ def test_oversized_fillet_warned(tmp_path: Path):
             await c.call("close_document")
 
     run(tmp_path, body)
+
+
+def test_model_views_on_a_drawing(tmp_path: Path):
+    """Issue #1: create_drawing adds the isometric view, add_view makes every standard view, and a model that is
+    open can be named by its title wherever its file is."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [20, 20]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=10)
+        await c.call("save_document", path=str(tmp_path / "elsewhere" / "view_block.sldprt"))  # not in the workspace
+        try:
+            d = await c.call("create_drawing", sheet="A3")
+            assert [v["orientation"] for v in d["views"]].count("*Isometric") == 1 and len(d["views"]) == 4, d["views"]
+            assert "warning" not in d
+            for orientation in ("isometric", "trimetric", "dimetric", "front", "back", "top", "bottom", "left", "right"):
+                await c.call("add_view", orientation=orientation, model="view_block.SLDPRT", scale="1:2")
+            views = (await c.call("drawing_views"))["views"]
+            want = ["*Isometric", "*Trimetric", "*Dimetric", "*Front", "*Back", "*Top", "*Bottom", "*Left", "*Right"]
+            assert [v["orientation"] for v in views[-9:]] == want, views
+            err = await c.fails("add_view", orientation="front", model="no_such_block.sldprt")
+            assert "does not exist" in err
+            await c.call("close_document")
+            for view in ("top", "isometric"):
+                _, images = await c.call("screenshot", view=view)
+                assert images
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path / "workspace", body, "--root", str(tmp_path))

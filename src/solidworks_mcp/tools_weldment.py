@@ -7,6 +7,7 @@ optional download, so profiles are generated here from their dimensions and kept
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -193,10 +194,95 @@ def structural_member(
 
 
 def _number(text: str) -> float | None:
-    import re
+    """The first number in a property value ('306.21', '45°'; a decimal comma where Windows is set to use one)."""
+    m = re.search(r"-?\d+(?:[.,]\d+)?", text or "")
+    return float(m.group(0).replace(",", ".")) if m else None
 
-    m = re.search(r"-?\d+(?:\.\d+)?", text or "")
-    return float(m.group(0)) if m else None
+
+# SolidWorks names a cut list item's own properties in its language ('LENGTH' is 'LÄNGE' in German), but links each
+# to an expression that starts with a keyword: "LENGTH@@@<item>@<file>", "ANGLE1@@@...", "QUANTITY@@@...".
+_LINKED = re.compile(r'^"([^"@]+)@@@')
+
+
+def _item_props(entries: list[tuple[str, str, str]]) -> dict[str, str]:
+    """A cut list item's property values by what they hold (LENGTH, ANGLE1, ANGLE2, QUANTITY, DESCRIPTION, ...), from
+    (name, expression, value) of each property: by the keyword of a linked expression, else by the property's name."""
+    props: dict[str, str] = {}
+    for _name, expr, value in entries:
+        if m := _LINKED.match(expr or ""):
+            props.setdefault(m.group(1).strip().upper(), value)
+    for name, _expr, value in entries:
+        props.setdefault(name.strip().upper(), value)
+    return props
+
+
+def _read_props(cpm: Any) -> dict[str, str]:
+    entries = []
+    for n in cpm.GetNames() or []:
+        r = cpm.Get6(n, False)  # (found, expression, evaluated value, resolved, linked)
+        entries.append((str(n), str(r[1] or ""), str(r[2] or "")))
+    return _item_props(entries)
+
+
+def _is_member(folder: Any) -> bool:
+    """A cut list item of structural members (cut to length), not of plates or other bodies."""
+    try:
+        return folder.GetCutListType() == SW.C.swWeldmentCutlist
+    except Exception:
+        return False
+
+
+def _cut_from_geometry(axis: list[float], lo: list[float], hi: list[float],
+                       faces: list[tuple[list[float], list[float], float]]) -> dict[str, float]:
+    """Cut length and end-cut angles of a straight member from its body: the extent between its extreme points `lo`
+    and `hi` along `axis`, and at each end the angle of the largest flat face there to a square cut. `faces` are the
+    flat faces as (normal, bounding box, area), in metres."""
+    def along(p: list[float]) -> float:
+        return sum(a * b for a, b in zip(p, axis))
+
+    a, b = along(lo), along(hi)
+    a, b = min(a, b), max(a, b)
+    out = {"length_mm": round((b - a) * 1000, 2)}
+    ends: dict[int, tuple[float, float]] = {}  # end (0 at the low end, 1 at the high end) -> (area, angle)
+    for normal, box, area in faces:
+        c = abs(along(normal))
+        if c < 1e-6:
+            continue  # a side face: it runs along the member
+        corners = [along([box[i], box[j], box[k]]) for i in (0, 3) for j in (1, 4) for k in (2, 5)]
+        for end, reaches in ((0, min(corners) <= a + 1e-5), (1, max(corners) >= b - 1e-5)):
+            if reaches and area > ends.get(end, (0.0, 0.0))[0]:
+                ends[end] = (area, math.degrees(math.acos(min(1.0, c))))
+    for end, key in ((0, "angle1_deg"), (1, "angle2_deg")):
+        if end in ends:
+            out[key] = round(ends[end][1], 2)
+    return out
+
+
+def _measure_member(body: Any) -> dict[str, float] | None:
+    """Cut length and end-cut angles measured from a member's body, for when SolidWorks' own LENGTH, ANGLE1 and ANGLE2
+    properties cannot be told apart. The axis is the longest straight edge, or the axis of a round member."""
+    try:
+        axis, best = None, 0.0
+        for e in SW.cast_all(body.GetEdges() or [], "IEdge"):
+            if SW.cast(e.GetCurve(), "ICurve").IsLine() and e.GetStartVertex() is not None and e.GetEndVertex() is not None:
+                p, q = list(SW.cast(e.GetStartVertex(), "IVertex").GetPoint()), list(SW.cast(e.GetEndVertex(), "IVertex").GetPoint())
+                if (d := math.dist(p, q)) > best:
+                    axis, best = [(q[i] - p[i]) / d for i in range(3)], d
+        flat = []
+        for f in SW.cast_all(body.GetFaces() or [], "IFace2"):
+            s = SW.cast(f.GetSurface(), "ISurface")
+            if s.IsPlane():
+                flat.append((list(f.Normal), list(f.GetBox()), f.GetArea()))
+            elif axis is None and s.IsCylinder():
+                axis = list(s.CylinderParams)[3:6]
+        if axis is None:
+            return None
+        hi, lo = body.GetExtremePoint(*axis), body.GetExtremePoint(*[-v for v in axis])
+        if not hi[0] or not lo[0]:
+            return None
+        return _cut_from_geometry(axis, list(lo[1:4]), list(hi[1:4]), flat)
+    except Exception:
+        return None
 
 
 _DESCRIBE = {
@@ -215,10 +301,9 @@ def _describe_members(doc: Any, description: str, with_length: bool = True) -> N
         while sub is not None:
             if sub.GetTypeName2() == "CutListFolder":
                 cpm = SW.cast(sub.CustomPropertyManager, "ICustomPropertyManager")
-                names = {n.upper(): n for n in cpm.GetNames() or []}
-                desc = cpm.Get6(names["DESCRIPTION"], False)[2] if "DESCRIPTION" in names else ""
-                length = cpm.Get6(names["LENGTH"], False)[2] if "LENGTH" in names else ""
-                if not desc and bool(_number(length)) == with_length:
+                props = _read_props(cpm)
+                member = bool(_number(props.get("LENGTH", ""))) or _is_member(SW.cast(sub.GetSpecificFeature2(), "IBodyFolder"))
+                if not props.get("DESCRIPTION") and member == with_length:
                     cpm.Add3("DESCRIPTION", SW.C.swCustomInfoText, description, SW.C.swCustomPropertyReplaceValue)
             sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
 
@@ -234,13 +319,16 @@ def _cut_list(doc: Any) -> list[dict]:
         sub = SW.cast(f.GetFirstSubFeature(), "IFeature")
         while sub is not None:
             if sub.GetTypeName2() == "CutListFolder":
-                cpm = SW.cast(sub.CustomPropertyManager, "ICustomPropertyManager")
-                props = {n.upper(): cpm.Get6(n, False)[2] for n in (cpm.GetNames() or [])}
-                body_count = SW.cast(sub.GetSpecificFeature2(), "IBodyFolder").GetBodyCount()
+                props = _read_props(SW.cast(sub.CustomPropertyManager, "ICustomPropertyManager"))
+                folder = SW.cast(sub.GetSpecificFeature2(), "IBodyFolder")
+                body_count = folder.GetBodyCount()
                 row: dict[str, Any] = {"item": sub.Name, "quantity": int(_number(props.get("QUANTITY", "")) or body_count)}
                 for key, name in (("LENGTH", "length_mm"), ("ANGLE1", "angle1_deg"), ("ANGLE2", "angle2_deg")):
                     if (v := _number(props.get(key, ""))) is not None:
                         row[name] = v
+                if "length_mm" not in row and _is_member(folder):  # its properties go by names not known here: measure it
+                    bodies = SW.cast_all(folder.GetBodies() or [], "IBody2")
+                    row.update((_measure_member(bodies[0]) if bodies else None) or {})
                 if props.get("DESCRIPTION"):
                     row["description"] = props["DESCRIPTION"]
                 items.append(row)

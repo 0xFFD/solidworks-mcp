@@ -597,7 +597,7 @@ def finish_sketch(
         sch = {"chain": 0, "baseline": 1, "ordinate": 2}[scheme]
         doc.ClearSelection2(True)
         # the sketch origin is the datum for both directions (selection mark 6)
-        doc.Extension.SelectByID2("Point1@Origin", "EXTSKETCHPOINT", 0, 0, 0, False, 6, None, 0)
+        _select_origin(doc, False, 6)
         doc.SketchManager.FullyDefineSketch(True, True, rel, True, sch, None, sch, None, 1, 1)
         doc.ClearSelection2(True)
         if sketch_status(sk) != "fully_defined":
@@ -799,13 +799,28 @@ def _sketch_item(sk: Any, ref: str) -> Any:
     return items[i]
 
 
+def _select_origin(doc: Any, append: bool, mark: int) -> bool:
+    """Select the origin as a sketch reference. By the origin's own point rather than by name: 'Point1@Origin' only
+    names it on an English SolidWorks (the Origin feature is '原点' in Japanese, 'Ursprung' in German)."""
+    try:
+        origin = next(f for f in g.iter_features(doc) if f.GetTypeName2() == "OriginProfileFeature")
+        point = SW.cast((SW.cast(origin.GetSpecificFeature2(), "ISketch").GetSketchPoints2() or [])[0], "ISketchPoint")
+        data = SW.cast(SW.cast(doc.SelectionManager, "ISelectionMgr").CreateSelectData(), "ISelectData")
+        data.Mark = mark
+        if point.Select4(append, data):
+            return True
+    except Exception:
+        pass
+    return bool(doc.Extension.SelectByID2("Point1@Origin", "EXTSKETCHPOINT", 0, 0, 0, append, mark, None, 0))
+
+
 def _select_items(doc: Any, sk: Any, refs: list[str], mark: int = 0) -> list[Any]:
     """Add sketch items ('seg@..', 'pt:..'), the origin ('origin') or model entities (edges, faces, planes) to the selection."""
     sm = SW.cast(doc.SelectionManager, "ISelectionMgr")
     out = []
     for ref in refs:
         if ref.strip().lower() == "origin":
-            if not doc.Extension.SelectByID2("Point1@Origin", "EXTSKETCHPOINT", 0, 0, 0, True, mark, None, 0):
+            if not _select_origin(doc, True, mark):
                 raise SwError("Could not select the sketch origin.")
             out.append(None)
         elif _SEG_RE.match(ref.strip()):

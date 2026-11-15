@@ -1182,10 +1182,23 @@ _HOLE_STANDARDS = {"ISO": "iso", "ANSI METRIC": "ansi_metric", "ANSI INCH": "ans
 
 def _hole_table(data: Any, standard: str | None, fastener: str | None) -> tuple[int, int, str, str]:
     """Standard and fastener enums for a Hole Wizard redefinition: given, or inferred from the feature."""
-    std = standard or _HOLE_STANDARDS.get(str(data.Standard).strip().upper())
+    C = SW.C
+    std = standard
+    if std is None:  # by enum where SolidWorks gives one: the names are translated with its language
+        try:
+            std = next((k for k, n in _STANDARD.items() if getattr(C, n) == data.Standard2), None)
+        except Exception:
+            std = None
+        std = std or _HOLE_STANDARDS.get(str(data.Standard).strip().upper())
     if std not in _FASTENERS:
         raise SwError(f"Unknown hole standard '{data.Standard}'; pass standard=.")
     table = _FASTENERS[std]
+    if fastener is None:
+        try:
+            kind = data.FastenerType2  # -1 for some tables (inch screw clearances)
+        except Exception:
+            kind = -1
+        fastener = next((k for k, v in table.items() if kind != -1 and getattr(C, "swStandard" + v, None) == kind), None)
     if fastener is None:
         text = str(data.FastenerType).replace(" ", "").lower()
         fastener = next((k for k, v in table.items() if v.lower().endswith(text) or text.endswith(v.lower().removeprefix(std.replace("_", "")))), None)

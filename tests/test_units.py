@@ -380,3 +380,43 @@ def test_engraving_font_must_be_installed():
         _check_font("NoSuchFont123")
     with pytest.raises(SwError, match="arial"):
         _check_font("Arail")  # a typo gets a suggestion
+
+
+def test_standard_views_by_their_translated_names():
+    """SolidWorks only knows a standard view by its name in the installed language (issue #1: no model view could be
+    made on a Japanese install); the names come from the model's own list, in a fixed order."""
+    from solidworks_mcp import tools_drawing as td
+
+    english = ["*Normal To", "*Front", "*Back", "*Left", "*Right", "*Top", "*Bottom", "*Isometric", "*Trimetric", "*Dimetric", "Detail A"]
+    assert td._local_view_names(english) == td._STANDARD_VIEWS
+    japanese = ["*選択アイテムに垂直", "*正面", "*背面", "*左側面", "*右側面", "*平面", "*底面", "*等角投影", "*不等角投影", "*2等角投影", "MyView"]
+    local = td._local_view_names(japanese)
+    assert local[td._STANDARD_VIEWS.index("*Isometric")] == "*等角投影" and local[td._STANDARD_VIEWS.index("*Top")] == "*平面"
+    assert td._ENGLISH_VIEW["*正面"] == "*Front" and "MyView" not in td._ENGLISH_VIEW
+    assert td._local_view_names([]) == td._STANDARD_VIEWS  # nothing to go by: the English names
+    # the title block's file name link, as the English and a translated sheet format spell it
+    for text in ('$PRP:"SW-File Name"', '$PRP:"SW-ファイル名(File Name)"'):
+        assert td._FILE_NAME_LINK.sub('$PRPSHEET:"PartNo"', f"DWG NO. {text}") == 'DWG NO. $PRPSHEET:"PartNo"'
+    assert not td._FILE_NAME_LINK.search('$PRPSHEET:"Description"')
+
+
+def test_cut_list_without_english_names():
+    """A cut list item's properties are found by the keyword they are linked to, whatever SolidWorks names them, and a
+    member's cut length and end angles can be measured from its body."""
+    from solidworks_mcp import tools_weldment as tw
+
+    item = [("LÄNGE", '"LENGTH@@@Item1@frame.SLDPRT"', "306,21"), ("WINKEL1", '"ANGLE1@@@Item1@frame.SLDPRT"', "22,5°"),
+            ("MENGE", '"QUANTITY@@@Item1@frame.SLDPRT"', "2"), ("UNIT_OF_MEASURE", "LENGTH", "LENGTH"),
+            ("DESCRIPTION", "ROUND TUBE OD 30 X 3", "ROUND TUBE OD 30 X 3")]
+    props = tw._item_props(item)
+    assert tw._number(props["LENGTH"]) == 306.21 and tw._number(props["ANGLE1"]) == 22.5 and tw._number(props["QUANTITY"]) == 2
+    assert props["DESCRIPTION"] == "ROUND TUBE OD 30 X 3" and "ANGLE2" not in props
+    assert tw._number("45°") == 45 and tw._number("-") is None
+    # a 300 mm member along X: square cut at the low end, 45 degree mitre at the high end, a notch in between
+    r = 2 ** -0.5
+    faces = [([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.04, 0.03], 0.0012),
+             ([r, r, 0.0], [0.26, 0.0, 0.0, 0.3, 0.04, 0.03], 0.0017),
+             ([0.0, 1.0, 0.0], [0.0, 0.04, 0.0, 0.26, 0.04, 0.03], 0.0078),
+             ([1.0, 0.0, 0.0], [0.1, 0.02, 0.0, 0.1, 0.04, 0.03], 0.0050)]
+    cut = tw._cut_from_geometry([1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.3, 0.0, 0.0], faces)
+    assert cut == {"length_mm": 300.0, "angle1_deg": 0.0, "angle2_deg": 45.0}

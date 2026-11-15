@@ -463,8 +463,8 @@ def measure(
     return out
 
 
-_VIEWS = {"isometric": "*Isometric", "trimetric": "*Trimetric", "dimetric": "*Dimetric", "front": "*Front", "back": "*Back",
-          "top": "*Top", "bottom": "*Bottom", "left": "*Left", "right": "*Right"}
+# swStandardViews_e: the view names ('*Isometric', ...) are translated with SolidWorks' language, the IDs are not
+_VIEWS = {"front": 1, "back": 2, "left": 3, "right": 4, "top": 5, "bottom": 6, "isometric": 7, "trimetric": 8, "dimetric": 9}
 
 
 def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
@@ -511,7 +511,7 @@ def screenshot(
     a = app()
     doc = SW.active()
     if view != "current" and doc_kind(doc) != "drawing":
-        doc.ShowNamedView2(_VIEWS[view], -1)
+        doc.ShowNamedView2("", _VIEWS[view])
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     C = SW.C
     hide_was = None

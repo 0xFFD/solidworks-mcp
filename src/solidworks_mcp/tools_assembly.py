@@ -784,6 +784,25 @@ def motion_study(
             doc.EditRebuild3()
 
 
+# SolidWorks only takes the Model tab by its label, which it translates with its language ('Model' is 'モデル' in
+# Japanese). A label it does not know does nothing, so each is tried until the study reports it is no longer active.
+_MODEL_TABS = ("Model", "モデル", "Modell", "Modèle", "Modelo", "Modello", "模型", "모델", "Модель")
+
+
+def _to_model_tab(mgr: Any, study: Any) -> bool:
+    """Leave a motion study for the Model tab; False when SolidWorks stayed on the study."""
+    for label in _MODEL_TABS:
+        try:
+            if mgr.ActivateMotionStudy(label) and not study.IsActive:
+                return True
+        except Exception:
+            continue
+    try:
+        return not study.IsActive
+    except Exception:
+        return True
+
+
 def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], start: dict, duration: float,
                times: list[float] | None, limit_info: list[dict]) -> dict:
     rows = []
@@ -808,7 +827,7 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
         solve(st, duration)  # leave the whole study calculated for playback and video
     st.SetTime(0.0)  # put the components back where they started, so the model reads as before
     # back to the Model tab: left on the study, later mates and edits would go into the study, not the model
-    mgr.ActivateMotionStudy("Model")
+    on_model = _to_model_tab(mgr, st)
     doc.GraphicsRedraw2()
     back = [c.Name2 for c in comps if max(abs(a - b) for a, b in zip(_pose(c)[1], start[c.Name2][1])) > 1e-7]
     out = {"study": st.Name, "duration_s": duration, "results": rows}
@@ -825,4 +844,7 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
                        "exceeded_at_s marks an angle limit passed, counting from the start position as the mate's nominal angle.")
     if back:
         out["warning"] = f"{', '.join(back)} did not return to the start; check list_components before editing further."
+    if not on_model:
+        out["warning"] = (out.get("warning", "") + f" SolidWorks is still on the tab of {st.Name}: click the Model tab before "
+                          "editing further, or mates and edits go into the study instead of the model.").strip()
     return out

@@ -78,7 +78,7 @@ def _history(log: Path, part_no: str) -> list[dict]:
 
 def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date: str) -> str:
     """Add the revision to the active sheet's revision table, creating the table (top right) when there is none."""
-    from .tools_drawing import _table_template
+    from .tools_drawing import _revision_columns, _table_template
 
     drw = SW.drawing(doc)
     sheet = SW.cast(drw.GetCurrentSheet(), "ISheet")
@@ -94,12 +94,12 @@ def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date:
             raise SwError(f"Could not add a revision table ({_table_template('standard revision block.sldrevtbt')}).")
     rt = SW.cast(rt, "IRevisionTableAnnotation")
     ta = SW.cast(rt, "ITableAnnotation")
-    header = [ta.Text2(1, c, True).strip().rstrip(".").upper() for c in range(ta.ColumnCount)]
+    cols = _revision_columns(ta)
     rid = rt.AddRevision(rev)
     r = rt.GetRowNumberForId(rid)
-    for title, val in (("DESCRIPTION", description), ("DATE", date), ("APPROVED", approved)):
-        if title in header and val:
-            ta.SetText(r, header.index(title), val)
+    for key, val in (("description", description), ("date", date), ("approved", approved)):
+        if key in cols and val:
+            ta.SetText(r, cols[key], val)
     return "created" if created else "added"
 
 

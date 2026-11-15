@@ -185,6 +185,24 @@ All notable changes to this project are documented here. The format follows
   titanium, K-factors, flange and hole-to-bend rules and an avionics tray recipe.
 
 ### Fixed
+- On a SolidWorks installed in a language other than English, `add_view` failed for every orientation and
+  `create_drawing` left out the isometric view without a word (#1): SolidWorks only knows the standard views by
+  their translated names ('*Isometric' is '*等角投影' in Japanese). The names are now read from the model, `screenshot`
+  picks its view by ID, `drawing_views` reports standard orientations in English whatever the language, and
+  `create_drawing` warns if the isometric view could not be made.
+- Other places that went by English names, and so missed on a SolidWorks in another language, now go by type or ID:
+  the sketch origin (`finish_sketch(fully_define=true)`, relations and dimensions to 'origin'), the revision table's
+  columns (`drawing_table(kind='revision')`, `release`), the BOM's part number column, the title block's drawing
+  number link, the sheet's property view when a sheet format is applied, and the hole table `edit_feature` infers
+  for a Hole Wizard hole.
+- `cut_list` and the member descriptions no longer depend on the English names of a cut list item's properties:
+  they are read by the keyword SolidWorks links each one to ("LENGTH@@@..."), members are told from plates by the cut
+  list type, and where the properties still cannot be told apart the cut length and end angles are measured from
+  the member's body. Values with a decimal comma are read correctly.
+- `motion_study` goes back to the Model tab under its translated label, checks that the study is no longer active,
+  and warns when SolidWorks stayed on the study (edits would otherwise go into the study).
+- `add_view` and `create_drawing` take `model` as the name of an open document too; a bare file name was only looked
+  for in the workspace folder, and reported missing there when the model was open from another folder.
 - A constant fillet with a radius wider than a flat face beside its edge (R30 on a 10 mm thick edge) was built
   without comment, though SolidWorks then swallows the whole face; `fillet` now warns with the face's width.
 - A section view with no room in line with its parent was put off the sheet, and the isometric view could land on a
