@@ -24,6 +24,7 @@ def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: boo
     1 for counterclockwise from start to end. A radius of 0 leaves a sharp corner.
     """
     n = len(pts)
+    setbacks = [0.0] * n
     corners: list[tuple[tuple[float, float], tuple[float, float], tuple | None]] = []  # (arrive, leave, arc)
     for i in range(n):
         p = pts[i]
@@ -43,11 +44,7 @@ def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: boo
             corners.append((p, p, None))  # collinear: nothing to round
             continue
         t = r / math.tan(theta / 2)
-        # an end point of an open polyline has no arc, so the full segment is available
-        limit_u = lu if (not closed and i - 1 == 0) else lu / 2
-        limit_v = lv if (not closed and i + 1 == n - 1) else lv / 2
-        if t > min(limit_u, limit_v) * (1 + 1e-9):
-            raise SwError(f"Corner radius {r:g} at point {i} is too large for the adjacent segments.")
+        setbacks[i] = t
         t1 = (p[0] + u[0] * t, p[1] + u[1] * t)
         t2 = (p[0] + v[0] * t, p[1] + v[1] * t)
         bis = (u[0] + v[0], u[1] + v[1])
@@ -58,6 +55,12 @@ def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: boo
         corners.append((t1, t2, (c[0], c[1], t1[0], t1[1], t2[0], t2[1], 1 if cross > 0 else -1)))
     items: list[tuple] = []
     segments = n if closed else n - 1
+    # Neighbouring fillets share the actual segment length, not equal halves.
+    for i in range(segments):
+        j = (i + 1) % n
+        length = math.dist(pts[i], pts[j])
+        if setbacks[i] + setbacks[j] > length + 1e-12:
+            raise SwError(f"Corner radii at points {i} and {j} are too large for their shared segment.")
     for i in range(n):
         if corners[i][2] is not None:
             items.append(("arc", *corners[i][2]))
