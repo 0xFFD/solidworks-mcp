@@ -50,6 +50,42 @@ def test_rounded_path_rejects_oversized_radius():
         shapes.rounded_path([(0, 0), (4, 0), (4, 4), (0, 4)], [3] * 4, closed=True)
 
 
+@pytest.mark.parametrize("radii,closed", [
+    ([0, 6, 0, 0], True),
+    ([0, 6, 3, 0], True),
+    ([0, 6, 3, 0], False),
+    ([0, 6, 4, 0], True),
+    ([2, 2, 2, 2], True),
+])
+def test_rounded_path_unequal_radii_fit_shared_segments(radii, closed):
+    pts = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    items = shapes.rounded_path(pts, radii, closed)
+    expected_radii = [r for i, r in enumerate(radii) if r and (closed or 0 < i < len(pts) - 1)]
+    arcs = [it for it in items if it[0] == "arc"]
+    assert len(arcs) == len(expected_radii)
+    for arc, radius in zip(arcs, expected_radii):
+        assert math.dist(arc[1:3], arc[3:5]) == pytest.approx(radius)
+        assert math.dist(arc[1:3], arc[5:7]) == pytest.approx(radius)
+    if closed:
+        assert _closed(items)
+    else:
+        ends = [(it[1:3], it[3:5]) if it[0] == "line" else (it[3:5], it[5:7]) for it in items]
+        assert ends[0][0] == pts[0] and ends[-1][1] == pts[-1]
+        assert all(math.dist(a[1], b[0]) < 1e-9 for a, b in zip(ends, ends[1:]))
+
+
+@pytest.mark.parametrize("radii,closed", [
+    ([0, 6, 5, 0], True),
+    ([0, 11, 0, 0], True),
+    ([0, 6, 5, 0], False),
+    ([6, 0, 0, 5], True),
+])
+def test_rounded_path_rejects_overlapping_corner_setbacks(radii, closed):
+    pts = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    with pytest.raises(SwError, match="too large"):
+        shapes.rounded_path(pts, radii, closed)
+
+
 @pytest.mark.parametrize("code,thickness", [("0012", 0.12), ("2412", 0.12), ("4415", 0.15)])
 def test_naca4_thickness_and_ends(code, thickness):
     up, lo = shapes.naca4(code, 80)
