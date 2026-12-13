@@ -189,6 +189,10 @@ All notable changes to this project are documented here. The format follows
   each of its sides, however little its neighbour took, so one R6 corner on a 10 mm square was 'too large', and so was
   R6 beside R3. The corners at the two ends of a side now share its length, for the bends of a 3D polyline as well,
   and the error names the corners, what their arcs need and how long the side is, in mm (it gave the radius in metres).
+- `tolerance_stack` with numbers only (no model dimensions) connected to SolidWorks before doing the arithmetic: it
+  started SolidWorks, or failed where it is not installed or not running under `--no-launch`. It now connects only to
+  read a dimension from the model. Its unit tests had been failing on CI since they were written; unit tests are now
+  refused a connection everywhere, so one that needs SolidWorks fails on the developer's machine too.
 - On a SolidWorks installed in a language other than English, `add_view` failed for every orientation and
   `create_drawing` left out the isometric view without a word (#1): SolidWorks only knows the standard views by
   their translated names ('*Isometric' is '*等角投影' in Japanese). The names are now read from the model, `screenshot`

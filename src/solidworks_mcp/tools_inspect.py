@@ -597,7 +597,6 @@ def tolerance_stack(
     geometric tolerances (with MMC bonus) count as their zones. With an expression the result can be any formula of
     the contributors (linkages, angles, radii): sensitivities are derived from it and a Monte Carlo run gives the
     spread and the fraction inside the requirement."""
-    C = SW.C
     holder: list = []
     rows, chain = [], []
     for i, ct in enumerate(contributors):
@@ -628,7 +627,7 @@ def tolerance_stack(
             nominal = to_mm(dim.SystemValue)
             tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
             plus = minus = 0.0
-            if tol is not None and tol.Type not in (C.swTolNONE, C.swTolBASIC):
+            if tol is not None and tol.Type not in (SW.C.swTolNONE, SW.C.swTolBASIC):
                 plus, minus = to_mm(tol.GetMaxValue()), -to_mm(tol.GetMinValue())
             label = str(ct["dimension"])
         else:
