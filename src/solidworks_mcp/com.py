@@ -11,7 +11,7 @@ from __future__ import annotations
 import concurrent.futures
 import math
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 
 from .errors import SwError
@@ -41,6 +41,31 @@ def to_deg(v: float) -> float:
     return round(float(v) / DEG, 6)
 
 
+def startup_environment(env: Mapping[str, str]) -> dict[str, str]:
+    """The variables to add to the environment `env` so that SolidWorks can start from it.
+
+    A SolidWorks started through COM inherits this process's environment, and an MCP client starts its servers with a
+    short list of variables that has SystemRoot but not windir. Without windir .NET's WPF does not initialise, and
+    SolidWorks stops while starting with 'Failed to load Microsoft .NET Framework.' and closes.
+    """
+    have = {k.lower(): v for k, v in env.items()}
+    if have.get("windir"):
+        return {}
+    root = have.get("systemroot") or _windows_directory()
+    return {"windir": root} if root else {}
+
+
+def _windows_directory() -> str:
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(260)
+    try:
+        n = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(buf, len(buf))
+    except (AttributeError, OSError):  # not on Windows
+        return ""
+    return buf.value if 0 < n < len(buf) else ""
+
+
 class _ComThread:
     """Single worker thread with COM initialised; all SolidWorks calls are funnelled through it."""
 
@@ -49,6 +74,9 @@ class _ComThread:
 
     @staticmethod
     def _init() -> None:
+        import os
+
+        os.environ.update(startup_environment(os.environ))  # before COM starts: a SolidWorks it launches inherits this
         import pythoncom
 
         pythoncom.CoInitialize()

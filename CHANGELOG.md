@@ -193,6 +193,12 @@ All notable changes to this project are documented here. The format follows
   started SolidWorks, or failed where it is not installed or not running under `--no-launch`. It now connects only to
   read a dimension from the model. Its unit tests had been failing on CI since they were written; unit tests are now
   refused a connection everywhere, so one that needs SolidWorks fails on the developer's machine too.
+- SolidWorks started by the server could stop during startup with 'Failed to load Microsoft .NET Framework.' and
+  close: a SolidWorks started through COM inherits the server's environment, and an MCP client starts its servers
+  with a short list of variables that has `SystemRoot` but not `windir`, which .NET's WPF needs. Behind that message
+  the half-started SolidWorks still took calls, and it closed with the work in it once the message was answered.
+  The server now sets `windir` before it starts COM. A SolidWorks that was already running when the server
+  connected was not affected.
 - On a SolidWorks installed in a language other than English, `add_view` failed for every orientation and
   `create_drawing` left out the isometric view without a word (#1): SolidWorks only knows the standard views by
   their translated names ('*Isometric' is '*等角投影' in Japanese). The names are now read from the model, `screenshot`

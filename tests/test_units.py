@@ -432,3 +432,28 @@ def test_polyline_radius_errors_are_in_millimetres():
     with pytest.raises(SwError, match=r"Bend radius 30 at point 1 is too large: its arc needs 30 of the segment to point 0, "
                                       r"which is 20 long\."):
         _add3d(None, {"type": "polyline", "radius": 30, "points": [[0, 0, 0], [20, 0, 0], [20, 50, 0]]})
+
+
+def test_solidworks_is_started_with_windir(monkeypatch):
+    """SolidWorks inherits the server's environment, and cannot start .NET from the one an MCP client gives a server."""
+    import os
+
+    from mcp.client.stdio import get_default_environment
+
+    from solidworks_mcp.com import _ComThread, startup_environment
+
+    reduced = {"APPDATA": r"C:\Users\u\AppData\Roaming", "PATH": r"C:\WINDOWS\system32", "SYSTEMROOT": r"C:\WINDOWS", "TEMP": r"C:\Temp"}
+    assert startup_environment(reduced) == {"windir": r"C:\WINDOWS"}
+    assert startup_environment({"SystemRoot": r"D:\Win"}) == {"windir": r"D:\Win"}  # names in any letter case
+    assert startup_environment({**reduced, "WINDIR": r"E:\Other"}) == {}  # one that is there is left alone
+    assert os.path.isdir(startup_environment({})["windir"])  # without SystemRoot either, Windows is asked
+    sdk = get_default_environment()  # what the MCP SDK gives a stdio server
+    assert "windir" in {k.lower() for k in {**sdk, **startup_environment(sdk)}}
+
+    # the thread that owns COM, and through it starts SolidWorks, completes the environment before COM starts
+    monkeypatch.delenv("windir", raising=False)
+    thread = _ComThread()
+    try:
+        assert thread.run(lambda: os.environ.get("windir"), timeout=60) == os.environ["SystemRoot"]
+    finally:
+        thread._pool.shutdown()
