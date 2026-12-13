@@ -185,6 +185,10 @@ All notable changes to this project are documented here. The format follows
   titanium, K-factors, flange and hole-to-bend rules and an avionics tray recipe.
 
 ### Fixed
+- A rounded polyline refused corner radii that fit (#2, fixed in #3 by Alper-YLMZ): each corner was allowed half of
+  each of its sides, however little its neighbour took, so one R6 corner on a 10 mm square was 'too large', and so was
+  R6 beside R3. The corners at the two ends of a side now share its length, for the bends of a 3D polyline as well,
+  and the error names the corners, what their arcs need and how long the side is, in mm (it gave the radius in metres).
 - On a SolidWorks installed in a language other than English, `add_view` failed for every orientation and
   `create_drawing` left out the isometric view without a word (#1): SolidWorks only knows the standard views by
   their translated names ('*Isometric' is '*等角投影' in Japanese). The names are now read from the model, `screenshot`

@@ -9,7 +9,7 @@ from solidworks_mcp import shapes
 from solidworks_mcp.errors import SwError
 
 
-def _closed(items) -> bool:
+def _closed(items, tol: float = 1e-9) -> bool:
     """Every item starts where the previous one ended (lines and arcs alike)."""
     ends = []
     for it in items:
@@ -17,7 +17,7 @@ def _closed(items) -> bool:
             ends.append(((it[1], it[2]), (it[3], it[4])))
         else:
             ends.append(((it[3], it[4]), (it[5], it[6])))
-    return all(math.dist(ends[i][1], ends[(i + 1) % len(ends)][0]) < 1e-9 for i in range(len(ends)))
+    return all(math.dist(ends[i][1], ends[(i + 1) % len(ends)][0]) < tol for i in range(len(ends)))
 
 
 def test_rounded_square_is_tangent_and_closed():
@@ -84,6 +84,70 @@ def test_rounded_path_rejects_overlapping_corner_setbacks(radii, closed):
     pts = [(0, 0), (10, 0), (10, 10), (0, 10)]
     with pytest.raises(SwError, match="too large"):
         shapes.rounded_path(pts, radii, closed)
+
+
+def test_rounded_path_large_radius_beside_sharp_corners():
+    # one corner may take more than half of its sides when its neighbours leave it the room
+    items = shapes.rounded_path([(0, 0), (10, 0), (10, 10), (0, 10)], [0, 6, 0, 0], closed=True)
+    assert [i[0] for i in items] == ["line", "arc", "line", "line", "line"]
+    assert items[0][1:] == pytest.approx((0, 0, 4, 0))  # straight up to the tangent point, 6 before the corner
+    assert items[1][1:] == pytest.approx((4, 6, 4, 0, 10, 6, 1))  # centre, start, end, counterclockwise
+    assert items[2][1:] == pytest.approx((10, 6, 10, 10))
+
+
+def test_rounded_path_arcs_that_use_up_a_side_meet():
+    items = shapes.rounded_path([(0, 0), (10, 0), (10, 10), (0, 10)], [0, 6, 4, 0], closed=True)
+    assert [i[0] for i in items] == ["line", "arc", "arc", "line", "line"]  # no line of no length between the arcs
+    assert items[1][5:7] == pytest.approx((10, 6)) and items[2][3:5] == pytest.approx((10, 6))
+    assert items[2][1:3] == pytest.approx((6, 6)) and items[2][5:7] == pytest.approx((6, 10))
+
+
+@pytest.mark.parametrize("size", [0.001, 1.0, 1000.0, 1e6])
+def test_rounded_path_exact_fit_in_any_unit_and_place(size):
+    # a slot outline: the end radius is half the width, so the two arcs at each end use the short side up exactly.
+    # In metres or millimetres, turned any way and far from the origin, the arcs meet and the outline closes.
+    w, h = 9 * size, 5 * size
+    for k in range(60):
+        a = 0.1 + 0.11 * k
+        ex, ey = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+        ox, oy = 3.3 * size * k, -7.1 * size * k
+        pts = [(ox + x * ex[0] + y * ey[0], oy + x * ex[1] + y * ey[1]) for x, y in ((0, 0), (w, 0), (w, h), (0, h))]
+        items = shapes.rounded_path(pts, [h / 2] * 4, closed=True)
+        assert [i[0] for i in items] == ["arc", "line", "arc", "arc", "line", "arc"], (size, k)
+        assert _closed(items, tol=1e-9 * 500 * size)
+
+
+def test_rounded_path_room_goes_by_tangent_length_not_radius():
+    # at a 60 degree corner the arc reaches radius / tan(30 deg) = 1.73 radii along each side
+    tri = [(0, 0), (10, 0), (5, 5 * math.sqrt(3))]
+    items = shapes.rounded_path(tri, [5, 0, 0], closed=True)  # 8.66 of each 10 long side
+    assert [i[0] for i in items] == ["arc", "line", "line", "line"]
+    assert items[0][1:] == pytest.approx((5 * math.sqrt(3), 5, 2.5 * math.sqrt(3), 7.5, 5 * math.sqrt(3), 0, 1))
+    with pytest.raises(SwError, match="too large"):
+        shapes.rounded_path(tri, [3, 3, 0], closed=True)  # 5.2 + 5.2 of a 10 long side, though 3 + 3 is well under 10
+    # at 120 degrees it reaches only 0.58 radii: R17 fits a hexagon with 10 long sides beside sharp corners
+    hexagon = [(10 * math.cos(k * math.pi / 3), 10 * math.sin(k * math.pi / 3)) for k in range(6)]
+    items = shapes.rounded_path(hexagon, [17, 0] * 3, closed=True)
+    assert [i[0] for i in items].count("arc") == 3 and _closed(items)
+    arc = items[0]
+    assert math.dist(arc[1:3], arc[3:5]) == pytest.approx(17) and math.dist(arc[3:5], hexagon[0]) == pytest.approx(17 / math.sqrt(3))
+    with pytest.raises(SwError, match="too large"):
+        shapes.rounded_path(hexagon, [9] * 6, closed=True)  # 5.2 + 5.2 again
+
+
+def test_rounded_path_error_names_the_corners_and_the_room():
+    sq = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    with pytest.raises(SwError, match=r"Corner radii 6 at point 1 and 5 at point 2 are too large: their arcs need 6 \+ 5 of the "
+                                      r"segment between them, which is 10 long\."):
+        shapes.rounded_path(sq, [0, 6, 5, 0], closed=True)
+    # a sharp neighbour is not blamed
+    with pytest.raises(SwError, match=r"Corner radius 11 at point 1 is too large: its arc needs 11 of the segment to point 0, "
+                                      r"which is 10 long\."):
+        shapes.rounded_path(sq, [0, 11, 0, 0], closed=True)
+    # lengths come back in the unit asked for: metres in, millimetres out
+    metres = [(x / 1000, y / 1000) for x, y in sq]
+    with pytest.raises(SwError, match=r"radii 6 at point 1 and 5 at point 2 .* need 6 \+ 5 .* which is 10 long"):
+        shapes.rounded_path(metres, [0, 0.006, 0.005, 0], closed=True, unit=0.001)
 
 
 @pytest.mark.parametrize("code,thickness", [("0012", 0.12), ("2412", 0.12), ("4415", 0.15)])
@@ -188,6 +252,29 @@ def test_rounded_path_3d_bends():
     assert all(math.dist(ends[i][1], ends[i + 1][0]) < 1e-9 for i in range(len(ends) - 1))
     with pytest.raises(SwError):
         shapes.rounded_path_3d([(0, 0, 0), (5, 0, 0), (5, 5, 0)], [0, 10, 0])
+
+
+def test_rounded_path_3d_bends_share_a_leg():
+    pts = [(0, 0, 0), (100, 0, 0), (100, 0, 80), (100, 60, 80)]
+    items = shapes.rounded_path_3d(pts, [0, 60, 10, 0])  # 60 + 10 of the 80 long leg
+    assert [it[0] for it in items] == ["line", "arc", "line", "arc", "line"]
+    s, m, e = items[1][1:]
+    assert s == pytest.approx((40, 0, 0)) and e == pytest.approx((100, 0, 60))
+    assert all(math.dist(q, (40, 0, 60)) == pytest.approx(60) for q in (s, m, e))
+    assert items[2][1] == pytest.approx((100, 0, 60)) and items[2][2] == pytest.approx((100, 0, 70))
+    s, m, e = items[3][1:]
+    assert s == pytest.approx((100, 0, 70)) and e == pytest.approx((100, 10, 80))
+    assert all(math.dist(q, (100, 10, 70)) == pytest.approx(10) for q in (s, m, e))
+    # 60 + 20 use the leg up: the bends meet
+    assert [it[0] for it in shapes.rounded_path_3d(pts, [0, 60, 20, 0])] == ["line", "arc", "arc", "line"]
+    with pytest.raises(SwError, match=r"Bend radii 60 at point 1 and 25 at point 2 are too large: their arcs need 60 \+ 25 of the "
+                                      r"segment between them, which is 80 long\."):
+        shapes.rounded_path_3d(pts, [0, 60, 25, 0])
+    # a closed run: every leg is shared by the bends at its two ends
+    loop = [(0, 0, 0), (100, 0, 0), (100, 0, 80), (0, 0, 80)]
+    assert [it[0] for it in shapes.rounded_path_3d(loop, [50, 30, 50, 30], closed=True)].count("arc") == 4
+    with pytest.raises(SwError, match="Bend radii 50 at point 0 and 60 at point 1"):
+        shapes.rounded_path_3d(loop, [50, 60, 20, 30], closed=True)
 
 
 def test_arrange_dimensions_stacks_by_size():

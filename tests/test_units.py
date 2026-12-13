@@ -420,3 +420,15 @@ def test_cut_list_without_english_names():
              ([1.0, 0.0, 0.0], [0.1, 0.02, 0.0, 0.1, 0.04, 0.03], 0.0050)]
     cut = tw._cut_from_geometry([1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.3, 0.0, 0.0], faces)
     assert cut == {"length_mm": 300.0, "angle1_deg": 0.0, "angle2_deg": 45.0}
+
+
+def test_polyline_radius_errors_are_in_millimetres():
+    """The sketch tool works in metres; an error about corner or bend radii quotes the caller's millimetres."""
+    from solidworks_mcp.tools_sketch import _add, _add3d
+
+    with pytest.raises(SwError, match=r"Corner radii 6 at point 1 and 5 at point 2 are too large: their arcs need 6 \+ 5 of the "
+                                      r"segment between them, which is 10 long\."):
+        _add(None, None, {"type": "polyline", "closed": True, "radius": [0, 6, 5, 0], "points": [[0, 0], [10, 0], [10, 10], [0, 10]]})
+    with pytest.raises(SwError, match=r"Bend radius 30 at point 1 is too large: its arc needs 30 of the segment to point 0, "
+                                      r"which is 20 long\."):
+        _add3d(None, {"type": "polyline", "radius": 30, "points": [[0, 0, 0], [20, 0, 0], [20, 50, 0]]})

@@ -17,11 +17,41 @@ Line = tuple[str, float, float, float, float]
 Arc = tuple[str, float, float, float, float, float, float, int]
 
 
-def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: bool) -> list[tuple]:
+def _straight_parts(pts: list[tuple], radii: list[float], setbacks: list[float], closed: bool, what: str, unit: float) -> list[bool]:
+    """Whether each segment keeps a straight part between the arcs at its two ends; SwError if those arcs overlap.
+
+    A corner's arc starts and ends one setback (radius / tan(half the corner angle)) from the corner, along both of
+    its segments. The two corners of a segment therefore share its length in any proportion, and a sharp corner or
+    the end of an open polyline takes none of it. Arcs that use a segment up exactly meet, with no line between
+    them. Both limits are relative to the segment, so they hold in any unit and at any distance from the origin.
+    """
+    def size(v: float) -> str:
+        return f"{v / unit:g}"
+
+    n = len(pts)
+    straight = []
+    for i in range(n if closed else n - 1):
+        j = (i + 1) % n
+        length = math.dist(pts[i], pts[j])
+        need = setbacks[i] + setbacks[j]
+        if need > length * (1 + 1e-9):
+            if setbacks[i] > 0 and setbacks[j] > 0:
+                raise SwError(f"{what} radii {size(radii[i])} at point {i} and {size(radii[j])} at point {j} are too large: their arcs "
+                              f"need {size(setbacks[i])} + {size(setbacks[j])} of the segment between them, which is {size(length)} long.")
+            k, other = (i, j) if setbacks[i] > 0 else (j, i)
+            raise SwError(f"{what} radius {size(radii[k])} at point {k} is too large: its arc needs {size(setbacks[k])} of the "
+                          f"segment to point {other}, which is {size(length)} long.")
+        straight.append(length - need > 1e-9 * length)
+    return straight
+
+
+def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: bool, unit: float = 1.0) -> list[tuple]:
     """Lines and tangent arcs for a polyline whose corners are rounded with the given radii.
 
     Returns ('line', x1, y1, x2, y2) and ('arc', cx, cy, sx, sy, ex, ey, direction) items, direction
-    1 for counterclockwise from start to end. A radius of 0 leaves a sharp corner.
+    1 for counterclockwise from start to end. A radius of 0 leaves a sharp corner. The corners at the two ends of a
+    segment share its length, so a large radius fits beside a small one or a sharp corner. An error gives lengths
+    in multiples of `unit` (the sketch tool works in metres and reports millimetres).
     """
     n = len(pts)
     setbacks = [0.0] * n
@@ -53,22 +83,16 @@ def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: boo
         c = (p[0] + bis[0] / lb * d, p[1] + bis[1] / lb * d)
         cross = (t1[0] - c[0]) * (t2[1] - c[1]) - (t1[1] - c[1]) * (t2[0] - c[0])
         corners.append((t1, t2, (c[0], c[1], t1[0], t1[1], t2[0], t2[1], 1 if cross > 0 else -1)))
-    items: list[tuple] = []
-    segments = n if closed else n - 1
     # Neighbouring fillets share the actual segment length, not equal halves.
-    for i in range(segments):
-        j = (i + 1) % n
-        length = math.dist(pts[i], pts[j])
-        if setbacks[i] + setbacks[j] > length + 1e-12:
-            raise SwError(f"Corner radii at points {i} and {j} are too large for their shared segment.")
+    straight = _straight_parts(pts, radii, setbacks, closed, "Corner", unit)
+    items: list[tuple] = []
     for i in range(n):
         if corners[i][2] is not None:
             items.append(("arc", *corners[i][2]))
-        if i < segments:
+        if i < len(straight) and straight[i]:
             a = corners[i][1]
             b = corners[(i + 1) % n][0]
-            if math.dist(a, b) > 1e-12:
-                items.append(("line", a[0], a[1], b[0], b[1]))
+            items.append(("line", a[0], a[1], b[0], b[1]))
     return items
 
 
@@ -226,10 +250,12 @@ def chains(ends: list[tuple[tuple, tuple]]) -> list[list[int]]:
     return out
 
 
-def rounded_path_3d(pts: list[tuple[float, float, float]], radii: list[float], closed: bool = False) -> list[tuple]:
+def rounded_path_3d(pts: list[tuple[float, float, float]], radii: list[float], closed: bool = False, unit: float = 1.0) -> list[tuple]:
     """Lines and arcs of a 3D polyline whose corners are bent to the given radii (tube and harness runs).
 
     Returns ('line', a, b) and ('arc', start, mid, end) items with 3D points. A radius of 0 leaves a sharp corner.
+    The bends at the two ends of a segment share its length, and an error gives lengths in multiples of `unit`,
+    as in rounded_path.
     """
     def sub(a, b):
         return tuple(x - y for x, y in zip(a, b))
@@ -240,43 +266,38 @@ def rounded_path_3d(pts: list[tuple[float, float, float]], radii: list[float], c
     def mul(a, k):
         return tuple(x * k for x in a)
 
-    def unit(a):
+    def direction(a):
         n = math.sqrt(sum(x * x for x in a))
         if n < 1e-12:
             raise SwError("polyline has repeated points.")
         return mul(a, 1 / n)
 
     n = len(pts)
+    setbacks = [0.0] * n
     corners: list[tuple] = []
     for i in range(n):
         p, r = pts[i], radii[i]
         if r <= 0 or (not closed and i in (0, n - 1)):
             corners.append((p, p, None))
             continue
-        u, v = unit(sub(pts[i - 1], p)), unit(sub(pts[(i + 1) % n], p))
+        u, v = direction(sub(pts[i - 1], p)), direction(sub(pts[(i + 1) % n], p))
         theta = math.acos(max(-1.0, min(1.0, sum(a * b for a, b in zip(u, v)))))
         if theta < 1e-6 or abs(theta - math.pi) < 1e-6:
             corners.append((p, p, None))
             continue
         t = r / math.tan(theta / 2)
-        lu, lv = math.dist(pts[i - 1], p), math.dist(pts[(i + 1) % n], p)
-        limit_u = lu if (not closed and i - 1 == 0) else lu / 2
-        limit_v = lv if (not closed and i + 1 == n - 1) else lv / 2
-        if t > min(limit_u, limit_v) * (1 + 1e-9):
-            raise SwError(f"Bend radius {r:g} at point {i} is too large for the adjacent segments.")
-        b = unit(add(u, v))
+        setbacks[i] = t
+        b = direction(add(u, v))
         centre = add(p, mul(b, r / math.sin(theta / 2)))
         mid = sub(centre, mul(b, r))
         corners.append((add(p, mul(u, t)), add(p, mul(v, t)), mid))
+    straight = _straight_parts(pts, radii, setbacks, closed, "Bend", unit)
     items: list[tuple] = []
-    segments = n if closed else n - 1
     for i in range(n):
         if corners[i][2] is not None:
             items.append(("arc", corners[i][0], corners[i][2], corners[i][1]))
-        if i < segments:
-            a, b = corners[i][1], corners[(i + 1) % n][0]
-            if math.dist(a, b) > 1e-12:
-                items.append(("line", a, b))
+        if i < len(straight) and straight[i]:
+            items.append(("line", corners[i][1], corners[(i + 1) % n][0]))
     return items
 
 

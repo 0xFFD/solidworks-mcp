@@ -2386,3 +2386,38 @@ def test_model_views_on_a_drawing(tmp_path: Path):
             await c.call("close_document")
 
     run(tmp_path / "workspace", body, "--root", str(tmp_path))
+
+
+def test_polyline_corners_share_a_side(tmp_path: Path):
+    """Issue #2: the corners at the two ends of a polyline's side share its length, so a large radius goes beside a
+    small one or a sharp corner; the same for the bends of a 3D polyline."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            outline = [[0, 0], [40, 0], [40, 30], [0, 30]]
+            await c.call("start_sketch", on="plane:Top")
+            err = await c.fails("sketch", entities=[{"type": "polyline", "closed": True, "radius": [0, 18, 13, 0], "points": outline}])
+            assert "radii 18 at point 1 and 13 at point 2" in err and "which is 30 long" in err  # millimetres, as given
+            # R18 beside R12 use the 30 long side up, so the two arcs meet; the other corners stay sharp
+            await c.call("sketch", entities=[{"type": "polyline", "closed": True, "radius": [0, 18, 12, 0], "points": outline}])
+            assert (await c.call("finish_sketch"))["closed_regions"] == 1
+            plate = await c.call("extrude", depth=5)
+            assert plate["volume_mm3"] == pytest.approx((40 * 30 - (1 - math.pi / 4) * (18**2 + 12**2)) * 5, abs=0.05)
+            assert sorted(f["radius"] for f in (await c.call("list_faces", type="cylinder"))["faces"]) == pytest.approx([12, 18])
+
+            # a tube run clear of the plate: a 60 bend and a 10 bend on the 80 long leg between them
+            route = [[0, 50, 0], [100, 50, 0], [100, 50, 80], [100, 110, 80]]
+            await c.call("start_sketch", on="3d")
+            err = await c.fails("sketch", entities=[{"type": "polyline", "radius": [0, 60, 25, 0], "points": route}])
+            assert "Bend radii 60 at point 1 and 25 at point 2" in err and "which is 80 long" in err
+            await c.call("sketch", entities=[{"type": "polyline", "radius": [0, 60, 10, 0], "points": route}])
+            assert (await c.call("finish_sketch"))["3d"] is True
+            await c.call("sweep", path="3DSketch1", circular_diameter=4)
+            tube = next(b for b in (await c.call("list_bodies"))["bodies"] if b["name"].startswith("Sweep"))
+            length = (100 - 60) + 60 * math.pi / 2 + (80 - 60 - 10) + 10 * math.pi / 2 + (60 - 10)
+            assert tube["volume_mm3"] == pytest.approx(math.pi * 4 * length, rel=1e-4)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)

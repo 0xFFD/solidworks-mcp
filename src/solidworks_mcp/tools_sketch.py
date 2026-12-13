@@ -271,7 +271,7 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
         radii = [mm(v) for v in r] if isinstance(r, (list, tuple)) else [mm(r)] * len(pts)
         if len(radii) != len(pts):
             raise SwError(f"polyline radius list needs one value per point ({len(pts)}).")
-        for it in shapes.rounded_path(pts, radii, closed):
+        for it in shapes.rounded_path(pts, radii, closed, unit=mm(1)):
             if it[0] == "line":
                 segs.append(sm.CreateLine(it[1], it[2], 0, it[3], it[4], 0))
             else:
@@ -453,7 +453,7 @@ def _add3d(sm: Any, e: dict) -> list:
         radii = [mm(v) for v in r] if isinstance(r, (list, tuple)) else [mm(r)] * len(ps)
         if len(radii) != len(ps):
             raise SwError(f"polyline radius list needs one value per point ({len(ps)}).")
-        for it in shapes.rounded_path_3d(ps, radii, closed):  # bend radii for tube and harness runs
+        for it in shapes.rounded_path_3d(ps, radii, closed, unit=mm(1)):  # bend radii for tube and harness runs
             if it[0] == "line":
                 segs.append(sm.CreateLine(*it[1], *it[2]))
             else:
