@@ -282,7 +282,8 @@ radius: give bends of another angle their own. Check the flat size from flat_pat
 GEOMETRY RULES
 - Flange length at least 4 t (shorter flanges do not form cleanly in a press brake).
 - Holes and slots at least 2.5 t + r from a bend (measured to the hole edge), or they distort.
-- Hole diameter at least t; hole edge to sheet edge at least 2 x hole diameter (see fasteners).
+- Hole diameter at least t; at least 2 t of material between a hole and the edge of the sheet, and for fastener holes
+  their centre at least 2 x hole diameter from it (see fasteners). dfm_check looks for all of these.
 - Keep one bend radius and one thickness per part. Relief cuts where a bend runs into an edge are
   added by SolidWorks; adjacent flanges at different angles can collide at the corner (rebuild
   warning, flat pattern fails): leave a gap or use the same angle.
@@ -317,13 +318,118 @@ BEFORE CALLING A PART DONE
 - Tell the user what an engineer still has to verify.
 """
 
-TOPICS = ("workflow", "multirotor", "fixed_wing", "fasteners", "structures", "sheet_metal", "materials", "release")
+GUIDES["tools"] = """\
+WHICH TOOL DOES WHAT
+
+DOCUMENTS AND THE MODEL TREE
+- sw_info: SolidWorks version, licences and open documents. new_document, open_document, activate_document, save_document, close_document.
+- import_file: STEP, IGES, Parasolid, STL and other neutral files of bought-in parts; an import has no features to edit by dimension.
+- list_features (rebuild errors, broken mates), dimensions and set_dimensions, edit_feature, feature_action (suppress, unsuppress,
+  delete), undo, rebuild. list_faces and list_edges give references with position, size and direction.
+
+SKETCHES
+- start_sketch(on='plane:Top' | 'face:N' | 'face@x,y,z' | '3d') returns how sketch X/Y map to model space. sketch() takes sketch
+  coordinates, or model coordinates with coords='model'. Entities: lines, circles, arcs, rectangles, slots (straight or on an arc),
+  polygons (radius or across_flats), splines, curves from equations, bolt circles, hole grids, airfoils (NACA or a .dat file),
+  engraved text, and outlines from DXF files (type dxf: compare the size it answers with what the part should measure).
+  polyline with radius draws any rounded outline; mirror:'both' makes symmetric copies (2D sketches, not text). A call that fails
+  draws nothing.
+- modify_sketch: trim, offset, mirror, convert edges, relations and driving dimensions (add, delete), move or delete items.
+  list_sketch(check=true) says where an outline is open, crossed or doubled; list_sketch(relations=true) shows what holds it.
+- A 3D sketch gives sweep paths; its relations (along_x/y/z) and dimensions (true length) define routes fully.
+- finish_sketch after edit_sketch also returns the new volume and rebuild_errors, the features that fail now.
+
+FEATURES
+- extrude: boss or cut; up_to a face, plane or body with an offset; thin= for walls from open profiles. revolve, sweep (also hollow,
+  with thin), loft.
+- hole: plain, counterbore, countersink, tapped, at exact positions. cosmetic_thread; helix for springs and modelled threads.
+- fillet (constant, asymmetric, conic, variable with control points, face, full round), chamfer, shell, draft (volume_change_mm3 tells
+  which way it leaned), rib (stiffeners between walls, or a grid in a tray), dome, wrap (text and outlines round a shaft or cone).
+- linear_pattern, circular_pattern (skip= leaves instances out), driven_pattern (table, sketch, curve), mirror. A note in a pattern's
+  result tells of copies that missed the part.
+- ref_plane (also square to a path for sweep profiles, tangent to a cylinder, through three points), ref_axis, coordinate_system (named
+  frame for inertia, machining or inspection: mass_properties and export take it).
+- curve: through points, projected onto faces, or composite: paths and guides for sweeps.
+- tube_route: bent tube, pipe, rod or harness run from corner points, with cut length and bend table (action='check' only calculates,
+  'table' reads a tube that is there).
+- edit_feature changes a feature's end, depth, radius, thickness, pattern count, angle or gaps, what a pattern or mirror copies, hole size
+  and thread depth, helix pitch, body move, wrap depth, flange length and bend angle, or how bodies are combined, and re-bases reference
+  planes and axes. broken_later in its result names later features that the change broke.
+
+BODIES AND SURFACES
+- list_bodies, combine, move_body, split_body, delete_body; 'body:Name' names one.
+- surface (extrude, revolve, loft, boundary, sweep, offset, planar, ruled, extend, untrim), trim_surface, fill_surface, knit_surfaces (into
+  a solid when closed), thicken (skins), replace_face (put a face of a solid on a surface).
+- mould_split: core and cavity blocks for moulds and layup tools: flat, along a parting surface, or parting='auto' to find the parting
+  line on the part. parting.opens says whether the halves come apart. Run draft_check first.
+- delete_faces and move_faces edit directly, for example an imported STEP part.
+
+SHEET METAL AND WELDMENTS
+- sheet_metal_base (closed outline or open profile), edge_flange (whole edge, or a tab with width or between), miter_flange, jog (joggles),
+  hem, sketched_bend, closed_corner, convert_to_sheet_metal, forming_tool (dimples, flanged holes, louvres, ribs), create_forming_tool.
+  Bends take k_factor, bend_deduction, bend_allowance or a gauge_table; a deduction or allowance holds for one angle and radius.
+- flat_pattern: blank size, bend_schedule for the press brake, flatten, DXF export.
+- structural_member: tube, bar, angle, channel along sketch lines; align_to, angle and mirror turn the profile, profile_axes in the result says
+  how it lies, gap leaves room for the weld. trim_members, end_cap, gusset, cut_list (masses, plate sizes, stock_length for a saw plan, CSV).
+
+CHECKS
+- screenshot returns an image; labels='faces'|'holes'|'components' numbers them. selection(action='pick', points=[[x, y]]) turns pixels of
+  the last screenshot into references; selection() reads what the user has selected.
+- recognize_features: holes, pockets, slots and bosses with sizes, positions and references from any part, also an imported one; skipped and
+  face_counts say what was not recognised.
+- mass_properties (components=[...], about=[x,y,z], by_component for balance), bounding_box, check_geometry, measure (distance_mm is the
+  clearance), cavity_volume (what a tank holds up to a level), draft_check (undercuts and missing draft), dfm_check (sheet metal, machined
+  or printed part against shop limits; read not_checked as well as findings).
+- tolerance_stack: worst case and RSS; lower and upper for limits on one side of nominal; angles or sensitivities for 2D and 3D, formulas,
+  GD&T zones.
+- member_check: bending, deflection, twist, buckling and margins of one member, by shape and size or section='face@x,y,z'; say with load_at
+  where the load acts on a channel or angle. frame_check: the open weldment or members=[...] under supports and loads (reactions, margins,
+  buckling, frequencies). joint_check: bolt patterns, preloaded bolts, fillet welds, lugs. plate_check: panels under pressure, panel buckling,
+  holes. Loads are limit loads, strengths come from the user or their design allowables. They are for sizing, not a released stress analysis.
+
+ASSEMBLIES
+- insert_component (origin at position; positions=[...], rotation, configuration), edit_component (move, turn, fix, hide, resolve, swap
+  configuration or file), list_components (position; constrained: fully, under, over).
+- add_mate: coincident, concentric, distance and so on, limit_distance and limit_angle travel stops, width, symmetric, gear, slot, hinge,
+  rack_pinion, screw, universal_joint, cam, path. A mate that over-defines the assembly is refused and taken out again. list_mates: what each
+  mate holds, its value and limits, and what can still move.
+- interference_check: also inside sub-assemblies; minimum_clearance also gives what comes too close; contacts are in touching, parts it could
+  not check in file_missing. bom: mass budget; one line per configuration, top_level_only=false lists the parts of every level.
+- motion_study (motors, positions and whole turns over time; limit_mates_off tells which angle limits were passed), exploded_view (incl. radial
+  steps), subassembly (form, dissolve, save_out).
+
+ENGINEERING DATA
+- set_material, list_materials, custom_properties (part number, revision, export-control marking), document_settings (units, ASME or ISO).
+- equations (values in the document's units, see value_units; write units in expressions: 10mm). configurations: set_dimensions and
+  feature_action take configurations=[...]; feature_action(unsuppress) brings back only the named features. configuration_table builds a
+  dash-number family from rows or from an .xlsx or .csv file (from_file; compare=true first lists the differences) and writes one (save_as).
+- add_datum first, then add_geometric_tolerance (composite frames, projected zones), add_datum_target, add_surface_finish: on part faces and
+  on component faces in an assembly, carried into drawings. annotation_views groups them by viewing direction; dimxpert applies a complete
+  scheme from chosen datum faces.
+
+OUTPUT
+- save_document: another existing file is only replaced with overwrite=true. close_document: a part that an open assembly or drawing uses stays
+  loaded with its unsaved changes; close those first to discard them.
+- export: STEP AP242/AP214/AP203, IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF, DXF, DWG, PNG; replaces a file of the same
+  name and says so.
+- create_drawing: standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds border and title block (ISO formats for A4 are
+  portrait: sheet='A4V'). section_view (exclude=[shafts, bolts] leaves components uncut), detail_view, projected_view, auxiliary_view,
+  broken_view, breakout_section, add_view (also flat_pattern and exploded), edit_view (move, rescale, configuration, display, centre marks,
+  delete), drawing_views (what is on the sheets), sheets, add_note. Views take the next free letter unless label is given; a cut that meets no material is refused.
+- drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances), drawing_table (bom with balloons:
+  parts, top_level or indented; revision block; hole table; weldment cut list; in free space unless given a position).
+- release: revision, issue files, checksummed log; no PDM needed. dry_run=true first lists everything in the way; components='check' or 'pack'
+  for assemblies; it issues the configuration that the drawing shows, and a dash number under the PartNo of its configuration. One that fails
+  is taken back, so fix the cause and call it again. release_status: what is released, and whether files changed since.
+"""
+
+TOPICS = ("workflow", "tools", "multirotor", "fixed_wing", "fasteners", "structures", "sheet_metal", "materials", "release")
 
 
 @tool(READ_ONLY)
 def design_guide(
-    topic: Annotated[Literal["workflow", "multirotor", "fixed_wing", "fasteners", "structures", "sheet_metal", "materials", "release", "all"], Field(description=(
-        "workflow: how to approach any design request with these tools; multirotor: drone frames incl. sizing, "
+    topic: Annotated[Literal["workflow", "tools", "multirotor", "fixed_wing", "fasteners", "structures", "sheet_metal", "materials", "release", "all"], Field(description=(
+        "workflow: how to approach any design request; tools: which tool does what, and what their results tell; multirotor: drone frames incl. sizing, "
         "mounting patterns and a step by step recipe; fixed_wing: wings, fins, fuselages with airfoils and lofts; "
         "fasteners: clearance and tap sizes, edge distances; structures: machining, composite and additive rules and "
         "quick strength checks; sheet_metal: bend radii, K-factors and a tray recipe; materials: which material names to use; "

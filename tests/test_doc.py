@@ -410,6 +410,9 @@ def model(sw):
     for n in ("IntegerValue", "Toggle"):
         setattr(sw.app, f"GetUserPreference{n}", options.get)
         setattr(sw.app, f"SetUserPreference{n}", options.__setitem__)
+    sw.C.swExportOutputCoordinateSystem = 134
+    sw.app.GetUserPreferenceStringValue = lambda option: part.frame
+    part.frame = ""
     sw.docs = [part]
     return part
 
@@ -423,6 +426,13 @@ def test_an_export_says_that_it_replaced_a_file(sw, model):
         (sw.ws / "a.x_t").write_text("old")
         with pytest.raises(SwError, match="SolidWorks wrote no file"):
             tools_doc.export(name)
+
+
+def test_an_export_tells_of_the_users_own_output_frame(sw, model, monkeypatch):
+    kinds = {"CNC zero": "CoordSys", "Boss1": "Extrusion"}
+    monkeypatch.setattr(tools_doc.g, "feature_by_name", lambda doc, n: types.SimpleNamespace(Name=n, GetTypeName2=lambda: kinds[n]) if n in kinds else None)
+    for model.frame, told in (("CNC zero", True), ("Boss1", False), ("-- default --", False)):
+        assert ("name CNC zero as the output coordinate system" in tools_doc.export("a.step").get("warning", "")) == told
 
 
 def test_a_step_file_holds_the_solids_of_the_model(sw, model):

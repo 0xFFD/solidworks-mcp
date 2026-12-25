@@ -503,6 +503,7 @@ def test_mates_take_their_options_or_say_so(sw, monkeypatch):
             assert not hasattr(make(**args)[1], "MateAlignment")  # closest: left to SolidWorks
     out, data = make(type="slot", slot_position="distance", distance=5, flip=True)
     assert (data.Constraint, data.Distance, data.FlipDirection) == (2, 0.005, True) and "warning" not in out
+    assert not hasattr(make(type="slot", slot_position="percent")[1], "FlipDirection")
     out, data = make(type="slot", distance=5)
     assert data.Constraint == 0 and "distance had no effect: slot_position='free' does not take it" in out["warning"]
     assert "alignment, minimum had no effect" in make(type="gear", ratio=[1, 2], alignment="aligned", minimum=0.5, distance=0)[0]["warning"]

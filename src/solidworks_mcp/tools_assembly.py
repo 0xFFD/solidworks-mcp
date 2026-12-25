@@ -351,8 +351,8 @@ def _advanced_mate(doc, asm, type: str, refs: list[str], distance: float | None,
             data.Distance = mm(distance)
         elif slot_position == "percent":
             data.Percent = float(percent if percent is not None else 50.0) / 100.0
-        if slot_position in ("distance", "percent"):
-            data.FlipDirection = flip
+        if flip and slot_position in ("distance", "percent"):
+            data.FlipDirection = True
     elif type == "rack_pinion":
         if not distance or distance <= 0:
             raise SwError("A rack and pinion mate needs distance= (the pinion pitch diameter in mm).")

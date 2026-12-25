@@ -708,6 +708,13 @@ def export(
     existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
     the result gives the triangles and the size read back from the file, and moved_mm when the mesh does not lie where
     the model is."""
+    if coordinate_system:
+        return _export_in_frame(SW.active(), coordinate_system, path, app().path(path).suffix.lower(), step_ap, mesh)
+    return _export(path, step_ap, all_sheets, mesh)
+
+
+def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | None, framed: bool = False) -> dict:
+    """What export does, in the frame that SolidWorks' own option names; `framed` when that is the one asked for."""
     doc = SW.active()
     kind = doc_kind(doc)
     p = app().path(path)
@@ -719,8 +726,6 @@ def export(
     fineness = _mesh_options(mesh)
     if fineness and sfx not in (".stl", ".3mf"):
         raise SwError(f"mesh applies to .stl and .3mf, not to {sfx}.")
-    if coordinate_system:
-        return _export_in_frame(doc, coordinate_system, path, sfx, step_ap, mesh)
     if kind == "drawing":  # a picture shows the active sheet, an eDrawing holds them all
         all_sheets = sfx == ".edrw" or (all_sheets and sfx not in IMAGES)
     mark, warnings = export_marking(doc, sfx, all_sheets)
@@ -731,6 +736,8 @@ def export(
     sw, C = SW.app, SW.C
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     old = _written(p)
+    if sfx in _FRAMED and not framed and (frame := _users_frame(doc)):
+        warnings.append(f"SolidWorks' own export options name {frame} as the output coordinate system, so the file has its origin and axes and not the model's.")
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
     out: dict = {"format": sfx.lstrip(".")}
     if sfx in (".step", ".stp"):
@@ -779,6 +786,13 @@ def _written(p: Path) -> tuple[int, int] | None:
 _FRAMED = (".step", ".stp", ".igs", ".iges", ".x_t", ".x_b", ".sat", ".stl", ".3mf", ".wrl")  # formats with SolidWorks' output coordinate system
 
 
+def _users_frame(doc: Any) -> str | None:
+    """The coordinate system of this document that the user's own export options name, None when they leave the model's."""
+    name = SW.app.GetUserPreferenceStringValue(SW.C.swExportOutputCoordinateSystem)
+    f = g.feature_by_name(doc, name) if name else None
+    return f.Name if f is not None and f.GetTypeName2() == "CoordSys" else None
+
+
 def _export_in_frame(doc: Any, name: str, path: str, sfx: str, step_ap: str, mesh: dict[str, Any] | None) -> dict:
     """An export whose file has the origin and axes of a coordinate system of the document."""
     if sfx not in _FRAMED:
@@ -796,7 +810,7 @@ def _export_in_frame(doc: Any, name: str, path: str, sfx: str, step_ap: str, mes
         sw.SetUserPreferenceStringValue(option, f.Name)
         if sw.GetUserPreferenceStringValue(option) != f.Name:
             raise SwError(f"SolidWorks did not take {f.Name} as the coordinate system to export in; nothing was written.")
-        out = export(path, "214" if step_ap == "auto" else step_ap, mesh={**(mesh or {}), "keep_position": True} if sfx in (".stl", ".3mf") else mesh)
+        out = _export(path, "214" if step_ap == "auto" else step_ap, True, {**(mesh or {}), "keep_position": True} if sfx in (".stl", ".3mf") else mesh, framed=True)
     finally:
         sw.SetUserPreferenceStringValue(option, was)  # the user's own, for what is saved in the SolidWorks window as well
     if out.pop("moved_mm", None):  # away from the model's own frame, as asked

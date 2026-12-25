@@ -2,12 +2,13 @@
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from solidworks_mcp import audit, geometry
+from solidworks_mcp import audit, geometry, tools_guide
 from solidworks_mcp.config import Settings
 from solidworks_mcp.errors import SwError
 from solidworks_mcp.registry import App
@@ -198,7 +199,9 @@ def test_tools_registered_with_annotations():
                  "cut_list"):  # it rebuilds the model and regroups the list
         assert tools[name].annotations.read_only_hint is False, name
     assert tools["member_check"].annotations.read_only_hint is True
-    assert "millimetres" in server.INSTRUCTIONS
+    assert "millimetres" in server.INSTRUCTIONS and len(server.INSTRUCTIONS) <= 4000  # clients cut them off at 4096 characters
+    named = set(re.findall(r"\w+", tools_guide.GUIDES["tools"] + server.INSTRUCTIONS))
+    assert not (left_out := sorted(set(tools) - named)), f"say in design_guide('tools') what {left_out} are for"
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     assert f"{len(tools)} tools and one prompt" in readme
 

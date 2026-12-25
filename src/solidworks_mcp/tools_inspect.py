@@ -774,14 +774,13 @@ def measure(
 _VIEWS = {"front": 1, "back": 2, "left": 3, "right": 4, "top": 5, "bottom": 6, "isometric": 7, "trimetric": 8, "dimetric": 9}
 
 
-def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
-    """Crop a capture to the rendered model and scale it to width x height.
+def crop_box(im: Any, width: int, height: int, margin: float = 0.06) -> tuple[int, int, int, int]:
+    """The part of a capture with the rendered model in it, in the proportions of width x height.
 
     SolidWorks' zoom to fit also frames hidden reference geometry, so a model away from the origin ends up
     small and off-centre. The background is a vertical gradient, so a pixel unlike both edge pixels of its
     row belongs to the model; a carbon part is hardly lighter than the dark end of the gradient, so little counts.
     """
-    from PIL import Image as PILImage
     from PIL import ImageChops
 
     w, h = im.size
@@ -790,7 +789,7 @@ def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
     diff = ImageChops.darker(ImageChops.difference(im, left), ImageChops.difference(im, right)).convert("L")
     box = diff.point(lambda v: 255 if v > 4 else 0).getbbox()
     if box is None:
-        return im.resize((width, height), PILImage.LANCZOS)
+        return 0, 0, w, h
     x0, y0, x1, y1 = box
     cw, ch = (x1 - x0) * (1 + 2 * margin), (y1 - y0) * (1 + 2 * margin)
     aspect = width / height
@@ -800,7 +799,14 @@ def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     ax = min(max(cx - cw / 2, 0), w - cw)
     ay = min(max(cy - ch / 2, 0), h - ch)
-    return im.crop((round(ax), round(ay), round(ax + cw), round(ay + ch))).resize((width, height), PILImage.LANCZOS)
+    return round(ax), round(ay), round(ax + cw), round(ay + ch)
+
+
+def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
+    """Crop a capture to the rendered model and scale it to width x height."""
+    from PIL import Image as PILImage
+
+    return im.crop(crop_box(im, width, height, margin)).resize((width, height), PILImage.LANCZOS)
 
 
 @tool(READ_ONLY, changes=lambda a: a["save_as"] is not None)
@@ -811,9 +817,16 @@ def screenshot(
     zoom_to_fit: bool = True,
     clean: Annotated[bool, Field(description="Hide planes, axes, origins and sketches for the capture (restored afterwards).")] = True,
     save_as: Annotated[str | None, Field(description="Also save the PNG to this path.")] = None,
+    labels: Annotated[Literal["faces", "holes", "components"] | list[str] | None, Field(description=(
+        "Number things in the picture; `labels` in the result says what each number is. 'faces' or 'holes' of a part, 'components' of an "
+        "assembly, or a list of references, e.g. ['face@10,0,5', 'comp:Bolt-1']. What is hidden from this side gets no number."))] = None,
 ) -> list:
-    """Image of the active document as SolidWorks shows it, to check the model visually."""
+    """Image of the active document as SolidWorks shows it, to check the model visually. To learn what something in the
+    picture is, number it with labels, or give its pixel to selection(action='pick'). The SolidWorks window keeps the view
+    of the picture; to see what the user sees there, without changing it, use view='current', zoom_to_fit=false, clean=false."""
     from PIL import Image as PILImage
+
+    from . import tools_select as sel
 
     a = app()
     doc = SW.active()
@@ -824,6 +837,7 @@ def screenshot(
             from .tools_doc import export_marking
 
             said = export_marking(doc, ".png", all_sheets=False)[1]
+    wanted = sel.wanted_labels(doc, labels) if labels else []
     if view != "current" and doc_kind(doc) != "drawing":
         doc.ShowNamedView2("", _VIEWS[view])
     ext = SW.cast(doc.Extension, "IModelDocExtension")
@@ -855,16 +869,28 @@ def screenshot(
         raise SwError("SolidWorks could not capture the view.")
     try:
         im = PILImage.open(bmp).convert("RGB")
+        captured_size, box = im.size, (0, 0, *im.size)
         if model:
-            im = fit_crop(im, width, height, margin=0.02 if doc_kind(doc) == "drawing" else 0.06)
+            box = crop_box(im, width, height, margin=0.02 if doc_kind(doc) == "drawing" else 0.06)
+            im = im.crop(box).resize((width, height), PILImage.LANCZOS)
+        picture = sel.remember(doc, captured_size, box, im.size)
+        numbered = {}
+        if labels:
+            if picture is None:
+                raise SwError(sel.WHY_NOT)
+            picture.window = sel.window_size(doc, shots)
+            numbered = sel.put_labels(doc, picture, im, wanted)
         buf = io.BytesIO()
         im.save(buf, "PNG", optimize=True)
     finally:
         bmp.unlink(missing_ok=True)
-    meta: dict[str, Any] = {"document": doc.GetTitle(), "view": view, "size": [im.width, im.height]}
+    meta: dict[str, Any] = {"document": doc.GetTitle(), "view": view, "size": [im.width, im.height], **numbered}
     if save_to:
+        replaced = save_to.exists()
         save_to.write_bytes(buf.getvalue())
         meta["saved"] = str(save_to)
+        if replaced:
+            meta["replaced"] = True
         if said:
             meta["warning"] = " ".join(said)
     return [meta, Image(data=buf.getvalue(), format="png")]

@@ -250,6 +250,7 @@ class Annotated:
         self.AnnotationViews[0].MoveAnnotations([self.first, b])
 
     def GetFirstAnnotation2(self): return self.first
+    def FirstFeature(self): return None
     def GraphicsRedraw2(self): pass
     def CreateSelectData(self): pass
     def ClearSelection2(self, _): self.picked = []
@@ -272,6 +273,7 @@ def test_annotations_that_do_not_fit_a_new_view_stay_in_theirs(monkeypatch):
     monkeypatch.setattr(SW, "try_cast", lambda obj, iface: obj if type(obj).__name__ == iface[1:] else None)
     monkeypatch.setattr(td, "doc_kind", lambda doc: "part")
     monkeypatch.setattr(tools_features, "_dispatch_array", list)
+    monkeypatch.setattr(td.vtable, "names", lambda views, feature: [v.Name for v in views])
 
     def create(model, names):
         monkeypatch.setattr(SW, "active", lambda: model)

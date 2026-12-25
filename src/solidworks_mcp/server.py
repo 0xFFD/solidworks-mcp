@@ -23,7 +23,9 @@ from . import (  # noqa: F401
     tools_features,
     tools_guide,
     tools_inspect,
+    tools_recognize,
     tools_release,
+    tools_select,
     tools_sheetmetal,
     tools_sketch,
     tools_surface,
@@ -33,63 +35,37 @@ from . import (  # noqa: F401
 from .registry import TOOLS, app, configure  # noqa: F401
 
 INSTRUCTIONS = """\
-SolidWorks CAD server. Units: every length is in millimetres and every angle in degrees, in and out.
-For any design request ("build an interceptor drone frame", "design a bracket for ..."), call
-design_guide first (topic 'workflow', then the matching one such as 'multirotor' or 'fixed_wing'): it gives
-the modelling approach, sizing rules, standard mounting patterns and a step-by-step recipe. Choose the
-missing numbers yourself, state them as assumptions, and build part by part.
-Typical part workflow:
-1. sw_info -> SolidWorks version and open documents. new_document(kind="part"), open_document(path), or
-   import_file(path) for STEP/IGES/Parasolid models of bought-in parts.
-2. start_sketch(on="plane:Top" | "plane:Front" | "plane:Right" | "face:N" | "face@x,y,z") -> returns how
-   sketch X/Y map to model space. sketch(entities=[...]) adds lines, circles, arcs, rectangles, slots,
-   polygons, splines, bolt circles, hole grids, NACA airfoils and engraved text in sketch coordinates
-   (or model coordinates with coords="model"); polyline with radius draws any rounded outline and
-   mirror:'both' makes symmetric copies (2D sketches, not text). A call that fails draws nothing. edit_sketch reopens an existing sketch; list_sketch and
-   modify_sketch trim, offset, convert edges, add relations and driving dimensions, move or delete items.
-   start_sketch(on="3d") opens a 3D sketch for sweep paths; its relations (along_x/y/z) and dimensions (true length) fully define routes.
-   finish_sketch(fully_define=true) closes it and reports whether it is fully defined; after an edit it also returns the new
-   volume and rebuild_errors, the features that fail now.
-3. Features use the latest sketch unless one is named: extrude (boss or cut; up_to a face, plane or body with an offset,
-   thin= for walls from open profiles), revolve, sweep, loft, then
-   fillet, chamfer, shell, hole (Hole Wizard: plain, counterbore, countersink, tapped, at exact
-   positions), draft, linear_pattern, circular_pattern (skip= leaves instances out), driven_pattern (table/sketch/curve), mirror, ref_plane (also square
-   to a path for sweep profiles, tangent to a cylinder, through three points), ref_axis, cosmetic_thread,
-   helix (springs, modelled threads), wrap (text and outlines round a shaft or cone). Multibody: list_bodies, combine, move_body, split_body, delete_body,
-   surface (surface bodies as split tools), knit_surfaces (into a solid when closed), thicken (skins), fill_surface, trim_surface, mould_split (core/cavity
-   blocks for layup tools and moulds, flat or along a parting surface), delete_faces and move_faces (direct
-   editing, e.g. defeaturing imported STEP parts), 'body:Name' references.
-   edit_feature changes an existing feature's end, depth, radius, thickness, pattern count or gaps, hole size and thread depth, helix pitch, body move
-   or wrap depth, and re-bases reference planes and axes; broken_later in its result names later features the change broke.
-   Sheet metal: sheet_metal_base (closed outline or open profile), edge_flange, miter_flange, jog (joggles), hem, forming_tool (dimples, flanged holes, louvres, ribs), create_forming_tool (custom punches), sketched_bend, closed_corner, convert_to_sheet_metal, flat_pattern (blank size,
-   flatten, DXF export); design_guide('sheet_metal') has bend radii and a tray recipe.
-4. Pick faces and edges with list_faces / list_edges (indices change after every feature) or by point:
-   "face@x,y,z", "edge@x,y,z". Planes: "plane:Front|Top|Right" or any plane name.
-5. Check the result: screenshot (returns an image), list_features (rebuild errors, broken mates), mass_properties,
-   bounding_box, check_geometry, measure (distance_mm is the clearance), tolerance_stack (worst case and RSS clearances; angles or sensitivities for 2D/3D, formulas, GD&T zones). Fix with set_dimensions,
-   feature_action, undo.
-6. Engineering data: set_material / list_materials, custom_properties (part number, revision,
-   export-control marking), release (revision, issue files, checksummed release log; no PDM needed; dry_run=true first lists everything in the way,
-   components='check' or 'pack' for assemblies; one that fails is taken back, so fix the cause and call it again), release_status (what is released,
-   and whether files changed since), equations (values in the document's units, see value_units; write units in expressions: 10mm), configurations (variants: set_dimensions and feature_action take
-   configurations=[...]; configuration_table builds a dash-number family from rows; feature_action(unsuppress) brings back only the named features), document_settings (units, ASME or ISO drafting standard),
-   add_datum, add_datum_target, add_geometric_tolerance (composite frames, projected zones; put the datums it refers to on the model first with add_datum) and
-   add_surface_finish (GD&T on part or assembly component faces, carried into drawings); annotation_views groups them by viewing direction; dimxpert applies a
-   complete automatic MBD scheme from chosen datum faces.
-7. Output: save_document (native files; another existing file is only replaced with overwrite=true), export (STEP AP242/AP214/AP203,
-   IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF,
-   DXF, DWG, PNG), create_drawing (standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds the border and title block; ISO formats for A4 are portrait: sheet='A4V'), section_view (exclude=[shafts, bolts] leaves components uncut in an assembly), add_note;
-   detail_view, projected_view, auxiliary_view, broken_view, breakout_section, add_view (incl. flat_pattern and exploded), edit_view (move, rescale,
-   configuration, display, centre marks, delete), sheets, drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances),
-   drawing_table (bom with balloons: parts, top_level or indented; revision block, rows are added to the one there; hole table, weldment cut list; placed in free space unless given a position).
-   Views take the next free letter unless label is given; a cut that meets no material is refused and leaves nothing behind.
-Weldments: structural_member (tube, bar, angle, channel along sketch lines; frames, rigs, GSE), trim_members (corner trim/extend), end_cap, gusset, cut_list,
-member_check (hand-calc bending, deflection, buckling and margins of safety of a member; no Simulation needed).
-Assemblies: insert_component (origin at position), add_mate (incl. limit_distance/limit_angle travel stops, width,
-symmetric, gear, slot, hinge, rack_pinion, screw, universal_joint, cam; a mate that over-defines the assembly is refused and taken out again), exploded_view (incl. radial steps), subassembly (form,
-dissolve, save_out), motion_study (motors up to 120 rpm, positions and whole turns over time), list_components (position, constrained: fully/under/over),
-interference_check (also inside sub-assemblies), bom (mass budget; one line per configuration, top_level_only=false lists the parts of every level).
-A memory_warning in a result means Windows is nearly out of memory: save at once and tell the user.
+SolidWorks CAD server. Every length is in millimetres and every angle in degrees, in and out.
+For a design request ("build an interceptor drone frame", "design a bracket for ...") call design_guide first: topic 'workflow',
+then the matching one (multirotor, fixed_wing, structures, sheet_metal, fasteners, materials, release). Topic 'tools' says which tool
+does what, with the details left out here. Choose missing numbers yourself, state them as assumptions, and build part by part.
+
+1. Start: sw_info, new_document, open_document, import_file (STEP, IGES, Parasolid, STL). recognize_features reads the holes,
+   pockets and bosses of an imported part.
+2. Sketch: start_sketch(on='plane:Top' | 'face@x,y,z' | '3d') tells how the sketch axes lie in the model, sketch(entities=[...])
+   draws (polyline with radius for rounded outlines, mirror for symmetry, bolt circles, airfoils, text, DXF outlines),
+   finish_sketch(fully_define=true) closes it. edit_sketch, list_sketch and modify_sketch change one; list_sketch(check=true)
+   says why an outline does not extrude.
+3. Features use the latest sketch unless one is named: extrude, revolve, sweep, loft, hole (Hole Wizard), fillet, chamfer, shell,
+   draft, rib, wrap, helix, patterns, mirror, ref_plane, tube_route. Bodies: combine, split_body, move_body, surface, thicken,
+   mould_split, delete_faces, move_faces. Sheet metal: sheet_metal_base, edge_flange, miter_flange, hem, flat_pattern.
+   Weldments: structural_member, trim_members, end_cap, gusset, cut_list.
+   edit_feature and set_dimensions change what is there. Read note, warning and broken_later in every result.
+4. References: 'face@x,y,z' and 'edge@x,y,z' (a point on it), or indices from list_faces and list_edges, which change after
+   every feature; 'plane:Front|Top|Right' or any plane name; 'body:Name'; in an assembly 'face:Part-1/7', 'plane:Part-1/Top'.
+   selection() reads what the user has selected in SolidWorks ('this hole'); call it before other tools.
+5. Check: screenshot, list_features (rebuild errors), check_geometry, mass_properties, bounding_box, measure, draft_check,
+   dfm_check, tolerance_stack. Strength by hand formulas: member_check, frame_check, joint_check, plate_check. ok: null means that
+   something was not checked: read not_checked and tell the user.
+6. Assemblies: insert_component, add_mate, list_mates, edit_component, interference_check (minimum_clearance for gaps), bom,
+   motion_study, exploded_view, subassembly.
+7. Data: set_material, custom_properties (part number, revision, export-control marking), configurations, configuration_table
+   (dash numbers, also from .xlsx or .csv), equations, add_datum, add_geometric_tolerance, dimxpert.
+8. Output: save_document (replaces an existing SolidWorks file only with overwrite=true), export, create_drawing and the view,
+   dimension and table tools, release (dry_run=true first) for issued revisions.
+
+A call that fails leaves nothing behind unless it says so; undo and feature_action(action='delete') take back what succeeded.
+A memory_warning means that Windows is nearly out of memory: save at once and tell the user.
 Results are proposals for an engineer to review; check every model and drawing before release.
 """
 

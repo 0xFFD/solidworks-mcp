@@ -12,8 +12,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
+from . import fits, shapes, vtable
 from . import geometry as g
-from . import shapes
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
@@ -309,7 +309,8 @@ def add_geometric_tolerance(
         tol = text(tolerance)
         out: dict[str, Any] = {"feature_control_frame": frame(tol if unequal is None else f"{tol}(U){text(unequal)}", material_condition, ds),
                                "unit": unit[1], "face": face}
-        if unequal is not None:
+        as_data = unequal is not None and hasattr(gt, "CanConvertFormat") and bool(gt.CanConvertFormat())
+        if unequal is not None and not as_data:
             # the GD&T font has no circled U, so it comes from Segoe UI Symbol and the frame font is restored after it
             fmt = SW.cast(ann.GetTextFormat(0), "ITextFormat")
             font = (fmt.TypeFaceName if fmt is not None else "") or "Century Gothic"
@@ -335,6 +336,10 @@ def add_geometric_tolerance(
             fill(2, text(lower_tol), lower_ds)
             gt.SetCompositeFrame(True)
             out["composite_lower"] = frame(text(lower_tol), lower_mc, lower_ds)
+        if as_data:
+            out["unequal_mm"] = round(_set_unequal(gt, text(unequal)) * unit[0], 4)
+        elif unequal is not None:
+            out["note"] = "This SolidWorks keeps the unequally disposed zone as text in the frame, not as data."
     except Exception:
         _delete(doc, ann)  # no half-filled frame stays on the model
         raise
@@ -371,6 +376,35 @@ def add_surface_finish(
     return {"surface_finish": roughness, "face": face}
 
 
+def _segment(gt: Any, number: int) -> Any:
+    """A segment of a feature control frame as data, IGtolFrame, which SolidWorks has since 2023; a frame that holds
+    texts only is converted first. None where that does not work."""
+    if not hasattr(gt, "ConvertFormat") or gt.GetFormat() != SW.C.GTOL_SW2022 and gt.ConvertFormat() != 0:
+        return None
+    return SW.cast(gt.GetFrame(number), "IGtolFrame")
+
+
+_OUTSIDE = re.compile(r"<OutsideDisposition>([^<]*)</OutsideDisposition>")
+
+
+def _with_unequal(xml: str, text: str) -> str:
+    """The XML of a frame's segment with the part of a profile's zone that lies outside the true profile; the schema
+    (swGtolFrameXmlSchema-2.xsd) has it straight after the tolerance."""
+    zone = f"<OffsetZoneInfo><UnequallyDisposedProfile><OutsideDisposition>{text}</OutsideDisposition></UnequallyDisposedProfile></OffsetZoneInfo>"
+    return xml.replace("</ToleranceRangeInfo>", f"</ToleranceRangeInfo>{zone}", 1)
+
+
+def _set_unequal(gt: Any, text: str) -> float:
+    """Gives a filled frame an unequally disposed zone; the answer is the part outside as the frame now has it."""
+    seg = _segment(gt, 1)
+    if seg is None or not seg.SetSymbolXml(_with_unequal(seg.GetSymbolXml(), text)):
+        raise SwError("SolidWorks did not take the unequally disposed zone into the frame.")
+    got = _OUTSIDE.search(seg.GetSymbolXml() or "")
+    if got is None or abs(float(got.group(1) or "nan") - float(text)) > 1e-9:
+        raise SwError(f"The frame reads back {got.group(1) if got else 'nothing'} for the zone outside the true profile, not {text}.")
+    return float(got.group(1))
+
+
 def _dimxpert_part(doc: Any) -> Any:
     # re-fetched after every change: DeleteAllTolerances leaves the previous object empty
     cfg = doc.ConfigurationManager.ActiveConfiguration.Name
@@ -381,7 +415,8 @@ def _dimxpert_part(doc: Any) -> Any:
 
 
 def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
-    """DimXpert reports values in document units; returned here in mm (angles in degrees)."""
+    """DimXpert reports sizes and locations in document units and geometric tolerances always in mm; returned here in mm
+    (angles in degrees)."""
     k = _length_unit(doc)[0]
     out = []
     for a in part.GetAnnotations() or []:
@@ -400,68 +435,185 @@ def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
             if isinstance(pm, tuple) and len(pm) >= 3 and pm[0]:
                 row["plus"], row["minus"] = round(conv(pm[1]), 4), round(conv(pm[2]), 4)
         elif (t := SW.try_cast(a, "IDimXpertTolerance")) is not None:
-            row["tolerance"] = round(t.Tolerance * k, 4)
+            row["tolerance"] = round(t.Tolerance, 4)
+            if (lower := _lower_segment(a)) is not None:
+                row["lower"] = round(lower.ToleranceLowerTier, 4)
         out.append(row)
     return out
 
 
+_FRAME_VALUE = re.compile(r"(<PrimaryToleranceValue>)([^<]*)")
+
+
+def _with_value(xml: str, text: str) -> str:
+    """The XML of a frame's segment with another tolerance; symbol, modifiers and datums stay."""
+    return _FRAME_VALUE.sub(lambda m: m.group(1) + text, xml, count=1)
+
+
+def _dimxpert_values(name: str, spec: dict[str, Any], kind: str) -> dict[str, float]:
+    """The checked values for a DimXpert annotation in mm: {tolerance, lower} of a frame, or {plus, minus} of a dimension."""
+    takes = ("plus", "minus") if kind == "dimension" else ("tolerance", "lower") if kind == "composite" else ("tolerance",)
+    if unknown := sorted(set(spec) - set(takes)):
+        what = "a size or location dimension" if kind == "dimension" else "a geometric tolerance"
+        example = "{'plus': 0.05, 'minus': 0.02}" if kind == "dimension" else "{'tolerance': 0.1, 'lower': 0.05}" if kind == "composite" else "{'tolerance': 0.1}"
+        raise SwError(f"{name} is {what}{' of one segment' if unknown == ['lower'] else ''} and takes {example} in mm, not {', '.join(unknown)}.")
+    try:
+        values = {k: float(v) for k, v in spec.items()}
+    except (TypeError, ValueError):
+        raise SwError(f"{name}: {' and '.join(takes)} are numbers in mm.") from None
+    if kind == "dimension":
+        plus = values.get("plus", 0.0)
+        values = {"plus": plus, "minus": abs(values.get("minus", plus))}
+        if not all(map(math.isfinite, values.values())) or plus < 0 or not any(values.values()):
+            raise SwError(f"{name}: give plus (and minus) in mm.")
+    elif not values or not all(math.isfinite(v) and v > 0 for v in values.values()):
+        raise SwError(f"{name}: give {' or '.join(takes)} in mm, above 0.")
+    return values
+
+
 def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) -> dict:
-    """Plus/minus tolerances on DimXpert size and location annotations, through the model dimension each one shows as."""
+    """Change DimXpert annotations by name: plus and minus of sizes and locations through the model dimension each one
+    shows as, the value of a geometric tolerance through its frame. All go back to what they were when one fails."""
     C = SW.C
     if not tolerances:
-        raise SwError("Give tolerances={annotation name: {plus, minus}}; dimxpert(action='list') gives the names.")
-    part = _dimxpert_part(doc)
-    by_name = {SW.cast(a, "IDimXpertAnnotation").Name: SW.cast(a, "IDimXpertAnnotation") for a in part.GetAnnotations() or []}
+        raise SwError("Give tolerances={annotation name: {plus, minus} or {tolerance}}; dimxpert(action='list') gives the names.")
+    unit = _length_unit(doc)
+    by_name = {(a := SW.cast(x, "IDimXpertAnnotation")).Name: a for x in _dimxpert_part(doc).GetAnnotations() or []}
+    jobs = []  # everything is checked before anything is changed
     for name, spec in tolerances.items():
         a = by_name.get(name)
         if a is None:
             raise SwError(f"No DimXpert annotation '{name}'. Annotations: {sorted(by_name)}")
-        if SW.try_cast(a, "IDimXpertDimensionTolerance") is None:
-            raise SwError(f"{name} is a geometric tolerance; its value follows the DimXpert options (SolidWorks stores an "
-                          "edited frame value inconsistently with what the frame shows), so change it with add_geometric_tolerance.")
-        ann = SW.try_cast(a.GetDisplayEntity(), "IAnnotation")  # the annotation it shows as; its specific one is the dimension
-        disp = SW.try_cast(ann.GetSpecificAnnotation(), "IDisplayDimension") if ann is not None and ann.GetType() == C.swDisplayDimension else None
-        if disp is None:
-            raise SwError(f"{name} has no dimension in the model to carry its tolerance.")
-        dim = SW.cast(disp.GetDimension2(0), "IDimension")
-        plus, minus = float(spec.get("plus", 0)), abs(float(spec.get("minus", spec.get("plus", 0))))
-        if plus < 0 or (plus == 0 and minus == 0):
-            raise SwError(f"{name}: give plus (and minus) in mm.")
-        angular = dim.GetType() == C.swDimensionParamTypeDoubleAngular
-        conv = math.radians if angular else mm
-        tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
-        tol.Type = C.swTolSYMMETRIC if abs(plus - minus) < 1e-12 else C.swTolBILAT
-        if not tol.SetValues(-conv(minus), conv(plus)):
-            raise SwError(f"SolidWorks rejected the tolerance on {name}.")
-    doc.ForceRebuild3(False)  # DimXpert takes the tolerance over on a rebuild; a changed tolerance alone does not ask for one
-    anns = _dimxpert_annotations(doc, _dimxpert_part(doc))
-    got = {r["name"]: r for r in anns}
-    for name, spec in tolerances.items():
-        r = got.get(name, {})
-        plus, minus = float(spec.get("plus", 0)), abs(float(spec.get("minus", spec.get("plus", 0))))
-        if abs(r.get("plus", math.nan) - plus) > 1e-4 or abs(abs(r.get("minus", math.nan)) - minus) > 1e-4:
-            raise SwError(f"{name} reads back as +{r.get('plus')}/{r.get('minus')}, not +{plus}/-{minus}.")
+        size = SW.try_cast(a, "IDimXpertDimensionTolerance") is not None
+        if not size and SW.try_cast(a, "IDimXpertTolerance") is None:
+            raise SwError(f"{name} is a datum and has no tolerance.")
+        ann = SW.try_cast(a.GetDisplayEntity(), "IAnnotation")  # the annotation it shows as; its specific one is the dimension or frame
+        shown = ann.GetSpecificAnnotation() if ann is not None and ann.GetType() == (C.swDisplayDimension if size else C.swGTol) else None
+        if shown is None:
+            raise SwError(f"{name} has no {'dimension' if size else 'frame'} in the model to carry its tolerance.")
+        if size:
+            values = _dimxpert_values(name, spec, "dimension")
+            jobs.append((name, values, SW.cast(SW.cast(shown, "IDisplayDimension").GetDimension2(0), "IDimension"), None))
+        else:
+            values = _dimxpert_values(name, spec, "frame" if _lower_segment(a) is None else "composite")
+            frames = [(_segment(SW.cast(shown, "IGtol"), i), _length_text(values[k], unit)) for i, k in ((1, "tolerance"), (2, "lower")) if k in values]
+            if any(f is None for f, _ in frames):
+                raise SwError(f"SolidWorks does not give the frame of {name} as data (that needs SOLIDWORKS 2023).")
+            values = {k: float(text) * unit[0] for k, (_, text) in zip(values, frames)}  # as the frame will read
+            jobs.append((name, values, None, frames))
+    undo = []
+    try:
+        for name, values, dim, frames in jobs:
+            if frames is not None:
+                for f, text in frames:
+                    was = f.GetSymbolXml()
+                    undo.append(lambda f=f, was=was: f.SetSymbolXml(was))
+                    if not f.SetSymbolXml(_with_value(was, text)):
+                        raise SwError(f"SolidWorks rejected the tolerance on {name}.")
+                continue
+            conv = math.radians if dim.GetType() == C.swDimensionParamTypeDoubleAngular else mm
+            tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
+
+            def back(tol: Any = tol, kind: int = tol.Type, limits: tuple = (tol.GetMinValue(), tol.GetMaxValue())) -> None:
+                tol.Type = kind
+                tol.SetValues(*limits)
+
+            undo.append(back)
+            tol.Type = C.swTolSYMMETRIC if abs(values["plus"] - values["minus"]) < 1e-12 else C.swTolBILAT
+            if not tol.SetValues(-conv(values["minus"]), conv(values["plus"])):
+                raise SwError(f"SolidWorks rejected the tolerance on {name}.")
+        doc.ForceRebuild3(False)  # DimXpert takes the tolerance over on a rebuild; a changed tolerance alone does not ask for one
+        anns = _dimxpert_annotations(doc, _dimxpert_part(doc))
+        got = {r["name"]: r for r in anns}
+        for name, values, *_ in jobs:
+            r = got.get(name, {})
+            if any(abs(abs(r.get(k, math.nan)) - v) > 1e-4 or r.get(k) is None for k, v in values.items()):
+                raise SwError(f"{name} reads back as { {k: r.get(k) for k in values} }, not {values}.")
+    except Exception:
+        for put_back in reversed(undo):
+            put_back()
+        doc.ForceRebuild3(False)
+        raise
     return {"changed": sorted(tolerances), "annotations": anns}
+
+
+def _lower_segment(a: Any) -> Any:
+    """A DimXpert tolerance as a composite one, or None when its frame has one segment."""
+    for kind in ("Position", "SurfaceProfile", "LineProfile"):
+        if (t := SW.try_cast(a, f"IDimXpertComposite{kind}Tolerance")) is not None:
+            return t
+    return None
+
+
+# the values a new scheme takes from the document's options: as they are called here, and in swPartDimXpertGeometric...TolValue
+_SCHEME_VALUES = {"form": "Primary", "second_plane": "SecondPlaneFeature", "second_size": "SecondFeatureSize", "third_plane": "ThirdPlaneFeature",
+                  "third_size": "ThirdFeatureSize", "position": "Position", "profile": "SurfaceProfile", "runout": "Runout"}
+
+
+def _scheme_values(values: dict[str, Any] | None, tolerance: str) -> dict[str, float]:
+    """The checked tolerance values for a new scheme, in mm."""
+    if values and tolerance != "geometric":
+        raise SwError("values are the geometric tolerances of a scheme; change the sizes and locations of a plus_minus scheme with action='set_tolerance'.")
+    if unknown := sorted(set(values or {}) - set(_SCHEME_VALUES)):
+        raise SwError(f"values takes {', '.join(_SCHEME_VALUES)} in mm, not {', '.join(unknown)}.")
+    out = {}
+    for name, v in (values or {}).items():
+        try:
+            out[name] = float(v)
+        except (TypeError, ValueError):
+            out[name] = math.nan
+        if not (math.isfinite(out[name]) and out[name] > 0):
+            raise SwError(f"values: {name} is a number of mm above 0, not {v!r}.")
+    return out
+
+
+def _scheme_option(name: str) -> int:
+    return getattr(SW.C, f"swPartDimXpertGeometric{_SCHEME_VALUES[name]}TolValue")
+
+
+@contextlib.contextmanager
+def _scheme_options(doc: Any, values: dict[str, float]) -> Iterator[None]:
+    """Puts tolerance values (mm) into the document's DimXpert options for a new scheme, and the old ones back when it fails."""
+    ext = SW.cast(doc.Extension, "IModelDocExtension")
+    was = []
+    try:
+        for name, v in values.items():
+            option = _scheme_option(name)
+            was.append((option, ext.GetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified)))
+            ext.SetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified, mm(v))
+            if abs(ext.GetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified) - mm(v)) > 1e-9:
+                raise SwError(f"SolidWorks did not take {name} = {v:g} mm into the DimXpert options of the document.")
+        yield
+    except Exception:
+        for option, v in reversed(was):
+            ext.SetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified, v)
+        raise
 
 
 @tool(WRITES)
 def dimxpert(
     action: Annotated[Literal["auto", "list", "clear", "set_tolerance"], Field(description=(
         "auto: apply an automatic dimension scheme; list: report the scheme; clear: delete it; set_tolerance: change the "
-        "plus/minus tolerance of size and location annotations by name."))] = "auto",
+        "tolerances of single annotations by name."))] = "auto",
     datums: Annotated[list[str] | None, Field(description="auto: primary, secondary and tertiary datum faces ('face@x,y,z', planar or cylindrical); at least the primary.")] = None,
     tolerance: Annotated[Literal["geometric", "plus_minus"], Field(description="Geometric: datums with flatness, perpendicularity and position tolerances. plus_minus: size and location dimensions.")] = "geometric",
     part_type: Annotated[Literal["prismatic", "turned"], Field(description="Prismatic (machined block) or turned (lathe part).")] = "prismatic",
     pattern: Annotated[Literal["linear", "polar"], Field(description="How hole patterns are located.")] = "linear",
     tolerances: Annotated[dict[str, dict[str, float]] | None, Field(description=(
-        "set_tolerance: {annotation name from list: {plus: mm, minus: mm}} (minus as a positive number; equal values "
-        "give a symmetric tolerance), e.g. {'Diameter1@Hole Pattern1(6.6)': {'plus': 0.05, 'minus': 0}}."))] = None,
+        "set_tolerance: {annotation name from list: {plus: mm, minus: mm}} for sizes and locations (minus as a positive number; equal "
+        "values give a symmetric tolerance), {tolerance: mm} for geometric tolerances (and lower: mm for the second segment of a "
+        "composite frame), e.g. {'Diameter1@Hole Pattern1(6.6)': {'plus': 0.05, 'minus': 0}, 'Position1@Hole Pattern1': {'tolerance': 0.1}}."))] = None,
+    values: Annotated[dict[str, float] | None, Field(description=(
+        "auto, geometric: the tolerances of the new scheme in mm, e.g. {'form': 0.03, 'second_plane': 0.05, 'third_plane': 0.07, 'position': 0.1}: "
+        "form (flatness or cylindricity of the primary datum), second_plane and third_plane, second_size and third_size (orientation of a "
+        "secondary or tertiary datum that is a plane, or a hole or boss), position, profile, runout. They stay in the document's DimXpert "
+        "options; what is left out keeps the value there."))] = None,
 ) -> dict:
     """DimXpert model-based definition: recognises manufacturing features (planes, holes, patterns) and applies a
     complete datum, size and geometric tolerance scheme to the 3D model for MBD and inspection (ASME Y14.41 style).
     Faces turn green when fully toleranced. Replaces any existing DimXpert scheme. Tolerance values come from the
     DimXpert options of the document (block tolerances, default ASME inch), so review them against the drawing's
-    general tolerances, and adjust size and location tolerances one by one with action='set_tolerance'."""
+    general tolerances: give the geometric ones as values, and adjust any of them one by one with action='set_tolerance'."""
     doc = SW.active("part")
     if action == "clear":
         _dimxpert_part(doc).DeleteAllTolerances()
@@ -473,6 +625,7 @@ def dimxpert(
         return _dimxpert_set_tolerances(doc, tolerances or {})
     if not datums or len(datums) > 3:
         raise SwError("An automatic scheme needs 1 to 3 datum faces, primary first.")
+    given = _scheme_values(values, tolerance)
     refs = [g.resolve(doc, r) for r in datums]
     _dimxpert_part(doc).DeleteAllTolerances()
     part = _dimxpert_part(doc)
@@ -485,13 +638,18 @@ def dimxpert(
     doc.ClearSelection2(True)
     for i, r in enumerate(refs):  # the datums are taken from selection marks 1, 2 and 3
         r.select(doc, mark=i + 1)
-    part.AutoDimensionScheme(opt)  # returns False even when the scheme is applied; judge by the annotations
-    doc.ClearSelection2(True)
-    part = _dimxpert_part(doc)
-    anns = _dimxpert_annotations(doc, part)
-    if not anns:
-        raise SwError("DimXpert applied no annotations. Pick planar or cylindrical datum faces of the part's main features.")
-    return {"features": part.GetFeatureCount(), "annotations": anns}
+    with _scheme_options(doc, given):
+        part.AutoDimensionScheme(opt)  # returns False even when the scheme is applied; judge by the annotations
+        doc.ClearSelection2(True)
+        part = _dimxpert_part(doc)
+        anns = _dimxpert_annotations(doc, part)
+        if not anns:
+            raise SwError("DimXpert applied no annotations. Pick planar or cylindrical datum faces of the part's main features.")
+    out = {"features": part.GetFeatureCount(), "annotations": anns}
+    if tolerance == "geometric":
+        ext = SW.cast(doc.Extension, "IModelDocExtension")
+        out["values_mm"] = {name: round(to_mm(ext.GetUserPreferenceDouble(_scheme_option(name), dc.swDetailingNoOptionSpecified)), 4) for name in _SCHEME_VALUES}
+    return out
 
 
 _ANN_KINDS = {"swDatumTag": "datum", "swGTol": "feature_control_frame", "swSFSymbol": "surface_finish", "swNote": "note",
@@ -508,8 +666,12 @@ def _annotation_row(a: Any) -> dict:
         if kind == "datum":
             row["text"] = SW.cast(a.GetSpecificAnnotation(), "IDatumTag").GetLabel()
         elif kind == "feature_control_frame":
-            vals = SW.cast(a.GetSpecificAnnotation(), "IGtol").GetFrameValues(1)
-            row["text"] = "|".join(str(x) for x in vals if x)
+            gt = SW.cast(a.GetSpecificAnnotation(), "IGtol")
+            vals = [str(x) for x in gt.GetFrameValues(1) if x]
+            if vals and hasattr(gt, "GetFormat") and gt.GetFormat() == SW.C.GTOL_SW2022:  # the values leave the zone out
+                if zone := _OUTSIDE.search(SW.cast(gt.GetFrame(1), "IGtolFrame").GetSymbolXml() or ""):
+                    vals[0] = f"{vals[0]}(U){zone.group(1)}"
+            row["text"] = "|".join(vals)
     except Exception:
         pass
     return row
@@ -517,27 +679,46 @@ def _annotation_row(a: Any) -> dict:
 
 @tool(WRITES, changes=lambda a: a["action"] != "list")
 def annotation_views(
-    action: Annotated[Literal["list", "create"], Field(description="list the model's annotation views and what each holds; create one and move annotations into it.")] = "list",
+    action: Annotated[Literal["list", "create", "rename"], Field(description="list the model's annotation views and what each holds; create one and move annotations into it; rename one.")] = "list",
     direction: Annotated[Literal["front", "back", "left", "right", "top", "bottom"] | None, Field(description="create: the direction the view looks from.")] = None,
     annotations: Annotated[list[str] | None, Field(description="create: annotation names to move into the new view (from list, e.g. 'DetailItem2').")] = None,
+    name: Annotated[str | None, Field(description="create, rename: the view's name in the feature tree, e.g. 'INSPECTION HOLES'; without it SolidWorks names a new one itself.")] = None,
+    view: Annotated[str | int | None, Field(description="rename: the view, by its name or index from list, e.g. '*Top'.")] = None,
 ) -> dict:
     """3D annotation views for model-based definition: group the model's datums, feature control frames and
-    notes into views that each face one direction, so the annotations read flat to the viewer and carry into
+    notes into named views that each face one direction, so the annotations read flat to the viewer and carry into
     3D PDF and STEP AP242 presentation."""
     doc = SW.active()
     if doc_kind(doc) == "drawing":
         raise SwError("Annotation views belong to parts and assemblies.")
     ext = doc.Extension
 
+    def found() -> list[Any]:
+        return [SW.cast(v, "IAnnotationView") for v in ext.AnnotationViews or []]
+
     def views() -> list[dict]:
-        out = []
-        for i, v in enumerate(ext.AnnotationViews or []):
-            v = SW.cast(v, "IAnnotationView")
-            out.append({"index": i, "unassigned": bool(v.UnassignedView), "annotations": [_annotation_row(a) for a in (v.Annotations or [])]})
-        return out
+        there = found()
+        try:
+            names: list[Any] = vtable.names(there, doc.FirstFeature())
+        except SwError:
+            names = [None] * len(there)
+        return [{"index": i, "name": n, "unassigned": bool(v.UnassignedView), "annotations": [_annotation_row(a) for a in (v.Annotations or [])]}
+                for i, (v, n) in enumerate(zip(there, names))]
 
     if action == "list":
         return {"views": views()}
+    if name is not None:
+        name = _free_view_name(doc, name, vtable.names(found(), doc.FirstFeature()))
+    if action == "rename":
+        if view is None or name is None:
+            raise SwError("rename needs view= (its name or index from list) and name=.")
+        there = found()
+        names = vtable.names(there, doc.FirstFeature())
+        i = _which_view(names, view)
+        if there[i].UnassignedView:
+            raise SwError(f"'{names[i]}' is where SolidWorks keeps annotations that are in no view; it keeps its name.")
+        vtable.rename(there[i], name, doc.FirstFeature())
+        return {"renamed": names[i], "name": name, "views": views()}
     if not direction:
         raise SwError("create needs direction= (front, back, left, right, top or bottom).")
     by_name = {}
@@ -551,11 +732,11 @@ def annotation_views(
         raise SwError(f"No annotation named {', '.join(missing)}. Annotations: {sorted(by_name)}")
     from .tools_features import _dispatch_array
 
-    def names(view: Any) -> list[str]:
+    def held_by(view: Any) -> list[str]:
         return sorted(SW.cast(x, "IAnnotation").GetName() for x in view.Annotations or [])
 
     wanted = sorted(set(annotations or []))
-    were = [(w, names(w)) for w in SW.cast_all(ext.AnnotationViews or [], "IAnnotationView")]
+    were = [(w, held_by(w)) for w in SW.cast_all(ext.AnnotationViews or [], "IAnnotationView")]
     v = ext.InsertAnnotationView(getattr(SW.C, _VIEW_DIRS[direction]), None, False, None, 0)
     if v is None:
         raise SwError("SolidWorks could not create the annotation view.")
@@ -563,7 +744,7 @@ def annotation_views(
     try:
         moved = not wanted or v.MoveAnnotations(_dispatch_array([by_name[n] for n in wanted]))
         doc.GraphicsRedraw2()
-        held = names(v)
+        held = held_by(v)
         if not moved or held != wanted:
             stayed = ", ".join(n for n in wanted if n not in held) or "the annotations"
             raise SwError(f"SolidWorks did not move {stayed} into the view from the {direction}: they must face that direction.")
@@ -575,7 +756,42 @@ def annotation_views(
         if len(ext.AnnotationViews or []) > len(were):
             raise SwError(f"{e} The new annotation view could not be deleted and is still on the model.") from e
         raise
-    return {"direction": direction, "annotations": held, "views": views()}
+    out: dict[str, Any] = {"direction": direction, "annotations": held}
+    if name is not None:
+        try:
+            vtable.rename(v, name, doc.FirstFeature())
+            out["name"] = name
+        except SwError as e:
+            out["warning"] = f"The view was made but not named: {e}"
+    return {**out, "views": views()}
+
+
+def _free_view_name(doc: Any, name: str, views: list[str]) -> str:
+    """A name for an annotation view that nothing else in the feature tree has; SolidWorks would give it twice."""
+    name = name.strip()
+    if not name or not name.isprintable() or any(c in name for c in "@/"):
+        raise SwError("name is a text for the feature tree without @ and /, e.g. 'INSPECTION HOLES'.")
+    taken = {n.lower() for n in views}
+    f = doc.FirstFeature()
+    while f is not None:
+        f = SW.cast(f, "IFeature")
+        taken.add(f.Name.lower())
+        f = f.GetNextFeature()
+    if name.lower() in taken:
+        raise SwError(f"'{name}' is the name of a view or feature in this model already; choose another one.")
+    return name
+
+
+def _which_view(names: list[str], view: str | int) -> int:
+    """The index of the annotation view with a name, or with that index where no view has it for a name."""
+    at = [i for i, n in enumerate(names) if n == str(view)]
+    if len(at) > 1:
+        raise SwError(f"{len(at)} annotation views are called '{view}'; give the index instead: {' or '.join(map(str, at))}.")
+    if at:
+        return at[0]
+    if str(view).isdigit() and int(view) < len(names):
+        return int(view)
+    raise SwError(f"No annotation view '{view}'. Views: {', '.join(names)}.")
 
 
 @tool(WRITES)
@@ -3394,10 +3610,16 @@ def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, 
     if kind not in _TOLERANCES:
         raise SwError(f"{name}: tolerance type must be one of {', '.join(_TOLERANCES)}.")
     if kind.startswith("fit"):
-        fits = str(spec.get("hole") or "").strip(), str(spec.get("shaft") or "").strip()
-        if not any(fits):
+        classes = str(spec.get("hole") or "").strip(), str(spec.get("shaft") or "").strip()
+        if not any(classes):
             raise SwError(f"{name}: a fit needs hole (e.g. 'H7') and/or shaft (e.g. 'g6') classes.")
-        return kind, None, fits
+        for text, hole in zip(classes, (True, False)):
+            if text:
+                try:
+                    fits.parse(text, hole)
+                except SwError as e:
+                    raise SwError(f"{name}: {e}") from None
+        return kind, None, classes
     if kind in ("none", "basic") or kind in ("min", "max") and not (signed or plus or minus):
         return kind, None, None
     if signed:
@@ -3429,12 +3651,12 @@ def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -
         elif any(limits):
             tol.SetValues(*limits)
 
-    for name, dim, (kind, limits, fits) in tolerances:
+    for name, dim, (kind, limits, codes) in tolerances:
         tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
         undo.append(partial(back, tol, tol.Type, (tol.GetMinValue(), tol.GetMaxValue()), (tol.GetHoleFitValue(), tol.GetShaftFitValue())))
         tol.Type = getattr(C, _TOLERANCES[kind])
-        if fits and not tol.SetFitValues(*fits):
-            raise SwError(f"SolidWorks rejected the fit {'/'.join(f for f in fits if f)} on {name}.")
+        if codes and not tol.SetFitValues(*codes):
+            raise SwError(f"SolidWorks rejected the fit {'/'.join(f for f in codes if f)} on {name}.")
         if limits:
             conv = math.radians if dim.GetType() == C.swDimensionParamTypeDoubleAngular else mm
             if not tol.SetValues(*[conv(v) for v in limits]):
@@ -3492,7 +3714,8 @@ def view_dimensions(
         "Tolerances: {name: {type, plus, minus}} in mm (degrees for angles). Types: none, basic (boxed theoretically exact), "
         "symmetric (± plus), bilateral (+plus / -minus), limit (shown as upper and lower size), min and max (only MIN or MAX "
         "after the size, no values). For two limits on the same side give {type, upper, lower} as signed deviations, e.g. "
-        "upper: 0.05, lower: 0.02. ISO fits with {type: fit | fit_with_tolerance | fit_tolerance_only, hole: 'H7', shaft: 'g6'}."))] = None,
+        "upper: 0.05, lower: 0.02. ISO fits with {type: fit | fit_with_tolerance | fit_tolerance_only, hole: 'H7', shaft: 'g6'}; the "
+        "classes are checked against ISO 286, and the answer gives their limits and the clearance (fit_limits_mm)."))] = None,
     decimals: Annotated[dict[str, int] | None, Field(description="Decimal places per dimension, {name: 0 to 8}; the tolerance uses the same.")] = None,
     arrange: Annotated[bool, Field(description=(
         "Stack the linear dimensions around the view in rows by size, shortest nearest the part, spacing apart, and move "
@@ -3515,6 +3738,9 @@ def view_dimensions(
         if len(pos) < 2:
             raise SwError(f"{n}: the position is [x, y] in sheet mm.")
     tolerances = [(n, by_name[_find_dim(names, n, view)][1], _tolerance_spec(n, spec)) for n, spec in (tolerance or {}).items()]
+    for n, dim, (_, _, classes) in tolerances:
+        if classes and dim.GetType() == C.swDimensionParamTypeDoubleAngular:
+            raise SwError(f"{n} is an angle, and ISO fits are for lengths; use type symmetric or bilateral.")
     texts = [(n, by_name[_find_dim(names, n, view)][0], _text_spec(n, spec)) for n, spec in (text or {}).items()]
     for n, dd, parts in texts:
         if dd.IsHoleCallout() and not dd.ShowDimensionValue and {"prefix", "above"} & set(parts):
@@ -3556,7 +3782,10 @@ def view_dimensions(
             back = to_deg if angular else to_mm
             row["tolerance"] = {"type": types[tol.Type]}
             if tol.Type in (C.swTolFIT, C.swTolFITWITHTOL, C.swTolFITTOLONLY):
-                row["tolerance"].update(hole=tol.GetHoleFitValue() or None, shaft=tol.GetShaftFitValue() or None)
+                hole, shaft = tol.GetHoleFitValue() or "", tol.GetShaftFitValue() or ""
+                row["tolerance"].update(hole=hole or None, shaft=shaft or None)
+                if not angular:
+                    row["tolerance"].update(fits.describe(hole, shaft, to_mm(abs(val))))
             if tol.Type not in (C.swTolBASIC, C.swTolFIT, C.swTolMIN, C.swTolMAX):
                 row["tolerance"].update(plus=round(back(tol.GetMaxValue()), 4) + 0.0, minus=round(-back(tol.GetMinValue()), 4) + 0.0)
         rows.append(row)

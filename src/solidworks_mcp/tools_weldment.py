@@ -878,7 +878,7 @@ def describe_plates(doc: Any, *features: str) -> list[str]:
         cpm = SW.cast(item.CustomPropertyManager, "ICustomPropertyManager")
         text, want = _read_props(cpm).get("DESCRIPTION", ""), now[plates[0]]  # the plates of an item are all alike
         if text != want and re.fullmatch(r"((END CAP|GUSSET) \S+ THK)?", text):
-            cpm.Add3("DESCRIPTION", SW.C.swCustomInfoText, want, SW.C.swCustomPropertyReplaceValue)
+            write_property(cpm, "DESCRIPTION", want)
         elif text != want and plates[0] in features:
             notes.append(f"{item.Name} in the cut list keeps its own description '{text}': check that it still fits.")
     return notes

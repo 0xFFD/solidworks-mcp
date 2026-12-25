@@ -1223,6 +1223,7 @@ def frame(fake, monkeypatch):
         items = {n: Props(**({"DESCRIPTION": text} if text else {})) for n, text in described.items()}
         body = lambda n: SimpleNamespace(GetFaces=lambda: [SimpleNamespace(GetFeature=lambda: feats[n])])  # noqa: E731
         monkeypatch.setattr(tools_weldment, "SW", fake())
+        monkeypatch.setattr(tools_weldment, "write_property", lambda cpm, name, value: cpm.Add3(name, 0, value, 0))
         monkeypatch.setattr(geometry, "iter_features", lambda doc: list(feats.values()))
         monkeypatch.setattr(tools_weldment, "_cut_list_folders", lambda doc: [
             (SimpleNamespace(Name=f"Item {n}", CustomPropertyManager=cpm), SimpleNamespace(GetBodies=lambda n=n: [body(n.replace("_", " "))])) for n, cpm in items.items()])
@@ -1278,7 +1279,8 @@ def framed(fake, monkeypatch):
             state.frame = value
         return state.takes
 
-    def written(path, step_ap="auto", all_sheets=True, mesh=None):
+    def written(path, step_ap, all_sheets, mesh, framed=False):
+        assert framed
         state.used = (state.frame, step_ap, mesh)
         if isinstance(state.answer, Exception):
             raise state.answer
@@ -1291,7 +1293,8 @@ def framed(fake, monkeypatch):
     monkeypatch.setattr(tools_doc, "app", lambda: SimpleNamespace(path=Path))
     monkeypatch.setattr(tools_doc, "doc_kind", lambda doc: "part")
     monkeypatch.setattr(geometry, "feature_by_name", lambda doc, n: SimpleNamespace(Name=n, GetTypeName2=lambda: feats[n]) if n in feats else None)
-    state.export, _ = tools_doc.export, monkeypatch.setattr(tools_doc, "export", written)
+    monkeypatch.setattr(tools_doc, "_export", written)
+    state.export = tools_doc.export
     return state
 
 
