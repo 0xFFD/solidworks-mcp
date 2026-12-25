@@ -1540,15 +1540,17 @@ def test_laws_of_motors():
     assert law(rpm=60) is None and law(kind="linear", speed=5) is None
     there = law(oscillate={"travel": 30, "frequency": 1})
     assert (there.unit, there.asked, there.points) == ("deg", ("oscillate", 30, 1), []) and there.value(0.25) == pytest.approx(15) and there.value(0.5) == pytest.approx(30)
-    # what SolidWorks was seen to show at 0.25 s, 12.130, is the mean of two steps
-    assert (there.value(0.25) + there.value(0.1875)) / 2 == pytest.approx(12.130, abs=5e-4) and there.around(0.25)[0] < 12.13 < there.around(0.25)[1] < 15.4
+    # what SolidWorks was seen to show of a swing of 2 Hz at 0.05 s, 2.538, is the mean of two steps
+    quick = law(oscillate={"travel": 30, "frequency": 2})
+    assert (quick.value(0.05) + quick.value(0.05 - 1 / 160)) / 2 == pytest.approx(2.538, abs=5e-4) and quick.around(0.05)[0] < 2.538 < quick.around(0.05)[1] < 3.2
+    assert [ml.rate_for(t) for t in (0.1, 5, 5.1, 20, 40, 41)] == [160, 160, 80, 40, 20, 16]
     both = law(oscillate={"amplitude": 15, "frequency": 2})
     assert both.asked == ("table",) and both.travel == pytest.approx(30, rel=1e-3) and both.fastest == pytest.approx(15 * 4 * math.pi, rel=1e-3)
-    assert len(both.points) == 32 + 1 + 3 and both.points[4] == (0.125, pytest.approx(15))
+    assert len(both.points) == 128 + 1 + 3 and both.points[16] == (0.125, pytest.approx(15))
     move = law(kind="linear", move={"by": -25, "start": 0.2, "duration": 0.5})
     assert (move.unit, move.asked) == ("mm", ("move", -25, 0.2, 0.5)) and [move.value(t) for t in (0.1, 0.45, 0.7, 1)] == pytest.approx([0, -12.5, -25, -25])
     table = law(4.0, table=[[0, 0], [0.51, 10], [1, 10]], hold=True)
-    assert table.value(3.9) == 10 and {0, 0.51, 1, 4} <= {t for t, _ in table.points} and min(b[0] - a[0] for a, b in zip(table.points, table.points[1:])) > 1 / 300
+    assert table.value(3.9) == 10 and {0, 0.51, 1, 4} <= {t for t, _ in table.points} and min(b[0] - a[0] for a, b in zip(table.points, table.points[1:])) > 1 / 1100
     assert law(formula="25*sin(2*pi*t)").value(0.25) == 25 and law(0.73, formula="sqrt(0.73 - t) - sqrt(0.73)").points[-1][1] == pytest.approx(-math.sqrt(0.73))
 
 
@@ -1557,12 +1559,12 @@ def test_laws_of_motors():
     ({"hold": True, "rpm": 5}, "hold goes with table"),
     ({"oscillate": {"amplitude": 5}}, "oscillate takes .amplitude, frequency."),
     ({"oscillate": {"amplitude": 5, "travel": 10, "frequency": 1}}, "oscillate takes"),
-    ({"oscillate": {"amplitude": 5, "frequency": 9}}, "at most 4 Hz"),
+    ({"oscillate": {"amplitude": 5, "frequency": 9}}, "at most 8 Hz"),
     ({"oscillate": {"amplitude": "wide", "frequency": 1}}, "oscillate.amplitude needs a number, not 'wide'"),
     ({"move": 90}, "move takes .by, duration, start."),
     ({"move": {"by": 90, "start": 0.7, "duration": 0.5}}, "ends at 1.2 s and the study at 1 s; set duration=1.2"),
     ({"move": {"by": 90, "duration": 0}}, "lasts more than 0 s"),
-    ({"move": {"by": 90, "duration": 0.05}}, "too quick to be shown"),
+    ({"move": {"by": 90, "duration": 0.005}}, "too quick to be shown"),
     ({"move": {"by": 0, "duration": 1}}, "asks for no motion"),
     ({"table": [[0, 5], [1, 10]]}, "they would jump"),
     ({"table": [[0, 0]]}, "two or more"),
@@ -1571,7 +1573,7 @@ def test_laws_of_motors():
     ({"table": [[0, 0], [2, 10]]}, "set duration=2"),
     ({"formula": "5*cos(t)"}, r"is 5 at t = 0.*'5\*cos\(t\) - \(5\)'"),
     ({"formula": "5*time"}, "Unknown name 'time'.*one of t, the time in seconds"),
-    ({"formula": "9*sin(2*pi*32*t)"}, "too quick to be shown"),
+    ({"formula": "9*sin(2*pi*64*t)"}, "too quick to be shown"),
     ({"formula": "1/(t - 0.5) + 2"}, "no value at t = 0.5 s"),
     ({"formula": "__import__('os')"}, "motors.0.: The expression"),
 ])
@@ -1601,16 +1603,20 @@ class Motor:
 
 
 def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **args):  # noqa: F811
-    """motion_study of one part on a motor. As SolidWorks was seen to, it moves in steps of 1/16 s where a study of a second or more is
-    solved to its end at once, else of 1/80 of the time, shows the mean of the law at two of them and turns a motor against the axis. What a
-    linear motor drives stays where the last step that moved it left it."""
+    """motion_study of one part on a motor. As SolidWorks was seen to, it moves from frame to frame, shows the mean of the law at two of them
+    and the last frame before the time asked for, and turns a motor against the axis. What a linear motor drives stays where the last step that
+    moved it left it."""
     clock, made = SimpleNamespace(t=0.0, step=1 / 16), []
+
+    def ask(name, *rate):
+        clock.step = 1 / rate[0] if rate else clock.step
+        return 1 if rate else round(1 / clock.step)
     turns = motor.get("kind", "rotary") == "rotary"
 
     class Led(Located):
         @property
         def Transform2(self):
-            t = math.floor(clock.t / clock.step + 1e-9) * clock.step
+            t = clock.t
             while made and not turns and t > 0 and made[0].law(t) == made[0].law(t - clock.step):
                 t -= clock.step
             v = held((made[0].law(t) + made[0].law(max(0, t - clock.step))) / 2 * (1 if made[0].ReverseDirection else -1)) if made else 0
@@ -1619,11 +1625,12 @@ def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **ar
         def Transform2(self, t): pass
 
     class Study:
-        Name, IsActive, IsPlaying, end, step = "Motion Study 1", False, False, 0.0, 1 / 16
+        Name, IsActive, IsPlaying, end = "Motion Study 1", False, False, 0.0
         def Activate(self): pass
-        def SetDuration(self, t): self.step, self.end = 1 / 16 if t >= 1 and self.end in (0, t) else t / 80, t
-        def SetTime(self, t): clock.t, clock.step = t, 1 / 16
-        def GetTime(self): return clock.t
+        def GetProperties(self, kind): return self
+        def SetDuration(self, t): self.end = t
+        def SetTime(self, t): clock.t = min(self.end, math.floor(t / clock.step + 1e-9) * clock.step)
+        def GetTime(self): return self.end  # as it was asked for, wherever the last step ended
         def CreateDefinition(self, kind): return motor_data()
 
         def CreateFeature(self, data):
@@ -1631,7 +1638,7 @@ def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **ar
             return data
 
         def Calculate(self):
-            clock.t, clock.step = self.end, self.step
+            clock.t = math.floor(self.end * 1280 + 1e-6) / 1280
             return True
 
     dropped = []
@@ -1641,6 +1648,7 @@ def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **ar
     doc.GraphicsRedraw2 = lambda: None
     doc.Extension = SimpleNamespace(GetMotionStudyManager=lambda: manager)
     monkeypatch.setattr(ta.g, "resolve", lambda d, ref: SimpleNamespace(obj=ref))
+    monkeypatch.setattr(ml, "Interface", lambda obj, iface: SimpleNamespace(ask=ask))
     monkeypatch.setattr("time.sleep", lambda s: None)
     try:
         out = ta.motion_study(motors=[{"face": "face@flap-1/0,0,0", **motor}], **args)
@@ -1652,11 +1660,11 @@ def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **ar
 
 def test_study_with_a_motor_of_its_own_law(sw, monkeypatch):  # noqa: F811
     swing = {"oscillate": {"travel": 30, "frequency": 1}}
-    out, _ = motor_study(sw, monkeypatch, swing)
-    assert out["results"][0]["motors"] == [{"motor": 0, "law_deg": 0, "reached_deg": 0.571}] and "law_note" in out
-    out, _ = motor_study(sw, monkeypatch, swing, times=[0.25, 1.0])
-    assert [r["motors"] for r in out["results"]] == [[{"motor": 0, "law_deg": 15, "reached_deg": 14.853}], [{"motor": 0, "law_deg": 0, "reached_deg": 0.023}]]
-    assert out["results"][0]["components"]["flap-1"] == {"moved_mm": [0, 0, 0], "turned_deg": 14.853, "axis": [0, 0, -1]} and "law_note" not in out
+    out, _ = motor_study(sw, monkeypatch, swing, times=[0.25, 1.0])  # late by half of 1/160 s, at 94 deg/s
+    assert [r["motors"] for r in out["results"]] == [[{"motor": 0, "law_deg": 15, "reached_deg": 14.706}], [{"motor": 0, "law_deg": 0, "reached_deg": 0.006}]]
+    assert out["results"][0]["components"]["flap-1"] == {"moved_mm": [0, 0, 0], "turned_deg": 14.706, "axis": [0, 0, -1]} and "law_note" in out
+    long, _ = motor_study(sw, monkeypatch, swing, duration=45.0)  # too long for more frames than SolidWorks gives a study
+    assert long["results"][0]["motors"] == [{"motor": 0, "law_deg": 0, "reached_deg": 0.571}] and "steps of 1/16 s in this study" in long["law_note"]
     assert out["motor_laws"] == [{"motor": 0, "component": "flap-1", "unit": "deg", "travel": 30, "fastest_per_s": pytest.approx(94.24, abs=0.02), "positive_axis": [0, 0, -1]}]
     assert "motor_note" not in out
     # a negative travel turns the motor round, and so does reverse; the law keeps its sign
@@ -1665,8 +1673,8 @@ def test_study_with_a_motor_of_its_own_law(sw, monkeypatch):  # noqa: F811
     assert [r["motors"][0]["reached_deg"] for r in out["results"]] == [0, -90] and out["results"][1]["components"]["flap-1"]["axis"] == [0, 0, 1]
     out, data = motor_study(sw, monkeypatch, {"move": {"by": -90, "duration": 0.5}, "reverse": True})
     assert not data.ReverseDirection and out["motor_laws"][0]["positive_axis"] == [0, 0, 1] and out["results"][0]["motors"][0]["reached_deg"] == -90
-    # more than a turn is counted out; at the end of the move the mean of the last two steps is still 0.7 deg short
-    assert motor_study(sw, monkeypatch, {"move": {"by": 500, "duration": 2}}, duration=2.0)[0]["results"][0]["motors"][0]["reached_deg"] == 499.283
+    # more than a turn is counted out; at the end of the move the mean of the last two steps is still a little short
+    assert motor_study(sw, monkeypatch, {"move": {"by": 500, "duration": 2}}, duration=2.0)[0]["results"][0]["motors"][0]["reached_deg"] == 499.993
 
 
 def test_study_with_a_table_or_a_formula(sw, monkeypatch):  # noqa: F811
@@ -1676,23 +1684,27 @@ def test_study_with_a_table_or_a_formula(sw, monkeypatch):  # noqa: F811
     out, _ = motor_study(sw, monkeypatch, {"kind": "linear", "formula": "-25*t**2"}, times=[0.5, 1.0])
     assert [r["motors"][0]["law_mm"] for r in out["results"]] == [-6.25, -25] and out["motor_laws"][0]["positive_direction"] == [0, -1, 0]
     assert out["results"][0]["motors"][0]["reached_mm"] == pytest.approx(-25 * (0.5**2 + 0.49375**2) / 2, abs=2e-3)
+    between, _ = motor_study(sw, monkeypatch, {"kind": "linear", "formula": "-25*t**2"}, times=[0.333])  # between two frames: solved to
+    assert between["results"][0]["motors"][0]["reached_mm"] == pytest.approx(-25 * (0.3328125**2 + 0.3265625**2) / 2, abs=2e-3)
+    assert between["results"][0]["solved_time_s"] == 0.332813 and between["results"][0]["motors"][0]["law_mm"] == -2.769  # 25 mm x (426 / 1280)2: the solver goes in whole steps
     out, _ = motor_study(sw, monkeypatch, {"kind": "linear", "formula": "-25*t**2"})
-    assert out["results"][0]["motors"][0]["reached_mm"] == pytest.approx(-25 * (1 + 0.9375**2) / 2, abs=2e-3)
-    # a slider does not get all the way: the mean of the law at 11/16 and 12/16 s, long after that as well
+    assert out["results"][0]["motors"][0]["reached_mm"] == pytest.approx(-25 * (1 + 0.99375**2) / 2, abs=0.01)  # the table goes level after its end, and a little before
+    # a slider does not get all the way: in long studies the mean of the law at 11/16 and 12/16 s, long after that as well
     rest = {"kind": "linear", "move": {"by": 25, "duration": 0.75}}
-    for more in ({}, {"duration": 2.0}):
+    assert motor_study(sw, monkeypatch, rest)[0]["results"][0]["motors"] == [{"motor": 0, "law_mm": 25, "reached_mm": 24.997}]
+    for more in ({"duration": 45.0}, {"duration": 90.0}):
         out, _ = motor_study(sw, monkeypatch, rest, **more)
         assert out["results"][0]["motors"] == [{"motor": 0, "law_mm": 25, "reached_mm": 24.754}] and "motor_note" not in out and "stays that far behind where its law comes to rest" in out["law_note"]
     assert "motors[0] had taken flap-1 to 20.0 mm" in motor_study(sw, monkeypatch, rest, held=lambda v: max(v, -0.02))[0]["motor_note"]
     out, _ = motor_study(sw, monkeypatch, {"oscillate": {"amplitude": 15, "frequency": 1}}, times=[0.25, 0.75])
     assert [r["motors"][0]["reached_deg"] for r in out["results"]] == pytest.approx([15, -15], abs=0.02)
-    assert len(Motor.files) == 4 and not any(Path(f).exists() for f in Motor.files)
+    assert len(Motor.files) == 5 and not any(Path(f).exists() for f in Motor.files)
 
 
 def test_study_says_when_the_motor_was_not_followed(sw, monkeypatch):  # noqa: F811
     out, _ = motor_study(sw, monkeypatch, {"move": {"by": 90, "duration": 0.5}}, held=lambda v: max(v, -math.radians(40)))
     assert out["results"][0]["motors"] == [{"motor": 0, "law_deg": 90, "reached_deg": 40}]
-    assert out["motor_note"] == "motors[0] had taken flap-1 to 40.0 deg at 1 s, where its law asks for 90.0: look for a mate that holds the part back."
+    assert out["motor_note"] == "motors[0] had taken flap-1 to 40.0 deg at 1 s, where its law asks for 90.0: look for a mate or a contact that holds the part back."
     out, _ = motor_study(sw, monkeypatch, {"move": {"by": 720, "duration": 0.5}}, held=lambda v: v / 2)
     assert "up to 2160 deg/s: Basic Motion turns no motor faster than 120 rpm" in out["motor_note"]
     out, _ = motor_study(sw, monkeypatch, {"formula": "20*t"}, held=lambda v: 0.0)

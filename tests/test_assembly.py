@@ -12,8 +12,9 @@ import guard
 import pytest
 
 from solidworks_mcp import geometry as g
-from solidworks_mcp import registry, shapes
+from solidworks_mcp import registry, relink, shapes
 from solidworks_mcp import tools_assembly as ta
+from solidworks_mcp import tools_features as tf
 from solidworks_mcp import tools_inspect as ti
 from solidworks_mcp.com import SW, SolidWorks
 from solidworks_mcp.config import Settings
@@ -232,6 +233,20 @@ def test_stack_reads_model_dimensions_in_their_unit(sw):
 
 
 # ------------------------------------------------------------------------------------------------ inspection
+
+
+def test_weld_beads_are_listed_in_place_of_their_folder(sw):
+    """SolidWorks keeps them two levels below a folder, sorted by size; a feature list that shows the folder says nothing of a bead that is suppressed."""
+    beads = [Feature("Weld Bead1", "CosmeticWeldBead"), Feature("Weld Bead2", "CosmeticWeldBead"), Feature("Weld Bead3", "CosmeticWeldBead", 1)]
+    beads[1].suppressed = True
+    sizes = [Feature("5mm Weld", "CosmeticWeldSubFolder", subs=beads[:2]), Feature("8mm Weld", "CosmeticWeldSubFolder", subs=beads[2:])]
+    doc = sw(Doc("part", [Feature("Boss", "Boss"), Feature("Weld Folder", "CosmeticWeldCutList", subs=sizes), Feature("Cut", "Cut")]))
+    assert [f.Name for f in g.tree_features(doc)] == ["Boss", "Weld Bead1", "Weld Bead2", "Weld Bead3", "Cut"]
+    listed = {r["name"]: r for r in ti.list_features()["features"]}
+    assert list(listed) == ["Boss", "Weld Bead1", "Weld Bead2", "Weld Bead3", "Cut"] and listed["Weld Bead2"]["suppressed"] and "suppressed" not in listed["Weld Bead1"]
+    assert [e["feature"] for e in ti.rebuild_errors(doc)] == ["Weld Bead3"]
+    # their folder stands before the feature whose change broke one of them
+    assert list(tf._errors_after(doc, "Cut")) == list(relink._wrong(doc)) == ["Weld Bead3"]
 
 
 def test_mate_errors_are_reported(sw):
@@ -1070,6 +1085,13 @@ def test_turns_are_counted_whole():
     assert count(150, 300, 450)[2] == pytest.approx(150)  # near half a turn a step: the caller warns
     wobble = [turned_about(z, 0), turned_about(z, 40), _then(turned_about(z, 40), (1, 0, 0), 40)]
     assert ta._turned(wobble)[0] == pytest.approx(ta._relative_rotation(wobble[0], wobble[2])[0])
+    # an arm that is driven 380 deg round into a stop shakes there by 1.2 deg about other axes, and has turned about its own all the same
+    into = lambda deg, *shaken: [turned_about(z, d) for d in range(0, deg + 1, 20)] + [_then(turned_about(z, deg), axis, 1.2) for axis in shaken]
+    turns, axis, step = ta._swing(into(380, (1, 0, 0), (0, 1, 0), (-1, 0, 0)))
+    assert axis == [0, 0, 1] and step == pytest.approx(20) and turns[-3:] == pytest.approx([380] * 3, abs=0.02)
+    assert ta._turned(into(380, (1, 0, 0), (0, 1, 0)))[:2] == (pytest.approx(380, abs=0.02), [0, 0, 1])
+    # what only shakes has no axis of its own, nor has what is tipped on its way
+    assert ta._swing(into(0, z, (1, 0, 0), (0, 1, 0)))[1] is None and ta._swing([*into(40), _then(turned_about(z, 40), (1, 0, 0), 3)])[1] is None
 
 
 def test_turns_of_a_drive_are_counted_by_its_rate():
@@ -1092,11 +1114,14 @@ def test_turns_of_a_drive_are_counted_by_its_rate():
 def test_motion_study_looks_often_enough():
     assert len(ta._frames([{"rpm": 60}], 1.0)) == 36 and ta._frames([{"rpm": 60}], 2.0)[-1] == 2.0
     assert len(ta._frames([{"speed": 5, "kind": "linear"}, {"rpm": -600}], 1.0)) == 72 and len(ta._frames([{"rpm": 9000}], 10)) == 400 and len(ta._frames([{"speed": 5}], 1.0)) == 24
+    assert len(ta._frames([{"rpm": 60}], 1.0, gearing=16)) == 96 and len(ta._frames([], 2.0, least=40)) == 80
 
 
 def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, face="face@flap-1/0,0,0", gears=(), **args):
-    """motion_study of parts that turn about z by given angles (deg) at the time t, with a limit angle mate between two of them."""
+    """motion_study of parts that turn about z by given angles (deg) at the time t, with a limit angle mate between two of them.
+    A solved study shows the last of its 160 frames a second that is not after the time asked for."""
     clock = SimpleNamespace(t=0.0)
+    monkeypatch.setattr(ta.motor_laws, "Interface", lambda obj, iface: SimpleNamespace(ask=lambda name, *rate: 160))
 
     class Turning(Located):
         @property
@@ -1107,8 +1132,9 @@ def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, f
     class Study:
         Name, IsActive, IsPlaying, end = "Motion Study 1", False, False, 0.0
         def Activate(self): pass
+        def GetProperties(self, kind): return self
         def SetDuration(self, t): self.end = t
-        def SetTime(self, t): clock.t = t
+        def SetTime(self, t): clock.t = min(self.end, math.floor(t * 160 + 1e-9) / 160)
         def GetTime(self): return clock.t
         def CreateDefinition(self, kind): return SimpleNamespace(ConstantSpeedMotor=lambda speed: None)
         def CreateFeature(self, data): return data
@@ -1136,19 +1162,20 @@ def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, f
 
 def test_angle_limits_are_watched_all_the_time(sw, monkeypatch):
     still = lambda t: 0
-    swing = lambda size: lambda t: size * math.sin(2 * math.pi * t)  # looked at every 1/36 s
+    swing = lambda size: lambda t: size * math.sin(2 * math.pi * t)  # looked at every 1/36 s, on the frame of 1/160 s before
+    frame = lambda k: math.floor(k * 160 / 36) / 160
     out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(60)}, (-30, 30))
     assert out["results"][0]["components"] == {} and stop["turned_deg"] == [-60, 60]  # back at the start at the end
-    assert stop["exceeded_at_s"] == pytest.approx(4 / 36, abs=1e-4) and (stop["start"], stop["axis"]) == (0, [0, 0, 1])
+    assert stop["exceeded_at_s"] == pytest.approx(frame(4), abs=1e-4) and (stop["start"], stop["axis"]) == (0, [0, 0, 1])
     out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(29)}, (-30, 30))
     assert not {"exceeded_at_s", "possibly_exceeded_at_s"} & stop.keys() and stop["turned_deg"] == [-29, 29]
     # nothing says which way the mate counts up: 45 deg the wrong way passes 0..90, and the right way it does not
     out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": lambda t: -45 * t}, (0, 90))
-    assert "exceeded_at_s" not in stop and stop["possibly_exceeded_at_s"] == pytest.approx(1 / 36, abs=1e-4) and "compare axis" in out["note"]
+    assert "exceeded_at_s" not in stop and stop["possibly_exceeded_at_s"] == pytest.approx(frame(1), abs=1e-4) and "compare axis" in out["note"]
     out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": lambda t: 45 * t}, (-5, 30))
-    assert stop["exceeded_at_s"] == pytest.approx(25 / 36, abs=1e-4) and "possibly_exceeded_at_s" not in stop and "compare axis" not in out["note"]
+    assert stop["exceeded_at_s"] == pytest.approx(frame(25), abs=1e-4) and "possibly_exceeded_at_s" not in stop and "compare axis" not in out["note"]
     # 20 deg to either side of 10 deg passes 0 whichever way it counts
-    assert study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(20)}, (0, 90), start=10)[1]["exceeded_at_s"] == pytest.approx(22 / 36, abs=1e-4)
+    assert study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(20)}, (0, 90), start=10)[1]["exceeded_at_s"] == pytest.approx(frame(22), abs=1e-4)
     # both turn on a carrier, and not against each other
     out, stop = study(sw, monkeypatch, {"rib-1": lambda t: 90 * t, "flap-1": lambda t: 90 * t}, (-30, 30), ties=("flap-1", "rib-1"))
     assert stop["turned_deg"] == [0, 0] and not {"axis", "exceeded_at_s"} & stop.keys()
@@ -1157,7 +1184,7 @@ def test_angle_limits_are_watched_all_the_time(sw, monkeypatch):
 def test_angle_limits_of_parts_in_sub_assemblies(sw, monkeypatch):
     turn = lambda t: 60 * t
     out, stop = study(sw, monkeypatch, {"wing-1": lambda t: 0, "Kit-1": turn, "Kit-1/skin-1": turn}, (-20, 20), ties=("Kit-1/skin-1", "wing-1"), face="face@skin-1/0,0,0", times=[0.25, 0.5])
-    assert stop["components"] == ["Kit-1/skin-1", "wing-1"] and stop["exceeded_at_s"] == pytest.approx(13 / 36, abs=1e-4)
+    assert stop["components"] == ["Kit-1/skin-1", "wing-1"] and stop["exceeded_at_s"] == pytest.approx(math.floor(13 * 160 / 36) / 160, abs=1e-4)
     assert [list(r["components"]) for r in out["results"]] == [["Kit-1"]] * 2 and out["results"][1]["components"]["Kit-1"]["turned_deg"] == 30
     assert "motors[0] turned Kit-1/skin-1 by 30.0 deg in 0.5 s, not by the 180.0 deg" in out["motor_note"]
     assert "turned_note" not in out
@@ -1166,20 +1193,20 @@ def test_angle_limits_of_parts_in_sub_assemblies(sw, monkeypatch):
 
 
 def test_study_of_a_partner_geared_up(sw, monkeypatch):
-    """At 60 rpm a wheel goes 22.5 deg on in the 1/16 s between two poses, its partner a whole turn at 1:16."""
-    shown = lambda ratio: lambda t: 360 * ratio * math.ceil(t * 16 - 1e-9) / 16
-    for ratio, named in ((3, False), (14, True), (16, True)):
+    """At 60 rpm a wheel goes 2.25 deg on in the 1/160 s between two poses, its partner a whole turn at 1:160."""
+    shown = lambda ratio: lambda t: 360 * ratio * t
+    for ratio, named in ((3, False), (16, False), (60, True), (160, True)):
         out, _ = study(sw, monkeypatch, {"wing-1": lambda t: 0, "flap-1": shown(1), "rib-1": shown(-ratio)}, (-999, 999), gears=[("flap-1", "rib-1", ratio)])
         turns = {n: r["turned_deg"] for n, r in out["results"][0]["components"].items()}
         assert turns["flap-1"] == pytest.approx(360) and "motor_note" not in out, out
         if named:
-            assert out["turned_note"].startswith(f"rib-1 (about {22.5 * ratio:.0f} deg from one to the next) turns too fast to count") and "motion_range" in out["turned_note"]
+            assert out["turned_note"].startswith(f"rib-1 (about {2.25 * ratio:.0f} deg from one to the next) turns too fast to count") and "motion_range" in out["turned_note"]
         else:
-            assert "turned_note" not in out and turns["rib-1"] == pytest.approx(1080), out
+            assert "turned_note" not in out and turns["rib-1"] == pytest.approx(360 * ratio), out
 
 
 def test_study_names_what_turns_too_fast_to_count(sw):
-    """Basic Motion shows a pose every 1/16 s: at 60 rpm a partner geared 1:16 looks as if it stood still, and one at 1:14 as if it went back."""
+    """A pose every 1/16 s, as in long studies: at 60 rpm a partner geared 1:16 looks as if it stood still, and one at 1:14 as if it went back."""
     a, b, c, far = (Located(n) for n in ("a-1", "b-1", "Kit-1/c-1", "off-1"))
 
     def gear(name, one, two, *teeth, **more):

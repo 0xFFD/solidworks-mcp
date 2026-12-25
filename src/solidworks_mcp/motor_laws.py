@@ -15,15 +15,17 @@ from typing import Any
 from .com import SW, mm, rad
 from .errors import SwError
 from .shapes import formula
+from .vtable import Interface
 
 LAWS = ("oscillate", "move", "table", "formula")
-# s between two positions of Basic Motion, whatever the frame rate; a solved pose is the mean of the law at this one and the last. This is the
-# longest: a study shorter than a second, or one that is solved to several times, mostly takes much shorter steps. Where the law comes to rest a
-# part that is turned arrives with the next step; one on a linear motor stays where the last step that moved it left it
-STEP = 1 / 16
-_GRID = 1 / 32  # s between two points of a table given to SolidWorks
+# Frames a second of a study. SolidWorks leads its motors from frame to frame: a solved pose is the mean of the law at this one and the last, and
+# where the law comes to rest a part on a linear motor stays where the last frame that moved it left it. More frames take no longer to solve. The
+# solver steps by 1/1280 s, and of frames that are no whole number of its steps (25 or 50 a second) SolidWorks cuts off the rest, so they come early
+_RATES, _FRAMES = (160, 80, 40, 20), 800
+_OWN_RATE = 16  # what SolidWorks gives a new study
+_GRID = 1 / 128  # s between two points of a table given to SolidWorks
 _LONGEST = 150  # s of a study with a table
-TOP_SPEED = 720.0  # deg/s: Basic Motion turns no motor faster than 120 rpm
+TOP_SPEED = 720.0  # deg/s: Basic Motion turns no motor faster than 120 rpm, at any frame rate
 
 
 @dataclass
@@ -34,15 +36,31 @@ class Law:
     points: list[tuple[float, float]] = field(default_factory=list)  # for a table
     travel: float = 0.0  # from the lowest to the highest value in the study
     fastest: float = 0.0  # per second
+    step: float = 1 / _OWN_RATE  # s from one frame of the study to the next
 
     def around(self, t: float) -> tuple[float, float]:
         """The lowest and the highest pose that follows the law at a time: late by up to two steps, and 1 % of the travel off."""
         near = [self.value(t)]
         while self.unit == "mm" and t > 0 and abs(self.value(t) - near[0]) <= 1e-6 * self.travel:  # back to where it last moved
-            t -= STEP / 16
-        near += [self.value(max(0.0, t - 2 * STEP * k / 16)) for k in range(17)]
+            t -= self.step / 16
+        near += [self.value(max(0.0, t - 2 * self.step * k / 16)) for k in range(17)]
         slack = max(0.05, 0.01 * self.travel)
         return min(near) - slack, max(near) + slack
+
+
+def rate_for(length: float) -> int:
+    """The frames a second for a study of a given length (s)."""
+    return next((r for r in _RATES if r * length <= _FRAMES), _OWN_RATE)
+
+
+def set_rate(study: Any, length: float) -> int:
+    """Give a study its frames a second, and say how many it has."""
+    try:  # asked the usual way, its properties answer with the accuracy of the solver
+        props = Interface(study.GetProperties(SW.C.swMotionStudyTypePhysicalSimulation), "IMotionStudyProperties")
+        props.ask("SetFrameRate", rate_for(length))
+        return props.ask("GetFrameRate") or _OWN_RATE
+    except Exception:  # a version of SolidWorks that has them elsewhere
+        return _OWN_RATE
 
 
 def _number(where: str, name: str, value: Any) -> float:
@@ -93,15 +111,16 @@ def through(points: list[tuple[float, float]]) -> Callable[[float], float]:
     return at
 
 
-def _oscillate(where: str, given: Any) -> tuple[Callable[[float], float], tuple]:
+def _oscillate(where: str, given: Any, length: float) -> tuple[Callable[[float], float], tuple]:
     needs = "{amplitude, frequency} (to either side of the start) or {travel, frequency} (from the start and back), frequency in Hz"
     v = _fields(where, "oscillate", given, needs, "amplitude", "travel", "frequency")
     if "frequency" not in v or ("amplitude" in v) == ("travel" in v):
         raise SwError(f"{where}: oscillate takes {needs}.")
-    f = v["frequency"]
-    if not 0 < f <= 4:
-        raise SwError(f"{where}: a frequency of {f:g} Hz cannot be shown. Basic Motion moves in steps of 1/16 s, so it takes more than 0 and at most 4 Hz: "
-                      "show the same swing slower, at 1 Hz or less.")
+    f, rate = v["frequency"], rate_for(length)
+    most = max(4, rate // 20)  # 20 steps show a swing to 1 % of its size
+    if not 0 < f <= most:
+        raise SwError(f"{where}: a frequency of {f:g} Hz cannot be shown. Basic Motion moves in steps of 1/{rate} s in a study of {length:g} s, so it takes more than 0 "
+                      f"and at most {most} Hz: show the same swing slower" + (", or in a study of 5 s or less, which takes 8 Hz." if most < 8 else "."))
     if "travel" in v:
         size = v["travel"]
         return lambda t: size / 2 * (1 - math.cos(2 * math.pi * f * t)), ("oscillate", size, f)
@@ -179,7 +198,7 @@ def law_of(where: str, motor: dict[str, Any], length: float) -> Law | None:
     marks: list[float] = []
     asked: tuple = ("table",)
     if kind == "oscillate":
-        value, asked = _oscillate(where, motor["oscillate"])
+        value, asked = _oscillate(where, motor["oscillate"], length)
     elif kind == "move":
         value, asked = _move(where, motor["move"], length)
     elif kind == "table":
@@ -188,16 +207,16 @@ def law_of(where: str, motor: dict[str, Any], length: float) -> Law | None:
         value = _formula(where, motor["formula"], length)
     if asked == ("table",) and length > _LONGEST:
         raise SwError(f"{where}: a study with a table, a formula or a swing to both sides takes at most {_LONGEST} s, not {length:g} s.")
-    law = Law(value, "deg" if turns else "mm", asked)
+    law = Law(value, "deg" if turns else "mm", asked, step=1 / rate_for(length))
     n = min(20000, max(200, math.ceil(length * 130)))
     seen = [value(length * k / n) for k in range(n + 1)]
     law.travel = max(seen) - min(seen)
     law.fastest = max(abs(b - a) for a, b in zip(seen, seen[1:])) * n / length
     if law.travel < 1e-6:
         raise SwError(f"{where}: its {kind} asks for no motion in the {length:g} s of the study.")
-    step = min(n, max(1, round(n * STEP / length)))
-    if max(abs(b - a) for w in {step, *(max(1, step // k) for k in (2, 4, 8))} for a, b in zip(seen, seen[w:])) > 0.8 * law.travel and length > STEP:
-        raise SwError(f"{where}: its {kind} is too quick to be shown. Basic Motion moves in steps of 1/16 s, and most of the travel ({law.travel:g} {law.unit}) "
+    step = min(n, max(1, round(n * law.step / length)))
+    if max(abs(b - a) for w in {step, *(max(1, step // k) for k in (2, 4, 8))} for a, b in zip(seen, seen[w:])) > 0.8 * law.travel and length > law.step:
+        raise SwError(f"{where}: its {kind} is too quick to be shown. Basic Motion moves in steps of 1/{1 / law.step:.0f} s, and most of the travel ({law.travel:g} {law.unit}) "
                       "falls between two of them: show the same motion slower, over a longer duration.")
     if asked == ("table",):
         law.points = _points(value, marks, length)
@@ -205,7 +224,7 @@ def law_of(where: str, motor: dict[str, Any], length: float) -> Law | None:
 
 
 def _points(value: Callable[[float], float], marks: list[float], length: float) -> list[tuple[float, float]]:
-    """The law as a table: every 1/32 s and at the times of a given table, to a little after the study, which may end on
+    """The law as a table: every 1/128 s and at the times of a given table, to a little after the study, which may end on
     the step after."""
     times = sorted({0.0, length, *marks})
     last = math.ceil(length / _GRID) + 3

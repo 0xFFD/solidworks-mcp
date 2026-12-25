@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import statistics
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -1518,7 +1519,8 @@ def _swing(path: list[list[list[float]]], at: list[float] | None = None) -> tupl
     does not show whole turns, so with them a step counts as the turn that comes nearest to what the steps before it let
     expect: a part geared up counts right however often it goes round. The third is then how far off that was, three times
     over where a step is a good part of a turn, as there a rate that changes can hide a turn: above 120 it is not sure."""
-    at, least = at or [0.0] * len(path), 0.05 if at else 1.0  # deg
+    led = bool(at)
+    at, least = at or [0.0] * len(path), 0.05 if led else 1.0  # deg
     seen, total, about, largest, last, steady = [], 0.0, None, 0.0, path[0], True
     base, rates = at[0], []
     for r, v in zip(path, at):
@@ -1536,6 +1538,8 @@ def _swing(path: list[list[list[float]]], at: list[float] | None = None) -> tupl
                 rates.append(turn / (v - base))
                 base = v
         seen.append((total, *_relative_rotation(path[0], r)))
+    if not steady and not led and (jolted := _jolted(path, about)):
+        return jolted
     if not steady:
         return [net for _, net, _ in seen], None, 0.0
     about = about or max(seen, key=lambda s: s[1])[2]
@@ -1544,6 +1548,26 @@ def _swing(path: list[list[list[float]]], at: list[float] | None = None) -> tupl
         net = math.copysign(net, sum(a * b for a, b in zip(axis, about)))
         turns.append(net + 360 * round((total - net) / 360))
     return turns, about, largest
+
+
+def _jolted(path: list[list[list[float]]], about: list[float]) -> tuple[list[float], list[float], float] | None:
+    """The turns about an axis, as _swing gives them, of a part that is shaken on its way, as by a stop that it hits: its small steps then go about any axis,
+    but its own hardly tips. None for one that does turn about another."""
+
+    def about_it(r0: list[list[float]], r1: list[list[float]]) -> tuple[float, float]:
+        """How far r1 is turned from r0 about the axis, and how far the axis is tipped (deg)."""
+        ang, ax = _relative_rotation(r0, r1)
+        half, along = math.radians(ang) / 2, max(-1.0, min(1.0, sum(a * b for a, b in zip(ax, about))))
+        return math.degrees(2 * math.atan2(math.sin(half) * along, math.cos(half))), math.degrees(2 * math.asin(math.sin(half) * math.sqrt(1 - along * along)))
+
+    steps = [about_it(a, b)[0] for a, b in zip(path, path[1:])]
+    turns, tipped, total = [0.0], 0.0, 0.0
+    for r, step in zip(path[1:], steps):
+        net, tip = about_it(path[0], r)
+        total += step
+        turns.append(net + 360 * round((total - net) / 360))
+        tipped = max(tipped, tip)
+    return (turns, about, max(map(abs, steps))) if tipped < min(2.0, max(map(abs, turns)) / 10) else None
 
 
 def _turned(path: list[list[list[float]]]) -> tuple[float, list[float], float]:
@@ -1580,23 +1604,33 @@ def _check_angle_limit(lim: dict[str, Any], start: dict, frames: list[tuple[floa
 
 @tool(WRITES)
 def motion_study(
-    motors: Annotated[list[dict[str, Any]], Field(min_length=1, description=(
+    motors: Annotated[list[dict[str, Any]] | None, Field(description=(
         "Motors: {face: 'face@Comp-1/x,y,z' (a cylindrical face for rotary, a planar face for linear), kind: 'rotary' | 'linear', reverse, "
         "and one of: rpm (rotary, at most 120: Basic Motion turns no faster) or speed (linear, mm/s); "
         "move {by, duration, start} (a travel, eased in and out); oscillate {amplitude, frequency} (Hz, to either side of the start) or "
         "{travel, frequency} (from the start and back); table [[0, 0], [t, travel], ...] (a smooth curve through the points; "
         "hold: true keeps the last to the end); formula '25*sin(2*pi*t)' (t in s, angles of sin in radians)}. Travel is from the start, "
-        "in deg (rotary) or mm (linear)."))],
+        "in deg (rotary) or mm (linear)."))] = None,
     duration: Annotated[float, Field(gt=0, description="Study length in seconds.")] = 1.0,
     times: Annotated[list[float] | None, Field(description="Times (s) to report the components at; default the end.")] = None,
+    gravity: Annotated[dict[str, Any] | None, Field(description=(
+        "{direction, strength}: the way it pulls, '-y' or another axis of the assembly with its sign, or a plane or flat face it pulls square onto; "
+        "strength in m/s2, default 9.80665. Parts that neither a mate, 'fix' nor a contact holds fall."))] = None,
+    contacts: Annotated[list[list[str]] | None, Field(description=(
+        "Components whose solid bodies stop each other, e.g. [['Ball-1', 'Plate-1']]; without it they pass through each other. Each entry names two or more, every "
+        "one of which can touch the others. Friction and bounce cannot be set."))] = None,
+    springs: Annotated[list[dict[str, Any]] | None, Field(description=(
+        "{between: [reference, reference], stiffness (N/mm), free_length (mm, 5 or more)}: pulls when longer than that and pushes when shorter. References: "
+        "'vertex@Arm-1/x,y,z', a full round edge (its centre) or 'point:Arm-1/origin'; 'point:origin' is a point of the assembly."))] = None,
 ) -> dict:
-    """Motion study of the active assembly driven by motors (mechanisms, actuators, control surface linkages):
-    calculates it and reports how far every component has moved and turned at the given times, to check travel,
-    ratios and clearances. turned_deg counts whole turns: 450 is a turn and a quarter about axis. The study stays in the
-    assembly for playback and video; one that fails is taken out again. For a motor with a move, oscillate, table or formula each
-    time also gives its law and what the solved pose reached, which lags it by up to 1/32 s (a part on
-    a linear motor also stays that far short of the end of its law). For exact positions, ratios and clearances without
-    a time (and with limit mates on) use motion_range."""
+    """Motion study of the active assembly (Basic Motion) driven by motors, gravity and springs, with contact between the
+    components that are named: calculates it and reports how far every component has moved and turned at the given times.
+    turned_deg counts whole turns: 450 is a turn and a quarter about axis. The study stays in the assembly for playback and
+    video; one that fails is taken out again. For a motor with a move, oscillate, table or formula each time also gives its law
+    and what the solved pose reached, which lags it by 1/320 s in a study of up to 5 s (more in a longer one). contacts gives
+    the gap of each pair and when they first touch, springs the length and force. It shows how things fall, swing, slide to a
+    stop and settle, to about 0.3 % (loads_note says what else to expect); friction and bounce cannot be set, dampers and
+    forces are not there. For exact positions, ratios and clearances without a time (and with limit mates on) use motion_range."""
     doc = SW.active("assembly")
     C = SW.C
     for t in times or []:
@@ -1607,7 +1641,9 @@ def motion_study(
     comps = [c for c in g.components(doc) if "/" not in c.Name2]
     start = {c.Name2: _pose(c) for c in comps}
     mgr = SW.cast(doc.Extension.GetMotionStudyManager(), "IMotionStudyManager")
-    laws: dict[int, motor_laws.Law] = {}
+    motors, laws = motors or [], {}
+    if not motors and gravity is None and not springs:
+        raise SwError("Nothing would move the parts: give motors, gravity or springs. (Contacts only stop what moves.)")
     for i, m in enumerate(motors):
         if extra := sorted(set(m) - {"face", "kind", "rpm", "speed", "reverse", "hold", *motor_laws.LAWS}):
             raise SwError(f"motors[{i}] has no {', '.join(extra)}; it takes face, kind, reverse and one of rpm, speed, {', '.join(motor_laws.LAWS)}.")
@@ -1625,7 +1661,9 @@ def motion_study(
         if not speed:
             raise SwError(f"motors[{i}]: a {kind} motor needs {'rpm' if kind == 'rotary' else 'speed (mm/s)'}, a number other than 0, or one of {', '.join(motor_laws.LAWS)}.")
         g.resolve(doc, m["face"])  # a wrong reference is reported before there is a study to put it in
-    import time as _time
+    from .study_loads import _STEPS, loads_of
+
+    loads = loads_of(doc, gravity, contacts, springs)
 
     def build(st: Any, length: float) -> None:
         st.Activate()  # motors only go on the active study
@@ -1648,23 +1686,31 @@ def motion_study(
             if st.CreateFeature(md) is None:
                 raise SwError(f"motors[{i}]: SolidWorks could not add the motor on {m['face']} (rotary needs a cylindrical or circular "
                               "reference, linear a planar face or straight edge).")
+        if loads:
+            loads.put(doc, st)
 
     def solve(st: Any, length: float) -> float:
         """Solve to `length` and return the time it stopped at (the solver may end on its own step). Calculate
-        returns at once and solves in the background, so this waits until it has stopped and stayed stopped."""
+        returns at once and solves in the background, so this waits until it has stopped and stayed stopped. IsPlaying
+        is asked last, and later still where the time stands before the end: while it calculates, SolidWorks answers that
+        only when all is solved, and GetTime and Stop at once."""
         st.SetDuration(float(length))
         if not st.Calculate():
             raise SwError("The motion study did not calculate; check the mates (an over-constrained or unmated assembly fails).")
-        t0 = _time.time()
-        last, steady = None, 0
-        while steady < 10:
-            if _time.time() - t0 > max(120.0, 30 * length):
-                raise SwError("The motion study did not finish calculating in time.")
-            _time.sleep(0.15)
+        t0 = time.time()
+        last, steady, enough, over = None, 0, 10, 0
+        while steady < enough:
+            if time.time() - t0 > max(120.0, 30 * length):
+                over += 1
+                if st.GetTime() < length - 1 / 16 or over > 40:  # else it was solved while IsPlaying was waited for, or is about to be
+                    st.Stop()  # else it would be deleted while it calculates
+                    raise SwError("The motion study did not finish calculating in time. Try a shorter duration, or contacts between fewer or simpler parts.")
+            time.sleep(0.15)
             now = st.GetTime()
-            steady = steady + 1 if (now == last and now > 0 and not st.IsPlaying) else 0
+            enough = 10 if now >= length - 1 / 16 else 60  # a frame with many contacts can take seconds
+            steady = steady + 1 if now == last and now > 0 and (steady < enough - 1 or not st.IsPlaying) else 0
             last = now
-        return float(last)
+        return math.floor(last * _STEPS + 1e-6) / _STEPS  # GetTime answers the time it was asked for, but the parts stand where the last whole step left them
 
     # Basic Motion cannot solve an assembly with limit mates: nothing moves at all. They are switched off for the
     # study and reported with their ranges, so the travel can be checked against them.
@@ -1674,7 +1720,7 @@ def motion_study(
         row, _ = _mate_row(f)
         limit_info.append({"mate": f.Name, "components": row.get("components"), "unit": row.get("unit"), "start": row.get("value"), "minimum": row.get("minimum"), "maximum": row.get("maximum")})
     driven = {i: g.find_component(doc, n).Name2 for i, m in enumerate(motors) if (n := g.component_of(m["face"]))}
-    watched = {n for lim in limit_info for n in lim["components"] or []} | set(driven.values())
+    watched = {n for lim in limit_info for n in lim["components"] or []} | set(driven.values()) | (loads.named if loads else set())
     inner = [c for c in g.components(doc) if "/" in c.Name2 and c.Name2 in watched]  # in a flexible sub-assembly they move by themselves
     start.update({c.Name2: _pose(c) for c in inner})
     links = _couplings(doc)
@@ -1683,7 +1729,7 @@ def motion_study(
             f.SetSuppression2(C.swSuppressFeature, C.swThisConfiguration, None)
         if limits:
             SW.rebuild(doc)
-        return _run_study(doc, mgr, build, solve, comps + inner, start, duration, times, limit_info, motors, driven, laws, links)
+        return _run_study(doc, mgr, build, solve, comps + inner, start, duration, times, limit_info, motors, driven, laws, links, loads)
     finally:  # on the Model tab again: on a study's tab this would change the study
         for f in limits:
             f.SetSuppression2(C.swUnSuppressFeature, C.swThisConfiguration, None)
@@ -1691,12 +1737,17 @@ def motion_study(
             SW.rebuild(doc)
 
 
-def _frames(motors: list[dict[str, Any]], duration: float, laws: dict[int, motor_laws.Law] | None = None) -> list[float]:
-    """Times at which to look at a solved study, close enough together to follow the motors round (10 deg of the fastest),
-    and at every step of one that goes back and forth."""
+def _show(study: Any, t: float) -> None:
+    """Show the frame of a solved study at a time: SolidWorks shows the last one before the time it is asked for."""
+    study.SetTime(t + 1e-4)
+
+
+def _frames(motors: list[dict[str, Any]], duration: float, laws: dict[int, motor_laws.Law] | None = None, gearing: float = 1.0, least: int = 0) -> list[float]:
+    """Times at which to look at a solved study, close enough together to follow the motors round (10 deg of the fastest, and
+    60 deg of what is geared up from it), and at least so many a second."""
     fastest = max([min(abs(float(m.get("rpm") or 0)), 120) * 6 for m in motors]  # deg/s
-                  + [min(law.fastest, motor_laws.TOP_SPEED) for law in (laws or {}).values() if law.unit == "deg"])
-    n = min(400, max(24, math.ceil(fastest * duration / 10), math.ceil(duration / motor_laws.STEP) if laws else 0))
+                  + [min(law.fastest, motor_laws.TOP_SPEED) for law in (laws or {}).values() if law.unit == "deg"], default=0)
+    n = min(400, max(24, math.ceil(fastest * duration * max(1 / 10, gearing / 60)), math.ceil(max(least, 16 if laws else 0) * duration)))
     return [duration * k / n for k in range(1, n + 1)]
 
 
@@ -1837,15 +1888,16 @@ def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start:
                 if law.unit == "deg" and law.fastest > motor_laws.TOP_SPEED:
                     off += f" and for up to {law.fastest:.0f} deg/s: Basic Motion turns no motor faster than 120 rpm, 720 deg/s, so show it slower, over a longer duration"
                 else:
-                    off += ": look for a mate that holds the part back"
+                    off += ": look for a mate or a contact that holds the part back"
         if off:
             held.append(off)
         info.append(about)
     out: dict[str, Any] = {"motor_laws": info}
     if late:
-        out["law_note"] = ("Basic Motion moves in steps of up to 1/16 s and gives the mean of two of them, so a pose lags the law, by up to 1/32 s"
+        rate = round(1 / next(iter(laws.values())).step)
+        out["law_note"] = (f"Basic Motion moves in steps of 1/{rate} s in this study and gives the mean of two of them, so a pose lags the law, by up to 1/{2 * rate} s"
                            + (", and a part on a linear motor stays that far behind where its law comes to rest" if "mm" in late else "")
-                           + ". The same motion over a longer duration comes closer to it; motion_range gives exact positions.")
+                           + ". motion_range gives exact positions.")
     if held:
         out["motor_note"] = "; ".join(held) + "."
     return out
@@ -1853,44 +1905,63 @@ def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start:
 
 def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], start: dict, duration: float,
                times: list[float] | None, limit_info: list[dict], motors: list[dict[str, Any]], driven: dict[int, str],
-               laws: dict[int, motor_laws.Law] | None = None, links: list[tuple[str, str, str, float]] | None = None) -> dict:
+               laws: dict[int, motor_laws.Law] | None = None, links: list[tuple[str, str, str, float]] | None = None, loads: Any = None) -> dict:
     st = SW.cast(mgr.CreateMotionStudy(), "IMotionStudy")
     if st is None:
         raise SwError("SolidWorks could not create a motion study.")
-    laws = laws or {}
+    laws, ends, acts = laws or {}, [], {}
     try:
         build(st, duration)
-        # each time is the end state of a solve to that time: Basic Motion stores coarse frames, and scrubbing to a
-        # time in between shows the frame before it
-        ends = []
-        for t in sorted(times or [duration]):
-            solved = solve(st, t)
+        rate = motor_laws.set_rate(st, duration)
+        for law in laws.values():
+            law.step = 1 / rate
+
+        def reached(t: float, solved: float) -> None:
             doc.GraphicsRedraw2()
             ends.append((t, solved, {c.Name2: _pose(c) for c in comps}))
-        if abs(st.GetTime() - duration) > 1e-6:
-            solve(st, duration)  # leave the whole study calculated for playback and video
-        # an end state does not tell 90 degrees from 450: the stored frames, coarse as they are, show the turns up to it
+            if loads:
+                acts[t] = loads.seen(doc, ends[-1][2])
+
+        # a time that lies between two frames is solved to. The others are read from the frames of the whole study, which is solved last and
+        # stays in the assembly for playback and video
+        asked = sorted(times or [duration])
+        framed = [t for t in asked if t < duration and abs(t * rate - round(t * rate)) < 1e-6]
+        for t in asked:
+            if t < duration and t not in framed:
+                reached(t, solve(st, t))
+        solved = solve(st, duration)
+        if asked[-1] == duration:
+            reached(duration, solved)
+        for t in framed:
+            _show(st, t)
+            reached(t, min(t, solved))
+        ends.sort(key=lambda e: e[0])
+        # one pose does not tell 90 degrees from 450: the frames show the turns up to it
         loose = [c for c in comps if "/" in c.Name2 or not c.IsFixed()]  # fixed in its sub-assembly is not fixed here
         frames: list[tuple[float, dict]] = []
         led: list[tuple[float, dict]] = []  # the parts of the motors with a law
         path = [{c.Name2: start[c.Name2] for c in loose}]
-        for t in (looks := _frames(motors, duration, laws)):
-            st.SetTime(t)
+        gearing = math.prod(max(size, 1 / size) for *_, kind, size in links or [] if kind == "gear")
+        looks = sorted({max(1, int(t * rate + 1e-6)) for t in _frames(motors, duration, laws, gearing, loads.looks if loads else 0)})
+        for t in (k / rate for k in looks):
+            _show(st, t)
             poses = {c.Name2: _pose(c) for c in loose}
             path.append(poses)
             frames.append((t, {n: r for n, (r, _) in poses.items()}))
             if laws:
                 led.append((t, {n: poses[n] for i in laws if (n := driven.get(i)) in poses}))
+        if loads:
+            loads.watch(doc, st, looks, rate, [{**start, **poses} for poses in path])
     except Exception as e:
         left = _drop_study(mgr, st)
         if left and isinstance(e, SwError):
             raise SwError(f"{e}{left}") from e
         raise
-    between = motor_laws.STEP * math.ceil(duration / len(looks) / motor_laws.STEP - 1e-9)  # s from one pose to the next that differs
+    between = max(b - a for a, b in zip([0, *looks], looks)) / rate  # s from one pose to the next
     led_by = {n: min(laws[i].fastest if i in laws else abs(float(motors[i].get("rpm") or 0)) * 6, motor_laws.TOP_SPEED) * between
               for i, n in driven.items() if i not in laws or laws[i].unit == "deg"}
     fast = {n: v for n, v in _step_turns(path, links or [], led_by).items() if v > 120}
-    rows, unsure, slow = [], {n for n in fast if "/" not in n}, {}
+    rows, unsure, slow = [], {n for n in fast if "/" not in n or loads and n in loads.inside}, {}
     for t, solved, poses in ends:
         at: dict[str, Any] = {}
         for name, (r1, p1) in poses.items():
@@ -1900,14 +1971,14 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
                 asked = abs(float(m.get("rpm") or 0)) * 6 * solved
                 if driven.get(i) == name and name not in fast and ang < 0.95 * asked - 1 and (step or ang < 1):
                     slow[i] = f"motors[{i}] turned {name} by {ang:.1f} deg in {t:g} s, not by the {asked:.1f} deg its rpm asks for"
-            if "/" in name:  # moves with its sub-assembly, or is reported with the limit that holds it
+            if "/" in name and not (loads and name in loads.inside):  # moves with its sub-assembly, or is reported with the limit that holds it
                 continue
             move = [round(to_mm(p1[k] - p0[k]), 4) + 0.0 for k in range(3)]
             if ang > 1e-3 or any(abs(v) > 1e-4 for v in move):
                 at[name] = {"moved_mm": move, "turned_deg": round(ang, 3), "axis": axis}
             if step > 120:
                 unsure.add(name)
-        rows.append({"time_s": t, **({"solved_time_s": round(solved, 6)} if abs(solved - t) > 1e-6 else {}), "components": at})
+        rows.append({"time_s": t, **({"solved_time_s": round(solved, 6)} if abs(solved - t) > 1e-6 else {}), "components": at, **acts.get(t, {})})
     st.SetTime(0.0)  # put the components back where they started, so the model reads as before
     # back to the Model tab: left on the study, later mates and edits would go into the study, not the model
     on_model = _to_model_tab(mgr, st)
@@ -1916,6 +1987,8 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
     out = {"study": st.Name, "duration_s": duration, "results": rows}
     if laws:
         out.update(_follow_laws(laws, driven, start, led, ends, rows))
+    if loads:
+        out.update(loads.tell(start, rows))
     if limit_info:
         whole = sorted(frames + [(t, {n: r for n, (r, _) in poses.items()}) for t, _, poses in ends], key=lambda f: f[0])
         for lim in limit_info:
@@ -1923,13 +1996,16 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
                 _check_angle_limit(lim, start, whole)
         out["limit_mates_off"] = limit_info
         out["note"] = ("Basic Motion cannot solve with limit mates, so they were off during the study (and are back on now). turned_deg is how far the first component "
-                       "of an angle limit turned against the second at any time of the study, lowest and highest, from start about axis; exceeded_at_s says when a limit was passed.")
+                       "of an angle limit turned against the second at any time of the study, lowest and highest, from start about axis; exceeded_at_s says when a limit was passed. "
+                       "A part does stop at another one that is named with it in contacts.")
         if any("possibly_exceeded_at_s" in lim for lim in limit_info):
             out["note"] += (" possibly_exceeded_at_s: the turn is more than the nearer limit allows and less than the farther one. It passed the limit if it went towards "
                             "the nearer one, which the study cannot tell: compare axis with the way the mate opens.")
     if slow:
         out["motor_note"] = (f"{out['motor_note']} " if "motor_note" in out else "") + ("; ".join(slow.values()) + ". Basic Motion turns no motor faster than 120 rpm: a lower rpm over a longer duration "
-                             "shows the same turns and ratios. At a lower rpm, look for a mate that holds the part back.")
+                             "shows the same turns and ratios. At a lower rpm, look for a mate or a contact that holds the part back.")
+    if loads and loads.pairs and "motor_note" in out:
+        out["motor_note"] += (" A motor that runs on against a part in contact pushes its own some mm off its mates, or through the other one: end the study or the law where they meet.")
     if unsure:
         out["turned_note"] = (f"{', '.join(n + (f' (about {fast[n]:.0f} deg from one to the next)' if n in fast else '') for n in sorted(unsure))} turns too fast to count from "
                               "the frames SolidWorks stores: its turned_deg may be whole turns off, or left out where they look alike. A shorter study at a lower motor speed "

@@ -1,4 +1,4 @@
-"""Mechanisms led through their travel, motors, exploded views that turn, paths and stacks measured in the model, against a real SolidWorks."""
+"""Mechanisms led through their travel, motors, gravity, contact and springs, exploded views that turn, paths and stacks measured in the model, against a real SolidWorks."""
 
 from __future__ import annotations
 
@@ -135,7 +135,7 @@ def test_motion_range_clearance_gears_and_a_push(tmp_path: Path):
 
 def test_motion_range_counts_whole_turns(tmp_path: Path):
     """A partner geared 1:12 makes a whole turn in each of the twelve default steps, as does nearly a screw with a lead of 4 mm whose
-    nut goes 40 mm; the study of a partner geared 1:16, a whole turn between two poses, says that it cannot tell."""
+    nut goes 40 mm. A study counts the turns of a partner geared 1:16, and says of one geared 1:60 that it cannot tell."""
 
     async def body(c: Session):
         await part(c, "shaft.sldprt", [circle(10)], 20)
@@ -168,9 +168,13 @@ def test_motion_range_counts_whole_turns(tmp_path: Path):
             assert [abs(s["components"]["jackscrew-1"]["per_mm"]["deg"]) for s in lifted["steps"]] == pytest.approx([90] * 13, abs=0.05) and not {"warning", "jumps", "blocked_at"} & lifted.keys(), lifted
             assert same_places(start, await places(c))
             await c.call("feature_action", features=[gear], action="delete")
-            await c.call("add_mate", type="gear", refs=wheels, ratio=[64, 4])
+            gear = (await c.call("add_mate", type="gear", refs=wheels, ratio=[64, 4]))["mate"]
             study = await c.call("motion_study", motors=[{"face": wheels[0], "rpm": 60}])
-            assert study["turned_note"].startswith("rotor-2 (about 360 deg from one to the next) turns too fast to count") and "motor_note" not in study, study
+            assert study["results"][0]["components"]["rotor-2"]["turned_deg"] == pytest.approx(5760, abs=1) and not {"turned_note", "motor_note"} & study.keys(), study
+            await c.call("feature_action", features=[gear], action="delete")
+            await c.call("add_mate", type="gear", refs=wheels, ratio=[240, 4])
+            study = await c.call("motion_study", motors=[{"face": wheels[0], "rpm": 60}])  # 60 * 360 deg in 160 frames
+            assert study["turned_note"].startswith("rotor-2 (about 135 deg from one to the next) turns too fast to count") and "motor_note" not in study, study
         finally:
             await c.call("close_document")
 
@@ -664,13 +668,13 @@ def test_motors_that_swing_and_move(tmp_path: Path):
             swinging = [{**motor, "oscillate": {"travel": 30, "frequency": 1}}]
             swing = await c.call("motion_study", motors=swinging, times=[0.25, 1.0])
             rows = [r["motors"][0] for r in swing["results"]]
-            # each between the law and its mean over a step of 1/16 s, (9.260 + 15) / 2 and (1.142 + 0) / 2
-            assert [r["law_deg"] for r in rows] == [15, 0] and 12.12 < rows[0]["reached_deg"] < 15.01 and -0.01 < rows[1]["reached_deg"] < 0.58 and "motor_note" not in swing, swing
-            # solved to its end at once it takes the steps of 1/16 s
-            once = await c.call("motion_study", motors=swinging)
-            assert once["results"][0]["motors"][0]["reached_deg"] == pytest.approx(0.571, abs=0.01) and "up to 1/32 s" in once["law_note"], once
+            # the mean of the law at the last two frames of 1/160 s: (14.411 + 15) / 2 and (0.012 + 0) / 2
+            assert [r["law_deg"] for r in rows] == [15, 0] and [r["reached_deg"] for r in rows] == pytest.approx([14.706, 0.006], abs=0.01) and "motor_note" not in swing, swing
+            assert "up to 1/320 s" in swing["law_note"]
+            quick = await c.call("motion_study", motors=[{**motor, "oscillate": {"travel": 20, "frequency": 8}}], duration=0.5, times=[0.0625, 0.4375])
+            assert [r["motors"][0]["reached_deg"] for r in quick["results"]] == pytest.approx([19.755] * 2, abs=0.1) and "motor_note" not in quick, quick
             # a new assembly has a study of its own, and the refused one made none
-            assert [int(s["study"].split()[-1]) for s in (swing, once)] == [2, 3], (swing["study"], once["study"])
+            assert [int(s["study"].split()[-1]) for s in (swing, quick)] == [2, 3], (swing["study"], quick["study"])
             move = {"by": 90, "start": 0.2, "duration": 0.5}
             there = await c.call("motion_study", motors=[{**motor, "move": move}], times=[0.2, 1.0])
             assert [r["motors"][0]["reached_deg"] for r in there["results"]] == pytest.approx([0, 90], abs=0.01) and not {"motor_note", "law_note"} & there.keys(), there
@@ -698,21 +702,215 @@ def test_motors_that_follow_a_table_or_a_formula(tmp_path: Path):
             rest = await c.call("motion_study", motors=[{**motor, "table": [[0, 0], [1, 10], [3, 10]]}], duration=3.0, times=[2.0, 3.0])
             assert [r["motors"][0]["reached_deg"] for r in rest["results"]] == pytest.approx([10, 10], abs=0.01) and "motor_note" not in rest, rest
             wave = await c.call("motion_study", motors=[{**motor, "formula": "25*sin(2*pi*t)"}], times=[0.25, 0.75])
-            middle = 25 * (1 + math.sin(math.radians(67.5))) / 2  # of the law at the last two steps of 1/16 s; it can take shorter ones
-            up, down = (r["motors"][0]["reached_deg"] for r in wave["results"])
-            assert middle - 0.03 < up < 25.01 and middle - 0.03 < -down < 25.01 and "motor_note" not in wave, wave
+            assert [r["motors"][0]["reached_deg"] for r in wave["results"]] == pytest.approx([25, -25], abs=0.05) and not {"motor_note", "law_note"} & wave.keys(), wave
             both = await c.call("motion_study", motors=[{**motor, "oscillate": {"amplitude": 25, "frequency": 1}}], duration=0.25)
-            assert middle - 0.03 < both["results"][0]["motors"][0]["reached_deg"] < 25.01, both
+            assert both["results"][0]["motors"][0]["reached_deg"] == pytest.approx(25, abs=0.05), both
             await c.call("insert_component", path="rail.sldprt", position=[0, 100, 0], fix=True)
             await c.call("insert_component", path="slider.sldprt", position=[-20, 110, 5])
             await c.call("add_mate", type="coincident", refs=["face@slider-1/-15,110,0", "face@rail-1/0,110,0"])
             await c.call("add_mate", type="coincident", refs=["face@slider-1/-15,112.5,5", "face@rail-1/0,105,10"], alignment="aligned")
             slide = await c.call("motion_study", motors=[{"face": "face@slider-1/-10,112.5,5", "kind": "linear", "move": {"by": 25, "duration": 0.75}}])
-            u = 11 / 12  # what a linear motor drives stays at the mean of the law at the last two steps that moved it, 11/16 and 12/16 s
+            u = 119 / 120  # what a linear motor drives stays at the mean of the law at the last two frames that moved it, 119/160 and 120/160 s
             left = 25 * (1 + u * u * (3 - 2 * u)) / 2
-            assert slide["results"][0]["motors"][0]["reached_mm"] == pytest.approx(left, abs=0.01) and abs(slide["motor_laws"][0]["positive_direction"][0]) == 1, slide
-            assert "comes to rest" in slide["law_note"] and "motor_note" not in slide
+            assert slide["results"][0]["motors"][0]["reached_mm"] == pytest.approx(left, abs=0.005) and abs(slide["motor_laws"][0]["positive_direction"][0]) == 1, slide
+            assert not {"motor_note", "law_note"} & slide.keys()
             assert abs(slide["results"][0]["components"]["slider-1"]["moved_mm"][0]) == pytest.approx(left, abs=0.01) and files() == before
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_parts_fall_land_and_slide_to_a_stop(tmp_path: Path):
+    """h = g t2 / 2 along an axis and square onto a face, a landing and a slide stopped by another part at sqrt(2 s / a); what cannot be told is refused."""
+
+    async def body(c: Session):
+        await part(c, "plate.sldprt", [rectangle((-100, -10), (100, 0))], 100)
+        await part(c, "cube.sldprt", [rectangle((-10, -10), (10, 10))], 20)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", position=[0, 0, -50], fix=True)
+            await c.call("insert_component", path="plate.sldprt", position=[600, 0, 0], rotation=[0, 0, 30], fix=True)
+            await c.call("insert_component", path="cube.sldprt", positions=[[60, 110, -10], [-60, 110, -10], [300, 0, 0]])
+            await c.call("insert_component", path="cube.sldprt", position=[400, 0, 0], fix=True)
+            for plane in ("Top", "Front"):  # the third is led along x, 80 mm short of the fourth
+                await c.call("add_mate", type="coincident", refs=[f"plane:cube-3/{plane}", f"plane:{plane}"])
+            start = await places(c)
+            fall = lambda t: 9806.65 * t * t / 2  # noqa: E731
+            land = {"contacts": [["cube-1", "plate-1"]]}
+            assert "Contacts only stop what moves" in await c.fails("motion_study", **land)
+            assert "Say which way is down" in await c.fails("motion_study", gravity={"direction": "y"}, **land)
+            assert "all fixed" in await c.fails("motion_study", gravity={"direction": "-y"}, contacts=[["plate-1", "cube-4"]])
+            down = await c.call("motion_study", gravity={"direction": "-y"}, **land, duration=0.5, times=[0.1, 0.3, 0.5])
+            first, second = ([r["components"][n] for r in down["results"]] for n in ("cube-1", "cube-2"))
+            # the solver takes 1/1280 s a step, with the speed at the end of each: n (n + 1) / n2 of the fall by hand, 0.8 % at 0.1 s and 0.16 % at 0.5 s
+            assert [r["moved_mm"][1] for r in second] == pytest.approx([-fall(t) * (1 + 1 / 1280 / t) for t in (0.1, 0.3, 0.5)], rel=2e-4), down
+            assert [r["moved_mm"][1] for r in first] == pytest.approx([-fall(0.1), -100, -100], abs=0.45), down
+            touch = down["contacts"][0]
+            assert touch["start_gap_mm"] == pytest.approx(100, abs=1e-3) and math.sqrt(0.2 / 9.80665) - 1e-3 < touch["touched_at_s"] < math.sqrt(0.2 / 9.80665) + 0.013, touch
+            assert [r["contacts"][0]["gap_mm"] for r in down["results"]] == pytest.approx([100 - fall(0.1), 0, 0], abs=0.45) and down["fell_freely"] == ["cube-2"]
+            assert "cube-3" not in down["results"][2]["components"] and int(down["study"].split()[-1]) == 2, down  # a new assembly has one, and the refused ones made none
+            # square onto a face that leans by 30 deg: half of g along x, which leads the third part 80 mm to its stop in 0.1806 s
+            lean = await c.call("motion_study", gravity={"direction": "face@plate-2/600,0,50"}, contacts=[["cube-3", "cube-4"]], duration=0.4, times=[0.1, 0.4])
+            assert lean["gravity"] == {"pulls": pytest.approx([0.5, -math.sqrt(0.75), 0], abs=1e-5), "strength": 9.80665}
+            slid, free = ([r["components"][n]["moved_mm"] for r in lean["results"]] for n in ("cube-3", "cube-1"))
+            assert slid == [pytest.approx([fall(0.1) / 2, 0, 0], abs=0.25), pytest.approx([80, 0, 0], abs=0.2)], lean
+            assert free[1] == pytest.approx([fall(0.4) / 2, -fall(0.4) * math.sqrt(0.75), 0], rel=0.003, abs=0.01)
+            assert math.sqrt(0.16 / 4.903325) - 1e-3 < lean["contacts"][0]["touched_at_s"] < math.sqrt(0.16 / 4.903325) + 0.013, lean
+            # a part that stands 5 mm deep in another
+            await c.call("insert_component", path="cube.sldprt", position=[0, 5, -10])
+            assert "overlap by 2000 mm3" in await c.fails("motion_study", gravity={"direction": "-y"}, contacts=[["cube-5", "plate-1"]])
+            after = await places(c)
+            after.pop("cube-5")
+            assert same_places(start, after) and "warning" not in down.keys() | lean.keys()
+            assert all("no material on cube.sldprt:" in r["mass_warning"].lower() for r in (down, lean)), (down, lean)  # nor on the plates, which are fixed: their mass does nothing
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_pendulum_and_parts_on_springs(tmp_path: Path):
+    """The period of a rod on a pin, the stretch of a spring under a weight, at rest and let go; a motor that pushes a part against a spring."""
+
+    async def body(c: Session):
+        steel = "Plain Carbon Steel"
+        await part(c, "pin.sldprt", [circle(8)], 40)
+        await part(c, "rod.sldprt", [rectangle((-5, -100), (5, 8)), circle(8)], 10, material=steel)
+        await part(c, "beam.sldprt", [rectangle((-20, -20), (20, 20)), circle(6)], 10, "plane:Top")
+        await part(c, "weight.sldprt", [circle(20)], 20, "plane:Top", steel)
+        await part(c, "cube.sldprt", [rectangle((-10, -10), (10, 10))], 20, material=steel)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="pin.sldprt", position=[0, 0, -20], fix=True)
+            await c.call("insert_component", path="rod.sldprt", rotation=[0, 0, 10])
+            k = math.radians(10)
+            await c.call("add_mate", type="concentric", refs=["face@pin-1/4,0,15", f"face@rod-1/{4 * math.cos(k):.6f},{4 * math.sin(k):.6f},5"])
+            await c.call("add_mate", type="coincident", refs=["plane:rod-1/Front", "plane:Front"])
+            await c.call("insert_component", path="beam.sldprt", positions=[[200, 100, 0], [300, 100, 0]], fix=True)
+            await c.call("insert_component", path="weight.sldprt", positions=[[200, 0, 0], [300, 0, 0]])
+            await c.call("insert_component", path="cube.sldprt", positions=[[0, 300, 0], [40, 300, 0]])
+            await c.call("insert_component", path="cube.sldprt", position=[120, 300, 0], fix=True)
+            for i in (1, 2):
+                for plane in ("Top", "Front"):
+                    await c.call("add_mate", type="coincident", refs=[f"plane:cube-{i}/{plane}", f"plane:cube-3/{plane}"])
+            start = await places(c)
+            # the rod by hand, over its thickness and density: a rectangle of 10 x 108 whose middle is 46 mm below the pin, less the hole
+            area, hole = 1080, 16 * math.pi
+            inertia, moment = area * ((10**2 + 108**2) / 12 + 46**2) - hole * 8**2 / 8, area * 46  # mm4, mm3
+            period = 2 * math.pi * math.sqrt(inertia / (9806.65 * moment)) * (1 + k * k / 16)
+            assert period == pytest.approx(0.5215, abs=1e-4)
+            weight = math.pi * 100 * 20 * 7.8e-6 * 9.80665  # N
+            stretch = weight / 0.02  # mm: 24.03
+            up = [[f"edge@beam-{i}/{x + 3},100,0", f"edge@weight-{i}/{x + 10},20,0"] for i, x in ((1, 200), (2, 300))]  # 80 mm
+            times = [0.05, 0.1, 0.15, 0.3, 0.6, 0.9, 1.0]
+            out = await c.call("motion_study", gravity={"direction": "-y"}, duration=1.0, times=times, springs=[
+                {"between": up[0], "stiffness": 0.02, "free_length": 80 - stretch}, {"between": up[1], "stiffness": 0.02, "free_length": 80}])
+            swung = [r["components"]["rod-1"]["turned_deg"] for r in out["results"]]
+            assert swung == pytest.approx([10 - 10 * math.cos(2 * math.pi * t / period) for t in times], abs=0.15), (swung, period)
+            assert all(math.dist(r["components"]["rod-1"]["moved_mm"], (0, 0, 0)) < 0.01 for r in out["results"])
+            rest = [r["springs"][0] for r in out["results"]]
+            assert [r["length_mm"] for r in rest] == pytest.approx([80] * 7, abs=0.05) and [r["force_n"] for r in rest] == pytest.approx([weight] * 7, abs=0.002), out
+            # let go at its free length it goes twice as far, in half of 2 pi sqrt(m / k)
+            swing = math.pi * math.sqrt(weight / 9.80665 / 20)
+            told = out["springs"][1]
+            assert swing == pytest.approx(0.1555, abs=1e-4) and told["longest_mm"] == pytest.approx(80 + 2 * stretch, abs=1) and told["shortest_mm"] == pytest.approx(80, abs=0.01), out
+            assert out["results"][2]["springs"][1]["length_mm"] == pytest.approx(80 + stretch * (1 - math.cos(math.pi * 0.15 / swing)), abs=1)
+            assert not {"springs_warning", "mass_warning", "fell_freely", "warning"} & out.keys() and "two, which add up to it" in out["loads_note"]
+            # 40 mm/s over a gap of 20 mm, then 20 mm more against a spring of 60 mm
+            ends = ["vertex@cube-2/50,310,20", "vertex@cube-3/110,310,20"]
+            assert "a spring ends at 'vertex@" in await c.fails("motion_study", springs=[{"between": [ends[0], "face@cube-3/110,300,10"], "stiffness": 0.5, "free_length": 60}])
+            push = await c.call("motion_study", motors=[{"face": "face@cube-1/10,300,10", "kind": "linear", "speed": 40}], contacts=[["cube-1", "cube-2"]],
+                                springs=[{"between": ends, "stiffness": 0.5, "free_length": 60}], times=[0.4, 1.0])
+            row = [r["components"] for r in push["results"]]
+            assert "cube-2" not in row[0] or math.dist(row[0]["cube-2"]["moved_mm"], (0, 0, 0)) < 0.05, push
+            assert [row[1][n]["moved_mm"][0] for n in ("cube-1", "cube-2")] == pytest.approx([40, 20], abs=0.3) and "cube-3" not in row[1], push
+            assert push["contacts"][0]["touched_at_s"] == pytest.approx(0.5, abs=0.01) and push["results"][1]["springs"][0]["force_n"] == pytest.approx(-10, abs=0.15), push
+            assert same_places(start, await places(c)) and not {"warning", "springs_warning", "gravity", "contacts_warning"} & push.keys()
+            # 49 g on a spring: (1.7 x 1280)2 x 0.049 kg is 232 N/mm
+            stiff = await c.call("motion_study", springs=[{"between": up[0], "stiffness": 1000, "free_length": 80}], duration=0.05)
+            assert stiff["springs_warning"].startswith("springs[0] (1000 N/mm, where about 230 is the most): too stiff for the mass"), stiff
+            # pulled to the side the rod swings against a corner at (50, -60): 50 cos a - 60 sin a = 5 (half its width) at 36.14 deg, from 10
+            await c.call("insert_component", path="cube.sldprt", position=[60, -50, -5], fix=True)
+            stop = await c.call("motion_study", gravity={"direction": "+x"}, contacts=[["rod-1", "cube-4"]], duration=0.4, times=[0.2, 0.4])
+            assert [r["components"]["rod-1"]["turned_deg"] for r in stop["results"]] == pytest.approx([26.14] * 2, abs=0.15) and "contacts_warning" not in stop, stop
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_motor_that_meets_another_part(tmp_path: Path):
+    """An arm driven against a corner at (-50, -60): 50 cos a - 60 sin a = 5, half its width, at 36.14 deg. A loose part is knocked away and a fixed one stops it; a hidden
+    part, which contact ignores, and a pull that would turn with the arm are refused."""
+
+    async def body(c: Session):
+        await part(c, "pin.sldprt", [circle(8)], 40)
+        await part(c, "rod.sldprt", [rectangle((-5, -100), (5, 8)), circle(8)], 10)
+        await part(c, "cube.sldprt", [rectangle((-10, -10), (10, 10))], 20)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="pin.sldprt", position=[0, 0, -20], fix=True)
+            await c.call("insert_component", path="rod.sldprt")
+            await c.call("add_mate", type="concentric", refs=["face@pin-1/4,0,15", "face@rod-1/4,0,5"])
+            await c.call("add_mate", type="coincident", refs=["plane:rod-1/Front", "plane:Front"])
+            await c.call("insert_component", path="cube.sldprt", position=[-60, -50, -5])
+            start = await places(c)
+            drive = {"face": "face@rod-1/4,0,5", "kind": "rotary"}
+            meet = {"motors": [{**drive, "rpm": 60}], "contacts": [["rod-1", "cube-1"]]}  # 360 deg/s: they meet at 0.1004 s
+            knocked = await c.call("motion_study", **meet, duration=0.25, times=[0.0777, 0.25])
+            first, last = knocked["results"]
+            assert first["solved_time_s"] == pytest.approx(99 / 1280, abs=1e-6) and first["components"]["rod-1"]["turned_deg"] == pytest.approx(360 * 99 / 1280, abs=0.02), knocked
+            assert 36.14 / 360 < knocked["contacts"][0]["touched_at_s"] <= 36.14 / 360 + 1 / 160 and last["components"]["rod-1"]["turned_deg"] == pytest.approx(90, abs=1), knocked
+            assert math.dist(last["components"]["cube-1"]["moved_mm"], (0, 0, 0)) > 20 and not {"motor_note", "contacts_warning", "warning"} & knocked.keys(), knocked
+            await c.call("edit_component", components=["cube-1"], action="hide")
+            assert "cube-1 is hidden, and Basic Motion lets parts go through" in await c.fails("motion_study", **meet)
+            await c.call("edit_component", components=["cube-1"], action="show")
+            assert "rod-1 had turned at 0." in await c.fails("motion_study", motors=meet["motors"], gravity={"direction": "face@rod-1/0,8,5"}, duration=0.1)
+            await c.call("edit_component", components=["cube-1"], action="fix")
+            for motor in (meet["motors"][0], {**drive, "move": {"by": 72, "duration": 0.2}}):
+                held = await c.call("motion_study", motors=[motor], contacts=meet["contacts"], duration=0.2)
+                turned = held["results"][0]["components"]["rod-1"]["turned_deg"]
+                assert "contacts_warning" in held or turned == pytest.approx(36.14, abs=3), held  # Basic Motion holds an arm that is pushed on, or lets it through
+                assert "motors[0] " in held["motor_note"] and "runs on against a part in contact" in held["motor_note"] and "cube-1" not in held["results"][0]["components"], held
+            assert held["results"][0]["motors"] == [{"motor": 0, "law_deg": 72, "reached_deg": pytest.approx(turned, abs=0.01)}], held
+            assert same_places(start, await places(c)) and "warning" not in held
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_contact_with_parts_of_sub_assemblies(tmp_path: Path):
+    """What lands on a part of a fixed sub-assembly, and a sub-assembly that lands itself; one file inside and beside it is refused, a sheet that falls through is told."""
+
+    async def body(c: Session):
+        await part(c, "plate.sldprt", [rectangle((-200, -10), (200, 0))], 100)
+        await part(c, "cube.sldprt", [rectangle((-10, -10), (10, 10))], 20)
+        await part(c, "foot.sldprt", [rectangle((-15, -10), (15, 10))], 30)
+        await part(c, "sheet.sldprt", [rectangle((-10, 0), (10, 1))], 20)
+        for name, inner, at in (("table", "plate", [0, 0, -50]), ("cart", "foot", [30, 10, -15])):
+            await c.call("new_document", kind="assembly")
+            await c.call("insert_component", path=f"{inner}.sldprt", position=at, fix=True)
+            await c.call("save_document", path=f"{name}.sldasm")
+            await c.call("close_document")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="table.sldasm", fix=True)
+            await c.call("insert_component", path="cart.sldasm", position=[0, 120, 0])
+            await c.call("insert_component", path="cube.sldprt", position=[-60, 110, -10])
+            await c.call("insert_component", path="sheet.sldprt", position=[-140, 400, -10])
+            await c.call("insert_component", path="plate.sldprt", position=[0, -500, -50], fix=True)
+            start = await places(c)
+            down = {"gravity": {"direction": "-y"}, "duration": 0.4}
+            assert "table-1/plate-1 and plate-1 are of one file" in await c.fails("motion_study", **down, contacts=[["cube-1", "table-1"], ["cube-1", "plate-1"]])
+            out = await c.call("motion_study", **down, contacts=[["table-1", "cart-1", "cube-1"], ["table-1/plate-1", "sheet-1"]])
+            moved = {n: r["moved_mm"][1] for n, r in out["results"][0]["components"].items()}
+            assert [moved["cart-1"], moved["cube-1"]] == pytest.approx([-120, -100], abs=0.35), out
+            assert [x["between"] for x in out["contacts"]] == [["table-1", "cart-1"], ["table-1", "cube-1"], ["cart-1", "cube-1"], ["table-1/plate-1", "sheet-1"]]
+            # 400 mm: 2.8 m/s, twice its thickness in a step of the solver
+            assert moved["sheet-1"] == pytest.approx(-784.5, abs=3) and "sheet-1 met at 2." in out["contacts_warning"] and "cube-1" not in out["contacts_warning"], out
+            assert same_places(start, await places(c)) and "warning" not in out
         finally:
             await c.call("close_document")
 
