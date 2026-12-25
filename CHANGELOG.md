@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Added
 - **Frames, joints, panels.** `frame_check` is a linear 3D analysis of the open weldment or of members given as points
   and sizes (reactions, deflection, twist, margins, buckling, natural frequencies). `joint_check` (bolt patterns,

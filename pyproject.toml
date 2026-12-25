@@ -1,6 +1,6 @@
 [project]
 name = "solidworks-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "Model Context Protocol server for SolidWorks: parts, features, GD&T, drawings and assemblies from any MCP client, with an audit trail."
 readme = "README.md"
 license = "MIT"
