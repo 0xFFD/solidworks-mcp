@@ -375,13 +375,15 @@ BODIES AND SURFACES
 SHEET METAL AND WELDMENTS
 - sheet_metal_base (closed outline or open profile), edge_flange (whole edge, a tab with width or between, or a swept flange round arcs),
   miter_flange (length, or profile=[[out, up], ...]), lofted_bend (transitions such as round to square, from two open sketches), jog
-  (joggles), hem, sketched_bend, closed_corner (also corner reliefs, broken corners), convert_to_sheet_metal, forming_tool (dimples,
-  flanged holes, louvres, ribs), create_forming_tool. Bends take k_factor, bend_deduction, bend_allowance or a gauge_table; a deduction or
-  allowance holds for one angle and radius.
+  (joggles), hem, sketched_bend, cross_break (creases that stiffen a flat panel), sheet_metal_gusset (ribs pressed into a bend),
+  closed_corner (also corner reliefs, broken corners), convert_to_sheet_metal, forming_tool (dimples, flanged holes, louvres, ribs),
+  create_forming_tool. Bends take k_factor, bend_deduction, bend_allowance or a gauge_table; a deduction or allowance holds for one angle
+  and radius.
 - flat_pattern: blank size, bend_schedule for the press brake, flatten, DXF export; 'unfold', cut across the bend, then 'fold'.
 - structural_member: tube, bar, angle, channel along sketch lines; align_to, angle and mirror turn the profile, profile_axes in the result
   says how it lies, gap leaves room for the weld. trim_members (corner='end' also copes round tubes, with a template), end_cap, gusset,
-  cut_list (masses, plate sizes, stock_length for a saw plan, CSV).
+  weld_bead (where separate bodies meet, with length and mass; drawing_table(kind='weld') lists them), cut_list (masses, plate sizes,
+  stock_length for a saw plan, CSV).
 
 CHECKS
 - screenshot returns an image; section='plane:Front' cuts the model open for it; labels='faces'|'holes'|'components' numbers them.

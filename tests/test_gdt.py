@@ -12,7 +12,7 @@ import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 import pywintypes
 
-from solidworks_mcp import callout, fits, pmi, tools_doc, vtable
+from solidworks_mcp import callout, fits, pmi, tools_doc, tools_weldment, vtable
 from solidworks_mcp import tools_drawing as td
 from solidworks_mcp.errors import SwError
 
@@ -824,12 +824,15 @@ def test_a_change_of_unit_tells_of_the_frames(monkeypatch, kind):
 
     marks = [SimpleNamespace(GetType=lambda t=t: t, GetName=lambda: "DetailItem1") for t in (6, 1, 6)]
     ext = SimpleNamespace(GetUserPreferenceInteger=lambda which, option: prefs[which], SetUserPreferenceInteger=put, GetAnnotations=lambda: marks)
-    doc = SimpleNamespace(Extension=ext, GetViews=lambda: [[SimpleNamespace(GetAnnotations=lambda: None), SimpleNamespace(GetAnnotations=lambda: marks)]])
+    doc = SimpleNamespace(Extension=ext, GetViews=lambda: [[SimpleNamespace(GetAnnotations=lambda: None), SimpleNamespace(GetAnnotations=lambda: marks)]],
+                          GetType=lambda: {"part": 1, "drawing": 3}[kind], FirstFeature=lambda: None)
     monkeypatch.setattr(td.SW, "_C", C)
     monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
     monkeypatch.setattr(td.SW, "active", lambda *a: doc)
     monkeypatch.setattr(td.SW, "drawing", lambda d: d)
-    monkeypatch.setattr(pmi, "doc_kind", lambda d: kind)
+    for module in (pmi, tools_doc):
+        monkeypatch.setattr(module, "doc_kind", lambda d: kind)
+    monkeypatch.setattr(tools_weldment, "_bead_folders", lambda d: [])
     assert "warning" not in tools_doc.document_settings(decimals=3)
     assert "The numbers of the 2 feature control frames here did not change" in tools_doc.document_settings(units="ips")["warning"]
     assert "warning" not in tools_doc.document_settings(units="ips")  # inches already

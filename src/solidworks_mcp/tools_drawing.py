@@ -3666,13 +3666,14 @@ _ANCHORS = {"top_left": "swBOMConfigurationAnchor_TopLeft", "top_right": "swBOMC
 
 @tool(WRITES)
 def drawing_table(
-    kind: Annotated[Literal["bom", "revision", "hole", "general", "cut_list", "bend"], Field(description=(
+    kind: Annotated[Literal["bom", "revision", "hole", "general", "cut_list", "bend", "weld"], Field(description=(
         "bom: parts list of an assembly view (with balloons); revision: revision block; hole: hole table of a face seen in a view; "
         "cut_list: weldment cut list (item, quantity, description, length) of a weldment part's view; "
         "bend: bend table (tag, direction, angle, radius) of a flat pattern view; "
+        "weld: weld table (size, symbol, length, filler, quantity) of the weld beads in a view of a part; "
         "general: a table of given cells, or a tabulated (dash-number) table of the model's configurations."))],
     view: Annotated[str | None, Field(description=(
-        "bom, hole, cut_list and bend: the view the table belongs to. general with dimensions: a view of the model to tabulate; default is the "
+        "bom, hole, cut_list, bend and weld: the view the table belongs to. general with dimensions: a view of the model to tabulate; default is the "
         "model of the first view on the sheet."))] = None,
     position: Annotated[list[float] | None, Field(description="Table corner [x, y] in sheet mm (the corner given by anchor); default is free space clear of views, other tables and the title block.")] = None,
     anchor: Annotated[Literal["top_left", "top_right", "bottom_left", "bottom_right"], Field(description="Which table corner position refers to.")] = "top_right",
@@ -3704,7 +3705,7 @@ def drawing_table(
     use_anchor = False
     x, y = (mm(position[0]), mm(position[1])) if position else (0.012, h - 0.012)
     anc = getattr(C, _ANCHORS[anchor if position else "top_left"])
-    if kind in ("bom", "hole", "cut_list", "bend") and not view:
+    if kind in ("bom", "hole", "cut_list", "bend", "weld") and not view:
         raise SwError(f"A {kind} table needs view=.")
     at = (use_anchor, x, y, anc)
     rows = _revision_rows(revisions)
@@ -3721,6 +3722,8 @@ def drawing_table(
             ta = _cut_list_table(at, _view(drw, view), template, made)
         elif kind == "bend":
             ta = _bend_table(at, _view(drw, view), template, out, made)
+        elif kind == "weld":
+            ta = _weld_table(drw, at, _view(drw, view), template, out, made)
         elif kind == "revision":
             ta = _revision_table(doc, drw, at, template, rows, out, made)
         else:
@@ -3812,6 +3815,35 @@ def _cut_list_table(at: tuple, v: Any, template: str | None, made: list) -> Any:
     if t is None:
         raise SwError("SolidWorks could not insert the cut list table.")
     ta = SW.cast(t, "ITableAnnotation")
+    made.append(ta.GetAnnotation())
+    return ta
+
+
+def _weld_table(drw: Any, at: tuple, v: Any, template: str | None, out: dict, made: list) -> Any:
+    from .tools_inspect import _name_array
+    from .tools_weldment import _bead_data, _bead_folders
+
+    model, shown = _view_model(v), v.ReferencedConfiguration
+    beads = [b for _, sorted_ in _bead_folders(model) for b in sorted_] if doc_kind(model) == "part" else []
+    listed = [b for b in beads if not any(b.IsSuppressed2(SW.C.swSpecifyConfiguration, _name_array([shown])) or [])]
+    if not listed:
+        raise SwError("A weld table needs a view of a part with weld beads (weld_bead)" + (f"; those of {shown} are suppressed." if beads else "."))
+    both = [(b.Name, bool(_bead_data(b).IntermittentWeld)) for b in listed if _bead_data(b).Side == SW.C.swCosmeticWeldBeadSide_bothSides]
+    whole, broken = (", ".join(name for name, pieces in both if pieces is k) for k in (False, True))
+    notes = [f"SolidWorks gives a bead on both sides two rows, each with the length of both sides together ({whole}): count one of them."] if whole else []  # measured: 160 twice for a web of 80
+    if broken:  # measured: 2X20(20){40} twice for 80 mm
+        notes.append(f"A broken weld on both sides has a row for the pieces of each side ({broken}): both count.")
+    if notes:
+        out["note"] = " ".join([*notes, "cut_list has the lengths."])
+    tpl = app().path(template, must_exist=True) if template else _table_template("weldtable-standard.sldwldtbt")
+    on_sheet = lambda: SW.cast_all(SW.cast(drw.GetFirstView(), "IView").GetTableAnnotations() or [], "ITableAnnotation")
+    there = [SW.cast(t.GetAnnotation(), "IAnnotation").GetName() for t in on_sheet()]
+    anchored, x, y, corner = at
+    # without the weld symbols that belong to no bead; beads that are alike in size and length share a row, with their quantity
+    v.InsertWeldTable(anchored, False, False, x, y, corner, v.ReferencedConfiguration, str(tpl))
+    ta = next((t for t in on_sheet() if SW.cast(t.GetAnnotation(), "IAnnotation").GetName() not in there), None)  # it only answers whether it worked
+    if ta is None:
+        raise SwError(f"SolidWorks could not insert the weld table for {v.Name}.")
     made.append(ta.GetAnnotation())
     return ta
 

@@ -1,5 +1,5 @@
 """Sheet metal and coped tubes against a real SolidWorks: unfolding for a cut, cuts square to the sheet, drawn flange
-profiles, lofted bends, flanges along arcs, corner reliefs. Every number is worked out by hand from the sheet's size."""
+profiles, lofted bends, flanges along arcs, corner reliefs, gussets, cross breaks. Every number is worked out by hand from the sheet's size."""
 
 from __future__ import annotations
 
@@ -398,6 +398,235 @@ def test_round_reliefs_in_the_corners_of_a_tray(tmp_path: Path):
         try:
             tree = await _names(c)
             assert "no corner" in await c.fails("closed_corner", relief_diameter=6)
+            assert await _names(c) == tree
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_square_and_slotted_reliefs_in_the_corners_of_a_tray(tmp_path: Path):
+    """The blank is 137.64 x 97.64 less four corners. Of each hole about the crossing of two bend lines, the quarter towards the outside lies
+    beyond the edge of those corners, 2.66 from the bend lines to one side and with 6.16 of the hole inside it."""
+
+    async def blank(c: Session) -> float:
+        assert (await c.call("flat_pattern", action="flatten"))["state"] == "flat"
+        try:
+            return await _volume(c)
+        finally:
+            await c.call("flat_pattern", action="fold")
+
+    async def body(c: Session):
+        await _tray(c)
+        try:
+            tree, solid, sheet = await _names(c), await _volume(c), await blank(c)
+            assert "larger square" in await c.fails("closed_corner", relief_square=[4]) and "larger slot" in await c.fails("closed_corner", relief_slot=[6, 3])
+            assert await _names(c) == tree and await _volume(c) == pytest.approx(solid)
+            made = await c.call("closed_corner", relief_square=[8])
+            assert made["corners"] == 4 and made["bends"] == 4 and "warning" not in made and "rebuild" not in made
+            assert sheet - await blank(c) == pytest.approx(4 * 1.5 * (64 - 2.6598 * 6.1598), abs=0.05)
+            assert await _volume(c) == pytest.approx(solid - made["removed_mm3"], abs=0.01)
+            await c.call("feature_action", action="delete", features=[made["feature"]])
+            assert await _volume(c) == pytest.approx(solid)
+            made = await c.call("closed_corner", relief_slot=[10, 6])  # 53.27 mm2 of slot, 36.90 of them on the sheet
+            assert made["corners"] == 4 and await _names(c) != tree
+            await c.call("undo")  # one step, and the part is not left flat
+            assert await _names(c) == tree and (await c.call("flat_pattern"))["state"] == "formed" and await _volume(c) == pytest.approx(solid)
+            await c.call("closed_corner", relief_slot=[10, 6])
+            assert sheet - await blank(c) == pytest.approx(4 * 1.5 * 36.90, abs=0.1)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def _pressed(a: float, b: float, angle: float, width: float, r: float = 2.0, t: float = 1.5) -> float:
+    """Volume that a gusset with a flat back adds to a bend whose walls stand at this angle: the solid across the inside less the
+    groove on the outside, whose slope is a thickness behind the one of the gusset and whose sides are a thickness nearer together."""
+    phi = radians(angle)
+    beside = 1 / tan(phi / 2) - (pi - phi) / 2  # what a bend of radius 1 leaves of its corner
+    height = a * b * sin(phi) / sqrt(a * a + b * b - 2 * a * b * cos(phi))
+    outer = 1 + t * ((1 / a + 1 / b) / sin(phi) - 1 / height)  # the triangle from the corner of the outsides is so much larger
+    return width * (a * b * sin(phi) / 2 - r * r * beside) - (width - 2 * t) * (a * b * outer**2 * sin(phi) / 2 - (r + t) ** 2 * beside)
+
+
+def test_gussets_pressed_into_a_bend(tmp_path: Path):
+    async def body(c: Session):
+        await _plate(c)
+        try:
+            await c.call("edge_flange", edges=["edge@0,0,30"], length=40)
+            blank, solid, tree = (await c.call("flat_pattern"))["flat_size_mm"], await _volume(c), await _names(c)
+            plain = await c.call("dfm_check", process="sheet_metal", limits={"bend_radius_t": 1.0})
+            walls = ["face@0,0,-20", "face@45,30,28.5"]  # their planes meet at y = 0, z = 28.5
+            for wrong, said in ((dict(size=[20, 45]), "needs 45 mm of flat wall"), (dict(size=[3.5, 20]), "more than 3.500 mm"), (dict(width=3), "more than 3 mm"),
+                                (dict(at=[[46, 0, 0]]), "the bend ends there"), (dict(at=[[-45, 0, 0]]), "flush with an end"), (dict(faces=[walls[0], "face@45,30,30"]), "do not meet at a bend")):
+                assert said in await c.fails("sheet_metal_gusset", **dict(faces=walls, size=[20, 15], width=10) | wrong)
+            assert await _names(c) == tree and await _volume(c) == pytest.approx(solid)
+            made = await c.call("sheet_metal_gusset", faces=walls, size=[20, 15], width=10, back="flat")
+            assert made["centers"] == [[0, 0, 28.5]] and "rebuild" not in made and made["flat_size_mm"] == pytest.approx(blank, abs=0.001)
+            one = await _volume(c)
+            assert one - solid == pytest.approx(_pressed(20, 15, 90, 10), abs=0.01) and _pressed(20, 15, 90, 10) == pytest.approx(352.193, abs=0.001)
+            # its back runs from (0, 8.5) to (15, 28.5) in y and z: 20 along the first wall and 15 along the second
+            slopes = [f["point"] for f in (await c.call("list_faces"))["faces"] if f["type"] == "plane" and f["normal"] == pytest.approx([0, 0.8, -0.6], abs=1e-4)]
+            assert [0.8 * p[1] - 0.6 * p[2] for p in slopes] == pytest.approx([-5.1], abs=0.001)
+            # two more with round backs, picked on the outside of the sheet and in the wrong order
+            made = await c.call("sheet_metal_gusset", faces=["face@0,-1.5,-20", "face@45,30,30"], size=[15, 15], width=12, at=[[30, 0, 0], [-30, 9, 20]])
+            assert made["centers"] == [[-30, 0, 28.5], [30, 0, 28.5]] and len(made["features"]) == 2
+            two = await _volume(c)
+            assert 0 < two - one < 2 * _pressed(15, 15, 90, 12)
+            assert "another gusset is in the way" in await c.fails("sheet_metal_gusset", faces=walls, size=[20, 15], width=10, at=[[20, 0, 0], [40, 0, 0]])
+            assert await _volume(c) == pytest.approx(two)
+            # between those three and the ends of the bend; they need more than 3.5 mm on each wall
+            made = await c.call("sheet_metal_gusset", faces=walls, size=[4, 4], width=4, back="flat", at=[[x, 0, 0] for x in (47.9, 15, -45)])
+            assert [p[0] for p in made["centers"]] == [-45, 15, 47.9]
+            assert await _volume(c) - two == pytest.approx(3 * _pressed(4, 4, 90, 4), abs=0.01)
+            assert (await c.call("flat_pattern"))["flat_size_mm"] == pytest.approx(blank, abs=0.001) and (await c.call("check_geometry"))["ok"]
+            # to a check of the sheet they are neither bends nor cut-outs, though they divide the bend and its walls
+            out = await c.call("dfm_check", process="sheet_metal", limits={"bend_radius_t": 1.0})
+            before, after = ({k: v for k, v in o["sheets"][0].items() if k != "body"} for o in (plain, out))  # the body goes by the last gusset
+            assert out["findings"] == plain["findings"] == [] and out["checked"] == plain["checked"] and before == after and after["bends"] == 1
+            assert sum("the gussets themselves" in str(gap) for gap in out["not_checked"]) == 1
+        finally:
+            await c.call("close_document")
+        await _plate(c)  # one so wide that the groove takes away more than the rib adds, and one too wide for a round back
+        try:
+            await c.call("edge_flange", edges=["edge@0,0,30"], length=40)
+            solid = await _volume(c)
+            assert "back='flat'" in await c.fails("sheet_metal_gusset", faces=walls, size=[20, 15], width=60)
+            made = await c.call("sheet_metal_gusset", faces=walls, size=[20, 15], width=60, back="flat")
+            assert await _volume(c) - solid == pytest.approx(_pressed(20, 15, 90, 60), abs=0.01) and _pressed(20, 15, 90, 60) < -300
+            assert made["flat_size_mm"] == pytest.approx(blank, abs=0.001) and made["bends"] == 1
+        finally:
+            await c.call("close_document")
+        await _plate(c)  # a flange bent by 60 degrees: the walls stand at 120
+        try:
+            await c.call("edge_flange", edges=["edge@0,0,30"], length=30, angle=60)
+            solid = await _volume(c)
+            slope = next(f for f in (await c.call("list_faces"))["faces"] if f["type"] == "plane" and f["normal"][1] > 0.4 and f["normal"][2] < -0.8)
+            made = await c.call("sheet_metal_gusset", faces=["face@40,0,-20", "face@{},{},{}".format(*slope["point"])], size=[20, 15], width=10, back="flat", at=[[-20, 0, 0]])
+            assert await _volume(c) - solid == pytest.approx(_pressed(20, 15, 120, 10), abs=0.01) and made["centers"][0][0] == -20
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_the_sheet_metal_check_sees_past_gussets(tmp_path: Path):
+    """Copies of a gusset and the rounds on its edges belong to other features; a hole is as near to a bend under a gusset as elsewhere;
+    and a slot that parts a gusset parts the bend."""
+    walls, crossed = ["face@0,0,-20", "face@45,30,28.5"], ("hole_to_bend_t", "cut-out that runs right across the bend")
+
+    async def body(c: Session):
+        async def bracket(**gusset):
+            await _plate(c)
+            await c.call("edge_flange", edges=["edge@0,0,30"], length=40)
+            await c.call("sheet_metal_gusset", faces=walls, back="flat", **{"size": [20, 15], "width": 10} | gusset)
+
+        async def check() -> tuple[list, dict]:
+            out = await c.call("dfm_check", process="sheet_metal", limits={"bend_radius_t": 1.0})
+            assert not any("not recognised" in str(gap) for gap in out["not_checked"]), out["not_checked"]
+            return [(f["rule"], f["what"]) for f in out["findings"]], out
+
+        async def drill(x: float, z: float, d: float):
+            await _sketch(c, "plane:Top", {"type": "circle", "center": [x, 0, z], "radius": d / 2}, coords="model")
+            await c.call("extrude", cut=True, end="through_all_both")
+
+        for at, copy in (([20, 0, 0], ("mirror", dict(plane="plane:Right", features=["Sheet Metal Gusset1"]))),
+                         ([-30, 0, 0], ("linear_pattern", dict(features=["Sheet Metal Gusset1"], direction="plane:Right", count=3, spacing=25))),
+                         ([20, 0, 0], ("mirror", dict(plane="face@50,-0.75,0", bodies=True)))):
+            await bracket(at=[at])
+            try:
+                await c.call(copy[0], **copy[1])
+                found, out = await check()
+                assert found == [] and out["sheets"][0]["bends"] == 1, (copy, out)
+            finally:
+                await c.call("close_document")
+        await bracket()
+        try:
+            await c.call("fillet", edges=["edge@5,0,18", "edge@5,0.5858,27.9142", "edge@5,10,28.5"], radius=0.5)
+            await drill(10, 17, 4)  # 2.5 mm from the foot of the round, which is no edge of the sheet
+            found, out = await check()
+            assert found == [] and out["sheets"][0]["bends"] == 1 and out["checked"]["hole_to_bend_t"]["tightest"]["value"] == pytest.approx(7.5)
+        finally:
+            await c.call("close_document")
+        await bracket()
+        try:
+            await c.call("feature_action", action="delete", features=["Sheet Metal Gusset1"])
+            await drill(0, 21.5, 3)  # ends 3.5 mm before the bend, and 2.5 t is 3.75
+            for ribs in (0, 1):
+                found, out = await check()
+                assert [rule for rule, _ in found] == ["hole_to_bend_t"] and out["findings"][0]["value"] == pytest.approx(3.5, abs=0.001) and out["ok"] is False, (ribs, out)
+                if not ribs:
+                    await c.call("sheet_metal_gusset", faces=["face@40,0,-20", walls[1]], back="flat", size=[4, 4], width=12, at=[[0, 0, 0]])
+        finally:
+            await c.call("close_document")
+        await bracket(width=12)
+        try:
+            plane = (await c.call("ref_plane", mode="offset", refs=["plane:Right"], distance=2))["feature"]
+            await _sketch(c, plane, {"type": "polyline", "points": [[2, -5, 5], [2, -5, 40], [2, 30, 40], [2, 30, 5]], "closed": True}, coords="model")
+            await c.call("extrude", depth=4, cut=True, reverse=True)
+            found, out = await check()
+            assert found == [crossed] and out["sheets"][0]["bends"] == 2
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def _lines(path: Path) -> list[tuple[str, float]]:
+    """(line type, length) of the lines in a DXF file."""
+    lines = [x.strip() for x in path.read_text(errors="replace").splitlines()]
+    codes = list(zip(lines[0::2], lines[1::2]))
+    out = []
+    for i in range(codes.index(("2", "ENTITIES")), len(codes)):
+        if codes[i] == ("0", "LINE"):
+            at = dict(codes[i + 1:i + 1 + next(k for k, c in enumerate(codes[i + 1:]) if c[0] == "0")])
+            out.append((at["6"], hypot(float(at["11"]) - float(at["10"]), float(at["21"]) - float(at["20"]))))
+    return out
+
+
+def test_cross_breaks_of_a_panel(tmp_path: Path):
+    async def body(c: Session):
+        await _plate(c)
+        try:
+            solid, tree = await _volume(c), await _names(c)
+            made = await c.call("cross_break", faces=["face@10,0,10"], angle=3)
+            (one,) = made["cross_breaks"]
+            assert (one["angle"], one["radius"], one["direction"]) == (3, 2, "down")
+            assert sorted(sorted(p) for p in one["lines"]) == [[[-50, 0, -30], [50, 0, 30]], [[-50, 0, 30], [50, 0, -30]]]
+            assert await _volume(c) == pytest.approx(solid)
+            now = await _names(c)
+            for wrong in ("face@10,0,10", "face@10,-1.5,10", "face@0,-0.75,30"):  # a second one on either side, and the edge of the sheet
+                assert "has no cross break yet" in await c.fails("cross_break", faces=[wrong], angle=3)
+            assert await _names(c) == now and len(now) > len(tree)
+            await c.call("save_document", path="panel.sldprt")
+            info = await c.call("flat_pattern", export="panel.dxf", bend_schedule=True)
+            assert info["flat_size_mm"] == pytest.approx([100, 60]) and [b["name"] for b in info["cross_breaks"]] == [one["name"]] and "note" not in info
+            drawn = _lines(tmp_path / "panel.dxf")
+            creases = [d for kind, d in drawn if not kind.lower().startswith("continuous")]
+            assert creases == pytest.approx([hypot(100, 60)] * 2, abs=0.001) and len(drawn) == 6
+            # a layout drawn on the panel is not cut out, also while the part is shown flat, and a sheet beside it has no creases
+            await _sketch(c, "face@10,0,10", {"type": "rectangle", "corner1": [20, 5], "corner2": [40, 15]})
+            rounded = lambda lines: sorted((kind, round(d, 3)) for kind, d in lines)
+            for how in ("info", "flatten", "info", "fold"):
+                assert (await c.call("flat_pattern", action=how, export="panel.dxf"))["exported"]["replaced"], how
+                assert rounded(_lines(tmp_path / "panel.dxf")) == rounded(drawn), how
+            assert "Export to .dxf" in await c.fails("flat_pattern", export="panel.dwg") and not (tmp_path / "panel.dwg").exists()
+            await _sketch(c, "plane:Top", {"type": "rectangle", "corner1": [80, -30], "corner2": [180, 30]})
+            await c.call("sheet_metal_base", thickness=1.5, bend_radius=2, k_factor=0.5)
+            two = {b["body"]: b.get("cross_breaks") for b in (await c.call("flat_pattern", bend_schedule=True))["bodies"]}
+            assert len(two) == 2 and [b[0]["name"] for b in two.values() if b] == [one["name"]]
+        finally:
+            await c.call("close_document")
+        await _plate(c)
+        try:  # up, with a radius of its own; and not over a hole
+            made = await c.call("cross_break", faces=["face@10,-1.5,10"], angle=2, radius=0.5, direction="up")
+            assert made["cross_breaks"][0] | {"lines": 0, "name": 0} == {"name": 0, "angle": 2, "radius": 0.5, "direction": "up", "lines": 0}
+            await c.call("feature_action", action="delete", features=[made["feature"]])
+            await _sketch(c, "face@0,0,0", {"type": "circle", "center": [0, 0], "radius": 5})
+            await c.call("extrude", cut=True, end="through_all")
+            tree = await _names(c)
+            assert "a hole, a notch or an inside corner" in await c.fails("cross_break", faces=["face@30,0,10"], angle=2)
             assert await _names(c) == tree
         finally:
             await c.call("close_document")

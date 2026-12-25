@@ -393,7 +393,7 @@ def _rebuild_errors(doc: Any, rebuild: bool = True) -> list[str]:
     if doc_kind(doc) == "drawing":
         return list(found)
     listed = {f.split(" (")[0] for f in found}
-    found |= dict.fromkeys(f"{f.Name} ({err})" for f in g.iter_features(doc) if f.Name not in listed and (err := feature_error(f)))
+    found |= dict.fromkeys(f"{f.Name} ({err})" for f in g.tree_features(doc) if f.Name not in listed and (err := feature_error(f)))
     if doc_kind(doc) == "assembly":
         seen = {doc.GetPathName().lower()}
         for c in SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2"):
@@ -1428,10 +1428,13 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
 
                     SW.activate(model)
                     try:
-                        made = flat_pattern(export=str(target))["exported"]
+                        blank = flat_pattern(export=str(target))
                     except SwError as err:
                         raise SwError(f"No flat blank for {part_no}: {err}") from None
-                    got, made_files = {}, [Path(f["file"]) for f in made.get("files", [made])]  # one for each sheet metal body
+                    made = blank["exported"]
+                    blanks = made.get("files", [made])  # one for each sheet metal body
+                    got, made_files = {k: blank[k] for k in ("warning", "note") if k in blank}, [Path(f["file"]) for f in blanks]
+                    warnings += [f"{Path(f['file']).name}: {f['note']}" for f in blanks if f.get("note")]  # lines of cross breaks that are not in the file
                 else:
                     SW.activate(ddoc if kind in ("pdf", "dxf") else model)
                     # an STL is not moved into positive coordinates, whatever the user's option is

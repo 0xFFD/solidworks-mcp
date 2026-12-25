@@ -1067,6 +1067,48 @@ def test_blank_replaces_an_older_file_only_when_it_is_complete(plain_objects, mo
     assert p.read_text() == "older" and len(list(tmp_path.iterdir())) == 4
 
 
+def _dxf(*entities: list) -> bytes:
+    """A DXF file the way SolidWorks writes it, with these things in it, each with a handle of its own."""
+    body = [x for k, e in enumerate(entities) for x in [("0", e[0]), ("5", f"{100 + k + len(entities) * 16:X}"), ("330", "1F"), ("8", "0"), *e[1:]]]
+    codes = [("0", "SECTION"), ("2", "HEADER"), ("0", "ENDSEC"), ("0", "SECTION"), ("2", "ENTITIES"), *body, ("0", "ENDSEC"), ("0", "EOF")]
+    return "".join(f"{a:>3}\r\n{b}\r\n" for a, b in codes).encode()
+
+
+def _drawn(kind: str, ax: float, ay: float, bx: float, by: float) -> list:
+    return ["LINE", ("6", kind), ("62", "7"), ("10", f"{ax}"), ("20", f"{ay}"), ("11", f"{bx}"), ("21", f"{by}")]
+
+
+def test_of_all_sketches_only_the_creases_are_in_the_blank(monkeypatch, tmp_path: Path):
+    """With the lines of cross breaks SolidWorks writes every sketch that no feature uses, hidden ones as well."""
+    outline = [_drawn("Continuous", *p) for p in ((0, 0, 100, 0), (100, 0, 100, 60), (100, 60, 0, 60), (0, 60, 0, 0))]
+    creases = [_drawn("CENTERX2", 0, 0, 100, 60), _drawn("CENTERX2", 100, 0, 0, 60)]
+    layout = [["CIRCLE", ("6", "Continuous"), ("40", "3.0")], _drawn("Continuous", 0, 0, 100, 60), _drawn("CENTERX2", 0, 30, 100, 30),
+              ["POLYLINE", ("66", "1"), ("0", "VERTEX"), ("10", "1.0"), ("0", "VERTEX"), ("10", "1.0"), ("0", "SEQEND")]]
+    whole = [layout[0], outline[0], creases[0], *layout[1:3], *outline[1:], layout[3], creases[1]]
+
+    def export(path, model, action, one, align, x, y, opts, views):
+        Path(path).write_bytes(_dxf(*(whole if opts & 8 else outline)))
+        return True
+
+    doc = Obj(ExportToDWG2=export, GetPathName=lambda: "x.sldprt", ClearSelection2=lambda all_: None)
+    monkeypatch.setattr(com.SolidWorks, "part", lambda self, d: d)
+    monkeypatch.setattr(SW, "_C", Obj(swExportToDWG_ExportSheetMetal=1))
+    p, lengths = tmp_path / "panel.dxf", [116.619, 116.619]
+    write = lambda q=p, lengths=lengths: sm._write_blanks(doc, q, [("", None)], False, {"": lengths})[0]
+    entities = lambda data: [e for _, _, e in sm._dxf_entities(data.split(b"\n"))]
+    assert "note" not in write() and entities(p.read_bytes()) == entities(_dxf(outline[0], creases[0], *outline[1:], creases[1])) and p.read_bytes().endswith(b"  0\r\nEOF\r\n")
+    assert write(lengths=[116.619, 116.619, 50.0])["note"] == "1 of the 3 lines of its cross breaks are not in the file."
+    write(lengths=[])
+    assert entities(p.read_bytes()) == entities(_dxf(*outline))
+    with pytest.raises(SwError, match="writes the sketches of the part, which would be cut out with the blank. Export to .dxf"):
+        write(tmp_path / "panel.dwg")
+    whole = [*outline, *creases]
+    assert write(tmp_path / "panel.dwg")["bytes"] == len(_dxf(*whole)) and sorted(f.name for f in tmp_path.iterdir()) == ["panel.dwg", "panel.dxf"]
+    whole = [*outline[1:], *creases]
+    with pytest.raises(SwError, match="wrote the blank in two ways"):
+        write()
+
+
 # ------------------------------------------------------------------------------------------ values that would be ignored
 
 
@@ -1149,7 +1191,8 @@ def open_pair(monkeypatch, plain_objects):
         return Obj(Name=name), [[0, 0, 0], [1, 1, 1]], name
 
     data = Obj(AccessSelections=lambda *_: True, ReleaseSelectionAccess=lambda: None, FixedFace=Obj(Normal=[0, 1, 0]), Bends=[])
-    part = Obj(FirstFeature=lambda: _tree(*tree).FirstFeature(), GetType=lambda: 1, SketchManager=Obj(ActiveSketch=None), GetPathName=lambda: "two.sldprt", tree=tree, shown=shown)
+    part = Obj(FirstFeature=lambda: _tree(*tree).FirstFeature(), GetType=lambda: 1, SketchManager=Obj(ActiveSketch=None), GetPathName=lambda: "two.sldprt", tree=tree, shown=shown, steps=[])
+    part.Extension = Obj(StartRecordingUndoObject=lambda: part.steps.append("start"), FinishRecordingUndoObject2=lambda *a: part.steps.append(a))
     monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
     monkeypatch.setattr(sm.g, "bodies", lambda doc, hidden=False: [sheet(o) for o in of])
     monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: Obj(Name=name, GetDefinition=lambda: data))
@@ -1205,6 +1248,34 @@ def test_unfold_goes_by_the_body_that_is_named(open_pair, monkeypatch):
     monkeypatch.setattr(sm.g, "bodies", lambda doc, hidden=False: one)
     with pytest.raises(SwError, match="'body:Nope' is not a visible sheet metal body"):
         sm.flat_pattern(action="unfold", body="body:Nope")
+
+
+def test_cross_breaks_belong_to_the_body_they_are_on(open_pair, monkeypatch):
+    sm.flat_pattern(action="fold")
+    crease = Obj(Name="Cross Break1", GetTypeName2=lambda: "CrossBreak", IsSuppressed=lambda: False,
+                 GetDefinition=lambda: Obj(Face=Obj(GetBody=lambda: Obj(Name="Fold1")), BreakAngle=math.radians(3), BreakRadius=0.002, ReverseDirection=False))
+    tree, wrote = sm.g.iter_features, []
+    monkeypatch.setattr(sm.g, "iter_features", lambda doc: [*tree(doc), crease])
+    monkeypatch.setattr(sm, "_crease_lines", lambda feat: [[[0, 0, 0], [100, 60, 0]]] * 2)
+    monkeypatch.setattr(SW, "_C", Obj(swThisConfiguration=1, swLengthUnit=0))
+    open_pair.GetUserUnit = lambda kind: Obj(GetConversionFactor=lambda: 1000 / 25.4)  # a part in inches, and so is its file
+    monkeypatch.setattr(sm, "_write_blanks", lambda doc, p, blanks, select, creases: wrote.append(creases) or [{"file": p.name}] * len(blanks))
+    out = sm.flat_pattern(body="Fold1", bend_schedule=True, export="one.dxf")
+    assert out["cross_breaks"] == [{"name": "Cross Break1", "angle": 3.0, "radius": 2.0, "direction": "down"}] and wrote[-1] == {"Fold1": [pytest.approx(116.619 / 25.4, abs=1e-4)] * 2}
+    assert "cross_breaks" not in sm.flat_pattern(body="Fold2", bend_schedule=True, export="two.dxf") and not any(wrote[-1].values())
+    both = sm.flat_pattern(bend_schedule=True, export="both.dxf")
+    assert ["cross_breaks" in b for b in both["bodies"]] == [False, True] and "cross_breaks" not in both and [len(v) for v in wrote[-1].values()] == [0, 2]
+
+
+def test_measuring_a_blank_stays_out_of_the_undo_list(open_pair):
+    sm.flat_pattern(action="fold")
+    open_pair.steps.clear()
+    sm.flat_pattern()
+    assert open_pair.steps == ["start", ("Measure the blank", True)]
+    sm.flat_pattern(action="flatten", body="Fold1")  # what was asked for can be undone
+    with pytest.raises(SwError, match="'Nope' is not a sheet metal body"):
+        sm.flat_pattern(body="Nope")
+    assert len(open_pair.steps) == 4
 
 
 def test_an_unfolded_sheet_is_not_measured(open_pair, monkeypatch):

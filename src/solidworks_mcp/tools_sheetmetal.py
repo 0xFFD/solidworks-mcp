@@ -6,6 +6,7 @@ import contextlib
 import math
 import os
 import re
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple
@@ -93,6 +94,18 @@ def _set_flat(doc: Any, fp: Any, flat: bool) -> None:
     doc.ForceRebuild3(False)
 
 
+@contextlib.contextmanager
+def _unrecorded(doc: Any) -> Iterator[None]:
+    """Around flattening a part to measure it and forming it again: the steps stay out of the undo list, where the next undo
+    would take back the last of them, and with it leave the part flat."""
+    ext = SW.cast(doc.Extension, "IModelDocExtension")
+    ext.StartRecordingUndoObject()
+    try:
+        yield
+    finally:
+        ext.FinishRecordingUndoObject2("Measure the blank", True)
+
+
 def _show_flat(doc: Any, fps: list[Any], flat: list[Any]) -> None:
     """Show these of the part's flat patterns flat, and the other bodies formed."""
     for fp in fps:
@@ -163,8 +176,7 @@ def _take_back(doc: Any, before: dict[int, str]) -> list[str]:
 
     while new := made():
         name = new[-1].Name
-        doc.ClearSelection2(True)
-        new[-1].Select2(False, 0)
+        g.pick_feature(doc, new[-1])
         doc.Extension.DeleteSelection2(0)
         if g.feature_by_name(doc, name) is not None:
             kept.append(name)
@@ -918,9 +930,9 @@ def flat_pattern(
     action: Annotated[Literal["info", "flatten", "unfold", "fold"], Field(description=(
         "info: sheet metal data and flat blank size (the model is left as it was); flatten / fold: show the part flat or formed. "
         "unfold: open bends so that a hole, slot or notch across them can be sketched and cut in the flat sheet; fold then closes them again."))] = "info",
-    export: Annotated[str | None, Field(description="Also write the flat blank to this .dxf or .dwg file, with bend lines and forming tool outlines (the part must be saved first). An older file is replaced once the new one is complete.")] = None,
+    export: Annotated[str | None, Field(description="Also write the flat blank to this .dxf or .dwg file, with bend lines, the lines of cross breaks and forming tool outlines, without the part's sketches (it must be saved first). An older file is replaced once the new one is complete.")] = None,
     body: Annotated[str | None, Field(description="In a part with several sheet metal bodies: the one to report, flatten, unfold, fold and export ('body:Name'; a body takes the name of its last feature, so unfold and fold rename it). Default is all: a row for each, and a file for each blank, named after its body.")] = None,
-    bend_schedule: Annotated[bool, Field(description="Also list every bend for the press brake: order, angle (how far it bends from flat), direction, inside radius, K-factor, bend allowance (or deduction) and its lines on the flat blank.")] = False,
+    bend_schedule: Annotated[bool, Field(description="Also list every bend for the press brake: order, angle (how far it bends from flat), direction, inside radius, K-factor, bend allowance (or deduction) and its lines on the flat blank; and the cross breaks.")] = False,
     bends: Annotated[list[str] | None, Field(min_length=1, description="unfold: the bends to open, by their names in bend_schedule (['EdgeBend1']); default is all.")] = None,
     fixed: Annotated[str | None, Field(description="unfold: the flat face of the sheet that stays in place ('face@x,y,z'); default is the largest of the wall the part was begun with.")] = None,
 ) -> dict:
@@ -930,6 +942,11 @@ def flat_pattern(
     is seen from in drawings, 'down' bends away from it. Cuts across a bend: unfold, sketch and extrude(cut=true) in the
     flat sheet, fold (drawn on the folded part they come out distorted in the blank)."""
     doc = SW.active("part")
+    with _unrecorded(doc) if action == "info" else contextlib.nullcontext():
+        return _flat_pattern(doc, action, export, body, bend_schedule, bends, fixed)
+
+
+def _flat_pattern(doc: Any, action: str, export: str | None, body: str | None, bend_schedule: bool, bends: list[str] | None, fixed: str | None) -> dict:
     sm = _sheet_metal_feature(doc)
     if action != "unfold" and (bends or fixed):
         raise SwError("bends and fixed are for action='unfold'; fold closes what was unfolded, with the same face in place.")
@@ -973,9 +990,13 @@ def flat_pattern(
                 raise SwError(f"SolidWorks flattens one body at a time; say which with body=. Sheet metal bodies: {', '.join(n for n, _, _ in chosen)}.")
             elif not chosen:
                 raise SwError("SolidWorks does not say which bodies the part's flat patterns belong to.")
-        rows = []
+        rows, breaks = [], {name: _cross_breaks(doc, name) for name, _, _ in chosen}  # while the walls are where they were creased
+        creases = {}
+        if export and any(breaks.values()):
+            unit = 1000 / SW.cast(doc.GetUserUnit(SW.C.swLengthUnit), "IUserUnit").GetConversionFactor()  # mm in one unit of the document, which the file is in
+            creases = {name: [math.dist(*line) / unit for b in there for line in _crease_lines(g.feature_by_name(doc, b["name"]))] for name, there in breaks.items()}
         for name, sheet, fp in chosen:
-            rows.append({"body": name} | _blank(doc, sheet, fp, bend_schedule))
+            rows.append({"body": name} | _blank(doc, sheet, fp, bend_schedule) | ({"cross_breaks": breaks[name]} if bend_schedule and breaks[name] else {}))
             if several:
                 _set_flat(doc, fp, False)
     except Exception:
@@ -992,7 +1013,7 @@ def flat_pattern(
         out |= {"unfolded": list(left), "warning": f"{_left_open(left)} {_FOLD}"} | ({"state": "unfolded"} if out["state"] == "formed" else {})
     if export:
         try:
-            files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], select=several)
+            files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], several, creases)
         except Exception:
             _show_flat(doc, fps, was_flat[:1])
             raise
@@ -1231,37 +1252,92 @@ def _fold_back(doc: Any, left: dict[str, str]) -> dict:
     return out | {"folded": [b for names in made.values() for b in names], "box_mm": box}
 
 
-def _write_blanks(doc: Any, path: Path, blanks: list[tuple[str, Any]], select: bool) -> list[dict]:
+def _dxf_entities(lines: list[bytes]) -> Iterator[tuple[int, int, tuple[tuple[bytes, bytes], ...]]]:
+    """What is drawn in a DXF file, given as its lines: from which line to which each thing goes, and its values without the handles."""
+    codes = [(a.strip(), b.strip()) for a, b in zip(lines[::2], lines[1::2])]
+    first = codes.index((b"2", b"ENTITIES")) + 1
+    last = codes.index((b"0", b"ENDSEC"), first)
+    starts = [i for i in range(first, last) if codes[i][0] == b"0" and codes[i][1] not in (b"VERTEX", b"SEQEND", b"ATTRIB")]  # these belong to the one before
+    for i, j in zip(starts, [*starts[1:], last]):
+        yield 2 * i, 2 * j, tuple(c for c in codes[i:j] if c[0] not in (b"5", b"330", b"360"))
+
+
+def _only_creases(whole: bytes, plain: bytes, creases: list[float]) -> tuple[bytes, int, int]:
+    """The DXF file of a blank that was written with sketches, brought down to what the plain one has and the lines of the cross
+    breaks, known by their lengths. SolidWorks writes every sketch that no feature uses, hidden and suppressed ones too
+    (measured), and a laser would cut them. Also how many things were taken out, and how many creases are not in it."""
+    lines, left, others = whole.split(b"\n"), list(creases), []
+    there = Counter(e for _, _, e in _dxf_entities(plain.split(b"\n")))
+    for start, end, e in _dxf_entities(lines):
+        if there[e]:
+            there[e] -= 1
+            continue
+        d = dict(e)
+        long = math.dist(*([float(d[c]) for c in ends] for ends in ((b"10", b"20"), (b"11", b"21")))) if e[0][1] == b"LINE" and not d.get(b"6", b"Continuous").lower().startswith(b"continuous") else 0.0
+        if (one := next((x for x in left if math.isclose(x, long, rel_tol=1e-4)), None)) is not None:
+            left.remove(one)
+        else:
+            others.append((start, end))
+    if sum(there.values()):
+        raise SwError("SolidWorks wrote the blank in two ways when it was asked for the lines of the cross breaks; suppress those (feature_action) to export it without.")
+    for start, end in reversed(others):
+        del lines[start:end]
+    return b"\n".join(lines), len(others), len(left)
+
+
+def _write_blanks(doc: Any, path: Path, blanks: list[tuple[str, Any]], select: bool, creases: dict[str, list[float]] | None = None) -> list[dict]:
     """Export the flat patterns, each to a file named after its body when there are several, for SolidWorks puts the second
     blank of a file on a paper sheet, where cutting software does not look. They are written under other names and only take
-    the place of older files when all are there: a failed export leaves those as they were."""
+    the place of older files when all are there: a failed export leaves those as they were. `creases` has the lengths, in the
+    unit of the document, of the lines of cross breaks on each body: they come with the sketches only, so the others are taken out."""
     targets: list[Path] = []
     for name, _ in blanks:
         q = path if len(blanks) == 1 else path.with_name(path.stem + "_" + re.sub(r"[^\w.-]+", "_", name) + path.suffix)
         targets.append(q if q not in targets else q.with_name(f"{q.stem}_{len(targets) + 1}{q.suffix}"))
     drafts = [q.with_name(f"{q.stem}~{os.getpid()}{q.suffix}") for q in targets]
+    both = [path.with_name(f"{path.stem}~{os.getpid()}{k}.dxf") for k in ("a", "b")]
     files: list[dict] = []
+    notes: list[str | None] = []
+
+    def write(fp: Any, to: Path, q: Path, sketches: bool) -> None:
+        to.unlink(missing_ok=True)
+        doc.ClearSelection2(True)
+        if select:  # of several flat patterns the selected one is exported
+            fp.Select2(False, 0)
+        # flat geometry, bend lines, merge coplanar faces, forming tools; sketches, and with the bit that the help has for hidden ones
+        # those of features stay out, the outlines of gussets among them (measured)
+        opts = 1 | 4 | 16 | 64 | (8 | 8192 if sketches else 0)
+        ok = SW.part(doc).ExportToDWG2(str(to), doc.GetPathName(), SW.C.swExportToDWG_ExportSheetMetal, True, None, False, False, opts, None)
+        doc.ClearSelection2(True)
+        if not ok or not to.exists():
+            raise SwError(f"SolidWorks could not export the flat pattern to {q.name}." + (" The older file is unchanged." if q.exists() else ""))
+
     try:
-        for (_, fp), draft, q in zip(blanks, drafts, targets):
-            draft.unlink(missing_ok=True)
-            doc.ClearSelection2(True)
-            if select:  # of several flat patterns the selected one is exported
-                fp.Select2(False, 0)
-            opts = 1 | 4 | 16 | 64  # flat geometry, bend lines, merge coplanar faces, forming tools
-            ok = SW.part(doc).ExportToDWG2(str(draft), doc.GetPathName(), SW.C.swExportToDWG_ExportSheetMetal, True, None, False, False, opts, None)
-            doc.ClearSelection2(True)
-            if not ok or not draft.exists():
-                raise SwError(f"SolidWorks could not export the flat pattern to {q.name}." + (" The older file is unchanged." if q.exists() else ""))
-        for draft, q in zip(drafts, targets):
+        for (name, fp), draft, q in zip(blanks, drafts, targets):
+            lengths = (creases or {}).get(name) or []
+            others = missing = 0
+            if lengths:
+                for to, sketches in zip(both, (True, False)):
+                    write(fp, to, q, sketches)
+                clean, others, missing = _only_creases(*(f.read_bytes() for f in both), lengths)
+            if lengths and q.suffix.lower() == ".dxf":
+                draft.write_bytes(clean)
+            elif others:
+                raise SwError("With the lines of the cross breaks SolidWorks writes the sketches of the part, which would be cut out with the blank. "
+                              "Export to .dxf, where they are taken out again, or delete them first.")
+            else:
+                write(fp, draft, q, bool(lengths))
+            notes.append(f"{missing} of the {len(lengths)} lines of its cross breaks are not in the file." if missing else None)
+        for draft, q, note in zip(drafts, targets, notes):
             older = q.exists()
             try:
                 os.replace(draft, q)
             except OSError as e:
                 done = f" Already written: {', '.join(Path(f['file']).name for f in files)}." if files else ""
                 raise SwError(f"{q.name} could not be replaced ({e.strerror}): close it in the program that has it open, or export to another name.{done}") from None
-            files.append({"file": str(q), "bytes": q.stat().st_size} | ({"replaced": True} if older else {}))
+            files.append({"file": str(q), "bytes": q.stat().st_size} | ({"replaced": True} if older else {}) | ({"note": note} if note else {}))
     finally:
-        for draft in drafts:
+        for draft in [*drafts, *both]:
             draft.unlink(missing_ok=True)
     return files
 
@@ -1623,53 +1699,109 @@ def _break_corners(doc: Any, body: Any, walls: list[Any], size: float, chamfered
     return out
 
 
-def _round_walls(doc: Any, body: str) -> list[float]:
-    """The radii (mm) of the round walls through the blank of a sheet metal body: of its holes, also those that lie on a bend, and of rounded corners."""
+def _blank_walls(doc: Any, body: str, thickness: float) -> tuple[list[float], list[float]]:
+    """What the edge of a sheet metal body's blank is made of, that of its holes too, also where they lie on a bend: the
+    radii of the round walls and the lengths of the flat ones, mm."""
     several = len(_flat_patterns(doc)) > 1
     fp = next(f for name, _, f in _sheet_bodies(doc) if name == body) if several else _flat_patterns(doc)[0]
     was = _is_flat(fp)
-    try:
-        if not was:
-            _set_flat(doc, fp, True)
-        faces = SW.cast_all(fp.GetFaces() or [], "IFace2")
-        blank = SW.cast_all((SW.cast(faces[0].GetBody(), "IBody2") if faces else g.bodies(doc)[0]).GetFaces(), "IFace2")
-        n = _unit(list(max((f for f in blank if _is_plane(f)), key=lambda f: f.GetArea()).Normal))
-        rounds = [list(s.CylinderParams) for f in blank if (s := SW.cast(f.GetSurface(), "ISurface")).IsCylinder()]
-        return [to_mm(p[6]) for p in rounds if abs(_dot(_unit(p[3:6]), n)) > 0.9999]
-    finally:
-        if not was:
-            _set_flat(doc, fp, False)
+    with _unrecorded(doc):
+        try:
+            if not was:
+                _set_flat(doc, fp, True)
+            faces = SW.cast_all(fp.GetFaces() or [], "IFace2")
+            blank = SW.cast_all((SW.cast(faces[0].GetBody(), "IBody2") if faces else g.bodies(doc)[0]).GetFaces(), "IFace2")
+            planes = [f for f in blank if _is_plane(f)]
+            n = _unit(list(max(planes, key=lambda f: f.GetArea()).Normal))
+            rounds = [list(s.CylinderParams) for f in blank if (s := SW.cast(f.GetSurface(), "ISurface")).IsCylinder()]
+            return ([to_mm(p[6]) for p in rounds if abs(_dot(_unit(p[3:6]), n)) > 0.9999],
+                    [f.GetArea() * 1e6 / thickness for f in planes if abs(_dot(_unit(list(f.Normal)), n)) < 1e-4])
+        finally:
+            if not was:
+                _set_flat(doc, fp, False)
 
 
-def _relieve_corners(doc: Any, body: Any, diameter: float) -> dict:
-    """A round hole where two bends of a sheet meet at a corner, at every such corner of the body."""
+def _meeting_bends(body: Any) -> set[tuple[float, ...]]:
+    """The points (m) where two bends of a sheet touch that run in different directions: the corners that a relief takes away."""
+    touching: dict[tuple[float, ...], list[list[float]]] = {}
+    for f in SW.cast_all(body.GetFaces(), "IFace2"):
+        surf = SW.cast(f.GetSurface(), "ISurface")
+        if not surf.IsCylinder():
+            continue
+        prm = list(surf.CylinderParams)
+        axis = _unit(prm[3:6])
+        walls = [(_unit(list(w.Normal)), _on(w)) for w in _across(f) if _is_plane(w)]
+        # a bend runs smoothly into the flat walls beside it, the wall of a hole stands square to them
+        if any(abs(_dot(axis, n)) < 1e-6 and abs(abs(_dot([a - b for a, b in zip(prm[:3], at)], n)) - prm[6]) < 1e-7 for n, at in walls):
+            for _, p in _ends_along([f], axis):
+                touching.setdefault(tuple(round(c, 6) + 0.0 for c in p), []).append(axis)
+    return {p for p, axes in touching.items() if any(math.hypot(*_cross(axes[0], a)) > 1e-3 for a in axes)}
+
+
+def _added(now: list[float], before: list[float]) -> list[float]:
+    """The values that are not among those there before, each of which accounts for one."""
+    left = list(now)
+    for v in before:
+        if (k := next((k for k, x in enumerate(left) if abs(x - v) < 1e-3), None)) is not None:
+            left.pop(k)
+    return left
+
+
+def _relief_cut(shape: str, size: list[float]) -> tuple[dict[str, Any], str, tuple[int, float, int]]:
+    """What SolidWorks is told of a corner relief, what it is called, and the wall that shows it in the blank: (0 for the
+    radius of a round one or 1 for the length of a flat one, the value in mm, how many each corner has at least)."""
     C = SW.C
-    name, was = body.Name, _volume(doc)
-    held = _round_walls(doc, name)
+    if not all(math.isfinite(v) and v > 0 for v in size):
+        raise SwError("The sizes of a corner relief are larger than 0 mm.")
+    if shape == "round":
+        # of a round relief SlotWidth is the radius (measured)
+        return {"ReliefType": C.swCornerCircularRelief, "SlotWidth": mm(size[0] / 2)}, f"{size[0]:g} mm", (0, size[0] / 2, 1)
+    if shape == "square":
+        if len(size) not in (1, 2):
+            raise SwError("relief_square is [side] or [side, radius of its corners] in mm.")
+        side, radius = (size + [0.0])[:2]
+        if 2 * radius >= side:
+            raise SwError(f"Corners of radius {radius:g} mm leave nothing straight of a side of {side:g} mm; for a round hole give relief_diameter.")
+        told = {"ReliefType": C.swCornerSquareRelief, "SlotLength": mm(side), "AddFilletedCorners": radius > 0}
+        # SolidWorks starts with a size of its own for the corners, which is a diameter (measured)
+        return told | ({"CornerFilletDiameter": mm(2 * radius)} if radius else {}), f"{side:g} x {side:g} mm", (1, side - 2 * radius, 2)
+    if len(size) != 2 or size[0] <= size[1]:
+        raise SwError("relief_slot is [length, width] in mm, the length over the round ends and larger than the width.")
+    return {"ReliefType": C.swCornerObroundRelief, "SlotLength": mm(size[0]), "SlotWidth": mm(size[1])}, f"{size[0]:g} x {size[1]:g} mm", (0, size[1] / 2, 1)
+
+
+def _relieve_corners(doc: Any, body: Any, shape: str, size: list[float]) -> dict:
+    """A hole where two bends of a sheet meet at a corner, at every such corner of the body: round, square or a slot along
+    the diagonal, about the point where the bend lines cross."""
+    C = SW.C
+    told, called, (kind, value, each) = _relief_cut(shape, size)
+    larger = f"The hole has to reach past both bends where they meet: give a larger {'diameter' if shape == 'round' else shape}{' (longer)' if shape == 'slot' else ''}."
+    name, was, thickness = body.Name, _volume(doc), _sheet_size(_sheet_of(doc, body))[0]
+    meeting, held = _meeting_bends(body), _blank_walls(doc, name, thickness)[kind]
     with _all_or_nothing(doc):
         data = SW.cast(doc.FeatureManager.CreateDefinition(C.swFmCornerRelief), "ICornerReliefFeatureData")
         scope = next((b for b in g.bodies(doc) if b.Name == name), None)
         if not data.Initialize(C.swCornerReliefBendType_TwoBend) or data.SetBodyScope(scope) != C.swCornerReliefError_None:
             raise SwError(f"SolidWorks takes no corner reliefs on {name}.")
-        code, corners = data.CollectAllCorners(C.swCornerCircularRelief)  # an error code, 0 for success
+        code, corners = data.CollectAllCorners(told["ReliefType"])  # an error code, 0 for success
         if code != C.swCornerReliefError_None or not corners:
             raise SwError(f"SolidWorks finds no corner on {name} where two bends meet" + (f" (code {code})." if code else "."))
         for c in SW.cast_all(corners, "ISMCornerReliefData"):
-            c.ReliefType = C.swCornerCircularRelief
-            c.RatioToThickness = False
-            c.CenterOnBendLines = True
-            c.SlotWidth = mm(diameter / 2)  # of a round relief this is the radius (measured)
-        out = result(doc, doc.FeatureManager.CreateFeature(data), "corner relief", "The hole has to reach past both bends where they meet: give a larger diameter.")
-        corners, radii = len(corners), _round_walls(doc, _body_with(g.feature_by_name(doc, out["feature"])).Name)
-        for r in held:  # the walls that were round before
-            if (k := next((k for k, x in enumerate(radii) if abs(x - r) < 1e-3), None)) is not None:
-                radii.pop(k)
-        if sum(abs(r - diameter / 2) < 1e-3 for r in radii) < corners:
-            raise SwError(f"SolidWorks did not make {corners} round reliefs of {diameter:g} mm" + (f", but of {', '.join(f'{2 * r:.3f}' for r in sorted(set(radii))[:5])} mm" if radii else "") + ".")
+            for key, v in (told | {"RatioToThickness": False, "CenterOnBendLines": True}).items():
+                setattr(c, key, v)
+        out = result(doc, doc.FeatureManager.CreateFeature(data), "corner relief", larger)
+        corners = len(corners)
+        if meeting & _meeting_bends(_body_with(g.feature_by_name(doc, out["feature"]))):
+            raise SwError(f"The {shape} reliefs of {called} are too small: the bends still touch each other. {larger}")
+        walls = _added(_blank_walls(doc, _body_with(g.feature_by_name(doc, out["feature"])).Name, thickness)[kind], held)
+        if sum(abs(w - value) < 1e-3 for w in walls) < each * corners:
+            found = sorted({round((2 - kind) * w, 3) for w in walls})[:5]
+            raise SwError(f"SolidWorks did not make {corners} {shape} reliefs of {called}"
+                          + (f": it cut {'holes' if kind == 0 else 'sides'} of {', '.join(f'{w:g}' for w in found)} mm" if found else "") + f". {larger}")
         if "rebuild" in out or not out["volume_mm3"] < was:
             raise SwError(f"The corner relief removes nothing ({out.get('rebuild', 'no change of volume')}).")
         if faults := _body_faults(doc):
-            raise SwError(f"The body check finds {faults} faults after the corner relief; give another diameter.")
+            raise SwError(f"The body check finds {faults} faults after the corner relief; give another size.")
         gone = was - out["volume_mm3"]
         out |= _flat_of(_body_with(g.feature_by_name(doc, out["feature"])))
     return out | {"corners": corners, "removed_mm3": round(gone, 3)}
@@ -1679,22 +1811,26 @@ def _relieve_corners(doc: Any, body: Any, diameter: float) -> dict:
 def closed_corner(
     faces: Annotated[list[str] | None, Field(description=(
         "Without the options below: end faces of flanges at the corners to close ('face@x,y,z'; list_faces near the corner shows the small end faces). "
-        "With them: flat faces of the walls meant, or with relief_diameter one face of the body meant."))] = None,
+        "With them: flat faces of the walls meant, or for reliefs one face of the body meant."))] = None,
     break_radius: Annotated[float | None, Field(gt=0, description="Instead: round the sharp outside corners of the sheet (of the walls in faces, default all) with this radius, mm.")] = None,
     break_chamfer: Annotated[float | None, Field(gt=0, description="Instead: cut those corners off this far along both sides, mm.")] = None,
     relief_diameter: Annotated[float | None, Field(gt=0, description="Instead: a round relief hole of this diameter in mm wherever two bends meet at a corner of the body, so that the corners do not tear.")] = None,
+    relief_square: Annotated[list[float] | None, Field(description="Instead: a square relief there, [side] or [side, radius of its corners] in mm, with a diagonal along that of the corner: in a square corner its sides run along the bends.")] = None,
+    relief_slot: Annotated[list[float] | None, Field(description="Instead: a slot with round ends there, [length over the ends, width] in mm, along the diagonal of the corner.")] = None,
 ) -> dict:
     """Corners of a sheet metal box or tray. With faces alone: close the gaps where two flanges meet, by extending one
     flange's end face up to the other (sealed avionics enclosures, drip-proof trays). Or break the sharp corners of the
-    outline (break_radius=3), or put corner reliefs where the bends meet; the blank and its DXF then have them too."""
+    outline (break_radius=3), or put corner reliefs where the bends meet (round, square or slots, about the crossing of the
+    bend lines); the blank and its DXF then have them too."""
     doc = SW.active("part")
     _sheet_metal_feature(doc)
-    ways = {"break_radius": break_radius, "break_chamfer": break_chamfer, "relief_diameter": relief_diameter}
+    reliefs = {"round": None if relief_diameter is None else [relief_diameter], "square": relief_square, "slot": relief_slot}
+    ways = {"break_radius": break_radius, "break_chamfer": break_chamfer, "relief_diameter": relief_diameter, "relief_square": relief_square, "relief_slot": relief_slot}
     chosen = [k for k, v in ways.items() if v is not None]
     if len(chosen) > 1:
         raise SwError(f"Give one of {' and '.join(chosen)}, and use one call for each.")
     if not chosen and not faces:
-        raise SwError("Give faces (the end faces of flanges to extend), or break_radius, break_chamfer or relief_diameter.")
+        raise SwError("Give faces (the end faces of flanges to extend), or break_radius, break_chamfer, relief_diameter, relief_square or relief_slot.")
     if chosen:
         refs = [g.resolve(doc, f) for f in faces or []]
         if wrong := [r.label for r in refs if r.kind != "face" or not _is_plane(r.obj)]:
@@ -1704,8 +1840,9 @@ def closed_corner(
         found = [b for b in sheets if b.Name in named] if named else sheets
         if len(found) != 1 or len(named) > 1:
             raise SwError(f"Say with faces= which sheet metal body is meant, one at a time: {', '.join(b.Name for b in sheets) or 'none is visible'}.")
-        if relief_diameter:
-            return _relieve_corners(doc, found[0], relief_diameter)
+        for shape, size in reliefs.items():
+            if size is not None:
+                return _relieve_corners(doc, found[0], shape, size)
         return _break_corners(doc, found[0], [r.obj for r in refs], break_radius or break_chamfer, bool(break_chamfer))
     before = _last_feature(doc).Name
     doc.ClearSelection2(True)
@@ -1723,6 +1860,271 @@ def closed_corner(
     if errs := [err for fp in _flat_patterns(doc) if (err := feature_error(fp))]:
         out["warning"] = f"The part no longer flattens cleanly ({errs[0]})."
     return out
+
+
+def _cross_breaks(doc: Any, body: str = "") -> list[dict]:
+    """The cross breaks of a part or of one of its bodies, the suppressed ones left out. Their direction is told as of bends: 'up'
+    towards the side the flat pattern is seen from, whichever side of the sheet was picked for them (measured)."""
+    out = []
+    for f in g.iter_features(doc):
+        if f.GetTypeName2() == "CrossBreak" and not f.IsSuppressed():
+            d = SW.cast(f.GetDefinition(), "ICrossBreakFeatureData")
+            # no body has it among its features, and it names no parents: the wall it is on tells
+            if body and (wall := SW.cast(d.Face, "IFace2")) is not None and SW.cast(wall.GetBody(), "IBody2").Name != body:
+                continue
+            out.append({"name": f.Name, "angle": round(to_deg(d.BreakAngle), 4), "radius": round(to_mm(d.BreakRadius), 4), "direction": "up" if d.ReverseDirection else "down"})
+    return out
+
+
+@tool(WRITES)
+def cross_break(
+    faces: Annotated[list[str], Field(min_length=1, description="The flat walls to break, a face of each ('face@x,y,z', on either side of the sheet). A wall takes one cross break.")],
+    angle: Annotated[float, Field(gt=0, lt=90, description="How far each crease is bent, degrees (usually 1 to 5).")],
+    radius: Annotated[float | None, Field(gt=0, description="Inside radius of the creases, mm; default is the sheet's bend radius.")] = None,
+    direction: Annotated[Literal["up", "down"], Field(description="Which way it is creased, as flat_pattern tells it of bends: up is towards up_is, the side the flat pattern is seen from.")] = "down",
+) -> dict:
+    """Cross break: two shallow creases from corner to corner that stiffen a flat panel and keep it from drumming (duct
+    walls, covers, access panels). SolidWorks draws them and leaves the solid flat, so mass, size and blank do not change:
+    the lines come with drawing views and the flat DXF, and the flat pattern view has the note with angle and radius.
+    Break the panel before holes are cut where the lines run."""
+    doc = SW.active("part")
+    _sheet_metal_feature(doc)
+    refs = [g.resolve(doc, f) for f in faces]
+    if wrong := [r.label for r in refs if r.kind != "face" or not _is_plane(r.obj)]:
+        raise SwError(f"{', '.join(wrong)} is not a flat face.")
+    if wrong := [r.label for r in refs if not SW.cast(r.obj.GetBody(), "IBody2").IsSheetMetal()]:
+        raise SwError(f"{', '.join(wrong)} is not on a sheet metal body.")
+    made = []
+    with _all_or_nothing(doc):
+        for face in faces:
+            ref = g.resolve(doc, face)  # the faces are other objects after a feature
+            r = radius or _sheet_size(_sheet_under(doc, ref.obj))[1]
+            doc.ClearSelection2(True)
+            ref.select(doc, append=False)
+            f = doc.FeatureManager.InsertCrossBreak(rad(angle), mm(r))
+            out = result(doc, f, "cross break", f"{face}: pick the side of a wall, not the cut edge of the sheet, on a wall that has no cross break yet on either side.")
+            f = g.feature_by_name(doc, out["feature"])
+            if "rebuild" in out:  # it is made all the same, with lines that end in the air
+                raise SwError(f"The lines from corner to corner do not lie on {face} all the way: a hole, a notch or an inside corner is in their way. "
+                              "Break the wall before cutting holes, or pick one with a plain outline.")
+            if direction == "up":
+                data = SW.cast(f.GetDefinition(), "ICrossBreakFeatureData")
+                data.AccessSelections(doc, None)
+                data.ReverseDirection = True
+                if not f.ModifyDefinition(data, doc, None):
+                    data.ReleaseSelectionAccess()
+                    raise SwError(f"SolidWorks did not turn the cross break of {face} up.")
+            now = next(b for b in _cross_breaks(doc) if b["name"] == out["feature"])
+            if abs(now["angle"] - angle) > 1e-3 or abs(now["radius"] - r) > 1e-3 or now["direction"] != direction:
+                raise SwError(f"SolidWorks made the cross break of {face} with {now['angle']:g} degrees, radius {now['radius']:g} mm, {now['direction']}.")
+            made.append(now | {"lines": _crease_lines(g.feature_by_name(doc, out["feature"]))})
+    return out | {"cross_breaks": made, "note": "The solid stays flat: SolidWorks only draws the creases."}
+
+
+def _crease_lines(feat: Any) -> list[list[list[float]]]:
+    """Both ends of each line of a cross break, model mm."""
+    sketch = next(s for s in _sub_features(feat) if s.GetTypeName2() == "ProfileFeature")
+    sk = SW.cast(sketch.GetSpecificFeature2(), "ISketch")
+    frame = SketchFrame(sk)
+    lines = [SW.cast(s, "ISketchLine") for s in SW.cast_all(sk.GetSketchSegments() or [], "ISketchSegment") if s.GetType() == SW.C.swSketchLINE]
+    ends = [[SW.cast(p, "ISketchPoint") for p in (line.GetStartPoint2(), line.GetEndPoint2())] for line in lines]
+    return [[[round(to_mm(c), 3) + 0.0 for c in frame.to_model([p.X, p.Y, p.Z])] for p in two] for two in ends]
+
+
+class _Inside(NamedTuple):
+    """The inside of a bend between two flat walls, in metres."""
+
+    axis: list[float]  # a point on the axis of the bend
+    along: list[float]  # its direction
+    radius: float
+    normals: list[list[float]]  # of the two walls, towards the inside
+    away: list[list[float]]  # in each wall, square to the bend and away from it
+    corner: list[float]  # a point of the line where the planes of the walls would meet
+    angle: float  # between the walls, radians
+
+    def at(self, along: float) -> list[float]:
+        """The point of the corner line that lies this far along the bend."""
+        return [c + (along - _dot(self.corner, self.along)) * d for c, d in zip(self.corner, self.along)]
+
+
+def _across(face: Any) -> list[Any]:
+    """The faces on the other side of a face's edges."""
+    return SW.cast_all([f for e in SW.cast_all(face.GetEdges() or [], "IEdge") for f in e.GetTwoAdjacentFaces2() or []
+                        if f is not None and SW.app.IsSame(f, face) != 1], "IFace2")
+
+
+def _inside_of(a: Any, b: Any, thickness: float) -> _Inside:
+    """The bend between two flat faces that lie on the same side of the sheet, the inside or the outside of the bend."""
+    beyond, normals = _across(b), [_unit(list(f.Normal)) for f in (a, b)]
+    round_ = [list(s.CylinderParams) for f in _across(a) if (s := SW.cast(f.GetSurface(), "ISurface")).IsCylinder() and any(SW.app.IsSame(f, x) == 1 for x in beyond)]
+    # the round back of a gusset that is there already touches both walls as well, and leans towards them
+    prm = next((p for p in round_ if all(abs(_dot(_unit(p[3:6]), n)) < 1e-6 for n in normals)), None)
+    if prm is None:
+        raise SwError("The two faces do not meet at a bend: pick the flat walls on both sides of one, both on the same side of the sheet.")
+    p, along, r = prm[:3], _unit(prm[3:6]), prm[6]
+    if _dot([x - y for x, y in zip(p, _on(a))], normals[0]) < 0:  # the axis is behind the outside of a bend
+        normals, r = [[-c for c in n] for n in normals], r - thickness
+    turn = _dot(*normals)
+    if turn < -0.99:
+        raise SwError("The walls are folded back on each other, which leaves no room for a gusset.")
+    corner = [c - r * (x + y) / (1 + turn) for c, x, y in zip(p, *normals)]
+    away = [_unit([c - r * x - v for c, x, v in zip(p, n, corner)]) for n in normals]
+    return _Inside(p, along, r, normals, away, corner, math.pi - math.acos(max(-1.0, min(1.0, turn))))
+
+
+def _inner_faces(body: Any, bend: _Inside, near: list[float]) -> tuple[list[Any], list[Any]]:
+    """The faces of a bend's inside, which gussets divide, and the two walls beside it: of several faces in the plane of a wall
+    the one nearest to a point."""
+    round_, walls = [], [[], []]
+    for f in SW.cast_all(body.GetFaces(), "IFace2"):
+        surf = SW.cast(f.GetSurface(), "ISurface")
+        if surf.IsCylinder():
+            prm = list(surf.CylinderParams)
+            if abs(prm[6] - bend.radius) < 1e-7 and math.hypot(*_cross([x - y for x, y in zip(prm[:3], bend.axis)], bend.along)) < 1e-7 and math.hypot(*_cross(_unit(prm[3:6]), bend.along)) < 1e-6:
+                round_.append(f)
+        elif surf.IsPlane():
+            for n, wall in zip(bend.normals, walls):
+                if _dot(_unit(list(f.Normal)), n) > 0.999999 and abs(_dot([x - y for x, y in zip(_on(f), bend.corner)], n)) < 1e-7:
+                    wall.append(f)
+    return round_, [min(w, key=lambda f: math.dist(list(f.GetClosestPointOn(*near))[:3], near), default=None) for w in walls]
+
+
+def _ends_along(faces: list[Any], along: list[float]) -> list[tuple[float, list[float]]]:
+    """(how far along, point) of every corner of some faces, in order."""
+    points = [list(SW.cast(v, "IVertex").GetPoint())[:3] for f in faces for e in SW.cast_all(f.GetEdges() or [], "IEdge") for v in (e.GetStartVertex(), e.GetEndVertex()) if v is not None]
+    return sorted((_dot(p, along), p) for p in points)
+
+
+def _room_for(bend: _Inside, faces: tuple[list[Any], list[Any]], labels: list[str], legs: list[float], width: float, along: float) -> None:
+    """Refuse a gusset that would stand on a hole, an edge or another gusset."""
+    round_, walls = faces
+    on = lambda f, p: f is not None and math.dist(list(f.GetClosestPointOn(*p))[:3], p) < 1e-6
+    where = [round(to_mm(c), 3) + 0.0 for c in bend.at(along)]
+    start = bend.radius / math.tan(bend.angle / 2)
+    steps = lambda length: [k / n for n in [max(2, min(16, math.ceil(length / 0.0015)))] for k in range(n + 1)]
+    for shift in [(k - 0.5) * width for k in steps(width)]:
+        foot = bend.at(along + shift)
+        axis = [c + (along + shift - _dot(bend.axis, bend.along)) * d for c, d in zip(bend.axis, bend.along)]
+        deepest = [c + bend.radius * x for c, x in zip(axis, _unit([x - y for x, y in zip(foot, axis)]))]
+        if not any(on(f, deepest) for f in round_):
+            raise SwError(f"A gusset {to_mm(width):g} mm wide does not fit at {where}: the bend ends there, or a cut or another gusset is in the way.")
+        for wall, away, leg, label in zip(walls, bend.away, legs, labels):
+            if not all(on(wall, [c + (start + (leg - start) * k) * x for c, x in zip(foot, away)]) for k in steps(leg - start)):
+                raise SwError(f"A gusset at {where} needs {to_mm(leg):g} mm of flat wall from the corner on {label}, {to_mm(width):g} mm wide: "
+                              "the wall ends before that, or a hole or another gusset is in the way.")
+
+
+@tool(WRITES)
+def sheet_metal_gusset(
+    faces: Annotated[list[str], Field(min_length=2, max_length=2, description="The two flat walls beside the bend, both on the same side of the sheet ('face@x,y,z').")],
+    size: Annotated[list[float], Field(min_length=2, max_length=2, description="How far the gusset reaches along the first and the second wall, mm, from the corner where the planes of their inner faces meet.")],
+    width: Annotated[float, Field(gt=0, description="Width of the gusset along the bend, mm; more than twice the sheet's thickness.")],
+    at: Annotated[list[list[float]] | None, Field(min_length=1, description="Where along the bend: a point [x, y, z] in model mm for the middle of each gusset, anywhere beside it; default is one in the middle of the bend.")] = None,
+    back: Annotated[Literal["rounded", "flat"], Field(description="Shape of its back: rounded over the whole width, or flat.")] = "rounded",
+) -> dict:
+    """Gussets pressed into a bend of the sheet: ribs across the inside of the bend, with the groove of the punch on the outside,
+    that stiffen brackets and flanges without added parts. As thick as the sheet. They are pressed after bending: the blank keeps
+    its size, and neither the flat DXF nor a flat pattern view shows them, so dimension them in a view of the bent part.
+    For a plate between two members of a weldment use gusset."""
+    doc = SW.active("part")
+    refs = [g.resolve(doc, f) for f in faces]
+    if wrong := [r.label for r in refs if r.kind != "face" or not _is_plane(r.obj)]:
+        raise SwError(f"{', '.join(wrong)} is not a flat face.")
+    if any(len(p) != 3 for p in at or []):
+        raise SwError("The places in at are [x, y, z] in model mm.")
+    body = SW.cast(refs[0].obj.GetBody(), "IBody2")
+    if not body.IsSheetMetal():
+        raise SwError(f"{body.Name} is not sheet metal; for a plate between two members of a weldment use gusset.")
+    thickness = mm(_sheet_size(_sheet_of(doc, body))[0])
+    bend = _inside_of(*(r.obj for r in refs), thickness)
+    legs, wide = [mm(v) for v in size], mm(width)
+    if wide <= 2 * thickness + 1e-9:
+        raise SwError(f"The groove on the outside is two thicknesses narrower than the gusset, so width must be more than {to_mm(2 * thickness):g} mm.")
+    # the groove on the outside has to begin beyond the bend as well; it is never shorter than the gusset
+    if min(legs) <= (least := (bend.radius + thickness) / math.tan(bend.angle / 2)) + 1e-9:
+        raise SwError(f"The gusset has to reach past the bend on both sides: more than {to_mm(least):.3f} mm along each wall here.")
+    ends = _ends_along(_inner_faces(body, bend, bend.corner)[0], bend.along)
+    spots = sorted(_dot([mm(c) for c in p], bend.along) for p in at) if at else [(ends[0][0] + ends[-1][0]) / 2]
+    if any(b - a < wide - 1e-9 for a, b in zip(spots, spots[1:])):
+        raise SwError(f"The places in at are less than the width of a gusset ({width:g} mm) apart along the bend.")
+    for spot in spots:  # all of them first: what is made and deleted again leaves its outline in the flat pattern
+        _room_for(bend, _inner_faces(body, bend, bend.at(spot)), faces, legs, wide, spot)
+    if min(spots[0] - ends[0][0], ends[-1][0] - spots[-1]) - wide / 2 < 1e-6:
+        raise SwError("With a gusset flush with an end of the bend SolidWorks cannot flatten the part: keep it a little away from there (0.1 mm is enough).")
+    end = "vertex@{},{},{}".format(*[to_mm(c) for c in ends[0][1]])
+    made: list[str] = []
+    with _outlines_told(doc), _all_or_nothing(doc):
+        for spot in spots:
+            made.append(_press_gusset(doc, body, bend, legs, wide, thickness, back, spot, spot - ends[0][0], end))
+            body = _body_with(g.feature_by_name(doc, made[-1]))
+        if faults := _body_faults(doc):
+            raise SwError(f"The body check finds {faults} faults after the gusset; give another size or place.")
+        out = result(doc, g.feature_by_name(doc, made[-1]), "gusset")
+        try:
+            out |= _flat_of(body)
+        except SwError as e:
+            raise SwError("The part does not flatten with the gusset in it; keep it clear of the ends of the bend and of cuts, or give another size.") from e
+    return out | {"features": made, "centers": [[round(to_mm(c), 3) + 0.0 for c in bend.at(s)] for s in spots], "size": size, "width": width}
+
+
+@contextlib.contextmanager
+def _outlines_told(doc: Any) -> Iterator[None]:
+    """Name the outlines of the gussets that a failed call has taken back: SolidWorks keeps them under the flat pattern and
+    lets nobody delete them, whether the part is shown flat or formed (measured)."""
+    outlines = lambda: [s.Name for fp in _flat_patterns(doc) for s in _sub_features(fp) if s.GetTypeName2() == "ProfileFeature"]
+    there = outlines()
+    try:
+        yield
+    except SwError as e:
+        if left := [n for n in outlines() if n not in there]:
+            raise SwError(f"{e} Of what was tried SolidWorks keeps {', '.join(left)} under the flat pattern, a sketch that cannot be deleted; blank and DXF are as before.") from e
+        raise
+
+
+def _press_gusset(doc: Any, body: Any, bend: _Inside, legs: list[float], width: float, thickness: float, back: str, spot: float, offset: float, end: str) -> str:
+    """The name of a new gusset with its middle `spot` along the bend, `offset` from the corner `end` of it. By itself SolidWorks counts from
+    the end of the bend or from the edge of a gusset, whose fate the new one would then share."""
+    C = SW.C
+    called = body.Name
+    what = (f"a gusset of {to_mm(legs[0]):g} x {to_mm(legs[1]):g} mm, {to_mm(width):g} wide, at {[round(to_mm(c), 3) + 0.0 for c in bend.at(spot)]}",
+            "give another size or place." if back == "flat" else "a rounded back has to be narrow for its depth: give a smaller width, larger legs or back='flat'.")
+
+    def insert(away: float) -> Any:
+        doc.ClearSelection2(True)
+        for wall in _inner_faces(next(b for b in g.bodies(doc) if b.Name == called), bend, bend.at(spot))[1]:
+            g.Ref(wall, "face", "the wall").select(doc)
+        f = doc.FeatureManager.InsertSheetMetalGussetFeature3(
+            True, away, False, C.swSheetMetalGussetProfileDimType_ProfileDimensions, 0.0, legs[0], False, legs[1], 0.0, False, width, thickness, False, 0.0, False, 0.0, False, 0.0,
+            C.swSheetMetalRibGussetType_Flat if back == "flat" else C.swSheetMetalRibGussetType_Rounded, False, 0.0, False, True, True)
+        doc.ClearSelection2(True)
+        return f
+
+    # it says nowhere from which of these ends it counts, and makes nothing where the gusset does not fit; half of a free length fits from both
+    free = [(p[0][0], p[-1][0]) for f in _inner_faces(body, bend, bend.at(spot))[0] if (p := _ends_along([f], bend.along))]
+    tries = [offset, *((b - a) / 2 for a, b in free if b - a > width), *(abs(spot - v) for two in free for v in two)]
+    f = next((f for away in dict.fromkeys(round(t, 7) for t in tries) if (f := insert(away)) is not None), None)
+    if f is None:
+        raise SwError(f"SolidWorks could not make {what[0]}; {what[1]}")
+    name = SW.cast(f, "IFeature").Name
+    f = g.feature_by_name(doc, name)
+    data = SW.cast(f.GetDefinition(), "ISMGussetFeatureData")
+    data.AccessSelections(doc, None)
+    data.ReferencePoint = g.resolve(doc, end).obj
+    data.OffsetDistance = offset
+    if not f.ModifyDefinition(data, doc, None):
+        data.ReleaseSelectionAccess()
+        raise SwError(f"SolidWorks could not form {what[0]}; {what[1]}")
+    f = g.feature_by_name(doc, name)
+    if err := feature_error(f):
+        raise SwError(f"SolidWorks could not form {what[0]} ({err}); {what[1]}")
+    # the volume says nothing: a wide one takes more off the outside than it adds inside
+    found = _ends_along(SW.cast_all(f.GetFaces() or [], "IFace2"), bend.along)
+    if not found:
+        raise SwError(f"SolidWorks formed nothing for {what[0]}; {what[1]}")
+    first, last = found[0][0], found[-1][0]
+    if abs((first + last) / 2 - spot) > 1e-6 or abs(last - first - width) > 1e-6:
+        raise SwError(f"SolidWorks put the gusset {to_mm((first + last) / 2 - spot):.3f} mm beside its place, {to_mm(last - first):.3f} mm wide.")
+    return name
 
 
 def _outward(edge: Any, face: Any) -> list[float]:

@@ -21,7 +21,7 @@ from .com import SW, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
 from .tools_doc import TEMPLATE_PREFS, checked_marking, write_property
-from .tools_features import _discard, _dispatch_array, _last_feature, _new_plane, _sketch_ref, result
+from .tools_features import _along, _discard, _dispatch_array, _last_feature, _new_plane, _sketch_ref, result
 from .tools_inspect import _mass_of
 from .tools_sheetmetal import (
     _all_or_nothing,
@@ -709,26 +709,34 @@ def _write_csv(path: Path, columns: list[str], rows: list[list[Any]]) -> None:
 def cut_list(
     stock_length: Annotated[float | None, Field(gt=0, description="Length of the bars you buy, mm (e.g. 6000): adds a saw plan, the bars needed of each profile and what to cut from each.")] = None,
     kerf: Annotated[float, Field(ge=0, description="Saw plan: width of a saw cut, mm.")] = 3.0,
-    save_as: Annotated[str | None, Field(description="Also write the list to this .csv file, and the saw plan to <name>_saw_plan.csv. Files of these names are replaced, and named in replaced.")] = None,
+    save_as: Annotated[str | None, Field(description="Also write the list to this .csv file, the saw plan to <name>_saw_plan.csv and the weld beads to <name>_welds.csv. Files of these names are replaced, and named in replaced.")] = None,
 ) -> dict:
     """Weldment cut list of the active part: one row per group of identical bodies with quantity, material and mass of one
     piece (mass_kg), and for members (cut to length) cut length and end-cut angles, for plates (caps, gussets, other
     bodies) size_mm [length, width, thickness] of the block they are cut from. For the fabrication BOM, buying and the
-    saw. The totals count members and plates apart. The saw plan takes each member at its full (long point) length."""
+    saw. The totals count members and plates apart. The saw plan takes each member at its full (long point) length. welds
+    has the weld beads of the part by size, with their total length and the mass of the weld metal (weld_bead)."""
     doc = SW.active("part")
     path = app().path(save_as, suffixes=(".csv",)) if save_as else None
     saws = path.with_name(f"{path.stem}_saw_plan.csv") if path and stock_length else None
+    seams = path.with_name(f"{path.stem}_welds.csv") if path and _bead_folders(doc) else None
     mark = checked_marking(doc) if path else ""
-    replaced = [p for p in (path, saws) if p and p.exists()]
+    replaced = [p for p in (path, saws, seams) if p and p.exists()]
     for p in replaced:
         tables.check_replaceable(p)
-    items = _cut_list(doc, stock=True)
-    if not items:
+    items, welds = _cut_list(doc, stock=True), _welds(doc)
+    if not items and not welds:
         raise SwError("The part has no weldment cut list; add members with structural_member.")
+    if stock_length and not items:
+        raise SwError("The bodies of this part are in no weldment cut list, so there is nothing to saw; structural_member makes members. Leave out stock_length for its weld beads.")
     members = [i for i in items if "length_mm" in i]
-    out = {"items": items, "members": sum(i["quantity"] for i in members), "plates": sum(i["quantity"] for i in items if i not in members),
-           "total_length_mm": round(sum(i["length_mm"] * i["quantity"] for i in members), 3),
-           "total_mass_kg": round(sum(i["mass_kg"] * i["quantity"] for i in items), 3)}
+    out = {"items": items} | ({"welds": welds} if welds else {})
+    if items:
+        out |= {"members": sum(i["quantity"] for i in members), "plates": sum(i["quantity"] for i in items if i not in members),
+                "total_length_mm": round(sum(i["length_mm"] * i["quantity"] for i in members), 3),
+                "total_mass_kg": round(sum(i["mass_kg"] * i["quantity"] for i in items), 3)}
+    else:
+        out["note"] = "Only the weld beads are listed: the bodies of this part are in no weldment cut list, which structural_member makes."
     if not all(i["material"] for i in items):
         out["warning"] = "No material assigned; SolidWorks used a default density for the masses. Use set_material."
     plan = _saw_plan(members, stock_length, kerf) if stock_length else []
@@ -737,15 +745,21 @@ def cut_list(
         if long := [x["item"] for p in plan for x in p.get("longer_than_stock", [])]:
             out["warning"] = " ".join(filter(None, [out.get("warning"), f"{', '.join(long)}: longer than the stock, not in the plan."]))
     if path:
-        keys = ["item", "quantity", "description", "material", "length_mm", "angle1_deg", "angle2_deg", "size_mm", "mass_kg"]
-        _write_csv(path, [k.replace("size_mm", "size L x W x T mm") for k in keys], [
-            [" x ".join(str(_plain(v)) for v in i[k]) if k == "size_mm" and k in i else i.get(k) for k in keys] for i in items])
-        out["saved"] = [str(path)]
+        out["saved"] = []
+        if items:  # a part that is only welded, of bodies that are no weldment, has none
+            keys = ["item", "quantity", "description", "material", "length_mm", "angle1_deg", "angle2_deg", "size_mm", "mass_kg"]
+            _write_csv(path, [k.replace("size_mm", "size L x W x T mm") for k in keys], [
+                [" x ".join(str(_plain(v)) for v in i[k]) if k == "size_mm" and k in i else i.get(k) for k in keys] for i in items])
+            out["saved"].append(str(path))
         if saws and plan:
             _write_csv(saws, ["profile", "material", "bars", "stock_mm", "cuts", "offcut_mm"], [
                 [p["profile"], p["material"], b["bars"], stock_length, "; ".join(f"{c['quantity']} x {_plain(c['length_mm'])} ({c['item']})" for c in b["cuts"]),
                  b["offcut_mm"]] for p in plan for b in p["cutting"]])
             out["saved"].append(str(saws))
+        if seams and welds:
+            keys = ["size_mm", "beads", "length_mm", "section_mm2", "mass_kg", "filler", "process"]
+            _write_csv(seams, keys, [[w.get(k) for k in keys] for w in welds])
+            out["saved"].append(str(seams))
         if there := [p.name for p in replaced if str(p) in out["saved"]]:
             out["replaced"] = there
         if mark:
@@ -881,6 +895,321 @@ def gusset(
     out = result(doc, feat, "gusset", "The two faces must be planar faces of different members that meet at a corner, and the legs must fit on them.")
     out["plates"] = _new_bodies(doc, before)
     _describe_new(doc, before, f"GUSSET {thickness:g} THK")
+    return out
+
+
+_BEAD_SIDES = {"one_side": "swCosmeticWeldBeadSide_selection", "both_sides": "swCosmeticWeldBeadSide_bothSides", "all_around": "swCosmeticWeldBeadSide_allAround"}
+
+
+def _bead_folders(doc: Any) -> list[tuple[Any, list[Any]]]:
+    """(weld bead folder, its beads as features): SolidWorks sorts the beads of a part into folders by their size."""
+    out = []
+    for top in g.iter_features(doc):
+        for sub in _sub_features(top) if top.GetTypeName2() == "CosmeticWeldCutList" else ():
+            if (folder := sub.GetSpecificFeature2()) is not None:
+                out.append((SW.cast(folder, "ICosmeticWeldBeadFolder"), list(_sub_features(sub))))
+    return out
+
+
+def _bead_data(bead: Any) -> Any:
+    return SW.cast(bead.GetDefinition(), "ICosmeticWeldBeadFeatureData")
+
+
+def _bead_line(bead: Any) -> list[Any]:
+    """The edges that a bead lies on, cut to its pieces. Their length is the bead's; that of its folder is rounded to the
+    document's decimals, in a part in metres to a centimetre."""
+    return [e for e in SW.cast_all(_bead_data(bead).GetReferenceEdges() or [], "IEdge") if g.edge_length(e) > 1e-9]
+
+
+def _bead_length(*beads: Any) -> float:
+    return sum(g.edge_length(e) for bead in beads for e in _bead_line(bead))
+
+
+def _weight_unit(doc: Any) -> float:
+    """What a mass per unit of length of 1 in a weld bead folder is in kg/m: the number is in the document's units."""
+    C = SW.C
+    kg = {C.swUnitsMassPropMass_Milligrams: 1e-6, C.swUnitsMassPropMass_Grams: 1e-3, C.swUnitsMassPropMass_Kilograms: 1.0, C.swUnitsMassPropMass_Pounds: 0.45359237}
+    return kg[doc.Extension.GetUserPreferenceInteger(C.swUnitsMassPropMass, 0)] / (_in_system_units(doc, C.swLengthUnit, "1") or 0.001)
+
+
+def _weld_density(doc: Any, bead: Any) -> float | None:
+    """The density in kg/m3 of the body that a bead was laid on: weld metal is taken to weigh the same. None without a material,
+    and for a bead that follows a sketch or whose faces are gone."""
+    data = _bead_data(bead)
+    under = [x for x in [*(data.GetEntitiesWeldFrom()[0] or ()), *(data.GetEntitiesWeldPath() or ())] if x is not None]
+    on = next((e for x in under for i in ("IFace2", "IEdge") if (e := SW.try_cast(x, i)) is not None), None)
+    body = SW.cast(on.GetBody(), "IBody2") if on is not None else None
+    if body is None:
+        return None
+    config = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name  # a body wants its name
+    material = body.GetMaterialPropertyName(config)[0] or SW.part(doc).GetMaterialPropertyName2("")[0]
+    return _mass_of(doc, [body]).Density if material else None
+
+
+def _weld_section(doc: Any, folder: Any, beads: list[Any]) -> tuple[float | None, list[float | None]]:
+    """The cross-section (m2) of the beads of one size, and the density of each bead. It is that of a flat fillet, unless
+    SolidWorks has another mass per length than the 1 it starts with."""
+    density = [_weld_density(doc, b) for b in beads]
+    if (one := next((d for d in density if d is not None), None)) is None:
+        return None, density
+    weight = folder.MassPerUnitLength
+    return _bead_data(beads[0]).BeadSize ** 2 / 2 if weight == 1.0 else weight * _weight_unit(doc) / _weld_reference(doc, beads), [d or one for d in density]
+
+
+def _weld_reference(doc: Any, beads: list[Any]) -> float | None:
+    """The density by which a folder keeps a given section: that of the part's own material, which does not depend on the beads
+    that are there and not suppressed; where the part has none, that of the first bead that tells its body's."""
+    return _part_density(doc) or next((d for b in sorted(beads, key=lambda b: bool(b.IsSuppressed())) if (d := _weld_density(doc, b)) is not None), None)
+
+
+def _part_density(doc: Any) -> float | None:
+    """The density of the part's own material; None when it has none, or no body goes by it."""
+    config = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name
+    if not SW.part(doc).GetMaterialPropertyName2("")[0]:
+        return None
+    return next((_mass_of(doc, [b]).Density for b in g.bodies(doc, hidden=True) if not b.GetMaterialPropertyName(config)[0]), None)
+
+
+def _kept_weight(weight: float) -> float:
+    """A mass per length as a weld bead folder can keep it. 1 is what it starts with and means that no section was given, so a
+    given one that comes to 1 (SolidWorks keeps six decimals) goes a hair beside it."""
+    return 1.000001 if round(weight, 6) == 1.0 else weight
+
+
+@contextlib.contextmanager
+def weld_sections_kept(doc: Any) -> Iterator[None]:
+    """Around a change of the units or the material of a part: of a cross-section that was given SolidWorks keeps the mass per
+    length as a bare number, which would then stand for another section."""
+
+    def told() -> dict[int, tuple[Any, float, float | None]]:
+        """The folders with a section of their own by their first bead: their weight in kg/m, and the density it goes by."""
+        return {beads[0].GetID(): (folder, folder.MassPerUnitLength * _weight_unit(doc), _weld_reference(doc, beads))
+                for folder, beads in _bead_folders(doc) if beads and folder.MassPerUnitLength != 1.0}
+
+    given = told()
+    yield
+    for bead, (folder, _, density) in (told() if given else {}).items():
+        if bead in given:
+            _, weight, was = given[bead]
+            try:
+                _tell_folder(folder, MassPerUnitLength=_kept_weight(weight * (density / was if density and was else 1) / _weight_unit(doc)))
+            except SwError as e:
+                raise SwError(f"{e} The part has changed all the same, and the mass of the beads of this size, whose section was given, is wrong until it is set there.") from None
+
+
+def _other_metals(doc: Any) -> str:
+    """The configurations of a part and their materials, when these differ."""
+    of = {n: SW.part(doc).GetMaterialPropertyName2(n)[0] for n in doc.GetConfigurationNames() or ()}
+    return ", ".join(f"{n}: {m or 'none'}" for n, m in of.items()) if len(set(of.values())) > 1 else ""
+
+
+def _welds(doc: Any) -> list[dict]:
+    """The weld beads of a part by size: how many, their total length and what the weld metal weighs. A mass per length that was
+    typed into SolidWorks may not fit the units or the material the part has now: the cross-section shown with it tells."""
+    out = []
+    for folder, beads in _bead_folders(doc):
+        beads = [b for b in beads if not b.IsSuppressed()]
+        if not beads:
+            continue
+        length, size, notes = _bead_length(*beads), _bead_data(beads[0]).BeadSize, []
+        if lost := [b.Name for b in beads if not _bead_line(b)]:
+            notes.append(f"What {' and '.join(lost)} lay on is gone: delete it (feature_action action='delete') and weld the joint again.")
+        row: dict[str, Any] = {"size_mm": round(to_mm(size), 3), "beads": len(beads) - len(lost), "length_mm": round(to_mm(length), 2)}
+        section, density = _weld_section(doc, folder, beads)
+        if section is not None:
+            row |= {"section_mm2": round(section * 1e6, 2), "mass_kg": round(section * sum(_bead_length(b) * d for b, d in zip(beads, density)), 5)}
+            if folder.MassPerUnitLength != 1.0 and (others := _other_metals(doc)):  # measured: a new material in one configuration changed the section in the other
+                notes.append("SolidWorks keeps one mass per length for all configurations, so the section that was given holds only for those of one material: that of the configuration in which it was "
+                             f"given or set_material was used last ({others}).")
+            if not 0.1 < section / size**2 < 5:
+                notes.append(f"section_mm2 does not fit a bead of {row['size_mm']:g} mm: SolidWorks keeps {folder.MassPerUnitLength:g} as the mass per length of this size, also "
+                               "when the units or the material change. Set it in the properties of the weld folder, or give section with new beads.")
+        row |= {k: v for k, v in (("filler", folder.Material), ("process", folder.Process), ("note", " ".join(notes))) if v and not v.startswith("<")}
+        out.append(row | {"features": [b.Name for b in beads]})
+    return sorted(out, key=lambda w: w["size_mm"])
+
+
+def _in_rows(faces: list[Any]) -> list[list[int]]:
+    """Faces in groups that hang together over common edges, by their numbers: SolidWorks makes one bead of a group, and without
+    a word leaves out the faces that do not hang together with the first."""
+    rows: list[list[int]] = []
+    edges = [SW.cast_all(f.GetEdges() or [], "IEdge") for f in faces]
+    for i in range(len(faces)):
+        joined = [r for r in rows if any(SW.app.IsSame(a, b) == 1 for k in r for a in edges[k] for b in edges[i])]
+        rows = [r for r in rows if r not in joined] + [sorted([i, *(k for r in joined for k in r)])]
+    return sorted(rows)
+
+
+def _joint(doc: Any, starts: list[Any], ends: list[Any], size: float) -> None:
+    """Refuse a bead that SolidWorks would not make, or would hang in the air: between faces of one body, or over a gap."""
+    ours, theirs = ({SW.cast(r.obj.GetBody(), "IBody2").Name for r in refs} for refs in (starts, ends))
+    if one := ours & theirs:
+        raise SwError(f"faces and to are both on {', '.join(sorted(one))}, and a bead between faces joins two bodies. Give the edges along the joint instead "
+                      "(edges=), or keep the pieces apart when you build them (extrude with merge=false).")
+    for r in starts:
+        gap = to_mm(min(doc.ClosestDistance(r.obj, e.obj)[0] for e in ends))
+        if gap > size:
+            raise SwError(f"{r.label} is {gap:.3g} mm away from the faces in to, more than a bead of {size:g} mm fills.")
+
+
+def _welded_by(bead: Any, others: list[Any]) -> Any:
+    """The one of these beads that a new one lies on: SolidWorks takes a second bead on a joint without a word, and counts both."""
+    spots = lambda line: [_along(e, k) for e in line for k in (5, 50, 95)]
+    lies_on = lambda points, line: any(math.dist(list(e.GetClosestPointOn(*p))[:3], p) < 1e-6 for e in line for p in points)
+    line = _bead_line(bead)
+    for other in others:
+        there = _bead_line(other)
+        if lies_on(spots(line), there) or lies_on(spots(there), line):
+            return other
+    return None
+
+
+def _shape_bead(doc: Any, bead: Any, side: str, length: float | None, start: float, from_other_end: bool, intermittent: list[float] | None, staggered: bool) -> None:
+    """Set what a new bead starts without: its sides, the part of the joint it covers, and the pieces of a broken weld."""
+    want: dict[str, Any] = {} if side == "one_side" else {"Side": getattr(SW.C, _BEAD_SIDES[side])}
+    if length is not None:
+        want |= {"FromToLength": True, "FromToStartPoint": mm(start), "FromToWeldLength": mm(length), "FromToReverse": from_other_end}
+    if intermittent:  # GapOrPitch is true for a gap
+        want |= {"IntermittentWeld": True, "GapOrPitch": False, "IntermittentWeldLength": mm(intermittent[0]), "Pitch": mm(intermittent[1]), "Staggered": staggered}
+    if not want:
+        return
+    if length is not None and mm(start + length) > (whole := _bead_length(bead)) + 1e-7:
+        raise SwError(f"The joint is {to_mm(whole):.5g} mm long, so a bead of {length:g} mm does not fit" + (f" {start:g} mm from its end." if start else "."))
+    data = _bead_data(bead)
+    data.AccessSelections(doc, None)
+    for k, v in want.items():
+        setattr(data, k, v)
+    if not bead.ModifyDefinition(data, doc, None):
+        data.ReleaseSelectionAccess()
+        asked = " with ".join(filter(None, ["" if side == "one_side" else f"side='{side}'", "length" if length is not None else "intermittent" if intermittent else ""]))
+        raise SwError(f"SolidWorks did not take {asked} for this bead." + (
+            " Right round a piece needs all of its outline on the other one: weld the sides that stand on it, with side='one_side' or 'both_sides'." if side == "all_around" else ""))
+    now = _bead_data(bead)
+    if wrong := [k for k, v in want.items() if abs(getattr(now, k) - v) > 1e-7]:
+        raise SwError(f"SolidWorks did not keep what was given for the bead ({', '.join(wrong)}).")
+
+
+def _weigh_beads(doc: Any, bead: Any, section: float | None, filler: str | None, process: str | None) -> str | None:
+    """Give the folder of the new beads what SolidWorks keeps for all beads of a size: what a length of them weighs when its
+    section is given, the filler metal and the process. A flat fillet is left at the 1 that SolidWorks starts with, for _welds
+    works it out anew: a number written here would stay when the part gets another material or the document other units.
+    Returns what to tell of a section that SolidWorks could only keep roughly."""
+    folder, beads = next((f, beads) for f, beads in _bead_folders(doc) if bead.GetID() in {b.GetID() for b in beads})
+    weight = None
+    if section:  # by the density that _weld_section reads it back with, which need not be that of the body under this bead
+        if (density := _weld_reference(doc, beads)) is None:
+            raise SwError("The part has no material yet, so the mass of the weld metal is not known: give it one with set_material first, or leave out section.")
+        weight = _kept_weight(section * 1e-6 * density / _weight_unit(doc))
+    _tell_folder(folder, MassPerUnitLength=weight, Material=filler, Process=process)
+    if section and weight and abs((kept := folder.MassPerUnitLength / weight) - 1) > 0.01:
+        return (f"SolidWorks keeps the mass per length with six decimals only, which in the units of this document makes {section * kept:.3g} mm2 of the section of {section:g} mm2. "
+                "For an exact mass set the units to mmgs (document_settings), delete the bead (feature_action action='delete') and lay it again with section.")
+    return None
+
+
+def _tell_folder(folder: Any, **told: float | str | None) -> None:
+    """Set what is given of a weld bead folder's properties, and see that they took."""
+    told = {k: v for k, v in told.items() if v}
+    before = {k: getattr(folder, k) for k in told}
+    try:
+        for k, v in told.items():
+            setattr(folder, k, v)
+        if wrong := [k for k, v in told.items() if (now := getattr(folder, k)) != v and not (isinstance(v, float) and math.isclose(now, v, rel_tol=1e-4, abs_tol=1e-6))]:  # it keeps six decimals
+            raise SwError(f"SolidWorks did not keep {', '.join(f'{k} = {told[k]}' for k in wrong)} in the properties of the weld folder.")
+    except Exception:  # the beads of this size that were there before go by these as well
+        for k, v in before.items():
+            with contextlib.suppress(Exception):
+                setattr(folder, k, v)
+        raise
+
+
+@tool(WRITES)
+def weld_bead(
+    size: Annotated[float, Field(gt=0, description="Leg length of the fillet weld, mm.")],
+    faces: Annotated[list[str] | None, Field(description="The side faces along the joint of the piece that is welded on ('face@x,y,z' on a plate's side or a tube's wall). Faces that share an edge get one bead round the corner.")] = None,
+    to: Annotated[list[str] | None, Field(description="The faces of the other piece that they stand on; it must be another body.")] = None,
+    edges: Annotated[list[str] | None, Field(description="Instead of faces and to: the edges the bead runs along, one after the other, for butt joints, seams and joints within one body.")] = None,
+    side: Annotated[Literal["one_side", "both_sides", "all_around"], Field(description="With faces: along them only, on the opposite side of the piece as well, or right round it.")] = "one_side",
+    length: Annotated[float | None, Field(gt=0, description="Weld only so far, mm (on each side); default is the whole joint.")] = None,
+    start: Annotated[float, Field(ge=0, description="With length: where it starts, mm from the end of the joint.")] = 0.0,
+    from_other_end: Annotated[bool, Field(description="With length: count start from the other end.")] = False,
+    intermittent: Annotated[list[float] | None, Field(min_length=2, max_length=2, description="Broken weld: [length of each piece, pitch from middle to middle], mm.")] = None,
+    staggered: Annotated[bool, Field(description="Broken weld on both_sides: the pieces of one side stand opposite the gaps of the other.")] = False,
+    section: Annotated[float | None, Field(gt=0, description="Cross-section of the weld metal in mm2, for its mass; default is that of a flat fillet, size x size / 2. It holds for all beads of this size.")] = None,
+    filler: Annotated[str | None, Field(description="Filler metal for the weld table of a drawing, e.g. 'ER308L'. It holds for all beads of this size.")] = None,
+    process: Annotated[str | None, Field(description="Welding process to note with it, e.g. 'TIG 141'. It holds for all beads of this size.")] = None,
+) -> dict:
+    """Weld bead where two bodies of a part meet, or along edges. Returns its length, and in welds the total length and mass of the
+    weld metal for each size (also in cut_list). SolidWorks draws beads without adding material: views show them with their weld
+    symbols, drawing_table(kind='weld') lists them, and mass_properties leaves their mass out."""
+    doc = SW.active("part")
+    if bool(edges) == bool(faces or to) or bool(faces) != bool(to):
+        raise SwError("Give faces of one piece and to, the faces of the other one, or the edges the bead runs along.")
+    if edges and side != "one_side":
+        raise SwError(f"side='{side}' is for faces; name the edges of every side.")
+    if (start or from_other_end) and length is None:
+        raise SwError("start and from_other_end go with length.")
+    if length is not None and (side == "all_around" or intermittent):
+        raise SwError("length is for a bead on one_side or both_sides without intermittent.")
+    if staggered and (side != "both_sides" or not intermittent):
+        raise SwError("staggered is for intermittent beads on both_sides.")
+    if intermittent and not 0 < intermittent[0] < intermittent[1]:
+        raise SwError("intermittent is [length of each piece, pitch], and the pitch is longer than the piece.")
+    if doc.SketchManager.ActiveSketch is not None:
+        doc.SketchManager.InsertSketch(True)
+    starts, ends = ([g.resolve(doc, r) for r in refs or []] for refs in (edges or faces, to))
+    kind = "edge" if edges else "face"
+    if wrong := [r.label for r in starts + ends if r.kind != kind]:
+        raise SwError(f"{', '.join(wrong)} is not {'an edge' if edges else 'a face'}.")
+    if edges:
+        rows = [list(range(len(starts)))]
+    else:
+        _joint(doc, starts, ends, size)
+        rows = _in_rows([r.obj for r in starts])
+    every = lambda: [b for _, beads in _bead_folders(doc) for b in beads]
+    there = {b.GetID() for b in every()}
+    made = lambda: [b for b in every() if b.GetID() not in there]
+    try:
+        for row in rows:
+            known = {b.GetID() for b in made()}
+            doc.ClearSelection2(True)
+            picked = [g.resolve(doc, (edges or faces)[i]) for i in row]  # the faces are other objects after a feature
+            against = [g.resolve(doc, r) for r in to or []]
+            for r in picked:
+                r.select(doc, mark=0 if edges else 4)
+            for r in against:
+                r.select(doc, mark=8)
+            doc.FeatureManager.InsertCosmeticWeldBead2(
+                SW.C.swCosmeticWeldBeadMode_WeldPath if edges else SW.C.swCosmeticWeldBeadMode_WeldGeometry,
+                _dispatch_array([r.obj for r in picked]), _dispatch_array([r.obj for r in against]) if against else None, mm(size))
+            doc.ClearSelection2(True)
+            bead = next((b for b in made() if b.GetID() not in known), None)
+            if bead is None:
+                raise SwError(f"SolidWorks could not make the bead along {', '.join(r.label for r in picked)}" + (
+                    "; the edges must follow one another." if edges else ". Pick the faces that stand on the other piece at the joint."))
+            _shape_bead(doc, bead, side, length, start, from_other_end, intermittent, staggered)
+            if other := _welded_by(bead, [b for b in every() if b.GetID() != bead.GetID() and not b.IsSuppressed()]):
+                along = ", ".join(r.label for r in picked)
+                if other.GetID() not in there:  # another face of this call, whose bead is taken out with this one
+                    raise SwError(f"side='{side}' of the faces before it welds the joint along {along} as well. Give the faces of one side only, or side='one_side'.")
+                raise SwError(f"{other.Name} lies along {along} already, or along a part of it. Give only faces or edges without a bead, or delete that one first "
+                              "(feature_action action='delete') to weld the joint differently.")
+        new = made()
+        run = round(to_mm(_bead_length(*new)), 2)
+        if length is not None and abs(run - (want := length * len(rows) * (2 if side == "both_sides" else 1))) > 0.01:
+            raise SwError(f"The bead came out {run:g} mm long, not {want:g}. Give another length or start.")
+        if not run > 0:
+            raise SwError("The bead has no length: the faces do not meet along a line.")
+        rounded = _weigh_beads(doc, new[0], section, filler, process)
+    except Exception:
+        for b in reversed(made()):
+            _discard(doc, b)
+        raise
+    out = {"features": [b.Name for b in new], "size_mm": size, "length_mm": run, "welds": _welds(doc)}
+    if not any("mass_kg" in w for w in out["welds"]):
+        out["note"] = "The part has no material, so the mass of the weld metal is not known: set_material, then cut_list has it."
+    elif rounded:
+        out["note"] = rounded
     return out
 
 

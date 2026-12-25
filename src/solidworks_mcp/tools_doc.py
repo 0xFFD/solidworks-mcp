@@ -1349,7 +1349,10 @@ def document_settings(
     C = SW.C
     length = ext.GetUserPreferenceInteger(C.swUnitsLinear, 0)
     if units:
-        ext.SetUserPreferenceInteger(C.swUnitSystem, 0, getattr(C, UNIT_SYSTEMS[units]))
+        from .tools_weldment import weld_sections_kept
+
+        with weld_sections_kept(doc) if doc_kind(doc) == "part" else contextlib.nullcontext():
+            ext.SetUserPreferenceInteger(C.swUnitSystem, 0, getattr(C, UNIT_SYSTEMS[units]))
     if drafting_standard:
         ext.SetUserPreferenceInteger(C.swDetailingDimensionStandard, 0, getattr(C, STANDARDS[drafting_standard]))
     if decimals is not None:
@@ -1568,6 +1571,8 @@ def set_material(
     material: Annotated[str, Field(description="Same as name (either may be used).")] = "",
 ) -> dict:
     """Assign a material to the active part (drives mass properties and the drawing material field)."""
+    from .tools_weldment import weld_sections_kept
+
     name = name or material
     if not name:
         raise SwError("Give the material name, e.g. set_material(name='6061-T6 (SS)').")
@@ -1580,7 +1585,8 @@ def set_material(
         copy, differs = ensure_bundled_materials()
         edited = copy if differs else None
     part = SW.part(doc)
-    part.SetMaterialPropertyName2(configuration, database, name)
+    with weld_sections_kept(doc):
+        part.SetMaterialPropertyName2(configuration, database, name)
     got = part.GetMaterialPropertyName2(configuration)
     got_name = got[0] if isinstance(got, tuple) else got
     if (got_name or "").lower() != name.lower():

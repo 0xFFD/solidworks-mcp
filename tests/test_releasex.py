@@ -184,6 +184,13 @@ def test_every_file_is_made_of_its_own_document(kit):
     assert out["released"][0]["files"] == ["pin.sldprt", "pin.slddrw", "P-1_A.step", "P-1_A.pdf", "P-1_A_FLAT.dxf"] and len(out["warnings"]) == 1
 
 
+def test_what_a_flat_blank_says_reaches_the_release(kit, monkeypatch):
+    kit.flat = kit.pin
+    monkeypatch.setattr(tools_sheetmetal, "flat_pattern", lambda export: {"exported": tools_release.export(export) | {"note": "2 of its lines are not in the file."}, "warning": "The part is bent.", "note": "The file holds Layout."})
+    said = kit.release("A", ALL, exports=["step", "flat_dxf"])["warnings"]
+    assert {f"pin.sldprt: P-1_A_FLAT.dxf: {s}" for s in ("The part is bent.", "The file holds Layout.", "2 of its lines are not in the file.")} <= set(said)
+
+
 def test_the_assembly_goes_out_without_what_it_has_no_drawing_for(kit):
     plan = lambda rev, given, *exports: kit.release(rev, given, exports=[*exports], dry_run=True)
     assert plan("A", ALL, "step", "flat_dxf")["warnings"] == ["There is no flat_dxf: none of the parts that are released is sheet metal."]
@@ -1762,14 +1769,27 @@ def test_an_iges_file_comes_in_with_planes_and_cylinders(sw, monkeypatch):
         (sw.ws / n).write_text("")
     out = tools_doc.import_file("m.igs")
     assert out["faces"] == {"plane": 6, "cylinder": 1, "freeform": 1} and "hint" not in out and during == [True] and toggles == {769: False}
+    part.GetBodies2 = lambda kind, visible: [1]
+    codes[:] = [4001] * 7 + [4010] * 2
+    assert re.search("Beside 1 solid bodies 1 open surface bodies came in.*export\\(path='m.sat'\\)", tools_doc.import_file("m.igs")["hint"])  # both are told
+    part.GetBodies2, during[:] = (lambda kind, visible: [1] if kind == 0 else []), [True]
     codes[:] = [4006] * 8
     assert "ask for a STEP or Parasolid file" in tools_doc.import_file("m.igs")["hint"]
     codes[:] = [4001] * 7 + [4010] * 2  # the holes of a file that SolidWorks wrote
     out = tools_doc.import_file("m.igs")
     assert out["faces"] == {"plane": 7, "revolved": 2} and "2 faces came in as surfaces of revolution" in out["hint"] and "export(path='m.sat')" in out["hint"]
     assert not {"faces", "hint"} & set(tools_doc.import_file("m.step")) and during == [True, True, True, False]
+    part.GetBodies2 = lambda kind, visible: [1]
+    hint = tools_doc.import_file("m.igs")["hint"]
+    assert "export(path='m.sat')" in hint and "Beside 1 solid bodies 1 open surface bodies came in" in hint
     part.GetBodies2 = lambda kind, visible: [1] * 5 if kind == 1 else []
     assert "came in as 5 open surface bodies and no solid. knit_surfaces" in tools_doc.import_file("m.step")["hint"]
+    monkeypatch.setattr(tools_doc.heal, "repair", lambda doc: (_ for _ in ()).throw(SwError("It could not be put back.")))
+    with pytest.raises(SwError, match="put back. The file itself was imported and is open as 'm', not saved"):
+        tools_doc.import_file("m.step", repair=True)
+    monkeypatch.setattr(tools_doc.heal, "repair", lambda doc: 1 / 0)
+    with pytest.raises(SwError, match="division by zero The file itself was imported"):
+        tools_doc.import_file("m.step", repair=True)
     res[0] = (None, 3)
     with pytest.raises(SwError, match="could not import m.igs"):
         tools_doc.import_file("m.igs")

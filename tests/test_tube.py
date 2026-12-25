@@ -433,6 +433,48 @@ def _bracket(holes=(), flange=20.0, t=1.6, r=1.6, width=60.0, base=80.0, slots=(
     return m.faces
 
 
+def _gusseted(width: float = 0.0, a: float = 0.0, b: float = 0.0, flange: float = 40.0, back: str = "rounded", t: float = 1.5, r: float = 2.0) -> list[dfm.Face]:
+    """An angle of sheet metal, 100 wide, with a gusset `width` wide pressed into its bend, which reaches a and b up the walls: its
+    side faces share the arcs of the bend, and on the outside there is the groove, a sheet's thickness in from each side."""
+    m, z = Model(), [0.0, 0.0, 1.0]
+    n = (b / math.hypot(a, b), a / math.hypot(a, b)) if width else (0.0, 0.0)
+    for side, off, way in ((0, 0.0, 1.0), (1, -t, -1.0)):
+        big = r if side == 0 else r + t
+        base, wall = (lambda x, h, off=off: [x, off, h]), (lambda y, h, off=off: [off, y, h])
+        arc = lambda h, big=big: dfm.Edge("circle", [[r - big * math.sin(q), r - big * math.cos(q), h] for q in (math.pi / 2 * k / 20 for k in range(21))], [r, r, h], big)
+        flats = ((base, 58.5, [0.0, way, 0.0]), (wall, flange, [way, 0.0, 0.0]))
+        if not width:
+            for on, far, normal in flats:
+                m.add("plane", [[on(r, 0.0), on(r, 100.0), on(far, 100.0), on(far, 0.0)]], point=on(r, 0.0), way=normal)
+            m.add("cylinder", [[m._edge((base(r, 0.0), base(r, 100.0))), arc(100.0), m._edge((wall(r, 0.0), wall(r, 100.0))), arc(0.0)]], point=[r, r, 5.0], way=z, radius=big, hollow=side == 0)
+            continue
+        h, c = width / 2 - side * t, n[0] * a
+        low, high = 50.0 - h, 50.0 + h
+        top, cuts, rims = c - width / 2, (arc(low), arc(high)), []
+        for k, on in enumerate((base, wall)):
+            if back == "rounded":
+                rims.append(dfm.Edge("other", [on((top + h * math.sin(q) - n[1 - k] * off) / n[k], 50.0 - h * math.cos(q)) for q in (math.pi * j / 40 for j in range(41))]))
+            else:
+                rims.append(m._edge([on((c - side * t - n[1 - k] * off) / n[k], x) for x in (low, high)]))
+        for (on, far, normal), e in zip(flats, rims):
+            p, q = e.points[0], e.points[-1]
+            around = [(on(r, 0.0), on(r, low)), (on(r, low), p), e, (q, on(r, high)), (on(r, high), on(r, 100.0)), (on(r, 100.0), on(far, 100.0)), (on(far, 100.0), on(far, 0.0)), (on(far, 0.0), on(r, 0.0))]
+            m.add("plane", [[m._edge(x) for x in around]], point=on(r, 0.0), way=normal)
+        for h1, h2, e1, e2 in ((0.0, low, arc(0.0), cuts[0]), (high, 100.0, cuts[1], arc(100.0))):
+            m.add("cylinder", [[m._edge((base(r, h1), base(r, h2))), e2, m._edge((wall(r, h1), wall(r, h2))), e1]], point=[r, r, 5.0], way=z, radius=big, hollow=side == 0)
+        for k, at, d in ((0, low, -1.0), (-1, high, 1.0)):
+            m.add("plane", [[m._edge((base(r, at), rims[0].points[k])), m._edge((rims[0].points[k], rims[1].points[k])), m._edge((rims[1].points[k], wall(r, at))), cuts[k]]],
+                  point=base(r, at), way=[0.0, 0.0, d * way], gusset="Sheet Metal Gusset1")
+        around = [m._edge((rims[0].points[0], rims[1].points[0])), rims[1], m._edge((rims[1].points[-1], rims[0].points[-1])), rims[0]]
+        if back == "rounded":
+            m.add("cylinder", [around], point=[top * n[0], top * n[1], 50.0], way=[n[1], -n[0], 0.0], radius=h, hollow=side == 1, gusset="Sheet Metal Gusset1")
+        else:
+            m.add("plane", [around], point=rims[0].points[0], way=[way * n[0], way * n[1], 0.0], gusset="Sheet Metal Gusset1")
+    for f in m.faces:
+        f.kind = "gusset" if f.gusset else f.kind  # as _mark_gussets does
+    return m.faces
+
+
 def _blank(*openings, t=2.0, outline=((0, 0), (100, 0), (100, 60), (0, 60)), back=lambda loop: loop) -> list[dfm.Face]:
     """A flat sheet in y = 0 and -t. The outline and each opening: corners (x, z), or a circle [x, z, r], in two arcs with 'halves' after
     it. back: what becomes of a loop on the far side."""
@@ -493,6 +535,96 @@ def _sheet(faces, t=1.6, warn=None, **limits):
 
 def _of(out, rule):
     return [(f["severity"], f["value"], f["limit"]) for f in out["findings"] if f["rule"] == rule]
+
+
+@pytest.mark.parametrize("back", ["rounded", "flat"])
+def test_a_gusset_is_neither_a_bend_nor_a_cut_out(back):
+    """It divides its bend inside and, by the groove, outside; the round back of one and its groove lie a sheet's thickness apart like a bend."""
+    plain, before = _sheet(_gusseted(), t=1.5)
+    out, facts = _sheet(_gusseted(12, 15, 15, back=back), t=1.5)
+    assert out["findings"] == plain["findings"] == [] and len(facts["bends"]) == len(before["bends"]) == 1 and facts["radii"] == [2.0] and facts["rest"] == facts["low"] == []
+    assert facts["gussets"] == ["Sheet Metal Gusset1"] and out["checked"]["flange_t"]["measured"] == plain["checked"]["flange_t"]["measured"] == 2
+    # a flange that is too low is found beside a gusset as well: 4 mm and the sheet, 6 wanted
+    assert _of(_sheet(_gusseted(flange=4.0), t=1.5)[0], "flange_t") == _of(_sheet(_gusseted(3.2, 3.9, 3.9, 4.0, back), t=1.5)[0], "flange_t") == [("fail", 5.5, 6.0)]
+
+
+def _parted(*gaps: tuple[float, float, str], reach: float = 4.0, slot: tuple[float, float] | None = None, holes=(), t: float = 1.5, r: float = 2.0) -> list[dfm.Face]:
+    """An angle, 100 wide, whose bend is parted from z1 to z2 for each of `gaps`: by a gusset of that name with a flat back, `reach` up both
+    walls, or without a name by a cut-out 1 mm longer than the bend. slot: cut right through what is there, 25 up both walls."""
+    m, sides = Model(), []
+    for side, off, way in ((0, 0.0, 1.0), (1, -t, -1.0)):
+        big, toe = r + side * t, reach - side * t * (math.sqrt(2) - 1)
+        on = [lambda x, h, off=off: [x, off, h], lambda x, h, off=off: [off, x, h]]
+        ends = [(a + side * t, b - side * t, name) if name else (a, b, name) for a, b, name in gaps]  # the groove is narrower than the rib
+        zs = [0.0, *(z for a, b, _ in ends for z in (a, b)), 100.0]
+        arcs = {h: dfm.Edge("circle", [[r - big * math.sin(q), r - big * math.cos(q), h] for q in (math.pi / 2 * k / 20 for k in range(21))], [r, r, h], big) for h in zs}
+        for k, (far, normal) in enumerate(((58.5, [0.0, way, 0.0]), (40.0, [way, 0.0, 0.0]))):
+            pts = [on[k](far, 100.0), on[k](far, 0.0), on[k](r, 0.0)]
+            for a, b, name in ends:
+                deep = toe if name else r + 1
+                cut = [on[k](deep, slot[0]), on[k](25.0, slot[0]), on[k](25.0, slot[1]), on[k](deep, slot[1])] if slot and a < slot[0] < b else []
+                pts += [on[k](r, a), on[k](deep, a), *cut, on[k](deep, b), on[k](r, b)]
+            m.add("plane", [[*pts, on[k](r, 100.0)], *([("o", [x, off, h], [0.0, 1.0, 0.0], size / 2)] for x, h, size in holes if k == 0)], point=on[k](r, 0.0), way=normal)
+        for a, b in zip(zs[::2], zs[1::2]):
+            m.add("cylinder", [[m._edge((on[0](r, a), on[0](r, b))), arcs[b], m._edge((on[1](r, a), on[1](r, b))), arcs[a]]], point=[r, r, 5.0], way=[0.0, 0.0, 1.0], radius=big, hollow=side == 0)
+        for a, b, name in ends:
+            if not name:
+                continue
+            for h, d in ((a, -way), (b, way)):
+                m.add("plane", [[m._edge((on[0](r, h), on[0](toe, h))), m._edge((on[0](toe, h), on[1](toe, h))), m._edge((on[1](toe, h), on[1](r, h))), arcs[h]]], point=on[0](r, h), way=[0.0, 0.0, d], gusset=name)
+            for lo, hi in ((a, slot[0]), (slot[1], b)) if slot and a < slot[0] < b else ((a, b),):
+                m.add("plane", [[on[0](toe, lo), on[0](toe, hi), on[1](toe, hi), on[1](toe, lo)]], point=on[0](toe, lo), way=[way * math.sqrt(0.5), way * math.sqrt(0.5), 0.0], gusset=name)
+        sides.append((on, arcs, toe))
+    (on, inner, toe), (out, outer, toe2) = sides
+    for a, b, name in gaps:  # the walls of cut-outs
+        for h in () if name else (a, b):
+            m.add("plane", [[inner[h], m._edge((on[0](r, h), out[0](r, h))), outer[h], m._edge((on[1](r, h), out[1](r, h)))]], point=on[0](r, h), way=[0.0, 0.0, 1.0])
+    for h in slot or ():
+        m.add("plane", [[on[0](toe, h), on[0](25.0, h), out[0](25.0, h), out[0](toe2, h), out[1](toe2, h), out[1](25.0, h), on[1](25.0, h), on[1](toe, h)]], point=on[0](toe, h), way=[0.0, 0.0, 1.0])
+    for x, h, size in holes:
+        m.hole([x, 0.0, h], [0.0, 1.0, 0.0], size / 2, t)
+    for f in m.faces:
+        f.kind = "gusset" if f.gusset else f.kind
+    return m.faces
+
+
+def test_a_hole_in_front_of_a_gusset_is_as_near_to_the_bend_as_without_it():
+    """The line where the bend begins is gone under the foot of the gusset; measured to its ends the hole was 5.2 mm away and passed."""
+    near = {"holes": [(7.0, 50.0, 3.0)]}  # 3.5 mm from the bend, 2.5 t is 3.75
+    plain, ribbed = (_sheet(_parted(*gaps, **near), t=1.5)[0] for gaps in ((), ((44.0, 56.0, "Rib"),)))
+    assert _of(plain, "hole_to_bend_t") == _of(ribbed, "hole_to_bend_t") == [("fail", 3.5, 3.75)] and plain["ok"] is ribbed["ok"] is False
+
+
+def test_each_cut_out_across_a_bend_is_told_once():
+    crossed = lambda *gaps, **how: [f["what"] for f in _sheet(_parted(*gaps, **how), t=1.5)[0]["findings"]]
+    what = "cut-out that runs right across the bend"
+    assert crossed((40.0, 50.0, "")) == [what] and crossed((20.0, 30.0, ""), (60.0, 70.0, "")) == [what] * 2
+    assert crossed((20.0, 30.0, "Rib"), (60.0, 70.0, "")) == [what]
+    assert crossed((10.0, 20.0, "Rib1"), (45.0, 55.0, ""), (80.0, 90.0, "Rib2")) == [what]
+
+
+def test_a_slot_that_parts_a_gusset_parts_the_bend():
+    """Both halves of it still belong to the one gusset feature."""
+    whole, facts = _sheet(_parted((40.0, 60.0, "Rib"), reach=15.0), t=1.5)
+    cut, apart = _sheet(_parted((40.0, 60.0, "Rib"), reach=15.0, slot=(48.0, 52.0)), t=1.5)
+    assert whole["findings"] == [] and len(facts["bends"]) == 1
+    assert [f["what"] for f in cut["findings"]] == ["cut-out that runs right across the bend"] and len(apart["bends"]) == 2
+
+
+def test_the_faces_of_a_gusset_are_known_by_their_feature(monkeypatch):
+    """Copies belong to the mirror or the pattern, and the rounds of its edges to a fillet; other fillets are none of its business."""
+    monkeypatch.setattr(dfm, "SW", SimpleNamespace(cast=lambda o, _: o))
+    feature = lambda kind, name: SimpleNamespace(GetTypeName2=lambda: kind, Name=name)
+    rib = feature("SMGusset", "Rib")
+    owners = [(feature("EdgeFlange", "Edge-Flange1"), None), (rib, None), (None, None), (feature("LPattern", "LPattern1"), rib), (feature("MirrorPattern", "Mirror1"), feature("ICE", "Cut1")),
+              (feature("Fillet", "Fillet1"), None), (feature("Chamfer", "Chamfer1"), None), (feature("Fillet", "Fillet2"), None)]
+    faces = [dfm.Face("plane", [], com=SimpleNamespace(GetFeature=lambda a=a: a, GetPatternSeedFeature=lambda b=b: b)) for a, b in owners]
+    for a, b in ((1, 5), (5, 6), (6, 0), (0, 7)):  # rib, round, chamfer, flange and a round of the flange, one beside the other
+        e = dfm.Edge("line", [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], sides=[a, b])
+        for n in (a, b):
+            faces[n].loops.append(dfm.Loop(True, [e]))
+    dfm._mark_gussets(faces)
+    assert [f.gusset for f in faces] == ["", "Rib", "", "Rib", "", "Rib", "Rib", ""] and [f.kind == "gusset" for f in faces] == [bool(f.gusset) for f in faces]
 
 
 def test_hole_to_bend_is_measured_from_where_the_bend_begins():
@@ -901,6 +1033,7 @@ def checked(monkeypatch):
                           "flat_pattern": lambda action, body: blank(action, body, blanks or {}, t, k)}.items():
             monkeypatch.setattr(dfm, name, new)
         monkeypatch.setattr(dfm.g, "face_info", lambda *_: {"point": [0, 0, 0]})
+        monkeypatch.setattr(dfm.g, "iter_features", lambda _: [])
         return dfm.dfm_check(process=process, **kw)
 
     return check

@@ -120,13 +120,14 @@ class Loop:
 
 @dataclass(eq=False)
 class Face:
-    kind: str  # plane, cylinder, cone, other
+    kind: str  # plane, cylinder, cone, other; gusset for all faces of a gusset pressed into a bend
     loops: list[Loop]
     point: Vec = field(default_factory=lambda: [0.0, 0.0, 0.0])  # on the plane, or on the axis
     way: Vec = field(default_factory=lambda: [0.0, 0.0, 1.0])  # outward normal of a plane, axis of a cylinder or cone
     radius: float = 0.0  # of a cylinder
     hollow: bool = False  # the material is outside the cylinder or cone: a hole or an inside corner
     com: Any = None
+    gusset: str = ""  # the feature it belongs to, when it is one of a gusset
 
     def edges(self) -> Iterator[Edge]:
         for loop in self.loops:
@@ -352,6 +353,7 @@ class Bend:
     outer: Face
     flats: set[int]
     angle: float | None  # how far it turns the sheet, degrees
+    whole: int = 0  # the number of the bend it is a piece of: gussets divide bends
 
 
 def _tangent(faces: list[Face], i: int) -> list[tuple[int, Edge]]:
@@ -388,7 +390,52 @@ def _bends(faces: list[Face], t: float) -> list[Bend]:
                     ways += [faces[k].way] if all(_dot(faces[k].way, w) < 1 - 1e-6 for w in ways) else []
                 angle = math.degrees(math.acos(max(-1.0, min(1.0, _dot(*ways))))) if len(ways) == 2 else None
                 out.append(Bend(a, b, flats, angle))
+    for b, n in zip(out, _whole_bends(faces, out)):
+        b.whole = n
     return out
+
+
+def _mark_gussets(faces: list[Face]) -> None:
+    """Give the faces of gussets that are pressed into a bend a kind of their own: they divide the bend, inside by the rib and outside by
+    its groove, and are neither a bend (the round back of one and its groove look like that) nor what is left of a cut-out."""
+    rounds: set[int] = set()
+    for i, f in enumerate(faces):
+        made = SW.cast(f.com.GetFeature(), "IFeature")
+        kind = made.GetTypeName2() if made is not None else ""
+        if "Pattern" in kind or "Mirror" in kind:  # a copy: what it is a copy of
+            made = SW.cast(f.com.GetPatternSeedFeature(), "IFeature")
+            kind = made.GetTypeName2() if made is not None else ""
+        if kind == "SMGusset":
+            f.kind, f.gusset = "gusset", made.Name
+        elif "Fillet" in kind or kind == "Chamfer":
+            rounds.add(i)
+    todo = [i for i, f in enumerate(faces) if f.gusset]
+    while todo:  # the rounds and chamfers of its edges are part of it
+        i = todo.pop()
+        for k in {e.beside(i) for e in faces[i].edges()} & rounds:
+            faces[k].kind, faces[k].gusset = "gusset", faces[i].gusset
+            rounds.discard(k)
+            todo.append(k)
+
+
+def _whole_bends(faces: list[Face], bends: list[Bend]) -> list[int]:
+    """For each bend the number of the first one that it is one bend with. Gussets divide a bend into pieces, which belong together when
+    the same gusset touches them: not by its name, for a slot can go right through one, and copies in a pattern share theirs."""
+    ribs: dict[int, int] = {}  # faces of gussets that hang together have the same number
+    for i, f in enumerate(faces):
+        todo = [i] if f.gusset and i not in ribs else []
+        while todo:
+            j = todo.pop()
+            ribs[j] = i
+            todo += [k for e in faces[j].edges() if (k := e.beside(j)) is not None and faces[k].gusset and k not in ribs]
+    index = {id(f): i for i, f in enumerate(faces)}
+    beside = [{ribs[k] for f in (b.inner, b.outer) for e in f.edges() if (k := e.beside(index[id(f)])) in ribs} for b in bends]
+    whole = list(range(len(bends)))
+    for n, b in enumerate(bends):
+        for m in range(n):
+            if beside[n] & beside[m] and _coaxial(b.outer, bends[m].outer):
+                whole = [whole[m] if w == whole[n] else w for w in whole]
+    return whole
 
 
 def _skins(faces: list[Face], bends: list[Bend], t: float) -> list[int]:
@@ -427,7 +474,7 @@ class _Sheet:
                 bend = self.bend_of.get(e.beside(i))
                 if bend is not None:
                     self.lines.append((bend, e, (None, [self.flat(p) for p in e.points])))
-                elif loop.outer:
+                elif loop.outer and ((k := e.beside(i)) is None or not faces[k].gusset):
                     self.free.append((None, [self.flat(p) for p in e.points]))
             pts = [self.flat(p) for p in _outline(loop.edges)]
             ring = (self.flat(whole[0]), whole[1]) if (whole := loop.ring()) else None
@@ -439,6 +486,16 @@ class _Sheet:
 
     def flat(self, p: Vec) -> tuple[float, float]:
         return _dot(p, self.u), _dot(p, self.v)
+
+    def feet(self) -> list[Shape]:
+        """Where bends begin under the gussets pressed into them: between the pieces of each bend."""
+        out: list[Shape] = []
+        for whole in {self.bends[n].whole for n, _, _ in self.lines}:
+            lines = [(n, line) for n, _, (_, line) in self.lines if self.bends[n].whole == whole]
+            (x, y), (x2, y2) = lines[0][1][0], lines[0][1][-1]
+            pieces = sorted((*sorted(((p[0] - x) * (x2 - x) + (p[1] - y) * (y2 - y), p) for p in (line[0], line[-1])), n) for n, line in lines)
+            out += [(None, [p, q]) for (_, (_, p), n), ((_, q), _, m) in zip(pieces, pieces[1:]) if m != n]
+        return out
 
     def inside(self, p: Vec) -> Vec:
         """The point half a thickness into the sheet, which the other side gives as well."""
@@ -484,7 +541,7 @@ class _Sheet:
         for loop in self.face.loops:
             walls = set() if loop.outer else self.walls(loop) or set()
             out |= walls
-            todo = [] if walls else [j for e in loop.edges if (j := e.beside(self.i)) is not None and j not in self.bend_of]
+            todo = [] if walls else [j for e in loop.edges if (j := e.beside(self.i)) is not None and j not in self.bend_of and not self.faces[j].gusset]
             while todo:
                 f = self.faces[j := todo.pop()]
                 along = abs(_dot(f.way, self.face.way))
@@ -507,13 +564,13 @@ class _Sheet:
 
 
 def _hole_readings(s: _Sheet, limits: dict[str, float]) -> Iterator[Reading]:
-    t = s.t
+    t, feet = s.t, s.feet()
     for loop, shape, middle in s.openings:
         ref, at = loop.edges[0], s.inside(middle)
         own = {id(e) for e in loop.edges}
         cut = s.walls(loop) is not None
         name = (f"hole of {2 * shape[0][1]:.4g} mm" if shape[0] else "opening") if cut else "formed opening"
-        lines = [line for _, e, line in s.lines if id(e) not in own]
+        lines = feet + [line for _, e, line in s.lines if id(e) not in own]
         if lines:
             gap = min(_apart(shape, x) for x in lines)
             yield Reading("hole_to_bend_t", gap, limits["hole_to_bend_t"] * t, at, ref, f"{name}, from its edge to where the bend begins")
@@ -617,11 +674,12 @@ def _bend_openings(faces: list[Face], bends: list[Bend], limit: float) -> Iterat
                 if run and two and _dot(m, last) > 1 - 1e-6:
                     yield Reading("hole_to_bend_t", 0.0, limit, run[len(run) // 2].middle(), run[len(run) // 2], "cut-out that runs into the bend", "warn")
                 run, last = [], m
-        for other in bends[n + 1:]:
-            if len(b.flats & other.flats) >= 4 and _coaxial(b.outer, other.outer):  # the sheet goes on at both sides of a gap
-                (lo, hi), (lo2, hi2) = _reach(b.outer, b.outer.way), _reach(other.outer, b.outer.way)
-                at = (hi + lo2) / 2 if lo2 > lo else (hi2 + lo) / 2
-                yield Reading("hole_to_bend_t", 0.0, limit, _on(b.outer.point, b.outer.way, at - _dot(b.outer.point, b.outer.way)), b.outer,
+        # the sheet goes on at both sides of a gap
+        line = {m: _reach(o.outer, b.outer.way) for m, o in enumerate(bends) if m == n or len(b.flats & o.flats) >= 4 and _coaxial(b.outer, o.outer)}
+        for m in line:
+            (_, hi), (lo, _) = sorted((line[n], line[m]))
+            if m > n and bends[m].whole != b.whole and not any(hi - _NEAR < sum(line[k]) / 2 < lo + _NEAR for k in line if k not in (n, m)):  # with no piece between them
+                yield Reading("hole_to_bend_t", 0.0, limit, _on(b.outer.point, b.outer.way, (hi + lo) / 2 - _dot(b.outer.point, b.outer.way)), b.outer,
                               "cut-out that runs right across the bend", "warn")
 
 
@@ -640,7 +698,8 @@ def _sheet_readings(faces: list[Face], t: float, limits: dict[str, float | None]
     skins = _skins(faces, bends, t)
     found = list(_bend_openings(faces, bends, limits["hole_to_bend_t"] * t))
     round_ = {id(f) for b in bends for f in (b.inner, b.outer)}
-    known = {i for i, f in enumerate(faces) if id(f) in round_} | set(skins)
+    gussets = sorted({f.gusset for f in faces if f.gusset})
+    known = {i for i, f in enumerate(faces) if id(f) in round_ or f.gusset} | set(skins)
     known |= {k for i, f in enumerate(faces) if id(f) in round_ for e in f.edges() if (k := e.beside(i)) is not None}  # cut edges of the bends
     low: list[Face] = []  # flats whose height is not known
     formed: list[int] = []
@@ -658,12 +717,13 @@ def _sheet_readings(faces: list[Face], t: float, limits: dict[str, float | None]
         if (j := formed.pop()) not in known | forms:
             forms.add(j)
             formed += [k for e in faces[j].edges() if (k := e.beside(j)) is not None]
+    ones = [b for n, b in enumerate(bends) if n == b.whole]
     if limits["bend_radius_t"] is not None:
-        for b in bends:
+        for b in ones:
             found.append(Reading("bend_radius_t", b.inner.radius, limits["bend_radius_t"] * t, next(b.inner.edges()).middle(), b.inner, "inside radius of a bend",
                                  warn=radius_warn * t if radius_warn else None))
-    return found, {"bends": bends, "radii": sorted({round(b.inner.radius, 3) for b in bends}), "flats": len(skins) // 2, "low": low,
-                   "forms": len(forms), "rest": [f for i, f in enumerate(faces) if i not in known | forms]}
+    return found, {"bends": ones, "radii": sorted({round(b.inner.radius, 3) for b in bends}), "flats": len(skins) // 2, "low": low,
+                   "forms": len(forms), "gussets": gussets, "rest": [f for i, f in enumerate(faces) if i not in known | forms]}
 
 
 # ------------------------------------------------------------------------------------------ machined
@@ -1688,9 +1748,12 @@ def _check_sheet(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, 
         sources["bend_radius_t"] = f"design_guide('sheet_metal') for {material}, a rule of thumb: {alloy[0]:g} to {alloy[1]:g} t"
     found: list[Reading] = []
     facts = {}
+    pressed = any(f.GetTypeName2() == "SMGusset" and not f.IsSuppressed() for f in g.iter_features(doc))
     for b in bodies:
         if (t := dict(sheets).get(b.Name)) is not None:
             faces = _read(b)
+            if pressed:
+                _mark_gussets(faces)
             readings, facts[b.Name] = _sheet_readings(faces, t, wanted, good)
             found += readings
             gaps += _alone(faces, b.Name, wanted)
@@ -1708,6 +1771,8 @@ def _check_sheet(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, 
             gaps.append((f"{n}: the height of {len(f['low'])} low flat(s) beside a bend whose angle was not found: {_places(f['low'])}", ("flange_t",)))
         if f["forms"]:
             gaps.append((f"{n}: the forms themselves (louvres, dimples, ribs), only their distance from edges, bends and each other", ()))
+        if f["gussets"]:
+            gaps.append((f"{n}: the gussets themselves ({', '.join(f['gussets'])}), and how far holes and bends are from them", ()))
     if wanted["bend_radius_t"] is None and any(f["bends"] for f in facts.values()):
         gaps.append((f"bend radii: no limit is known for {material or 'a part without a material'}; give limits={{'bend_radius_t': ...}} (6061-T6 takes 1.5 to 3)", ("bend_radius_t",)))
     if stock or gauge_table:

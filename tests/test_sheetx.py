@@ -85,6 +85,7 @@ def test_only_models_are_asked_for_open_bends():
 
 def test_bends_and_fixed_belong_to_unfold(monkeypatch):
     part = _tree(("Sheet-Metal1", "SheetMetal"), *SHEET, ("Flat-Pattern1", "FlatPattern", [], True))
+    part.Extension = Obj(StartRecordingUndoObject=lambda: None, FinishRecordingUndoObject2=lambda *_: None)
     monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
     for given in ({"bends": ["EdgeBend1"]}, {"fixed": "face@0,0,0"}):
         for action in ("info", "flatten", "fold"):
@@ -435,6 +436,316 @@ def test_closed_corner_does_one_thing_at_a_time(monkeypatch):
     monkeypatch.setattr(sm.g, "bodies", lambda doc: [Obj(Name=n, IsSheetMetal=lambda: True) for n in ("Tray", "Lid")])
     with pytest.raises(SwError, match="which sheet metal body is meant, one at a time: Tray, Lid"):
         sm.closed_corner(relief_diameter=6)
+    with pytest.raises(SwError, match="Give one of relief_square and relief_slot"):
+        sm.closed_corner(relief_square=[8], relief_slot=[10, 6])
+
+
+RELIEFS = Obj(swCornerCircularRelief=0, swCornerSquareRelief=1, swCornerObroundRelief=5, swFmCornerRelief=99, swCornerReliefBendType_TwoBend=0, swCornerReliefError_None=0)
+
+
+def test_what_a_corner_relief_is_told_and_how_it_shows(monkeypatch):
+    monkeypatch.setattr(SW, "_C", RELIEFS)
+    told, called, wall = sm._relief_cut("round", [8])
+    assert told == {"ReliefType": 0, "SlotWidth": 0.004} and called == "8 mm" and wall == (0, 4, 1)  # the radius
+    told, called, wall = sm._relief_cut("square", [8])
+    assert told == {"ReliefType": 1, "SlotLength": 0.008, "AddFilletedCorners": False} and called == "8 x 8 mm" and wall == (1, 8, 2)
+    told, _, wall = sm._relief_cut("square", [8, 1])
+    assert told["AddFilletedCorners"] and told["CornerFilletDiameter"] == pytest.approx(0.002) and wall == (1, 6, 2)  # the diameter
+    told, called, wall = sm._relief_cut("slot", [10, 6])
+    assert told == {"ReliefType": 5, "SlotLength": 0.01, "SlotWidth": 0.006} and called == "10 x 6 mm" and wall == (0, 3, 1)
+    for shape, size, said in (("square", [8, 4], "nothing straight"), ("square", [8, 1, 1], "relief_square is"), ("square", [], "relief_square is"), ("slot", [6, 6], "relief_slot is"),
+                              ("slot", [6], "relief_slot is"), ("slot", [6, -1], "larger than 0"), ("square", [math.nan], "larger than 0")):
+        with pytest.raises(SwError, match=said):
+            sm._relief_cut(shape, size)
+
+
+def test_corner_reliefs_are_looked_for_in_the_blank(monkeypatch):
+    """What SolidWorks cuts is read from the edge of the blank: the walls that were there before do not count for it."""
+    corners = [Obj() for _ in range(4)]
+    data = Obj(Initialize=lambda kind: True, SetBodyScope=lambda body: 0, CollectAllCorners=lambda kind: (0, corners))
+    doc = Obj(FeatureManager=Obj(CreateDefinition=lambda kind: data, CreateFeature=lambda d: Obj(Name="Corner Relief1")))
+    tray = Obj(Name="Tray")
+    blank = {"walls": ([4.0], [100.0, 8.0]), "volume": 17638.238}  # a hole of 8 mm and a side of 8 are there already
+    monkeypatch.setattr(SW, "_C", RELIEFS)
+    monkeypatch.setattr(sm, "_all_or_nothing", lambda doc: sm.contextlib.nullcontext())
+    monkeypatch.setattr(sm, "_sheet_of", lambda doc, body: None)
+    monkeypatch.setattr(sm, "_sheet_size", lambda sheet: (1.5, 2.0))
+    monkeypatch.setattr(sm, "_volume", lambda doc: 17638.238)
+    monkeypatch.setattr(sm, "_body_faults", lambda doc: 0)
+    monkeypatch.setattr(sm, "_body_with", lambda feat: tray)
+    monkeypatch.setattr(sm, "_flat_of", lambda body: {"flat_size_mm": [137.64, 97.64]})
+    monkeypatch.setattr(sm.g, "bodies", lambda doc: [tray])
+    monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: None)
+    walls, meeting = iter(()), {"now": set()}
+    monkeypatch.setattr(sm, "_blank_walls", lambda doc, body, t: next(walls))
+    monkeypatch.setattr(sm, "_meeting_bends", lambda body: meeting["now"])
+    monkeypatch.setattr(sm, "result", lambda doc, feat, what, hint: {"feature": feat.Name, "volume_mm3": blank["volume"]})
+
+    walls, blank["volume"] = iter([blank["walls"], ([4.0], [100.0] + [8.0] * 9 + [5.34] * 8)]), 17351.879
+    made = sm._relieve_corners(doc, tray, "square", [8])
+    assert made["corners"] == 4 and made["removed_mm3"] == pytest.approx(286.359) and made["flat_size_mm"] == [137.64, 97.64]
+    assert all(c.SlotLength == 0.008 and c.CenterOnBendLines and c.RatioToThickness is False for c in corners)
+    # seven new sides of 8 where four corners have two each; a square that ends in the bends has ragged sides
+    walls = iter([blank["walls"], ([4.0], [100.0] + [8.0] * 8)])
+    with pytest.raises(SwError, match="did not make 4 square reliefs of 8 x 8 mm: it cut sides of 8 mm. The hole has to reach past both bends where they meet: give a larger square"):
+        sm._relieve_corners(doc, tray, "square", [8])
+    walls = iter([blank["walls"], ([4.0], [100.0, 8.0] + [3.9988, 0.2269] * 4)])
+    with pytest.raises(SwError, match="it cut sides of 0.227, 3.999 mm"):
+        sm._relieve_corners(doc, tray, "square", [4])
+    walls = iter([blank["walls"], ([4.0] + [3.0] * 3, [100.0, 8.0])])
+    with pytest.raises(SwError, match="4 slot reliefs of 10 x 6 mm: it cut holes of 6 mm.*larger slot"):
+        sm._relieve_corners(doc, tray, "slot", [10, 6])
+    # a slot whose far end is round in the blank, and whose near end lies within the bends
+    walls, meeting["now"] = iter([blank["walls"], ([4.0] + [1.5] * 4, [100.0, 8.0])]), {(0.0465, 0.0, 0.0265)}
+    with pytest.raises(SwError, match="slot reliefs of 6 x 3 mm are too small: the bends still touch"):
+        sm._relieve_corners(doc, tray, "slot", [6, 3])
+
+
+def test_corners_where_two_bends_touch(same):
+    """The floor of a tray with a bend along x and one along z that meet in its corner, and a hole beside the first."""
+    def edge(a, b, *faces):
+        e = Obj(GetTwoAdjacentFaces2=lambda: list(faces), GetStartVertex=lambda: Obj(GetPoint=lambda: a), GetEndVertex=lambda: Obj(GetPoint=lambda: b))
+        for f in faces:
+            f.edges.append(e)
+
+    floor = _flat([0, 1, 0], [0, 0, 0])
+    along_x, along_z = _round([0, 0.002, 0.0265], [1, 0, 0], 0.002), _round([0.0465, 0.002, 0], [0, 0, 1], 0.002)
+    hole = _round([0, 0, 0.0225], [0, 1, 0], 0.004)
+    for f in (floor, along_x, along_z, hole):
+        f.edges = []
+        f.GetEdges = lambda f=f: f.edges
+    corner = [0.0465, 0.0, 0.0265]
+    edge([-0.0465, 0.0, 0.0265], corner, floor, along_x)
+    edge(corner, [0.0465, 0.0, -0.0265], floor, along_z)
+    edge([-0.0465, 0.0, 0.0265], [-0.0465, 0.0, 0.0265], floor, hole)
+    body = Obj(GetFaces=lambda: [floor, along_x, along_z, hole])
+    assert sm._meeting_bends(body) == {tuple(corner)}
+    along_z.edges.clear()
+    edge([0.0465, 0.0, 0.0225], [0.0465, 0.0, -0.0265], floor, along_z)  # cut back by a relief
+    assert sm._meeting_bends(body) == set()
+
+
+# ------------------------------------------------------------------------------------------ gussets and cross breaks
+
+
+def _bent(angle: float, r: float = 2.0, t: float = 1.5, half: float = 50.0, wall: float = 40.0, hole: float | None = None, start: float = 3.0) -> Obj:
+    """The faces of a sheet with one bend along x whose walls stand at `angle` degrees: from the line where the planes of
+    their insides meet, y = z = 0, one runs along y and the other rises from there. `hole` is one of 4 mm radius in the
+    middle of the first wall, this far from that line. All in mm here and in metres in the faces."""
+    phi, mid = math.radians(angle), math.radians(angle / 2)
+    along = [[0.0, 1.0, 0.0], [0.0, math.cos(phi), math.sin(phi)]]
+    inward = [[0.0, 0.0, 1.0], [0.0, math.sin(phi), -math.cos(phi)]]
+    centre = [0.0, r / math.sin(mid) * math.cos(mid), r / math.sin(mid) * math.sin(mid)]
+    metres = lambda p: [c / 1000 for c in p]
+    add = lambda p, k, d: [a + k * b for a, b in zip(p, d)]
+
+    def flat(way: list[float], inside: list[float], out: bool, cut: float | None) -> Obj:
+        at = add([0.0, 0.0, 0.0], -t, inside) if out else [0.0, 0.0, 0.0]
+
+        def nearest(*p):
+            x, d = max(-half, min(half, p[0] * 1000)), max(r / math.tan(mid), min(wall, 1000 * sm._dot(p, way)))
+            if cut is not None and (off := math.hypot(x, d - cut)) < 4:
+                x, d = (x, d) if off else (1.0, cut)
+                x, d = x * 4 / math.hypot(x, d - cut), cut + (d - cut) * 4 / math.hypot(x, d - cut)
+            return (*metres(add([x, at[1], at[2]], d, way)), 0, 0)
+
+        return Obj(Normal=[-c for c in inside] if out else inside, GetSurface=lambda: Obj(IsPlane=lambda: True, IsCylinder=lambda: False), GetClosestPointOn=nearest,
+                   GetBox=lambda: [*nearest(-1, 0, 0)[:3], *nearest(1, *metres(add([0, 0, 0], 1000, way))[1:])[:3]])
+
+    def bend(radius: float) -> Obj:
+        def nearest(*p):
+            d = sm._unit([0.0, p[1] - centre[1] / 1000, p[2] - centre[2] / 1000])
+            return (*add([max(-half, min(half, p[0] * 1000)) / 1000, centre[1] / 1000, centre[2] / 1000], radius / 1000, d), 0, 0)
+
+        corner = lambda x: Obj(GetPoint=lambda: metres([x, r / math.tan(mid), 0.0]))
+        rim = Obj(GetTwoAdjacentFaces2=lambda: [], GetStartVertex=lambda: corner(-half), GetEndVertex=lambda: corner(half))
+        return Obj(GetSurface=lambda: Obj(IsPlane=lambda: False, IsCylinder=lambda: True, CylinderParams=(*metres([7.0, *centre[1:]]), 1.0, 0.0, 0.0, radius / 1000)),
+                   GetClosestPointOn=nearest, GetEdges=lambda: [rim])
+
+    inner, outer = [flat(w, n, False, hole if k == 0 else None) for k, (w, n) in enumerate(zip(along, inward))], [flat(w, n, True, None) for w, n in zip(along, inward)]
+    bends = [bend(r), bend(r + t)]
+    for walls, round_ in ((inner, bends[0]), (outer, bends[1])):
+        for w in walls:
+            w.GetEdges = lambda w=w, b=round_: [Obj(GetTwoAdjacentFaces2=lambda: [w, b])]
+    return Obj(inner=inner, outer=outer, GetFaces=lambda: [*inner, *outer, *bends])
+
+
+@pytest.fixture
+def same(monkeypatch):
+    monkeypatch.setattr(com.SolidWorks, "app", Obj(IsSame=lambda a, b: int(a is b)))
+
+
+@pytest.mark.parametrize("angle", [40.0, 90.0, 120.0])
+def test_the_inside_of_a_bend_from_either_side_of_the_sheet(same, angle):
+    sheet = _bent(angle)
+    for walls in (sheet.inner, sheet.outer):
+        b = sm._inside_of(*walls, 0.0015)
+        assert b.radius == pytest.approx(0.002) and math.degrees(b.angle) == pytest.approx(angle)
+        assert b.at(0.0) == pytest.approx([0, 0, 0], abs=1e-12) and b.at(0.03) == pytest.approx([0.03, 0, 0], abs=1e-12)
+        assert b.away[0] == pytest.approx([0, 1, 0], abs=1e-9) and b.away[1] == pytest.approx([0, math.cos(math.radians(angle)), math.sin(math.radians(angle))], abs=1e-9)
+        assert sm._inner_faces(sheet, b, b.at(0.0))[1] == sheet.inner and len(sm._inner_faces(sheet, b, b.at(0.0))[0]) == 1
+    with pytest.raises(SwError, match="do not meet at a bend"):
+        sm._inside_of(sheet.inner[0], sheet.outer[1], 0.0015)
+    # the round back of a gusset touches both walls too
+    back = Obj(GetSurface=lambda: Obj(IsPlane=lambda: False, IsCylinder=lambda: True, CylinderParams=(0.03, 0.0, 0.009, 0.0, 0.7071, -0.7071, 0.006)))
+    for w in sheet.inner:
+        rest = w.GetEdges()
+        w.GetEdges = lambda w=w, rest=rest: [Obj(GetTwoAdjacentFaces2=lambda: [back, w]), *rest]
+    assert sm._inside_of(*sheet.inner, 0.0015).radius == pytest.approx(0.002)
+
+
+def test_room_for_a_gusset(same):
+    def fits(sheet, legs, width, x):
+        b = sm._inside_of(*sheet.inner, 0.0015)
+        sm._room_for(b, sm._inner_faces(sheet, b, b.at(x / 1000)), ["face@a", "face@b"], [v / 1000 for v in legs], width / 1000, x / 1000)
+
+    plain, holed = _bent(90), _bent(90, hole=15)
+    for legs, width, x in (([20, 15], 10, 0), ([40, 40], 100, 0), ([20, 15], 10, 45), ([20, 15], 10, -45)):
+        fits(plain, legs, width, x)
+    fits(holed, [10, 38], 8, 0)  # ends before the hole, which begins at 11
+    fits(holed, [30, 10], 8, 9)  # beside it
+    for sheet, legs, width, x, said in ((plain, [20, 15], 10, 46, r"does not fit at \[46.0, 0.0, 0.0\]: the bend ends there"), (plain, [20, 41], 10, 0, "needs 41 mm of flat wall from the corner on face@b"),
+                                        (holed, [14, 10], 8, 0, "needs 14 mm of flat wall from the corner on face@a"), (holed, [30, 10], 8, 7, "a hole or another gusset"),
+                                        (_bent(90, hole=17.3), [30, 10], 30, -9, "a hole or another gusset")):  # inside its outline, away from the edges
+        with pytest.raises(SwError, match=said):
+            fits(sheet, legs, width, x)
+
+
+@pytest.fixture
+def bracket(monkeypatch, same):
+    """An angle of sheet, 100 along the bend, in which SolidWorks presses gussets."""
+    made: list[str] = []
+    sheet = _bent(90)
+    body = Obj(Name="Angle", IsSheetMetal=lambda: True, GetFaces=sheet.GetFaces)
+    faces = {"a": sheet.inner[0], "b": sheet.inner[1], "outside b": sheet.outer[1], "round": sheet.GetFaces()[4]}
+    for f in faces.values():
+        f.GetBody = lambda: body
+    monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: Obj())
+    monkeypatch.setattr(sm.g, "resolve", lambda doc, ref: Obj(kind="face", label=ref, obj=faces[ref]))
+    monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: Obj(Name=name))
+    monkeypatch.setattr(sm, "_flat_patterns", lambda doc: ["Flat-Pattern1"])  # which keeps the outline of every gusset that was ever made
+    monkeypatch.setattr(sm, "_sub_features", lambda fp: [Obj(Name=n, GetTypeName2=lambda t=t: t) for n, t in (
+        ("Bend-Lines1", "ProfileFeature"), ("Flatten-<EdgeBend1>1", "UiBend"), *((f"{m.split()[0]}-Outline1", "ProfileFeature") for m in made))])
+    monkeypatch.setattr(sm, "_sheet_of", lambda doc, body: None)
+    monkeypatch.setattr(sm, "_sheet_size", lambda sheet: (1.5, 2.0))
+    monkeypatch.setattr(sm, "_all_or_nothing", lambda doc: sm.contextlib.nullcontext())
+    monkeypatch.setattr(sm, "_body_with", lambda feat: body)
+    monkeypatch.setattr(sm, "_body_faults", lambda doc: 0)
+    monkeypatch.setattr(sm, "result", lambda doc, feat, what: {"feature": feat.Name})
+    monkeypatch.setattr(sm, "_flat_of", lambda body: {"flat_size_mm": [100, 80], "bends": 1})
+
+    def press(doc, body, bend, legs, width, thickness, back, spot, offset, end):
+        made.append(f"G{len(made) + 1} {back} at {1000 * spot:.1f}, {1000 * offset:.1f} from {end}")
+        return made[-1]
+
+    monkeypatch.setattr(sm, "_press_gusset", press)
+    return made
+
+
+def test_places_of_gussets_along_a_bend(bracket):
+    out = sm.sheet_metal_gusset(["a", "b"], [20, 15], 10)
+    assert out["features"] == ["G1 rounded at 0.0, 50.0 from vertex@-50.0,2.0,0.0"] and out["centers"] == [[0, 0, 0]] and out["flat_size_mm"] == [100, 80]
+    out = sm.sheet_metal_gusset(["a", "b"], [12, 12], 8, at=[[30, 7, 7], [-20.5, 0, 0]], back="flat")  # in their order along the bend
+    assert out["centers"] == [[-20.5, 0, 0], [30, 0, 0]] and out["feature"].startswith("G3 flat at 30.0, 80.0 from vertex@-50.0")
+
+
+def test_gussets_that_no_sheet_can_take(bracket, monkeypatch):
+    for given, said in ((dict(faces=["a", "round"]), "round is not a flat face"), (dict(faces=["a", "outside b"]), "do not meet at a bend"),
+                        (dict(width=3), "two thicknesses narrower than the gusset, so width must be more than 3 mm"),
+                        (dict(size=[20, 3.5]), "more than 3.500 mm along each wall"), (dict(at=[[0, 0, 0], [9, 0, 0]]), "less than the width of a gusset"), (dict(at=[[30]]), "in at are \\[x, y, z\\]"),
+                        (dict(at=[[0, 0, 0], [48, 0, 0]]), "the bend ends there"), (dict(at=[[45, 0, 0]]), "flush with an end of the bend"), (dict(width=100), "flush with an end"), (dict(size=[20, 45]), "needs 45 mm of flat wall")):
+        with pytest.raises(SwError, match=said):
+            sm.sheet_metal_gusset(**dict(faces=["a", "b"], size=[20, 15], width=10) | given)
+    assert not bracket  # nothing is made before all of them have room
+
+    def stiff(body):
+        raise SwError("The part does not flatten (error: Unknown).")
+
+    monkeypatch.setattr(sm, "_flat_of", stiff)
+    with pytest.raises(SwError, match="does not flatten with the gusset in it; keep it clear of the ends.* keeps G1-Outline1 under the flat pattern"):
+        sm.sheet_metal_gusset(["a", "b"], [20, 15], 10)
+    with pytest.raises(SwError, match="keeps G2-Outline1, G3-Outline1 under"):  # and not that of the first try once more
+        sm.sheet_metal_gusset(["a", "b"], [20, 15], 10, at=[[-20, 0, 0], [20, 0, 0]])
+
+
+def test_a_gusset_is_made_where_solidworks_counts_from_and_then_moved(monkeypatch, same):
+    """SolidWorks counts from the edge at x = 5 of the gusset in the middle of the bend, and answers nothing where the new one does not fit."""
+    asked: list[float] = []
+    free: list[tuple[float, float]] = []
+    bend = sm._inside_of(*_bent(90).inner, 0.0015)
+    data = Obj(AccessSelections=lambda *_: True, ReleaseSelectionAccess=lambda: None, ReferencePoint=None, OffsetDistance=None)
+    feat = Obj(Name="Gusset2", GetDefinition=lambda: data, ModifyDefinition=lambda d, doc, c: True, GetFaces=lambda: ["new"])
+
+    def insert(use, offset, *_):
+        asked.append(round(1000 * offset, 1))
+        return feat if any(a + 6 <= 5 + 1000 * offset <= b - 6 for a, b in free) else None
+
+    corner = lambda x: (x / 1000, [x / 1000, 0.002, 0.0])
+    ends = lambda faces, along: [corner(1000 * (data.OffsetDistance - 0.050) + d) for d in (-6, 6)] if faces == ["new"] else [corner(x) for x in faces[0]]
+    monkeypatch.setattr(SW, "_C", Obj(swSheetMetalGussetProfileDimType_ProfileDimensions=1, swSheetMetalRibGussetType_Flat=1, swSheetMetalRibGussetType_Rounded=0))
+    monkeypatch.setattr(sm, "_inner_faces", lambda body, bend, near: (free, ["a", "b"]))
+    monkeypatch.setattr(sm, "_ends_along", ends)
+    monkeypatch.setattr(sm, "feature_error", lambda f: None)
+    monkeypatch.setattr(sm.g, "bodies", lambda doc: [Obj(Name="Angle")])
+    monkeypatch.setattr(sm.g, "Ref", lambda *_: Obj(select=lambda doc: None))
+    monkeypatch.setattr(sm.g, "resolve", lambda doc, ref: Obj(obj=ref))
+    monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: feat)
+    doc = Obj(ClearSelection2=lambda every: None, FeatureManager=Obj(InsertSheetMetalGussetFeature3=insert))
+    press = lambda x: sm._press_gusset(doc, Obj(Name="Angle"), bend, [0.015, 0.015], 0.012, 0.0015, "rounded", x / 1000, (x + 50) / 1000, "vertex@-50,2,0")
+    for lengths, x, want in (([(-50, -5), (5, 50)], -30, [20.0]), ([(-50, -5), (5, 50)], 30, [80.0, 22.5]), ([(-50, -5), (5, 16), (28, 50)], 40, [90.0, 22.5, 11.0, 45.0, 35.0])):
+        free[:] = lengths
+        asked.clear()
+        assert press(x) == "Gusset2" and data.ReferencePoint == "vertex@-50,2,0" and data.OffsetDistance == pytest.approx((x + 50) / 1000)
+        assert asked == want
+    with pytest.raises(SwError, match=r"could not make a gusset of 15 x 15 mm, 12 wide, at \[-30.0, 0.0, 0.0\]; a rounded back has to be narrow for its depth"):
+        monkeypatch.setattr(doc.FeatureManager, "InsertSheetMetalGussetFeature3", lambda *_: None)
+        press(-30)
+
+
+@pytest.fixture
+def panel(monkeypatch):
+    """A sheet on which SolidWorks makes cross breaks, the way it was seen to: always down, and with an error where a hole is under the lines."""
+    made: list[Obj] = []
+    body = Obj(IsSheetMetal=lambda: True)
+    face = lambda n: Obj(kind="face", label=n, select=lambda doc, append: None, obj=Obj(GetSurface=lambda: Obj(IsPlane=lambda: n != "round"), GetBody=lambda: body))
+
+    def insert(angle, radius):
+        data = Obj(BreakAngle=angle, BreakRadius=radius, ReverseDirection=False, AccessSelections=lambda *_: True, ReleaseSelectionAccess=lambda: None)
+        made.append(Obj(Name=f"Cross Break{len(made) + 1}", GetTypeName2=lambda: "CrossBreak", IsSuppressed=lambda: False, GetDefinition=lambda: data, ModifyDefinition=lambda d, doc, c: True))
+        return made[-1]
+
+    doc = Obj(ClearSelection2=lambda every: None, FeatureManager=Obj(InsertCrossBreak=insert))
+    monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: doc)
+    monkeypatch.setattr(sm, "_sheet_metal_feature", lambda doc: None)
+    monkeypatch.setattr(sm, "_sheet_under", lambda doc, face: None)
+    monkeypatch.setattr(sm, "_sheet_size", lambda sheet: (1.5, 2.0))
+    monkeypatch.setattr(sm, "_all_or_nothing", lambda doc: sm.contextlib.nullcontext())
+    monkeypatch.setattr(sm, "_crease_lines", lambda feat: [])
+    monkeypatch.setattr(sm, "result", lambda doc, feat, what, hint: {"feature": feat.Name})
+    monkeypatch.setattr(sm.g, "resolve", lambda doc, ref: face(ref))
+    monkeypatch.setattr(sm.g, "iter_features", lambda doc: made)
+    monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: next(f for f in made if f.Name == name))
+    return made
+
+
+def test_cross_breaks_and_their_direction(panel, monkeypatch):
+    out = sm.cross_break(["top", "side"], angle=3, direction="up")
+    assert [(b["name"], b["angle"], b["radius"], b["direction"]) for b in out["cross_breaks"]] == [("Cross Break1", 3, 2, "up"), ("Cross Break2", 3, 2, "up")]
+    assert sm.cross_break(["top"], angle=2, radius=0.5)["cross_breaks"][0] | {"name": ""} == {"name": "", "angle": 2, "radius": 0.5, "direction": "down", "lines": []}
+    with pytest.raises(SwError, match="round is not a flat face"):
+        sm.cross_break(["top", "round"], angle=3)
+    monkeypatch.setattr(sm, "result", lambda doc, feat, what, hint: {"feature": feat.Name, "rebuild": "warning"})
+    with pytest.raises(SwError, match="lines from corner to corner do not lie on top all the way"):
+        sm.cross_break(["top"], angle=3)
+
+
+def test_a_cross_break_is_picked_by_its_name():
+    picked: list[str] = []
+    doc = Obj(ClearSelection2=lambda every: picked.clear(), Extension=Obj(SelectByID2=lambda name, kind, *_: picked.append(f"{name} {kind}")))
+    sm.g.pick_feature(doc, Obj(Name="Hem1", GetTypeName2=lambda: "Hem", Select2=lambda append, mark: not picked.append("Hem1")))
+    assert picked == ["Hem1"]
+    sm.g.pick_feature(doc, Obj(Name="Cross Break1", GetTypeName2=lambda: "CrossBreak", Select2=lambda append, mark: False))
+    assert picked == ["Cross Break1 CROSSBREAK"]
 
 
 # ------------------------------------------------------------------------------------------ coped and slanted members
