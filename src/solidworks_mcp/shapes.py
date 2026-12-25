@@ -612,7 +612,69 @@ def section_properties(shape: str, d: list[float]) -> dict:
     imax, imin = mean + half, mean - half
     angle = 0.5 * math.degrees(math.atan2(-2 * ixy, ixx - iyy)) if half > 1e-12 * mean else 0.0
     return {"area": area, "centroid": (cx, cy), "ixx": ixx, "iyy": iyy, "ixy": ixy, "imax": imax, "imin": imin,
-            "principal_angle": angle, "r_min": math.sqrt(imin / area), "fibres": fibres}
+            "principal_angle": angle, "r_min": math.sqrt(imin / area), "fibres": fibres, **_thin_wall_properties(shape, d)}
+
+
+# Buckling coefficients of a long flat wall in uniform compression: held along both long edges, or along one (nu = 0.3)
+_HELD, _FREE = 4.0, 0.43
+
+
+def _thin_wall_properties(shape: str, d: list[float]) -> dict:
+    """What torsional and wall buckling need, from the centrelines of the walls: 'walls' as (name, width, thickness,
+    buckling coefficient), or 'tube' as (mean radius, wall); and for the profiles that are weak in torsion (open and
+    flat ones, not tubes and round bars) 'torsion' as (shear centre in sketch axes, torsion constant J, warping
+    constant Cw). A leg's width is taken to its outside corner, on the safe side."""
+    if shape == "round_tube":
+        return {"tube": ((d[0] - d[1]) / 2, d[1]), "walls": []}
+    if shape in ("rect_tube", "square_tube"):
+        w, h, t = (d[0], d[1], d[2]) if shape == "rect_tube" else (d[0], d[0], d[1])
+        return {"walls": [("wall", max(w, h) - t, t, _HELD)]}
+    if shape == "flat_bar":
+        w, t = max(d), min(d)
+        return {"walls": [], "torsion": ((0.0, 0.0), w * t ** 3 / 3 * (1 - 0.63 * t / w * (1 - t ** 4 / (12 * w ** 4))), 0.0)}
+    if shape == "angle":  # the legs' centrelines meet in the shear centre; an angle hardly resists warping
+        a, b, t = d
+        return {"walls": [("leg", max(a, b), t, _FREE)], "torsion": ((t / 2, t / 2), (a + b - t) * t ** 3 / 3, 0.0)}
+    if shape == "channel":
+        h, b, t = d
+        hc, bc = h - t, b - t / 2
+        e = 3 * bc ** 2 / (6 * bc + hc)  # the shear centre lies behind the web
+        cw = t * bc ** 3 * hc ** 2 / 12 * (3 * bc + 2 * hc) / (6 * bc + hc)
+        return {"walls": [("web", hc, t, _HELD), ("flange", b, t, _FREE)], "torsion": ((t / 2 - e, 0.0), (hc + 2 * bc) * t ** 3 / 3, cw)}
+    return {"walls": []}
+
+
+def _wall_buckling(sec: dict, e: float, poisson: float) -> tuple[str, float, float] | None:
+    """The wall that buckles first in uniform compression: (name, width or diameter over thickness, elastic stress)."""
+    if "tube" in sec:  # a cylinder, with NASA SP-8007's reduction for the imperfections of real ones
+        r, t = sec["tube"]
+        gamma = 1 - 0.901 * (1 - math.exp(-math.sqrt(r / t) / 16))
+        return "tube wall", 2 * r / t + 1, gamma * e / math.sqrt(3 * (1 - poisson ** 2)) * t / r
+    walls = [(name, b / t, k * math.pi ** 2 * e / (12 * (1 - poisson ** 2)) * (t / b) ** 2) for name, b, t, k in sec["walls"]]
+    return min(walls, key=lambda w: w[2]) if walls else None
+
+
+def _torsional_buckling(sec: dict, k_length: float, e: float, poisson: float) -> float | None:
+    """Lowest elastic stress at which a column of an open or flat profile buckles by twisting and bending together
+    (the lowest root of the usual cubic, in principal axes), or None for profiles that are stiff in torsion."""
+    if "torsion" not in sec:
+        return None
+    (sx, sy), j, cw = sec["torsion"]
+    area, angle = sec["area"], math.radians(sec["principal_angle"])
+    dx, dy = sx - sec["centroid"][0], sy - sec["centroid"][1]
+    u, v = dx * math.cos(angle) + dy * math.sin(angle), dy * math.cos(angle) - dx * math.sin(angle)
+    ip = sec["imax"] + sec["imin"] + area * (u * u + v * v)  # polar, about the shear centre
+    fu, fv = (math.pi ** 2 * e * i / (area * k_length ** 2) for i in (sec["imax"], sec["imin"]))
+    ft = (e / (2 * (1 + poisson)) * j + math.pi ** 2 * e * cw / k_length ** 2) / ip
+
+    def cubic(f: float) -> float:
+        return (f - fu) * (f - fv) * (f - ft) - f * f * area / ip * ((f - fv) * u * u + (f - fu) * v * v)
+
+    lo, hi = 0.0, min(fu, fv, ft)  # the lowest root lies at or below the three separate modes, and is the only one there
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if cubic(mid) < 0 else (lo, mid)
+    return lo
 
 
 # (moment coefficient, deflection coefficient, end shear coefficient, effective length factor K) for
@@ -625,15 +687,22 @@ _BEAM_CASES = {
     ("fixed_fixed", "point"): (1 / 8, 1 / 192, 1 / 2, 0.5),
     ("fixed_fixed", "distributed"): (1 / 12, 1 / 384, 1 / 2, 0.5),
 }
+# A wall whose elastic buckling stress is above this many times the yield stress yields before it buckles: the usual
+# limits on width over thickness (AISC 360: 1.40 sqrt(E/Fy) for tube walls, 0.45 sqrt(E/Fy) for legs; the Aluminum Design
+# Manual's first slenderness limits) lie at 1.9 to 2.6
+_WALL_YIELDS_FIRST = 2.5
 
 
 def member_check(sec: dict, length: float, support: str, load_type: str, load: float, direction: str,
-                 axial: float, e: float, fty: float, ftu: float | None, yield_factor: float, ultimate_factor: float) -> dict:
+                 axial: float, e: float, fty: float, ftu: float | None, yield_factor: float, ultimate_factor: float,
+                 poisson: float = 0.33) -> dict:
     """Closed-form strength check of a straight prismatic member (mm, N, MPa). load is the transverse load in
-    the profile's x or y direction (point load at the tip or mid-span, or the total of a uniform load); axial is
-    positive in tension. Bending is unsymmetric (exact for angles), stresses are summed with the axial stress at
-    the outer fibres, and compression is checked for Euler or, for short columns, Johnson buckling. Margins of
-    safety are allowable / (factor x applied) - 1."""
+    the profile's x or y direction through the shear centre (point load at the tip or mid-span, or the total of a
+    uniform load); axial is positive in tension. Bending is unsymmetric (exact for angles), and stresses are summed
+    with the axial stress at the outer fibres. The column load is the lowest of flexural (Euler), torsional-flexural
+    and wall buckling, with Johnson's reduction where the elastic stress is above half the yield stress; a thin wall
+    is also checked for the highest compressive stress in the member. Margins of safety are
+    allowable / (factor x applied) - 1."""
     cm, cd, cv, k = _BEAM_CASES[(support, load_type)]
     ixx, iyy, ixy, area = sec["ixx"], sec["iyy"], sec["ixy"], sec["area"]
     det = ixx * iyy - ixy * ixy
@@ -652,13 +721,29 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     out["ms_yield"] = fty / (yield_factor * combined) - 1 if combined > 0 else math.inf
     if ftu:
         out["ms_ultimate"] = ftu / (ultimate_factor * combined) - 1 if combined > 0 else math.inf
+    def allowable(elastic: float) -> float:
+        """Johnson's parabola: the elastic buckling stress, reduced for yielding above half the yield stress."""
+        return elastic if elastic <= fty / 2 else fty * (1 - fty / (4 * elastic))
+
+    wall = _wall_buckling(sec, e, poisson)
+    if wall and wall[2] >= _WALL_YIELDS_FIRST * fty:
+        wall = None
+    compression = max(0.0, bending - axial / area)
+    if wall and compression > 0:
+        out.update({"wall": wall[0], "wall_ratio": wall[1], "wall_stress": allowable(wall[2]),
+                    "ms_wall": allowable(wall[2]) / (ultimate_factor * compression) - 1})
     if axial < 0:
         slender = k * length / sec["r_min"]
         euler = math.pi ** 2 * e / slender ** 2
-        transition = math.pi * math.sqrt(2 * e / fty)
-        crit = euler if slender >= transition else fty - (fty * slender / (2 * math.pi)) ** 2 / e
-        out.update({"slenderness": slender, "buckling_mode": "euler" if slender >= transition else "johnson",
-                    "critical_load": crit * area, "ms_buckling": crit * area / (ultimate_factor * -axial) - 1})
+        modes = {"euler" if euler <= fty / 2 else "johnson": euler}
+        if (torsional := _torsional_buckling(sec, k * length, e, poisson)) is not None and torsional < euler * (1 - 1e-6):
+            modes["torsional-flexural"] = torsional
+        if wall:
+            modes["local"] = wall[2]
+        mode = min(modes, key=modes.__getitem__)
+        crit = allowable(modes[mode])
+        out.update({"slenderness": slender, "buckling_mode": mode, "critical_load": crit * area,
+                    "ms_buckling": crit * area / (ultimate_factor * -axial) - 1})
     return out
 
 

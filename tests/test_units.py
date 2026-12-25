@@ -409,9 +409,8 @@ def test_cut_list_without_english_names():
             ("MENGE", '"QUANTITY@@@Item1@frame.SLDPRT"', "2"), ("UNIT_OF_MEASURE", "LENGTH", "LENGTH"),
             ("DESCRIPTION", "ROUND TUBE OD 30 X 3", "ROUND TUBE OD 30 X 3")]
     props = tw._item_props(item)
-    assert tw._number(props["LENGTH"]) == 306.21 and tw._number(props["ANGLE1"]) == 22.5 and tw._number(props["QUANTITY"]) == 2
+    assert props["LENGTH"] == "306,21" and props["ANGLE1"] == "22,5°" and props["QUANTITY"] == "2"
     assert props["DESCRIPTION"] == "ROUND TUBE OD 30 X 3" and "ANGLE2" not in props
-    assert tw._number("45°") == 45 and tw._number("-") is None
     # a 300 mm member along X: square cut at the low end, 45 degree mitre at the high end, a notch in between
     r = 2 ** -0.5
     faces = [([-1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.04, 0.03], 0.0012),

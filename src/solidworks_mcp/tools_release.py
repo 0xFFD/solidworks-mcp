@@ -430,16 +430,16 @@ def release(
 
                     SW.activate(model)
                     try:
-                        flat_pattern(export=str(target))
+                        made = flat_pattern(export=str(target))["exported"]
                     except SwError as err:
                         raise SwError(f"No flat blank for {part_no}: {err}") from None
-                    got = {}
+                    got, files = {}, [Path(f["file"]) for f in made.get("files", [made])]  # one for each sheet metal body
                 else:
                     SW.activate(ddoc if kind in ("pdf", "dxf") else model)
-                    got = export(path=str(target), step_ap=step_ap)
+                    got, files = export(path=str(target), step_ap=step_ap), [target]
             if got.get("warning"):
                 warnings.append(f"{target.name}: {got['warning']}")
-            issued.append(target)
+            issued += files
         # a snapshot of the saved native files, so the release stays as issued when work goes on in the originals
         natives = []
         for d in docs:

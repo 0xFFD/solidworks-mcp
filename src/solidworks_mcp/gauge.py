@@ -15,7 +15,24 @@ from pathlib import Path
 from .errors import SwError
 
 _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 _TO_MM = {"millimeters": 1.0, "millimetres": 1.0, "mm": 1.0, "inches": 25.4, "inch": 25.4, "in": 25.4}
+_KINDS = {"k-factor": "k_factor", "bend allowance": "bend_allowance", "bend deduction": "bend_deduction"}
+
+
+def _first_sheet(z: zipfile.ZipFile) -> str:
+    """The part of the first tab that is a worksheet. The tab order is in the workbook; sheet1.xml is the tab that was
+    made first, which may have been moved or deleted since."""
+    try:
+        rels = {r.get("Id"): r for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+        for tab in ET.fromstring(z.read("xl/workbook.xml")).iter(f"{_NS}sheet"):
+            rel = rels.get(tab.get(_REL_ID))
+            if rel is not None and (rel.get("Type") or "").endswith("/worksheet"):  # not a chart sheet
+                target = rel.get("Target") or ""
+                return target.lstrip("/") if target.startswith("/") else f"xl/{target}"
+    except KeyError:  # no workbook part
+        pass
+    return "xl/worksheets/sheet1.xml"
 
 
 def read_xlsx(path: str | Path) -> list[dict[str, str]]:
@@ -30,7 +47,7 @@ def read_xlsx(path: str | Path) -> list[dict[str, str]]:
         if "xl/sharedStrings.xml" in names:
             for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(f"{_NS}si"):
                 shared.append("".join(t.text or "" for t in si.iter(f"{_NS}t")))
-        sheet = "xl/worksheets/sheet1.xml"
+        sheet = _first_sheet(z)
         if sheet not in names:
             raise SwError(f"{path} has no first worksheet.")
         rows = []
@@ -50,47 +67,101 @@ def read_xlsx(path: str | Path) -> list[dict[str, str]]:
         return rows
 
 
+def _number(text: str) -> float | None:
+    """A cell's number, also when it was typed as text with a decimal comma; None when it is not one."""
+    t = (text or "").strip().replace(",", ".")
+    return float(t) if re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?", t, re.I) else None
+
+
+def _radii(text: str, comma_decimal: bool) -> list[float] | None:
+    """Radii listed in one cell: '1.0; 2.0', '1,2,3', or '0,5;1,0' where the comma is the decimal mark."""
+    parts = text.split(";") if ";" in text or comma_decimal else text.split(",")
+    values = [_number(x) for x in parts if x.strip()]
+    return None if None in values else values  # type: ignore[return-value]
+
+
+def _key(row: dict[str, str]) -> str:
+    return row.get("A", "").rstrip(":").strip().lower()
+
+
 def parse_gauge_table(rows: list[dict[str, str]]) -> dict:
-    """A SolidWorks gauge table: header lines (Type, Process, K-Factor, Unit) then gauge rows of name,
-    thickness and available bend radii. Lengths are returned in mm."""
-    head: dict[str, str] = {}
-    gauges = []
+    """A SolidWorks gauge table: header lines (Type, Process, K-Factor or Bend Type, Unit), then the gauges in one of
+    two layouts. Either one row each with name, thickness and available bend radii; or, where the bend values depend
+    on the angle, a block each with name, thickness, and a grid of K-factors, bend allowances or bend deductions over
+    radius and angle, given as 'values' {angle: [one per bend radius]}. Lengths are returned in mm."""
+    rows = [r for r in rows if r]
+    start = next((i for i, r in enumerate(rows) if _key(r).startswith("gauge")), len(rows))
+    head = {_key(r): r["B"] for r in rows[:start] if _key(r) and r.get("B")}
     unit = 1.0
-    in_table = False
-    for row in rows:
-        a, b, c = row.get("A", ""), row.get("B", ""), row.get("C", "")
-        key = a.rstrip(":").strip().lower()
-        if not in_table:
-            if key.startswith("gauge"):
-                in_table = True
-                continue
-            if key and b:
-                head[key] = b
-                if key == "unit":
-                    unit = _TO_MM.get(b.strip().lower(), 0.0)
-                    if not unit:
-                        raise SwError(f"Unknown gauge table unit '{b}'.")
-            continue
-        if not a or not b:
-            continue
-        try:
-            thickness = float(b) * unit
-            radii = [float(x) * unit for x in re.split(r"[;,]", c) if x.strip()]
-        except ValueError:
-            continue
-        gauges.append({"gauge": " ".join(a.split()), "thickness_mm": round(thickness, 4), "bend_radii_mm": [round(r, 4) for r in radii]})
+    if "unit" in head:
+        unit = _TO_MM.get(head["unit"].strip().lower(), 0.0)
+        if not unit:
+            raise SwError(f"Unknown gauge table unit '{head['unit']}'.")
+    k = None
+    if "k-factor" in head:
+        k = _number(head["k-factor"])
+        if k is None or not 0 < k <= 1:
+            raise SwError(f"The gauge table's K-factor '{head['k-factor']}' is not a number between 0 and 1.")
+    out = {"type": head.get("type"), "process": head.get("process"), "k_factor": k}
+    if start + 1 < len(rows) and _key(rows[start + 1]).startswith("thickness"):
+        kind = _KINDS.get(head.get("bend type", "").strip().lower())
+        if kind is None:
+            raise SwError(f"Unknown bend type '{head.get('bend type')}' in the gauge table; expected K-Factor, Bend Allowance or Bend Deduction.")
+        return out | {"kind": kind, "gauges": _angle_blocks(rows[start:], unit, 1.0 if kind == "k_factor" else unit)}
+    gauges = []
+    comma_decimal = "," in head.get("k-factor", "") or any(
+        "," in r.get("B", "") or ("," in r.get("C", "") and ";" in r.get("C", "")) or re.match(r"0,\d", r.get("C", "")) for r in rows[start + 1:])
+    for row in rows[start + 1:]:
+        if _key(row).startswith(("gauge no", "thickness", "angle")):
+            raise SwError("The gauge table mixes two layouts; use one of the SolidWorks sample tables as the pattern.")
+        a, thickness, radii = row.get("A", ""), _number(row.get("B", "")), _radii(row.get("C", ""), comma_decimal)
+        if a and thickness is not None and radii is not None:
+            gauges.append({"gauge": " ".join(a.split()), "thickness_mm": round(thickness * unit, 4), "bend_radii_mm": [round(r * unit, 4) for r in radii]})
     if not gauges:
         raise SwError("The table has no gauge rows (expected 'Gauge No.' followed by gauge, thickness and bend radii).")
-    k = head.get("k-factor")
-    return {"type": head.get("type"), "process": head.get("process"), "k_factor": float(k) if k else None, "gauges": gauges}
+    return out | {"gauges": gauges}
+
+
+def _angle_blocks(rows: list[dict[str, str]], unit: float, value_unit: float) -> list[dict]:
+    """The gauges of a table that has a grid over radius and angle for each: 'Gauge No.', 'Thickness' and
+    'Angle | Radius' rows, a row with the radii, then a row for each angle."""
+    starts = [i for i, r in enumerate(rows) if _key(r).startswith("gauge")] + [len(rows)]
+    gauges = []
+    for i, end in zip(starts, starts[1:]):
+        block = rows[i:end]
+        name = " ".join(block[0].get("B", "").split())
+        bad = SwError(f"The block of '{name or 'a gauge'}' in the gauge table is not laid out as expected: 'Gauge No.', 'Thickness' and "
+                      "'Angle | Radius' rows, a row of radii, then one row of values for each angle.")
+        if not name or len(block) < 5 or not _key(block[1]).startswith("thickness") or _key(block[2]) != "angle" or _key(block[3]):
+            raise bad
+        thickness = _number(block[1].get("B", ""))
+        columns = sorted(block[3], key=lambda c: (len(c), c))
+        radii = [_number(block[3][c]) for c in columns]
+        values = {}
+        for row in block[4:]:
+            angle, line = _number(row.get("A", "")), [_number(row.get(c, "")) for c in columns]
+            if angle is None or None in line:
+                raise bad
+            values[f"{angle:g}"] = [round(v * value_unit, 4) for v in line]
+        if thickness is None or None in radii:
+            raise bad
+        gauges.append({"gauge": name, "thickness_mm": round(thickness * unit, 4), "bend_radii_mm": [round(r * unit, 4) for r in radii], "values": values})
+    return gauges
+
+
+def _gauge_number(text: str) -> str | None:
+    """'14' from '14', 'Gauge 14', '14 ga.' or '#14'; None for anything else ('1/4' is a size in inches)."""
+    m = re.fullmatch(r"(?:(?:gauge|gage|ga|no)\.?|#)?\s*(\d+(?:\.\d+)?)\s*(?:(?:gauge|gage|ga)\.?)?", text)
+    return m.group(1) if m else None
 
 
 def find_gauge(table: dict, gauge: str) -> dict:
     """The row for a gauge given as 'Gauge 14', '14 Gauge' or just '14'."""
     want = " ".join(str(gauge).split()).lower()
-    num = re.sub(r"[^0-9.]", "", want)
-    for g in table["gauges"]:
-        name = g["gauge"].lower()
-        if name == want or (num and re.sub(r"[^0-9.]", "", name) == num):
-            return g
+    num = _gauge_number(want)
+    names = [g["gauge"].lower() for g in table["gauges"]]
+    for match in (lambda n: n == want, lambda n: num is not None and _gauge_number(n) == num):
+        for name, g in zip(names, table["gauges"]):
+            if match(name):
+                return g
     raise SwError(f"No gauge '{gauge}' in the table. Gauges: {', '.join(g['gauge'] for g in table['gauges'])}")

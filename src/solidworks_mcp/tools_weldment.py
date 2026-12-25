@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -15,11 +16,12 @@ from pydantic import Field
 
 from . import geometry as g
 from . import shapes
-from .com import SW, mm
+from .com import SW, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
 from .tools_doc import TEMPLATE_PREFS
-from .tools_features import _dispatch_array, result
+from .tools_features import _dispatch_array, _sketch_ref, result
+from .tools_sheetmetal import _all_or_nothing, _is_plane, _span
 from .tools_sketch import _add, last_sketch
 
 SHAPES = {
@@ -65,20 +67,20 @@ def _profile_entities(shape: str, d: list[float]) -> list[dict]:
 
 
 def _profile_file(shape: str, size: list[float]) -> Path:
-    """Library feature part for a profile, generated once and kept in <workspace>/profiles."""
+    """Library feature part for a profile, generated once and kept in <workspace>/profiles/generated (profiles itself is
+    the user's: files there are neither replaced nor taken for generated ones)."""
     names = SHAPES.get(shape)
     if names is None:
         raise SwError(f"Unknown profile shape '{shape}'. Use one of {', '.join(SHAPES)}.")
     if len(size) != len(names) or min(size) <= 0:
         raise SwError(f"A {shape} profile needs size = [{', '.join(names)}] in mm, all above 0.")
-    folder = app().settings.workspace / "profiles"
+    folder = app().settings.workspace / "profiles" / "generated"
     folder.mkdir(parents=True, exist_ok=True)
     stamp = folder / ".generator"
     if not stamp.exists() or stamp.read_text().strip() != _GENERATOR:
         # profiles from an older generator may be wrong (rectangular tubes before 2: inner wall distorted)
         for old in folder.glob("*.sldlfp"):
-            if old.stem.rsplit("_", 1)[0] in SHAPES:  # only files this generator made
-                old.unlink(missing_ok=True)
+            old.unlink(missing_ok=True)
         stamp.write_text(_GENERATOR)
     path = folder / f"{shape}_{'x'.join(f'{v:g}' for v in size)}.sldlfp"
     if path.exists():
@@ -159,7 +161,7 @@ def structural_member(
         path = _profile_file(shape, size)
     else:
         raise SwError("Give shape and size, or a profile file.")
-    name = sketch or last_sketch(doc)
+    name = _sketch_ref(doc, sketch).removeprefix("sketch:")
     f = g.feature_by_name(doc, name)
     if f is None or f.GetTypeName2() not in ("ProfileFeature", "3DProfileFeature"):
         raise SwError(f"'{name}' is not a sketch.")
@@ -168,35 +170,32 @@ def structural_member(
     segs = [s for s in SW.cast_all(SW.cast(f.GetSpecificFeature2(), "ISketch").GetSketchSegments(), "ISketchSegment") if not s.ConstructionGeometry]
     if not segs:
         raise SwError(f"{name} has no segments to put members on.")
-    fm = doc.FeatureManager
-    if not any(x.GetTypeName2() == "WeldMemberFeat" or x.GetTypeName2() == "Weldment" for x in g.iter_features(doc)):
-        fm.InsertWeldmentFeature()
+    if any(s.GetType() == C.swSketchARC and SW.cast(s, "ISketchArc").IsCircle() for s in segs):
+        raise SwError(f"{name} has a full circle, which SolidWorks does not take as a member's path: draw it as two arcs that meet end to end.")
     # a member group must be a simple chain, so branches and T joints become groups of their own
-    groups = []
-    for chain in shapes.chains([_segment_ends(s) for s in segs]):
-        grp = SW.cast(fm.CreateStructuralMemberGroup(), "IStructuralMemberGroup")
-        grp.Segments = _dispatch_array([segs[i] for i in chain])
-        grp.ApplyCornerTreatment = True
-        grp.CornerTreatmentType = getattr(C, _CORNERS[corner])
-        groups.append(grp._oleobj_)
+    chains = shapes.chains([_segment_ends(s) for s in segs])
     import pythoncom
     from win32com.client import VARIANT
 
-    before = len(g.bodies(doc))
-    feat = fm.InsertStructuralWeldment5(str(path), 1, True, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, groups), "")
-    out = result(doc, feat, "structural member", "The sketch lines must not overlap and the profile must be a closed sketch.")
-    out["members"] = len(g.bodies(doc)) - before
+    before = {b.Name for b in g.bodies(doc)}
+    fm = doc.FeatureManager
+    with _all_or_nothing(doc):
+        if not any(x.GetTypeName2() == "WeldMemberFeat" or x.GetTypeName2() == "Weldment" for x in g.iter_features(doc)):
+            fm.InsertWeldmentFeature()
+        groups = []
+        for chain in chains:
+            grp = SW.cast(fm.CreateStructuralMemberGroup(), "IStructuralMemberGroup")
+            grp.Segments = _dispatch_array([segs[i] for i in chain])
+            grp.ApplyCornerTreatment = True
+            grp.CornerTreatmentType = getattr(C, _CORNERS[corner])
+            groups.append(grp._oleobj_)
+        feat = fm.InsertStructuralWeldment5(str(path), 1, True, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, groups), "")
+        out = result(doc, feat, "structural member", "The sketch lines must not overlap and the profile must be a closed sketch.")
+    out["members"] = len(g.bodies(doc)) - len(before)
     out["profile"] = str(path)
-    if shape and size:
-        _describe_members(doc, _DESCRIBE[shape].format(*[float(v) for v in size]))
+    _describe_new(doc, before, path.stem if profile else _DESCRIBE[shape].format(*[float(v) for v in size]))
     out["cut_list"] = _cut_list(doc)
     return out
-
-
-def _number(text: str) -> float | None:
-    """The first number in a property value ('306.21', '45°'; a decimal comma where Windows is set to use one)."""
-    m = re.search(r"-?\d+(?:[.,]\d+)?", text or "")
-    return float(m.group(0).replace(",", ".")) if m else None
 
 
 # SolidWorks names a cut list item's own properties in its language ('LENGTH' is 'LÄNGE' in German), but links each
@@ -258,31 +257,61 @@ def _cut_from_geometry(axis: list[float], lo: list[float], hi: list[float],
     return out
 
 
-def _measure_member(body: Any) -> dict[str, float] | None:
-    """Cut length and end-cut angles measured from a member's body, for when SolidWorks' own LENGTH, ANGLE1 and ANGLE2
-    properties cannot be told apart. The axis is the longest straight edge, or the axis of a round member."""
+def _axes(body: Any) -> list[list[float]]:
+    """Directions a body can run along: of its straight edges, the longest first, then of its round faces."""
+    edges, round_ = [], []
+    for e in SW.cast_all(body.GetEdges() or [], "IEdge"):
+        if SW.cast(e.GetCurve(), "ICurve").IsLine() and e.GetStartVertex() is not None and e.GetEndVertex() is not None:
+            p, q = (list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (e.GetStartVertex(), e.GetEndVertex()))
+            if (d := math.dist(p, q)) > 0:
+                edges.append((d, [(q[i] - p[i]) / d for i in range(3)]))
+    for f in SW.cast_all(body.GetFaces() or [], "IFace2"):
+        s = SW.cast(f.GetSurface(), "ISurface")
+        if s.IsCylinder():
+            round_.append(list(s.CylinderParams)[3:6])
+    out: list[list[float]] = []
+    for u in [u for _, u in sorted(edges, key=lambda e: -e[0])] + round_:
+        if not any(abs(sum(x * y for x, y in zip(u, v))) > 0.999999 for v in out):
+            out.append(u)
+    return out
+
+
+def _rounding(doc: Any, text: str) -> float:
+    """How far (mm) a length in a property's text can be off for being rounded to the document's display precision."""
+    if re.search(r"[/'\"]", text):
+        return 1.6  # fractions of an inch are usually shown to 1/16 or finer
+    decimals = re.search(r"[.,](\d+)", text)
+    return to_mm(_in_system_units(doc, SW.C.swLengthUnit, f"0.{'0' * len(decimals.group(1)) if decimals else ''}5") or 0.0)
+
+
+def _measure_member(body: Any, about: float | None = None, slack: float = 0.0) -> dict[str, float] | None:
+    """Cut length and end-cut angles of a straight member, measured from its body, or None. SolidWorks' own LENGTH is text,
+    rounded to the document's decimal places: given that as `about`, and how far it can be off as `slack` (mm), the
+    direction whose extent is nearest to it is the member's axis, and None is returned when none comes near (a bent
+    member). Without it the axis is taken to be the longest straight edge, or the axis of a round member."""
     try:
-        axis, best = None, 0.0
-        for e in SW.cast_all(body.GetEdges() or [], "IEdge"):
-            if SW.cast(e.GetCurve(), "ICurve").IsLine() and e.GetStartVertex() is not None and e.GetEndVertex() is not None:
-                p, q = list(SW.cast(e.GetStartVertex(), "IVertex").GetPoint()), list(SW.cast(e.GetEndVertex(), "IVertex").GetPoint())
-                if (d := math.dist(p, q)) > best:
-                    axis, best = [(q[i] - p[i]) / d for i in range(3)], d
+        axes = _axes(body)
         flat = []
         for f in SW.cast_all(body.GetFaces() or [], "IFace2"):
-            s = SW.cast(f.GetSurface(), "ISurface")
-            if s.IsPlane():
+            if _is_plane(f):
                 flat.append((list(f.Normal), list(f.GetBox()), f.GetArea()))
-            elif axis is None and s.IsCylinder():
-                axis = list(s.CylinderParams)[3:6]
-        if axis is None:
-            return None
-        hi, lo = body.GetExtremePoint(*axis), body.GetExtremePoint(*[-v for v in axis])
-        if not hi[0] or not lo[0]:
-            return None
-        return _cut_from_geometry(axis, list(lo[1:4]), list(hi[1:4]), flat)
+        found = []
+        for axis in axes if about is not None else axes[:1]:
+            hi, lo = body.GetExtremePoint(*axis), body.GetExtremePoint(*[-v for v in axis])
+            if hi[0] and lo[0]:
+                found.append(_cut_from_geometry(axis, list(lo[1:4]), list(hi[1:4]), flat))
+        if about is not None:
+            found = sorted(found, key=lambda m: abs(m["length_mm"] - about))
+            found = [m for m in found[:1] if abs(m["length_mm"] - about) <= max(0.5, 0.02 * about, slack)]
+        return found[0] if found else None
     except Exception:
         return None
+
+
+def _in_system_units(doc: Any, unit_type: int, text: str) -> float | None:
+    """A property's text ('11 13/16', '1'-6"', '22,5°') as SolidWorks reads it in the document's units: metres or radians."""
+    r = SW.cast(doc.GetUserUnit(unit_type), "IUserUnit").ConvertToSystemValue(text or "", 0.0)
+    return float(r[1]) if r[0] else None
 
 
 _DESCRIBE = {
@@ -292,84 +321,120 @@ _DESCRIBE = {
 }
 
 
-def _describe_members(doc: Any, description: str, with_length: bool = True) -> None:
-    """Give the cut list items that have no description yet (just made) a description, for the cut list table and
-    the fabrication BOM: members (with a length) get their profile, plates (end caps, gussets: no length) theirs."""
-    _cut_list(doc)  # bring the cut list up to date so the new items exist
-    for f in g.iter_features(doc):
-        sub = SW.cast(f.GetFirstSubFeature(), "IFeature")
-        while sub is not None:
-            if sub.GetTypeName2() == "CutListFolder":
-                cpm = SW.cast(sub.CustomPropertyManager, "ICustomPropertyManager")
-                props = _read_props(cpm)
-                member = bool(_number(props.get("LENGTH", ""))) or _is_member(SW.cast(sub.GetSpecificFeature2(), "IBodyFolder"))
-                if not props.get("DESCRIPTION") and member == with_length:
-                    cpm.Add3("DESCRIPTION", SW.C.swCustomInfoText, description, SW.C.swCustomPropertyReplaceValue)
-            sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
-
-
-def _cut_list(doc: Any) -> list[dict]:
-    """Weldment cut list items: quantity, length and end-cut angles, as SolidWorks computes them."""
+def _cut_list_folders(doc: Any) -> Iterator[tuple[Any, Any]]:
+    """(feature, body folder) of every cut list item, brought up to date first. SolidWorks keeps folders whose bodies
+    have moved to another item, without showing them; they are left out."""
     doc.ForceRebuild3(False)
     for f in g.iter_features(doc):
         if f.GetTypeName2() == "SolidBodyFolder":
             SW.cast(f.GetSpecificFeature2(), "IBodyFolder").UpdateCutList()
-    items = []
     for f in g.iter_features(doc):
         sub = SW.cast(f.GetFirstSubFeature(), "IFeature")
         while sub is not None:
             if sub.GetTypeName2() == "CutListFolder":
-                props = _read_props(SW.cast(sub.CustomPropertyManager, "ICustomPropertyManager"))
                 folder = SW.cast(sub.GetSpecificFeature2(), "IBodyFolder")
-                body_count = folder.GetBodyCount()
-                row: dict[str, Any] = {"item": sub.Name, "quantity": int(_number(props.get("QUANTITY", "")) or body_count)}
-                for key, name in (("LENGTH", "length_mm"), ("ANGLE1", "angle1_deg"), ("ANGLE2", "angle2_deg")):
-                    if (v := _number(props.get(key, ""))) is not None:
-                        row[name] = v
-                if "length_mm" not in row and _is_member(folder):  # its properties go by names not known here: measure it
-                    bodies = SW.cast_all(folder.GetBodies() or [], "IBody2")
-                    row.update((_measure_member(bodies[0]) if bodies else None) or {})
-                if props.get("DESCRIPTION"):
-                    row["description"] = props["DESCRIPTION"]
-                items.append(row)
+                if folder.GetBodyCount():
+                    yield sub, folder
             sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
+
+
+def _describe_new(doc: Any, before: set[str], description: str) -> None:
+    """Give the cut list items of the bodies made since `before` (body names) their description, for the cut list table and
+    the fabrication BOM. Items that have one keep it, and other bodies without one are not touched."""
+    for f, folder in list(_cut_list_folders(doc)):
+        cpm = SW.cast(f.CustomPropertyManager, "ICustomPropertyManager")
+        if any(b.Name not in before for b in SW.cast_all(folder.GetBodies() or [], "IBody2")) and not _read_props(cpm).get("DESCRIPTION"):
+            cpm.Add3("DESCRIPTION", SW.C.swCustomInfoText, description, SW.C.swCustomPropertyReplaceValue)
+
+
+def _cut_list(doc: Any) -> list[dict]:
+    """Weldment cut list items: quantity, and for members the cut length (mm) and end-cut angles (degrees)."""
+    C = SW.C
+    items = []
+    for f, folder in _cut_list_folders(doc):
+        props = _read_props(SW.cast(f.CustomPropertyManager, "ICustomPropertyManager"))
+        row: dict[str, Any] = {"item": f.Name, "quantity": folder.GetBodyCount()}
+        length = _in_system_units(doc, C.swLengthUnit, props.get("LENGTH", ""))
+        if length or _is_member(folder):
+            bodies = SW.cast_all(folder.GetBodies() or [], "IBody2")
+            measured = (_measure_member(bodies[0], to_mm(length), _rounding(doc, props["LENGTH"])) if length else _measure_member(bodies[0])) or {}
+            if length:
+                row["length_mm"] = measured.get("length_mm") or round(to_mm(length), 2)
+                for key, name in (("ANGLE1", "angle1_deg"), ("ANGLE2", "angle2_deg")):
+                    if (v := _in_system_units(doc, C.swAngleUnit, props.get(key, ""))) is not None:
+                        row[name] = round(to_deg(v), 4)
+            else:  # its properties go by names not known here
+                row.update(measured)
+        if props.get("DESCRIPTION"):
+            row["description"] = props["DESCRIPTION"]
+        items.append(row)
     return items
 
 
 @tool(WRITES)  # it rebuilds the model and regroups the cut list
 def cut_list() -> dict:
-    """Weldment cut list of the active part: one row per group of identical members with quantity, cut
-    length and end-cut angles, for the fabrication BOM and saw schedule."""
+    """Weldment cut list of the active part: one row per group of identical bodies with quantity and, for members (cut
+    to length), cut length and end-cut angles, for the fabrication BOM and saw schedule. The totals count members and
+    plates (caps, gussets, other bodies) apart."""
     doc = SW.active("part")
     items = _cut_list(doc)
     if not items:
         raise SwError("The part has no weldment cut list; add members with structural_member.")
-    return {"items": items, "members": sum(i["quantity"] for i in items),
-            "total_length_mm": round(sum(i.get("length_mm", 0) * i["quantity"] for i in items), 3)}
+    members = [i for i in items if "length_mm" in i]
+    return {"items": items, "members": sum(i["quantity"] for i in members), "plates": sum(i["quantity"] for i in items if i not in members),
+            "total_length_mm": round(sum(i["length_mm"] * i["quantity"] for i in members), 3)}
 
 
 def _open_ends(doc: Any) -> list[Any]:
-    """Tube end faces (planar, with an inner loop) that no other body closes off: not mitred or butted
-    against another member and not already capped."""
+    """Tube end faces (planar, with an inner loop, at an end of the body along its longest edge) that no other body
+    closes off: not mitred or butted against another member and not already capped. Walls and plates with holes in
+    them have inner loops as well, but run along that edge."""
     bodies = g.bodies(doc)
     boxes = [list(b.GetBodyBox()) for b in bodies]
-    tol = 1e-6
     out = []
     for i, b in enumerate(bodies):
-        for f in SW.cast_all(b.GetFaces(), "IFace2"):
-            if not SW.cast(f.GetSurface(), "ISurface").IsPlane() or f.GetLoopCount() < 2:
+        rings = [f for f in SW.cast_all(b.GetFaces(), "IFace2") if _is_plane(f) and f.GetLoopCount() >= 2]
+        axis = next(iter(_axes(b)), None) if rings else None
+        if axis is None:
+            continue
+        lo, hi = _span(b, axis)
+        for f in rings:
+            box = list(f.GetBox())
+            reach = [sum(x * y for x, y in zip((box[p], box[q], box[r]), axis)) for p in (0, 3) for q in (1, 4) for r in (2, 5)]
+            if abs(sum(x * y for x, y in zip(f.Normal, axis))) < 1e-3 or (min(reach) > lo + 1e-5 and max(reach) < hi - 1e-5):
                 continue
-            box = f.GetBox
-            box = box() if callable(box) else box
-            n = list(f.Normal)
-            p = [(box[k] + box[k + 3]) / 2 + n[k] * 1e-3 for k in range(3)]  # just past the end, in the opening
-            if not any(j != i and all(bx[k] - tol <= p[k] <= bx[k + 3] + tol for k in range(3)) for j, bx in enumerate(boxes)):
+            spots = _ring_points(f, box)
+            if not any(j != i and _touches(o, boxes[j], spots) for j, o in enumerate(bodies)):
                 out.append(f)
     return out
 
 
+def _ring_points(face: Any, box: list[float]) -> list[list[float]]:
+    """Points on the wall of a tube's end: nearest to its middle, and halfway along the straight edges of the opening."""
+    spots = [list(face.GetClosestPointOn(*[(box[k] + box[k + 3]) / 2 for k in range(3)]))[:3]]
+    for loop in SW.cast_all(face.GetLoops() or [], "ILoop2"):
+        if not loop.IsOuter():
+            for e in SW.cast_all(loop.GetEdges() or [], "IEdge"):
+                if SW.cast(e.GetCurve(), "ICurve").IsLine():
+                    prm = SW.cast(e.GetCurveParams3(), "ICurveParamData")
+                    spots.append([(x + y) / 2 for x, y in zip(list(prm.StartPoint)[:3], list(prm.EndPoint)[:3])])
+    return spots
+
+
+def _touches(body: Any, box: list[float], spots: list[list[float]]) -> bool:
+    """Whether a body has a face at one of the points."""
+    tol = 1e-6
+    near = [p for p in spots if all(box[k] - tol <= p[k] <= box[k + 3] + tol for k in range(3))]
+    return bool(near) and any(math.dist(list(f.GetClosestPointOn(*p))[:3], p) < tol for f in SW.cast_all(body.GetFaces(), "IFace2") for p in near)
+
+
 def _new_bodies(doc: Any, before: set[str]) -> list[dict]:
     return [{"name": b.Name, "volume_mm3": round(b.GetMassProperties(1.0)[3] * 1e9, 3)} for b in g.bodies(doc) if b.Name not in before]
+
+
+# InsertEndCapFeature3's thickness direction: 0 on the end, 1 into it, 2 inset into the tube without shortening it (measured;
+# the type library's swEndCapThicknessDirection_e has every value one higher, and is wrong)
+_CAP_ON_END, _CAP_INTO_END = 0, 1
 
 
 @tool(WRITES)
@@ -401,13 +466,13 @@ def end_cap(
     before = {b.Name for b in g.bodies(doc)}
 
     feat = doc.FeatureManager.InsertEndCapFeature3(mm(thickness), True, corner_chamfer > 0, mm(offset), 0.5, mm(corner_chamfer),
-                                                   corner_chamfer > 0, 0.0, False, inward)
+                                                   corner_chamfer > 0, 0.0, False, _CAP_INTO_END if inward else _CAP_ON_END)
     out = result(doc, feat, "end cap", "Pick the planar end face of a tube or closed profile, on the wall material.")
     caps = _new_bodies(doc, before)
     if len(caps) != len(targets):
         out["warning"] = f"{len(targets)} end faces were selected but {len(caps)} caps were made."
     out["caps"] = caps
-    _describe_members(doc, f"END CAP {thickness:g} THK", with_length=False)
+    _describe_new(doc, before, f"END CAP {thickness:g} THK")
     return out
 
 
@@ -431,6 +496,8 @@ def gusset(
         doc.SketchManager.InsertSketch(True)
     if shape == "polygon" and end_length <= 0:
         raise SwError("A polygon gusset needs end_length above 0.")
+    if shape == "triangle" and end_length > 0:
+        raise SwError("A triangle gusset has no end_length; use shape='polygon' for straight ends, or leave it out.")
     if end_length >= min(size):
         raise SwError("end_length must be shorter than both legs.")
 
@@ -444,11 +511,41 @@ def gusset(
         False, 0.0, 0, False, False, False, _dispatch_array(picked))
     out = result(doc, feat, "gusset", "The two faces must be planar faces of different members that meet at a corner, and the legs must fit on them.")
     out["plates"] = _new_bodies(doc, before)
-    _describe_members(doc, f"GUSSET {thickness:g} THK", with_length=False)
+    _describe_new(doc, before, f"GUSSET {thickness:g} THK")
     return out
 
 
 _TRIM_CORNER = {"miter": 1, "butt": 2, "butt_other": 3}  # weldment trim/extend corner types (measured)
+
+
+def _flat_ends(body: Any, along: list[float] | None = None) -> list[tuple[Any, list[float], list[float], list[float]]]:
+    """Planar faces of a body as (face, normal, middle, box), or only those square to `along`. The middle is that of the
+    face's box, brought into its plane: at the end of a tube it lies in the opening, on the member's axis."""
+    out = []
+    for f in SW.cast_all(body.GetFaces(), "IFace2"):
+        if _is_plane(f) and (along is None or abs(sum(x * y for x, y in zip(f.Normal, along))) > 0.9999):
+            n, box = list(f.Normal), list(f.GetBox())
+            c = [(box[i] + box[i + 3]) / 2 for i in range(3)]
+            off = sum((c[i] - p) * n[i] for i, p in enumerate(list(f.GetClosestPointOn(*c))[:3]))
+            out.append((f, n, [c[i] - off * n[i] for i in range(3)], box))
+    return out
+
+
+def _facing_wall(end: tuple, walls: list[tuple]) -> float | None:
+    """Distance from a member's end (positive outwards) to the wall that faces it across the member's middle, or None."""
+    _, n, c, _ = end
+    best = None
+    for _, bn, bp, bb in walls:
+        if sum(x * y for x, y in zip(n, bn)) > -0.9999:
+            continue
+        if not all(bb[i] - 1e-6 <= c[i] <= bb[i + 3] + 1e-6 for i in range(3) if abs(n[i]) < 0.5):
+            continue
+        d = sum((bp[i] - c[i]) * n[i] for i in range(3))
+        # the boundary's outer face is the first one met coming from the member's far end (smallest d),
+        # not the inner wall of a tube behind it
+        if best is None or d < best:
+            best = d
+    return best
 
 
 def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
@@ -459,47 +556,32 @@ def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
     boundary = g.resolve(doc, to[0] if to[0].startswith("body:") else f"body:{to[0]}").obj
     bbox = list(boundary.GetBodyBox())
     centre = [(bbox[i] + bbox[i + 3]) / 2 for i in range(3)]
-
-    def planar(body: Any) -> list[tuple[Any, list[float], list[float], list[float]]]:
-        out = []
-        for f in SW.cast_all(body.GetFaces(), "IFace2"):
-            if SW.cast(f.GetSurface(), "ISurface").IsPlane():
-                box = f.GetBox
-                box = list(box() if callable(box) else box)
-                out.append((f, list(f.Normal), list(f.GetClosestPointOn(*[(box[i] + box[i + 3]) / 2 for i in range(3)]))[:3], box))
-        return out
-
-    walls = planar(boundary)
-    moved = []
-    for ref in members:
-        name = ref.removeprefix("body:")
+    walls = _flat_ends(boundary)
+    plan = []  # every member is looked at before the first is moved
+    for name in dict.fromkeys(ref.removeprefix("body:") for ref in members):
         body = g.resolve(doc, f"body:{name}").obj
-        best = None
-        for f, n, c, _ in sorted(planar(body), key=lambda e: math.dist(e[2], centre)):
-            for _, bn, bp, bb in walls:  # the boundary face facing this end, across the member's footprint
-                if sum(x * y for x, y in zip(n, bn)) > -0.9999:
-                    continue
-                if not all(bb[i] - 1e-6 <= c[i] <= bb[i + 3] + 1e-6 for i in range(3) if abs(n[i]) < 0.5):
-                    continue
-                d = sum((bp[i] - c[i]) * n[i] for i in range(3))
-                # the boundary's outer face is the first one met coming from the member's far end (smallest d),
-                # not the inner wall of a tube behind it
-                if best is None or d < best[1]:
-                    best = (f, d)
-            if best is not None:
-                break
-        if best is None:
+        if name == boundary.Name:
+            raise SwError(f"{name} is the boundary itself.")
+        axis = next(iter(_axes(body)), None)
+        ends = sorted(_flat_ends(body, axis) if axis else [], key=lambda e: math.dist(e[2], centre))
+        hit = next(((e, d) for e in ends if (d := _facing_wall(e, walls)) is not None), None)
+        if hit is None:
             raise SwError(f"No face of {to[0]} lies square across the end of {name}; end trims need the member to meet a flat face.")
-        f, d = best
-        if abs(d) > 1e-7:
-            # move this face object itself: a point on a tube end resolves to a neighbouring wall too easily
-            C = SW.C
+        if abs(hit[1]) > 1e-7:
+            plan.append((name, hit[0][1], hit[0][2], hit[1]))
+    C = SW.C
+    moved = []
+    with _all_or_nothing(doc):
+        for name, n, c, d in plan:
+            # look the face up again, objects go stale with each move; and move this face object itself: a point on a tube
+            # end resolves to a neighbouring wall too easily
+            face = min(_flat_ends(g.resolve(doc, f"body:{name}").obj, n), key=lambda e: math.dist(e[2], c))[0]
             doc.ClearSelection2(True)
-            g.Ref(f, "face", f"end of {name}").select(doc, mark=1)
+            g.Ref(face, "face", f"end of {name}").select(doc, mark=1)
             feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeOffset, d < 0, 0.0, abs(d), None, None, C.swEndCondBlind, 0.0)
             doc.ClearSelection2(True)
             if feat is None:
-                raise SwError(f"SolidWorks could not move the end of {name}.")
+                raise SwError(f"SolidWorks could not move the end of {name}. No member was moved.")
             SW.rebuild(doc)
             moved.append({"member": name, "moved_mm": round(d * 1000, 4)})
     out: dict[str, Any] = {"members": moved, "cut_list": _cut_list(doc)}
@@ -529,8 +611,9 @@ def trim_members(
         picked.append(ref.obj)
     before = {b.Name: round(b.GetMassProperties(1.0)[3] * 1e9, 3) for b in g.bodies(doc)}
     doc.ClearSelection2(True)
-    f = doc.FeatureManager.InsertWeldmentTrimFeature2(_TRIM_CORNER[corner], 0, 0.0, _dispatch_array(picked[:len(members)]),
-                                                     _dispatch_array(picked[len(members):]))
+    # without the weld gap option SolidWorks uses the gap last entered in its own dialog
+    f = doc.FeatureManager.InsertWeldmentTrimFeature2(_TRIM_CORNER[corner], SW.C.swWeldmentTrimExtendOption_WeldGap, 0.0,
+                                                     _dispatch_array(picked[:len(members)]), _dispatch_array(picked[len(members):]))
     out = result(doc, f, "trim/extend", "The members must meet at a corner, as two ends that touch or would touch if extended.")
     after = {b.Name: round(b.GetMassProperties(1.0)[3] * 1e9, 3) for b in g.bodies(doc)}
     if sorted(after.values()) == sorted(before.values()):
@@ -543,6 +626,15 @@ def trim_members(
     return out
 
 
+_BEAM_NOTE = {
+    "flat_bar": "A flat bar bent about its strong axis can buckle sideways, which is not checked: support it sideways along its length.",
+    "angle": "A load that does not pass through the shear centre (the corner of the legs, shear_centre_mm) also twists the angle, and an unsupported "
+             "angle can buckle sideways; neither is checked.",
+    "channel": "A load in y that does not pass through the shear centre (behind the web, shear_centre_mm) also twists the channel, and an unsupported "
+               "channel can buckle sideways; neither is checked.",
+}
+
+
 @tool(READ_ONLY)
 def member_check(
     shape: Annotated[Literal["rect_tube", "square_tube", "round_tube", "round_bar", "flat_bar", "angle", "channel"], Field(description="Profile shape, as in structural_member.")],
@@ -553,7 +645,7 @@ def member_check(
     ultimate_strength: Annotated[float | None, Field(gt=0, description="Tensile ultimate allowable Ftu in MPa, for the ultimate margin.")] = None,
     support: Annotated[Literal["cantilever", "simply_supported", "fixed_fixed"], Field(description="End conditions; also set the buckling length (K = 2, 1, 0.5).")] = "simply_supported",
     load_type: Annotated[Literal["point", "distributed"], Field(description="Point load at the tip (cantilever) or mid-span, or a uniform load.")] = "point",
-    load: Annotated[float, Field(description="Transverse limit load in N (total for a distributed load).")] = 0.0,
+    load: Annotated[float, Field(description="Transverse limit load in N (total for a distributed load), acting through the shear centre.")] = 0.0,
     direction: Annotated[Literal["x", "y"], Field(description=(
         "Load direction in the profile's sketch axes: rect tube width and channel flanges along x; angle legs along +x and +y."))] = "y",
     axial: Annotated[float, Field(description="Axial limit load in N, positive in tension, negative in compression.")] = 0.0,
@@ -562,10 +654,13 @@ def member_check(
     max_deflection: Annotated[float | None, Field(gt=0, description="Allowed deflection in mm, to check against.")] = None,
 ) -> dict:
     """Hand-calculation strength check of a structural member (no Simulation licence needed): section
-    properties of the profile, bending, axial and average shear stresses, deflection, column buckling (Euler,
-    or Johnson for short columns) and margins of safety MS = allowable / (factor x stress) - 1. Bending of
-    angles is unsymmetric (about both principal axes). Stresses are elastic and sharp-cornered; axial and
-    bending are superposed without beam-column amplification, so keep compression well below the buckling load."""
+    properties of the profile, bending, axial and average shear stresses, deflection, buckling and margins of
+    safety MS = allowable / (factor x stress) - 1. The column load is the lowest of flexural (Euler, or Johnson
+    for short columns), torsional-flexural (angles, channels, flat bars) and wall buckling; thin walls are also
+    checked for the compression from bending. Bending of angles is unsymmetric (about both principal axes).
+    Stresses are elastic and sharp-cornered; axial and bending are superposed without beam-column amplification,
+    so keep compression well below the buckling load. Not covered: twist from loads off the shear centre, sideways
+    (lateral-torsional) buckling of deep beams without side support, and joints."""
     names = SHAPES[shape]
     if len(size) != len(names) or min(size) <= 0:
         raise SwError(f"A {shape} profile needs size = [{', '.join(names)}] in mm, all above 0.")
@@ -588,13 +683,21 @@ def member_check(
     }
     if "ms_ultimate" in r:
         out["ms_ultimate"] = round(r["ms_ultimate"], 3) if math.isfinite(r["ms_ultimate"]) else None
+    if "torsion" in sec:
+        out["section"]["shear_centre_mm"] = [round(c, 3) for c in sec["torsion"][0]]
+    if "ms_wall" in r:
+        out["wall_buckling"] = {"part": r["wall"], "width_over_thickness": rnd(r["wall_ratio"]), "critical_stress_MPa": rnd(r["wall_stress"]),
+                                "ms": round(r["ms_wall"], 3)}
     if "ms_buckling" in r:
         out["buckling"] = {"mode": r["buckling_mode"], "slenderness": rnd(r["slenderness"]),
                            "critical_load_N": rnd(r["critical_load"]), "ms": round(r["ms_buckling"], 3)}
     if max_deflection is not None:
         out["deflection_ok"] = r["deflection"] <= max_deflection
-    margins = [m for m in (out["ms_yield"], out.get("ms_ultimate"), out.get("buckling", {}).get("ms")) if m is not None]
+    margins = [m for m in (out["ms_yield"], out.get("ms_ultimate"), out.get("buckling", {}).get("ms"), out.get("wall_buckling", {}).get("ms"))
+               if m is not None]
     out["ok"] = all(m >= 0 for m in margins) and out.get("deflection_ok", True)
     if load == 0 and axial == 0:
         out["warning"] = "No load given; only the section properties are meaningful."
+    elif load and "torsion" in sec:
+        out["note"] = _BEAM_NOTE[shape]
     return out
