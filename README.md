@@ -119,7 +119,7 @@ All lengths are millimetres and all angles degrees, in both directions, whatever
 | Drawings | `create_drawing` (with ISO, ANSI, DIN, JIS, BSI or GB borders and title blocks, or a company .slddrt), `drawing_views`, `edit_view` (move, rescale, configuration, display style, exploded, centre marks and centrelines, delete), `section_view` (components and fasteners left uncut, limited depth), `detail_view`, `projected_view`, `auxiliary_view` (each with its own letter), `broken_view`, `breakout_section`, `add_view` (model, exploded assembly or flat pattern), `sheets`, `drawing_dimension` (reference and ordinate dimensions between edges, faces and vertices, hole callouts), `view_dimensions` (list, arrange, move, text, tolerance, precision), `drawing_table` (BOM of parts, top level or indented, with balloons, revision block with rows added later and symbols, hole table, general and tabulated dash-number tables, weldment cut lists, placed clear of views and the title block) |
 | Assemblies | `insert_component`, `list_components`, `add_mate` (including limit, width, symmetric, gear, slot, hinge, rack and pinion, screw, universal joint, cam and path mates), `exploded_view`, `subassembly` (form, dissolve, save out to its own file), `motion_study` (motor-driven mechanisms), `interference_check`, `bom` (parts list with mass budget) |
 
-122 tools and one prompt (`design`) in total. Tools carry MCP annotations (`readOnlyHint`, `destructiveHint`) so clients can approve reads automatically and ask before the tools that close, delete or undo, such as `close_document`, `feature_action`, `configurations`, `delete_body` and `undo`. Editing tools that can also remove geometry (`modify_sketch`, `delete_faces`) do not carry the destructive hint.
+124 tools and one prompt (`design`) in total. Tools carry MCP annotations (`readOnlyHint`, `destructiveHint`) so clients can approve reads automatically and ask before the tools that close, delete or undo, such as `close_document`, `feature_action`, `configurations`, `delete_body` and `undo`. Editing tools that can also remove geometry (`modify_sketch`, `delete_faces`) do not carry the destructive hint.
 
 ### Picking faces and edges
 
@@ -173,7 +173,7 @@ The chain by itself cannot show that records were cut off the end, or that someb
 
 **Dialogs.** When SolidWorks stops at a message that somebody has to answer, the agent is told what the message says instead of waiting for ever, and the outcome of the call is logged once it is answered.
 
-**No code execution.** There is no tool that runs macros, scripts or arbitrary API calls. Everything the agent can do is one of the 122 tools above.
+**No code execution.** There is no tool that runs macros, scripts or arbitrary API calls. Everything the agent can do is one of the 124 tools above.
 
 **Engineering standards.** `document_settings` switches between ASME Y14.5 and ISO drafting standards, `create_drawing` supports third and first angle projection, GD&T is applied to model faces (model-based definition), holes come from the standard Hole Wizard tables rather than hand-drawn circles, `finish_sketch(fully_define=true)` produces fully defined sketches, and `check_geometry` runs the SolidWorks body check before release.
 

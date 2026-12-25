@@ -17,6 +17,7 @@ from . import (  # noqa: F401
     __version__,
     tools_analysis,
     tools_assembly,
+    tools_dfm,
     tools_doc,
     tools_drawing,
     tools_features,
@@ -25,6 +26,7 @@ from . import (  # noqa: F401
     tools_release,
     tools_sheetmetal,
     tools_sketch,
+    tools_tube,
     tools_weldment,
 )
 from .registry import TOOLS, app, configure  # noqa: F401

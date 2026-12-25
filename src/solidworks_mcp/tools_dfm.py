@@ -1,0 +1,1214 @@
+"""Manufacturability checks: a part measured against shop limits for sheet metal, machining or 3D printing.
+
+What is measured follows from the faces and edges of the body alone. The first half reads them from SolidWorks into plain
+data (millimetres), the second half works on that data only.
+"""
+
+from __future__ import annotations
+
+import itertools
+import math
+import re
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from typing import Annotated, Any, Literal
+
+from pydantic import Field
+
+from . import geometry as g
+from . import shapes
+from .com import SW, to_mm
+from .errors import SwError
+from .registry import WRITES, tool
+from .tools_sheetmetal import (
+    _cross,
+    _dot,
+    _flat_patterns,
+    _gauge,
+    _in_plane,
+    _is_flat,
+    _sheet_bodies,
+    _sheet_metal_feature,
+    _span,
+    _unit,
+    flat_pattern,
+)
+from .tools_sketch import _doubles
+
+Vec = list[float]
+
+_NEAR = 2e-3  # mm: faces and points closer than this belong together
+_FINE = 2.5e-3  # mm: how far a measured value may be off, because arcs are followed to 0.002
+_ROWS = 40  # findings listed for each rule
+
+
+@dataclass(frozen=True)
+class Rule:
+    limit: float | None  # default; None when it depends on the part
+    source: str
+    unit: str
+    advice: str
+    most: bool = False  # the value may be this at most, instead of at least
+
+
+_GUIDE = "design_guide('{}'), a rule of thumb"
+RULES: dict[str, dict[str, Rule]] = {
+    "sheet_metal": {
+        "hole_to_bend_t": Rule(2.5, _GUIDE.format("sheet_metal"), "mm", "Move the hole away from the bend, or cut it after bending: next to a bend it is pulled out of shape."),
+        "hole_diameter_t": Rule(1.0, _GUIDE.format("sheet_metal"), "mm", "Make the hole or slot wider, or have it drilled or laser cut: a punch thinner than the sheet breaks."),
+        "hole_to_edge_t": Rule(2.0, "rule of thumb for punching", "mm", "Move the hole in from the edge of the sheet, or make a notch of it: the strip left over tears or bulges."),
+        "edge_distance_d": Rule(2.0, _GUIDE.format("fasteners"), "mm", "For a hole that carries a fastener: move it in from the edge, or check the bearing and tear-out strength."),
+        "web_t": Rule(2.0, "design_guide('structures') for plates, a rule of thumb", "mm", "Move the openings apart, or join them into one."),
+        "flange_t": Rule(4.0, _GUIDE.format("sheet_metal"), "mm", "Make the flange longer, or bend it long and trim it: it does not reach across the die of a press brake."),
+        "bend_radius_t": Rule(None, _GUIDE.format("sheet_metal"), "mm", "Take a larger bend radius, bend a softer temper and heat treat afterwards, or bend across the rolling direction."),
+    },
+    "machined": {
+        "corner_depth_r": Rule(6.0, _GUIDE.format("structures"), "mm", "Give the inside corner a larger radius (or relieve it with a drilled hole): the cutter has to be long and thin otherwise. "
+                               "A sharp one takes spark erosion or broaching."),
+        "hole_depth_d": Rule(5.0, "rule of thumb for twist drills; deeper holes take pecking, gun drilling or boring", "x diameter",
+                             "Make the hole wider or shallower, step it, or drill it from both sides.", most=True),
+    },
+    "printed": {
+        "overhang_deg": Rule(45.0, _GUIDE.format("structures") + " for FDM, resin and metal powder bed (LPBF); not for SLS and MJF", "degrees from horizontal",
+                             "Turn the part (up=), give the face a chamfer of 45 degrees, or allow for supports there."),
+    },
+}
+
+# ------------------------------------------------------------------------------------------ faces and edges as plain data
+
+
+@dataclass(eq=False)
+class Edge:
+    kind: str  # line, circle (or an arc of one), other
+    points: list[Vec]  # along it; a closed one comes back to its first point
+    centre: Vec | None = None  # of a circle or arc
+    radius: float = 0.0
+    sides: list[int] = field(default_factory=list)  # the faces that meet there
+
+    def middle(self) -> Vec:
+        if self.kind == "line":
+            return [(a + b) / 2 for a, b in zip(self.points[0], self.points[-1])]
+        return self.points[len(self.points) // 2]
+
+    def beside(self, face: int) -> int | None:
+        return next((s for s in self.sides if s != face), None)
+
+
+@dataclass(eq=False)
+class Loop:
+    outer: bool
+    edges: list[Edge]
+
+    def ring(self) -> tuple[Vec, float] | None:
+        """Centre and radius of a loop that is one full circle, in one piece or in arcs (imports have round walls in halves)."""
+        c, r = (self.edges[0].centre, self.edges[0].radius) if self.edges else (None, 0.0)
+        whole = c is not None and all(e.centre is not None and abs(e.radius - r) < _NEAR and math.dist(e.centre, c) < _NEAR for e in self.edges)
+        return (c, r) if whole else None
+
+
+@dataclass(eq=False)
+class Face:
+    kind: str  # plane, cylinder, cone, other
+    loops: list[Loop]
+    point: Vec = field(default_factory=lambda: [0.0, 0.0, 0.0])  # on the plane, or on the axis
+    way: Vec = field(default_factory=lambda: [0.0, 0.0, 1.0])  # outward normal of a plane, axis of a cylinder or cone
+    radius: float = 0.0  # of a cylinder
+    hollow: bool = False  # the material is outside the cylinder or cone: a hole or an inside corner
+    com: Any = None
+
+    def edges(self) -> Iterator[Edge]:
+        for loop in self.loops:
+            yield from loop.edges
+
+
+def _mm(p: Any) -> Vec:
+    return [c * 1000 for c in list(p)[:3]]
+
+
+def _read(body: Any) -> list[Face]:
+    out: list[Face] = []
+    seen: dict[tuple, Edge] = {}
+    for i, f in enumerate(SW.cast_all(body.GetFaces(), "IFace2")):
+        surf = SW.cast(f.GetSurface(), "ISurface")
+        face = Face("other", [], com=f)
+        if surf.IsPlane():
+            face.kind, face.way, face.point = "plane", _unit(list(f.Normal)), _mm(list(surf.PlaneParams)[3:6])
+        elif surf.IsCylinder():
+            p = list(surf.CylinderParams)
+            face.kind, face.way, face.point, face.radius, face.hollow = "cylinder", _unit(p[3:6]), _mm(p), p[6] * 1000, bool(f.FaceInSurfaceSense())
+        elif surf.IsCone():
+            p = list(surf.ConeParams)
+            face.kind, face.way, face.point, face.hollow = "cone", _unit(p[3:6]), _mm(p), bool(f.FaceInSurfaceSense())
+        for loop in SW.cast_all(f.GetLoops() or [], "ILoop2"):
+            edges = [_edge(e, seen) for e in SW.cast_all(loop.GetEdges() or [], "IEdge")]
+            for e in edges:
+                e.sides.append(i)
+            face.loops.append(Loop(bool(loop.IsOuter()), edges))
+        out.append(face)
+    return out
+
+
+def _edge(edge: Any, seen: dict[tuple, Edge]) -> Edge:
+    """An edge, the same object from both of its faces: SolidWorks gives a new one each time, with the same curve."""
+    curve = SW.cast(edge.GetCurve(), "ICurve")  # has to come before the parameters
+    prm = list(edge.GetCurveParams2())[:8]  # start, end, and the curve's parameter at both
+    line = bool(curve.IsLine())
+    circle = None if line or not curve.IsCircle() else list(curve.CircleParams)
+    key = (line, *(circle or ()), *prm)
+    if key in seen:
+        return seen[key]
+    a, b = _mm(prm), _mm(prm[3:6])
+    if line:
+        out = Edge("line", [a, b])
+    elif circle and math.dist(a, b) < 1e-6:
+        c, r = _mm(circle), circle[6] * 1000
+        u = _sub(a, c)
+        v = _cross(circle[3:6], u)
+        out = Edge("circle", [[p + x * math.cos(t) + y * math.sin(t) for p, x, y in zip(c, u, v)] for t in (math.pi * k / 36 for k in range(73))], c, r)
+    else:
+        t = list(curve.GetTessPts(2e-6, 0.0, _doubles(prm[:3]), _doubles(prm[3:6])) or [])
+        out = Edge("circle" if circle else "other", [_mm(t[k:k + 3]) for k in range(0, len(t) - 2, 3)] or [a, b])
+        if circle:
+            out.centre, out.radius = _mm(circle), circle[6] * 1000
+    seen[key] = out
+    return out
+
+
+# ------------------------------------------------------------------------------------------ geometry on that data
+
+
+def _sub(a: Vec, b: Vec) -> Vec:
+    return [x - y for x, y in zip(a, b)]
+
+
+def _on(p: Vec, d: Vec, t: float) -> Vec:
+    return [x + t * y for x, y in zip(p, d)]
+
+
+def _outline(edges: list[Edge]) -> list[Vec]:
+    """The points of a loop in order, all the way round."""
+    if len(edges) == 1:
+        return list(edges[0].points)
+    ends = [(tuple(e.points[0]), tuple(e.points[-1])) for e in edges]
+    touch = lambda i, j: min(math.dist(p, q) for p in ends[i] for q in ends[j]) < _NEAR
+    order = [(i, False) for i in range(len(edges))]
+    if not all(touch(i, (i + 1) % len(edges)) for i in range(len(edges))):
+        order = shapes.order_chain(ends, tol=_NEAR)
+    first = [list(p) for p in edges[order[0][0]].points]
+    if min(math.dist(first[-1], q) for q in ends[order[1][0]]) > min(math.dist(first[0], q) for q in ends[order[1][0]]):
+        first.reverse()
+    out = first
+    for i, _ in order[1:]:
+        pts = edges[i].points
+        out += (pts if math.dist(out[-1], pts[0]) <= math.dist(out[-1], pts[-1]) else pts[::-1])[1:]
+    return out
+
+
+def _area(flat: list[tuple[float, float]]) -> float:
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(flat, flat[1:] + flat[:1])) / 2
+
+
+Shape = tuple[tuple[tuple[float, float], float] | None, list[tuple[float, float]]]  # a full circle, or None; its points
+
+
+def _apart(a: Shape, b: Shape) -> float:
+    """Clearance between two outlines, or an outline and a line, that do not cross. Exact for lines and circles; arcs are
+    followed to 0.002 mm."""
+    (ca, pa), (cb, pb) = a, b
+    if ca and cb:
+        return math.dist(ca[0], cb[0]) - ca[1] - cb[1]
+    if ca or cb:
+        (c, r), pts = (ca, pb) if ca else (cb, pa)
+        return shapes.dist_to_polyline(c, pts) - r
+    return min(min(shapes.dist_to_polyline(p, pb) for p in pa), min(shapes.dist_to_polyline(q, pa) for q in pb))
+
+
+def _narrowest(pts: list[tuple[float, float]]) -> float:
+    """Width of an opening at its narrowest place: straight across it from each side to one that faces it, give or take 30
+    degrees, and from or between corners that stand out into it."""
+    hand = 1 if _area(pts) > 0 else -1
+    walls = []  # start, end, length, direction into the opening
+    for a, b in zip(pts, pts[1:] + pts[:1]):
+        if (n := math.dist(a, b)) > 1e-6:
+            walls.append((a, b, n, (hand * (a[1] - b[1]) / n, hand * (b[0] - a[0]) / n)))
+    teeth = []  # corners that stand out, with the directions into the opening of the walls that meet there
+    for (_, p, _, m), (_, _, _, k) in zip(walls, walls[1:] + walls[:1]):
+        if hand * (m[0] * k[1] - m[1] * k[0]) < -1e-9:
+            teeth.append((p, m, k))
+    ahead = lambda d, m, k: hand * (m[0] * d[1] - m[1] * d[0]) <= 1e-9 and hand * (d[0] * k[1] - d[1] * k[0]) <= 1e-9
+    best = math.inf
+
+    def free(p: tuple[float, float], d: tuple[float, float], to: float) -> bool:
+        return not any((h := _hit(p, d, a, b)) is not None and 1e-6 < h < to - 1e-6 for a, b, _, _ in walls)
+
+    for a, b, n, m in walls:
+        facing = [(q, r) for q, r, _, k in walls if m[0] * k[0] + m[1] * k[1] < -0.866]
+        inset = min(1e-3, n / 4)
+        for x in (inset / n, 1 - inset / n):
+            p = (a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * x)
+            for q, r in facing:
+                if (h := _hit(p, m, q, r)) is not None and 1e-9 < h < best and free(p, m, h):
+                    best = h
+        for p, i, j in teeth:
+            back = (-m[0], -m[1])
+            if ahead(back, i, j) and (h := _hit(p, back, a, b)) is not None and 1e-6 < h < best and free(p, back, h):
+                best = h
+    for (p, i, j), (q, k, o) in itertools.combinations(teeth, 2):
+        if 1e-6 < (n := math.dist(p, q)) < best:
+            d = ((q[0] - p[0]) / n, (q[1] - p[1]) / n)
+            if ahead(d, i, j) and ahead((-d[0], -d[1]), k, o) and free(p, d, n):
+                best = n
+    return best
+
+
+def _centroid(pts: list[tuple[float, float]]) -> tuple[float, float]:
+    """Middle of the area of an outline: the same wherever the outline starts and however its arcs are divided."""
+    x0, y0 = pts[0]
+    a, qx, qy, *_ = shapes._polygon_moments([(x - x0, y - y0) for x, y in pts])
+    return (x0 + qy / a, y0 + qx / a) if abs(a) > 1e-9 else (x0, y0)
+
+
+def _coaxial(a: Face, b: Face) -> bool:
+    return abs(_dot(a.way, b.way)) > 1 - 1e-9 and math.hypot(*_cross(_sub(b.point, a.point), a.way)) < _NEAR
+
+
+def _across(p: Vec, face: Face) -> Vec:
+    """From the axis of a cylinder or cone square across to a point."""
+    d = _sub(p, face.point)
+    return _on(d, face.way, -_dot(d, face.way))
+
+
+def _side(face: Face) -> tuple[Vec, float] | None:
+    """Where a round face lies about its axis: the direction to its middle, and the cosine of the angle from there to its ends.
+    None when it goes all the way round."""
+    spokes = [_unit(q) for e in face.edges() for p in e.points if math.hypot(*(q := _across(p, face))) > _NEAR]
+    mean = [sum(c) / len(spokes) for c in zip(*spokes)] if spokes else [0.0]
+    if math.hypot(*mean) < 0.1:
+        return None
+    mid = _unit(mean)
+    return mid, min(_dot(q, mid) for q in spokes)
+
+
+def _reach(face: Face, along: Vec) -> tuple[float, float]:
+    at = [_dot(p, along) for e in face.edges() for p in e.points]
+    return (min(at), max(at)) if at else (0.0, 0.0)
+
+
+@dataclass
+class Reading:
+    """One thing measured: which rule, what came out, and where. Both sides of a sheet, or both ends of a pocket, can give the
+    same one: `at` is a point they share."""
+
+    rule: str
+    value: float
+    limit: float
+    at: Vec
+    ref: Face | Edge
+    what: str
+    severity: str = "fail"
+    warn: float | None = None  # within the limit, but on the wrong side of this: a warning
+    area: float | None = None  # mm2 concerned
+
+
+def _cells(p: Vec, slack: float) -> Iterator[tuple]:
+    """The cubes of 1 mm that a point, give or take the slack, lies in."""
+    return itertools.product(*({math.floor(c - slack), math.floor(c + slack)} for c in p))
+
+
+def _worst(found: list[Reading], rules: dict[str, Rule]) -> list[Reading]:
+    """One reading for each thing measured, the worst where it was measured more than once."""
+    out: list[Reading] = []
+    at: dict[tuple, list[int]] = {}
+    for r in found:
+        room = lambda x: x.limit - x.value if rules[x.rule].most else x.value - x.limit
+        twin = next((i for i in at.get((r.rule, *(math.floor(c) for c in r.at)), ()) if math.dist(out[i].at, r.at) < 0.02), None)
+        if twin is None:
+            for cell in _cells(r.at, 0.02):
+                at.setdefault((r.rule, *cell), []).append(len(out))
+            out.append(r)
+        elif r.limit < out[twin].limit if r.rule == "edge_distance_d" else room(r) < room(out[twin]):  # from one centre: the fastener fits the narrow end
+            out[twin] = r
+    return out
+
+
+# ------------------------------------------------------------------------------------------ sheet metal
+
+
+@dataclass(eq=False)
+class Bend:
+    inner: Face
+    outer: Face
+    flats: set[int]
+    angle: float | None  # how far it turns the sheet, degrees
+
+
+def _tangent(faces: list[Face], i: int) -> list[tuple[int, Edge]]:
+    """The flat faces that run smoothly into a cylinder, with the straight edge between them."""
+    c, out = faces[i], []
+    for e in c.edges():
+        j = e.beside(i)
+        if e.kind == "line" and j is not None and faces[j].kind == "plane":
+            p = faces[j]
+            if abs(_dot(p.way, c.way)) < 1e-6 and abs(abs(_dot(_sub(c.point, p.point), p.way)) - c.radius) < _NEAR:
+                out.append((j, e))
+    return out
+
+
+def _bends(faces: list[Face], t: float) -> list[Bend]:
+    """Bends are two cylinders about one axis, the sheet's thickness apart, that run smoothly into flat faces. The end of a slot
+    beside a rounded end of the sheet looks like that too: it is as long as the sheet is thick, and what it runs into are cut
+    edges, smaller than the flat faces its arcs lie on."""
+    round_ = [(i, f, near) for i, f in enumerate(faces) if f.kind == "cylinder" and (near := _tangent(faces, i))]
+    out = []
+    for i, a, na in round_:
+        for j, b, nb in round_:
+            if a.hollow and not b.hollow and abs(b.radius - a.radius - t) < 5 * _NEAR and _coaxial(a, b):
+                (lo, hi), (lo2, hi2) = _reach(a, a.way), _reach(b, a.way)
+                long, flats = min(hi, hi2) - max(lo, lo2), {k for k, _ in na + nb}
+                if long < _NEAR or not any(_dot(faces[k].way, faces[n].way) < -1 + 1e-6 for k, _ in na for n, _ in nb):
+                    continue
+                if abs(long - t) < 5 * _NEAR:
+                    sides = {n for k, c in ((i, a), (j, b)) for e in c.edges() if e.kind == "circle" and (n := e.beside(k)) is not None and faces[n].kind == "plane"}
+                    if max((_size(faces[k]) for k in sides), default=0.0) > max(_size(faces[k]) for k in flats):
+                        continue
+                ways: list[Vec] = []  # a slit can part the flat on one side
+                for k, _ in nb:
+                    ways += [faces[k].way] if all(_dot(faces[k].way, w) < 1 - 1e-6 for w in ways) else []
+                angle = math.degrees(math.acos(max(-1.0, min(1.0, _dot(*ways))))) if len(ways) == 2 else None
+                out.append(Bend(a, b, flats, angle))
+    return out
+
+
+def _skins(faces: list[Face], bends: list[Bend], t: float) -> list[int]:
+    """The faces of the sheet itself: those that run into bends, or the two sides of a blank without any."""
+    if bends:
+        return sorted(set().union(*(b.flats for b in bends)))
+    flat = sorted((i for i, f in enumerate(faces) if f.kind == "plane"), key=lambda i: -_size(faces[i]))
+    big = faces[flat[0]] if flat else None
+    back = (j for j in flat[1:] if _dot(big.way, faces[j].way) < -1 + 1e-6 and abs(_dot(_sub(big.point, faces[j].point), big.way) - t) < 5 * _NEAR)
+    return [flat[0], j] if (j := next(back, None)) is not None else []
+
+
+def _size(face: Face) -> float:
+    u, v = _in_plane(face.way)
+    return max((abs(_area([(_dot(p, u), _dot(p, v)) for p in _outline(loop.edges)])) for loop in face.loops if loop.edges), default=0.0)
+
+
+class _Sheet:
+    """One flat side of the sheet, seen in its own plane."""
+
+    def __init__(self, faces: list[Face], i: int, bends: list[Bend], t: float):
+        self.faces, self.i, self.face, self.bends, self.t = faces, i, faces[i], bends, t
+        self.u, self.v = _in_plane(self.face.way)
+        self.level = _dot(self.face.point, self.face.way)
+        of = {id(f): n for n, b in enumerate(bends) for f in (b.inner, b.outer)}
+        self.bend_of = {j: of[id(f)] for j, f in enumerate(faces) if id(f) in of}
+        self.free: list[Shape] = []  # edges of the outline that are edges of the sheet
+        self.rim: tuple[tuple[float, float], float] | None = None  # the outline of a round sheet: centre and radius
+        self.lines: list[tuple[int, Edge, Shape]] = []  # lines where bends begin
+        self.openings: list[tuple[Loop, Shape, Vec]] = []  # with the middle of each
+        self.outline: list[tuple[float, float]] = []
+        for loop in self.face.loops:
+            if not loop.edges:
+                continue
+            for e in loop.edges:
+                bend = self.bend_of.get(e.beside(i))
+                if bend is not None:
+                    self.lines.append((bend, e, (None, [self.flat(p) for p in e.points])))
+                elif loop.outer:
+                    self.free.append((None, [self.flat(p) for p in e.points]))
+            pts = [self.flat(p) for p in _outline(loop.edges)]
+            ring = (self.flat(whole[0]), whole[1]) if (whole := loop.ring()) else None
+            if loop.outer:
+                self.outline, self.rim = pts, ring
+            else:
+                x, y = ring[0] if ring else _centroid(pts)
+                self.openings.append((loop, (ring, pts), [x * a + y * b + self.level * c for a, b, c in zip(self.u, self.v, self.face.way)]))
+
+    def flat(self, p: Vec) -> tuple[float, float]:
+        return _dot(p, self.u), _dot(p, self.v)
+
+    def inside(self, p: Vec) -> Vec:
+        """The point half a thickness into the sheet, which the other side gives as well."""
+        return _on(p, self.face.way, -self.t / 2)
+
+    def to_edge(self, shape: Shape) -> float:
+        """From an opening to the edge of the sheet. The edge of a round sheet lies around the opening, not beside it."""
+        ring, pts = shape
+        if self.rim:
+            c, r = self.rim
+            return r - (math.dist(c, ring[0]) + ring[1] if ring else max(math.dist(c, p) for p in pts))
+        return min(_apart(shape, x) for x in self.free)
+
+    def within(self, j: int) -> bool:
+        """Whether a face lies between the two sides of the sheet. A curved one whose edges are all at one height (a dome) does not."""
+        lo, hi = _reach(self.faces[j], self.face.way)
+        return lo > self.level - self.t - 5 * _NEAR and hi < self.level + 5 * _NEAR and (self.faces[j].kind == "plane" or hi - lo > _NEAR)
+
+    def side(self, j: int) -> bool:
+        """Whether a face is a side of the sheet: the other one, or a further part of this one."""
+        f = self.faces[j]
+        depth = self.level - _dot(f.point, self.face.way)
+        return f.kind == "plane" and abs(_dot(f.way, self.face.way)) > 1 - 1e-6 and min(abs(depth), abs(depth - self.t)) < 5 * _NEAR
+
+    def walls(self, loop: Loop) -> set[int] | None:
+        """The faces of an opening that is cut through the sheet, down to the other side: straight walls, countersinks, the steps of
+        a counterbore. None when they leave its thickness: the opening is formed out of it then."""
+        out: set[int] = set()
+        todo = [e.beside(self.i) for e in loop.edges]
+        while todo:
+            if (j := todo.pop()) in out:
+                continue
+            if j is None or not self.within(j):
+                return None
+            out.add(j)
+            todo += [k for e in self.faces[j].edges() if (k := e.beside(j)) is not None and not self.side(k)]
+        return out
+
+    def cut_edges(self) -> set[int]:
+        """The faces of all its cut edges: the walls of its openings, and around the outline what is square to the sheet or lies within
+        its thickness (chamfers, roundings)."""
+        out: set[int] = set()
+        for loop in self.face.loops:
+            walls = set() if loop.outer else self.walls(loop) or set()
+            out |= walls
+            todo = [] if walls else [j for e in loop.edges if (j := e.beside(self.i)) is not None and j not in self.bend_of]
+            while todo:
+                f = self.faces[j := todo.pop()]
+                along = abs(_dot(f.way, self.face.way))
+                square = f.kind == "plane" and along < 1e-6 or f.kind == "cylinder" and along > 1 - 1e-6
+                inside = self.within(j)
+                if j in out or not (square or inside if loop.outer else square and inside):  # a form has square walls as well, but beyond the thickness
+                    continue
+                out.add(j)
+                if inside and loop.outer:
+                    todo += [k for e in f.edges() if (k := e.beside(j)) is not None and not self.side(k) and self.within(k)]
+        return out
+
+    def hangs(self) -> bool:
+        """Whether all its bends lie on one line, as those of a flange do, slit or not. A flat between two bends has no height."""
+        if not self.lines:
+            return False
+        (x, y), (x2, y2) = max(((line[0], line[-1]) for _, _, (_, line) in self.lines), key=lambda ab: math.dist(*ab))
+        n = math.hypot(x2 - x, y2 - y)
+        return all(abs((q - x) * (y2 - y) - (r - y) * (x2 - x)) / n < 0.01 for _, _, (_, line) in self.lines for q, r in (line[0], line[-1]))
+
+
+def _hole_readings(s: _Sheet, limits: dict[str, float]) -> Iterator[Reading]:
+    t = s.t
+    for loop, shape, middle in s.openings:
+        ref, at = loop.edges[0], s.inside(middle)
+        own = {id(e) for e in loop.edges}
+        cut = s.walls(loop) is not None
+        name = (f"hole of {2 * shape[0][1]:.4g} mm" if shape[0] else "opening") if cut else "formed opening"
+        lines = [line for _, e, line in s.lines if id(e) not in own]
+        if lines:
+            gap = min(_apart(shape, x) for x in lines)
+            yield Reading("hole_to_bend_t", gap, limits["hole_to_bend_t"] * t, at, ref, f"{name}, from its edge to where the bend begins")
+        if s.free:
+            gap = s.to_edge(shape)
+            yield Reading("hole_to_edge_t", gap, limits["hole_to_edge_t"] * t, at, ref, f"{name}, from its edge to the edge of the sheet")
+            if cut and shape[0]:
+                yield Reading("edge_distance_d", gap + shape[0][1], limits["edge_distance_d"] * 2 * shape[0][1], at, ref,
+                              f"{name}, from its centre to the edge of the sheet", "warn")
+        if cut:
+            width = 2 * shape[0][1] if shape[0] else _narrowest(shape[1])
+            yield Reading("hole_diameter_t", width, limits["hole_diameter_t"] * t, at, ref, name if shape[0] else f"{name}, at its narrowest")
+    yield from _web_readings(s, limits["web_t"] * t)
+
+
+def _web_readings(s: _Sheet, limit: float) -> Iterator[Reading]:
+    """What is left between openings: of each pair closer than the limit, and of the closest one."""
+    size = [(s.flat(m), max(math.dist(s.flat(m), p) for p in shape[1])) for _, shape, m in s.openings]
+    best: Reading | None = None
+    for j, (cj, rj) in enumerate(size):
+        for i, (ci, ri) in enumerate(size[:j]):
+            if best and math.dist(ci, cj) - ri - rj >= max(limit, best.value):  # the circles round them are no further apart than they are
+                continue
+            mid = [(a + b) / 2 for a, b in zip(s.openings[i][2], s.openings[j][2])]
+            r = Reading("web_t", _apart(s.openings[i][1], s.openings[j][1]), limit, s.inside(mid), s.openings[j][0].edges[0], "strip between two openings")
+            if r.value < limit:
+                yield r
+            if best is None or r.value < best.value:
+                best = r
+    if best and best.value >= limit:
+        yield best
+
+
+def _flange_reading(s: _Sheet, limit: float) -> Reading | None:
+    """Height of a flat that hangs on one bend line, measured outside: from the outer corner of the bend, or the outside of a hem,
+    to the free edge. None when the flat alone is too low and its bend has no angle to find the corner by."""
+    bends = [s.bends[n] for n in {n for n, _, _ in s.lines}]
+    lines = [line for _, _, (_, line) in s.lines]
+    (x, y), (x2, y2) = lines[0][0], lines[0][-1]
+    n = math.hypot(x2 - x, y2 - y)
+    m = (-(y2 - y) / n, (x2 - x) / n)
+    high = [(p[0] - x) * m[0] + (p[1] - y) * m[1] for p in s.outline]
+    if abs(min(high)) > max(high):
+        m, high = (-m[0], -m[1]), [-h for h in high]
+    angles = [b.angle for b in bends if b.angle is not None]
+    known = len(angles) == len(bends)
+    if not known and max(high) < limit:
+        return None
+    corner = min(b.outer.radius * math.tan(math.radians(min(b.angle, 90.0)) / 2) for b in bends) if known else 0.0
+    local = []
+    for a, b in ((line[0], line[-1]) for line in lines):
+        for k in range(1, 20):
+            p = (a[0] + (b[0] - a[0]) * k / 20, a[1] + (b[1] - a[1]) * k / 20)
+            hits = [h for q, r in zip(s.outline, s.outline[1:] + s.outline[:1]) if (h := _hit(p, m, q, r)) is not None and h > _NEAR]
+            local += [min(hits)] if hits else []
+    middles = [e.middle() for _, e, _ in s.lines]
+    at = s.inside([sum(c) / len(middles) for c in zip(*middles)])
+    tall, low = max(high) + corner, min(local, default=max(high)) + corner
+    what = f"flange, {tall:.4g} mm high outside"
+    if not known or max(angles) > 150:
+        what = f"flat beside a {'hem' if known else 'rolled edge'}, {tall:.4g} mm long {'outside' if known else 'without it'}"
+    if tall >= limit > low:
+        return Reading("flange_t", low, limit, at, s.face, what + ", at its lowest place along the bend", "warn")
+    return Reading("flange_t", tall, limit, at, s.face, what)
+
+
+def _hit(p: tuple[float, float], d: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float | None:
+    """How far from p along d the segment a-b is met."""
+    e = (b[0] - a[0], b[1] - a[1])
+    den = d[0] * e[1] - d[1] * e[0]
+    if abs(den) < 1e-12:
+        return None
+    w = (a[0] - p[0], a[1] - p[1])
+    k = (w[0] * d[1] - w[1] * d[0]) / den
+    return (w[0] * e[1] - w[1] * e[0]) / den if -1e-9 <= k <= 1 + 1e-9 else None
+
+
+def _bend_openings(faces: list[Face], bends: list[Bend], limit: float) -> Iterator[Reading]:
+    """Holes in a bend, and cut-outs that run into or across one."""
+    index = {id(f): i for i, f in enumerate(faces)}
+    for n, b in enumerate(bends):
+        i = index[id(b.outer)]
+        flat_at = {id(e): faces[j].way for j, e in _tangent(faces, i)}  # which of its two straight sides an edge is on
+        two = any(_dot(x, y) < 1 - 1e-6 for x in flat_at.values() for y in flat_at.values())
+        for loop in b.outer.loops:
+            if not loop.edges:
+                continue
+            marks = [flat_at.get(id(e)) for e in loop.edges]
+            if not any(m is not None for m in marks):  # nowhere on the straight sides: closed in the bend itself
+                pts = [p for e in loop.edges for p in e.points]
+                yield Reading("hole_to_bend_t", 0.0, limit, [sum(c) / len(pts) for c in zip(*pts)], loop.edges[0], "hole in the bend itself")
+                continue
+            start = next(k for k, m in enumerate(marks) if m is not None)
+            run: list[Edge] = []
+            last = marks[start]
+            for k in range(start + 1, start + len(marks) + 1):
+                e, m = loop.edges[k % len(marks)], marks[k % len(marks)]
+                if m is None:
+                    run.append(e)
+                    continue
+                if run and two and _dot(m, last) > 1 - 1e-6:
+                    yield Reading("hole_to_bend_t", 0.0, limit, run[len(run) // 2].middle(), run[len(run) // 2], "cut-out that runs into the bend", "warn")
+                run, last = [], m
+        for other in bends[n + 1:]:
+            if len(b.flats & other.flats) >= 4 and _coaxial(b.outer, other.outer):  # the sheet goes on at both sides of a gap
+                (lo, hi), (lo2, hi2) = _reach(b.outer, b.outer.way), _reach(other.outer, b.outer.way)
+                at = (hi + lo2) / 2 if lo2 > lo else (hi2 + lo) / 2
+                yield Reading("hole_to_bend_t", 0.0, limit, _on(b.outer.point, b.outer.way, at - _dot(b.outer.point, b.outer.way)), b.outer,
+                              "cut-out that runs right across the bend", "warn")
+
+
+# what design_guide('sheet_metal') gives as the smallest inside radius, in thicknesses: tight, and comfortable
+_ALLOYS = [(r"\b5052-H32\b", 0.5, 1.0), (r"\b6061-T6\b", 1.5, 3.0), (r"\b2024-T3\b", 2.5, 4.0), (r"\b7075-T6\b", 5.0, 9.0),
+           (r"\bAISI (?:Type )?3\d\d[A-Z]?\b", 0.5, 1.0), (r"\bTi-6Al-4V\b.*anneal", 3.0, 5.0)]
+
+
+def _alloy(material: str | None) -> tuple[float, float] | None:
+    return next(((low, good) for pattern, low, good in _ALLOYS if re.search(pattern, material or "", re.I)), None)
+
+
+def _sheet_readings(faces: list[Face], t: float, limits: dict[str, float | None], radius_warn: float | None) -> tuple[list[Reading], dict[str, Any]]:
+    """Everything measured on one sheet metal body, and what was found there."""
+    bends = _bends(faces, t)
+    skins = _skins(faces, bends, t)
+    found = list(_bend_openings(faces, bends, limits["hole_to_bend_t"] * t))
+    round_ = {id(f) for b in bends for f in (b.inner, b.outer)}
+    known = {i for i, f in enumerate(faces) if id(f) in round_} | set(skins)
+    known |= {k for i, f in enumerate(faces) if id(f) in round_ for e in f.edges() if (k := e.beside(i)) is not None}  # cut edges of the bends
+    low: list[Face] = []  # flats whose height is not known
+    formed: list[int] = []
+    for i in skins:
+        s = _Sheet(faces, i, bends, t)
+        found += _hole_readings(s, limits)
+        if s.hangs():
+            flange = _flange_reading(s, limits["flange_t"] * t)
+            found += [flange] if flange else []
+            low += [] if flange else [s.face]
+        known |= s.cut_edges()
+        formed += [j for loop, _, _ in s.openings for e in loop.edges if (j := e.beside(i)) is not None]
+    forms: set[int] = set()
+    while formed:
+        if (j := formed.pop()) not in known | forms:
+            forms.add(j)
+            formed += [k for e in faces[j].edges() if (k := e.beside(j)) is not None]
+    if limits["bend_radius_t"] is not None:
+        for b in bends:
+            found.append(Reading("bend_radius_t", b.inner.radius, limits["bend_radius_t"] * t, next(b.inner.edges()).middle(), b.inner, "inside radius of a bend",
+                                 warn=radius_warn * t if radius_warn else None))
+    return found, {"bends": bends, "radii": sorted({round(b.inner.radius, 3) for b in bends}), "flats": len(skins) // 2, "low": low,
+                   "forms": len(forms), "rest": [f for i, f in enumerate(faces) if i not in known | forms]}
+
+
+# ------------------------------------------------------------------------------------------ machined
+
+
+Missed = list[tuple["Face | Edge", str]]  # what a rule is for but could not be applied to: the place, and the rule
+
+
+def _round_wall(faces: list[Face], i: int, e: Edge, way: Vec) -> tuple[Face, float, float] | None:
+    """The round wall under an arc of a pocket's rim, upright or with draft, past a chamfer or rounding of the rim: (its face, its
+    smallest radius, its lowest place)."""
+    wall: tuple[Face, float, float] | None = None
+    seen = {i}
+    while (j := e.beside(i)) is not None and j not in seen:
+        seen.add(j)
+        c = faces[j]
+        arcs = [x for x in c.edges() if x.centre and math.hypot(*_cross(_sub(x.centre, e.centre), way)) < _NEAR]
+        low = min(arcs, key=lambda x: _dot(x.centre, way))
+        drop = _dot(e.centre, way) - _dot(low.centre, way)
+        if c.hollow and (c.kind == "cylinder" and abs(_dot(c.way, way)) > 1 - 1e-6 or c.kind == "cone" and drop > 1.01 * abs(e.radius - low.radius)):
+            r, lo = min(c.radius or e.radius, e.radius, low.radius), _reach(c, way)[0]
+            wall = (c, min(r, wall[1]), min(lo, wall[2])) if wall else (c, r, lo)
+        if drop < _NEAR:
+            break
+        i, e = j, low
+    return wall
+
+
+def _corner_readings(faces: list[Face], depth_r: float, missed: Missed | None = None) -> Iterator[Reading]:
+    """Inside corners of pockets and windows that are closed all round in a flat face: the cutter has to come in through the
+    opening, so it cannot make a corner tighter than itself. Corners that cannot be read go to `missed`."""
+    missed = [] if missed is None else missed
+    lines: dict[tuple, list[tuple[Edge, Vec, Vec]]] = {}  # by the place of an end
+    for e in {id(e): e for f in faces for e in f.edges()}.values():
+        if e.kind == "line":
+            for a, b in ((e.points[0], e.points[-1]), (e.points[-1], e.points[0])):
+                for cell in _cells(a, _NEAR):
+                    lines.setdefault(cell, []).append((e, a, b))
+    for i, f in enumerate(faces):
+        if f.kind != "plane":
+            continue
+        u, v = _in_plane(f.way)
+        level = _dot(f.point, f.way)
+        deep = lambda j, f=f, level=level: j is not None and _reach(faces[j], f.way)[0] < level - _NEAR
+        for loop in f.loops:
+            if loop.outer or loop.ring() or not any(deep(e.beside(i)) for e in loop.edges):  # a round hole, or a boss
+                continue
+            pts = _outline(loop.edges)[:-1]
+            around = [(_dot(p, u), _dot(p, v)) for p in pts]
+            hand = 1 if _area(around) > 0 else -1
+            for e in loop.edges:  # corners with a radius
+                if e.kind == "line" or not deep(e.beside(i)):
+                    continue
+                c = faces[e.beside(i)]
+                if c.kind == "cylinder" and c.hollow and 0.8 < abs(_dot(c.way, f.way)) <= 1 - 1e-6:  # rounded along a corner between leaning walls
+                    lo = _reach(c, f.way)[0]
+                    yield Reading("corner_depth_r", c.radius, (level - lo) / depth_r, _on(c.point, c.way, sum(_reach(c, c.way)) / 2 - _dot(c.point, c.way)), c,
+                                  f"radius of an inside corner {level - lo:.4g} mm deep")
+                    continue
+                if e.centre:
+                    k = pts.index(e.middle()) if e.middle() in pts else 0
+                    p, a, b, c = around[k], around[k - 1], around[(k + 1) % len(pts)], (_dot(e.centre, u), _dot(e.centre, v))
+                    if hand * ((b[0] - a[0]) * (c[1] - p[1]) - (b[1] - a[1]) * (c[0] - p[0])) < 0:
+                        continue  # a corner of the material that stands out
+                    if wall := _round_wall(faces, i, e, f.way):
+                        c, r, lo = wall
+                        at = _on(c.point, f.way, sum(_reach(c, f.way)) / 2 - _dot(c.point, f.way))
+                        yield Reading("corner_depth_r", r, (level - lo) / depth_r, at, c, f"radius of an inside corner {level - lo:.4g} mm deep")
+                        continue
+                missed.append((e, "corner_depth_r"))
+            ends = {tuple(p) for e in loop.edges for p in (e.points[0], e.points[-1])}
+            for k, p in enumerate(around):
+                a, b = around[k - 1], around[(k + 1) % len(around)]
+                d, e2 = (p[0] - a[0], p[1] - a[1]), (b[0] - p[0], b[1] - p[1])
+                turn = math.atan2(hand * (d[0] * e2[1] - d[1] * e2[0]), d[0] * e2[0] + d[1] * e2[1])
+                if turn < math.radians(10) or tuple(pts[k]) not in ends:  # smooth, or a corner of the material that stands out
+                    continue
+                down: list[Edge] = []  # the edges from there to the bottom: past a chamfer there are two
+                low = pts[k]
+                while len(down) < 4:
+                    there = [(e, end) for e, top, end in lines.get(tuple(math.floor(c) for c in low), []) if math.dist(top, low) < _NEAR]
+                    steep = [(e, end) for e, end in there if _dot(_sub(low, end), f.way) > max(_NEAR, 0.5 * math.dist(low, end))]
+                    if not steep:
+                        break
+                    e, low = min(steep, key=lambda x: _dot(x[1], f.way))
+                    down.append(e)
+                if down:
+                    depth = level - _dot(low, f.way)
+                    e = max(down, key=lambda e: math.dist(e.points[0], e.points[-1]))
+                    yield Reading("corner_depth_r", 0.0, depth / depth_r, e.middle(), e, f"sharp inside corner {depth:.4g} mm deep")
+                else:
+                    missed.append((next(e for e in loop.edges if tuple(pts[k]) in (tuple(e.points[0]), tuple(e.points[-1]))), "corner_depth_r"))
+
+
+def _shut_in(faces: list[Face], read: list[Face | Edge], depth_r: float) -> Missed:
+    """Inside corners that were not read although walls stand before them on every side, so that a cutter can only come in along
+    them or not at all: pockets in a curved face, slots that are open at an end, undercuts. The corner of a step or the fillet
+    round a floor is none of them: a cutter gets there straight off the floor. Walls are looked for among flat and round faces."""
+    flats, rounds = [], []
+    for i, f in enumerate(faces):
+        if f.kind == "cylinder" and f.hollow:
+            rounds.append((f, *_reach(f, f.way), _side(f)))
+        if f.kind == "plane":
+            u, v = _in_plane(f.way)
+            flats.append((i, f, u, v, [[(_dot(p, u), _dot(p, v)) for p in e.points] for e in f.edges()]))
+    flat_of = {x[0]: x for x in flats}
+
+    def on(flat: tuple, p: Vec) -> bool:
+        """Whether a point in the plane of a flat face lies on the face: a line from it crosses the outlines an odd number of times."""
+        _, _, u, v, edges = flat
+        x, y, inside = _dot(p, u), _dot(p, v), False
+        for pts in edges:
+            for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+                if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+                    inside = not inside
+        return inside
+
+    def bent(wall: tuple, p: Vec, d: Vec) -> bool:
+        """Whether a line from p meets the inside of a round wall."""
+        f, lo, hi, side = wall
+        w, e = _across(p, f), _sub(d, [c * _dot(d, f.way) for c in f.way])
+        a, b, c = _dot(e, e), _dot(w, e), _dot(w, w) - f.radius**2
+        if a < 1e-9 or b * b < a * c or (h := (math.sqrt(b * b - a * c) - b) / a) < _NEAR:  # the far side: that is the one with its inside to p
+            return False
+        q = _on(p, d, h)
+        return lo - _NEAR < _dot(q, f.way) < hi + _NEAR and (side is None or _dot(_unit(_across(q, f)), side[0]) > side[1] - 1e-6)
+
+    def shut(p: Vec, ways: list[Vec]) -> bool:
+        flat = lambda x, d: (k := _dot(d, x[1].way)) < -1e-6 and (h := _dot(_sub(x[1].point, p), x[1].way) / k) > _NEAR and on(x, _on(p, d, h))
+        return all(any(flat(x, d) for x in flats) or any(bent(x, p, d) for x in rounds) for d in ways)
+
+    done = {id(x) for x in read}
+    axes = [x for x in read if isinstance(x, Face)]
+    out: Missed = []
+    for i, f in enumerate(faces):
+        if f.kind not in ("cylinder", "cone") or not f.hollow or id(f) in done or any(_coaxial(x, f) for x in axes):
+            continue  # what is coaxial belongs to a hole or corner that was read: its other half, a countersink, the point of the drill
+        (lo, hi), side = _reach(f, f.way), _side(f)
+        if side is None:
+            continue  # a hole
+        if hi - lo <= depth_r * (f.radius or min((e.radius for e in f.edges() if e.centre), default=0.0)):
+            continue  # within the limit even if the cutter has to come in along it
+        p = _on(f.point, f.way, (lo + hi) / 2 - _dot(f.point, f.way))
+        ways = [faces[j].way for e in f.edges() if e.kind == "line" and (j := e.beside(i)) in flat_of]
+        if shut(p, [*ways, [-c for c in side[0]]]):
+            out.append((f, "corner_depth_r"))
+    for e in {id(e): e for f in faces for e in f.edges()}.values():
+        two = [flat_of[j] for j in dict.fromkeys(e.sides) if j in flat_of]
+        if e.kind != "line" or len(two) != 2 or id(e) in done:
+            continue
+        a, b = (x[1].way for x in two)
+        across = _unit(_cross(a, _sub(e.points[-1], e.points[0])))
+        if not on(two[0], _on(e.middle(), across, 0.01)):
+            across = [-c for c in across]
+        if _dot(across, b) > 0.01 and shut(_on(_on(e.middle(), a, 0.01), b, 0.01), [a, b]):  # the one face rises before the other
+            out.append((e, "corner_depth_r"))
+    return out
+
+
+def _drill_readings(faces: list[Face], areas: Callable[[Face], float], limit: float, missed: Missed | None = None) -> Iterator[Reading]:
+    """Round holes: how deep they are for their diameter, counterbore and pilot hole each for itself. A deep one that is open along
+    its side for a quarter or more, or tapered, goes to `missed`."""
+    groups: list[list[Face]] = []
+    for f in faces:
+        if f.kind == "cylinder" and f.hollow:
+            group = next((x for x in groups if abs(x[0].radius - f.radius) < _NEAR and _coaxial(x[0], f)), None)
+            if group is None:
+                groups.append(group := [])
+            group.append(f)
+    for group in groups:
+        r, way = group[0].radius, group[0].way
+        spans = sorted((*_reach(f, way), n) for n, f in enumerate(group))
+        runs: list[tuple[float, float, list[int]]] = []
+        for lo, hi, n in spans:  # the halves of one hole belong together, two lugs in line do not
+            if runs and lo < runs[-1][1] + _NEAR:
+                runs[-1] = (runs[-1][0], max(hi, runs[-1][1]), [*runs[-1][2], n])
+            else:
+                runs.append((lo, hi, [n]))
+        for lo, hi, members in runs:
+            depth, f = hi - lo, group[members[0]]
+            share = sum(areas(group[n]) for n in members) / (2 * math.pi * r * depth) if depth > _NEAR else 0.0
+            if 0.55 < share <= 0.75 and depth / (2 * r) > limit and missed is not None:
+                missed.append((f, "hole_depth_d"))
+            if share > 0.75:  # less is a slot end or a fillet
+                yield Reading("hole_depth_d", depth / (2 * r), limit, _on(f.point, way, (lo + hi) / 2 - _dot(f.point, way)), f,
+                              f"hole of {2 * r:.4g} mm, {depth:.4g} mm deep")
+    for f in faces if missed is not None else []:
+        if f.kind == "cone" and f.hollow and ((side := _side(f)) is None or side[1] < 0.01):  # at least half way round; not a countersink or the point of a drill
+            (lo, hi), wide = _reach(f, f.way), max((e.radius for e in f.edges() if e.centre), default=math.inf)
+            if hi - lo > limit * 2 * wide:
+                missed.append((f, "hole_depth_d"))
+
+
+# ------------------------------------------------------------------------------------------ printed
+
+
+def _steep(normal: Vec, up: Vec) -> float:
+    """Angle of a surface that faces down from the horizontal, degrees: 0 for a ceiling, 90 for a wall; 180 when it faces up."""
+    return math.degrees(math.acos(max(-1.0, min(1.0, -_dot(normal, up)))))
+
+
+def _overhang(triangles: list[tuple[list[Vec], Vec]], up: Vec, limit: float) -> tuple[float, float, Vec] | None:
+    """(smallest angle, share of the area, middle of the largest triangle) of the part of a curved face that overhangs."""
+    whole, low, share, big = 0.0, 180.0, 0.0, (0.0, [0.0, 0.0, 0.0])
+    for corners, normal in triangles:
+        area = math.hypot(*_cross(_sub(corners[1], corners[0]), _sub(corners[2], corners[0]))) / 2
+        whole += area
+        a = _steep(normal, up)
+        if a < limit - 0.01:
+            share += area
+            low = min(low, a)
+            if area > big[0]:
+                big = (area, [sum(c) / 3 for c in zip(*corners)])
+    return (low, share / whole, big[1]) if share else None
+
+
+def _triangles(face: Any) -> list[tuple[list[Vec], Vec]]:
+    t, n = list(face.GetTessTriangles(True) or []), list(face.GetTessNorms() or [])
+    out = []
+    for k in range(0, min(len(t), len(n)) - 8, 9):
+        normal = [sum(n[k + c + 3 * i] for i in range(3)) for c in range(3)]
+        out.append(([_mm(t[k + 3 * i:k + 3 * i + 3]) for i in range(3)], _unit(normal)))
+    return out
+
+
+def _print_readings(body: Any, up: Vec, limit: float) -> tuple[list[Reading], float, int]:
+    """Faces that overhang, the area the part stands on, and how many curved faces SolidWorks gave no triangles for."""
+    floor = _span(body, up)[0] * 1000
+    found, stands, unseen = [], 0.0, 0
+    for f in SW.cast_all(body.GetFaces(), "IFace2"):
+        surf = SW.cast(f.GetSurface(), "ISurface")
+        area = f.GetArea() * 1e6
+        if surf.IsPlane():
+            a = _steep(_unit(list(f.Normal)), up)
+            if a < 0.01 and abs(_dot(_mm(list(surf.PlaneParams)[3:6]), up) - floor) < _NEAR:
+                stands += area
+                continue
+            if a < limit - 0.01:
+                where = _mm([c / 1000 for c in g.face_info(f, 0)["point"]])
+                found.append(Reading("overhang_deg", a, limit, where, Face("plane", [], point=where), "flat face that overhangs", area=area))
+        elif not (triangles := _triangles(f)):
+            unseen += 1
+        elif hit := _overhang(triangles, up, limit):
+            where = _mm(f.GetClosestPointOn(*[c / 1000 for c in hit[2]]))
+            found.append(Reading("overhang_deg", hit[0], limit, where, Face("other", [], point=where), "curved face that overhangs in part or whole", area=area * hit[1]))
+    return found, stands, unseen
+
+
+# ------------------------------------------------------------------------------------------ the tool
+
+
+def _limits(process: str, given: dict[str, float] | None) -> dict[str, float | None]:
+    rules = RULES[process]
+    if unknown := [k for k in given or {} if k not in rules]:
+        raise SwError(f"limits: {', '.join(unknown)} is not a limit for '{process}'. It takes {', '.join(rules)}.")
+    out = {k: r.limit for k, r in rules.items()} | {k: float(v) for k, v in (given or {}).items()}
+    if bad := [k for k, v in out.items() if v is not None and (not 0 <= v < 1e6 or process == "machined" and not v)]:  # these divide
+        raise SwError(f"limits: {', '.join(bad)} has to be a positive number" + (" (a large one, such as 1000, switches the rule off)." if process == "machined" else " (0 switches the rule off)."))
+    return out
+
+
+def _up(text: str) -> Vec:
+    m = re.fullmatch(r"([+-]?)([xyz])", text.strip().lower())
+    if m:
+        return [(-1.0 if m[1] == "-" else 1.0) * (a == m[2]) for a in "xyz"]
+    try:
+        v = [float(c) for c in text.split(",")]
+    except ValueError:
+        v = []
+    if len(v) != 3 or math.hypot(*v) < 1e-9:
+        raise SwError(f"up='{text}': give the build direction as '+z', '-y' ... or as three numbers '0,1,1'.")
+    return _unit(v)
+
+
+def _settle(out: dict[str, Any], gaps: list[tuple[str, tuple[str, ...]]], scope: list[str], wanted: dict[str, float | None]) -> None:
+    """What could not be measured goes first under not_checked: (what and why, the rules that miss it). A rule that is for something
+    it was not applied to is named under incomplete, and the part is not ok then. A rule switched off with 0 misses nothing."""
+    out["not_checked"] = [*(text for text, _ in gaps), *scope]
+    if names := [k for k in dict.fromkeys(k for _, rules in gaps for k in rules) if wanted.get(k, 1.0) != 0]:
+        out["ok"], out["incomplete"] = False, names
+
+
+def _places(refs: list[Face | Edge]) -> str:
+    return ", ".join(dict.fromkeys(_point(r) for r in refs[:3])) + (" ..." if len(refs) > 3 else "")
+
+
+def _alone(faces: list[Face], name: str, rules: dict[str, float | None]) -> list[tuple[str, tuple[str, ...]]]:
+    """Edges of flat faces that no second face was found for: what is measured through them would be missing without a word."""
+    n = sum(1 for i, f in enumerate(faces) if f.kind == "plane" for e in f.edges() if e.beside(i) is None)
+    return [(f"{name}: what lies beyond {n} edges, because SolidWorks did not say which face meets the flat one there", tuple(rules))] if n else []
+
+
+def _point(ref: Face | Edge) -> str:
+    """A reference to the face or edge, for the caller to go there."""
+    if isinstance(ref, Edge):
+        kind, p = "edge", ref.middle()
+    else:
+        kind, p = "face", g.face_info(ref.com, 0)["point"] if ref.com is not None else ref.point
+    return f"{kind}@" + ",".join(f"{round(c, 4) + 0.0:g}" for c in p)
+
+
+def _breaks(r: Reading, rule: Rule) -> str | None:
+    """'fail' or 'warn' for a reading beyond its limit."""
+    if r.value > r.limit * (1 + 1e-6) if rule.most else r.value < r.limit - _FINE:
+        return r.severity
+    return "warn" if r.warn is not None and r.value < r.warn - _FINE else None
+
+
+def _report(process: str, found: list[Reading], limits: dict[str, float | None], given: dict[str, float] | None, sources: dict[str, str]) -> dict[str, Any]:
+    rules = RULES[process]
+    nd = lambda v: round(v, 3) + 0.0
+    source = lambda k: "your limits" if k in (given or {}) else sources.get(k, rules[k].source)
+    found = _worst(found, rules)
+    findings, checked, advice, more = [], {}, {}, {}
+    for name, rule in rules.items():
+        mine = [r for r in found if r.rule == name]
+        if limits[name] is None:
+            continue
+        checked[name] = {"measured": len(mine), "limit": limits[name], "source": source(name)}
+        mine.sort(key=lambda r: -r.value / r.limit if rule.most else r.value - r.limit)
+        if mine:
+            checked[name]["tightest"] = {"value": nd(mine[0].value), "limit": nd(mine[0].limit), "unit": rule.unit}
+        broken = [(s, r) for r in mine if (s := _breaks(r, rule))]
+        if broken:
+            advice[name] = rule.advice
+        if len(broken) > _ROWS:
+            more[name] = len(broken) - _ROWS
+        for severity, r in broken[:_ROWS]:
+            row = {"rule": name, "severity": severity, "what": r.what, "value": nd(r.value), "limit": nd(r.warn if severity == "warn" and r.warn else r.limit),
+                   "unit": rule.unit, "at": _point(r.ref), "source": source(name)}
+            if r.area is not None:
+                row["area_mm2"] = nd(r.area)
+            findings.append(row)
+    findings.sort(key=lambda r: r["severity"] != "fail")
+    out: dict[str, Any] = {"ok": not any(r["severity"] == "fail" for r in findings), "findings": findings, "checked": checked}
+    if advice:
+        out["advice"] = advice
+    if more:
+        out["not_listed"] = {k: f"{n} more" for k, n in more.items()}
+    return out
+
+
+def _chosen(doc: Any, body: str | None) -> list[Any]:
+    there = g.bodies(doc)
+    if not there:
+        raise SwError("The part has no visible solid body to check.")
+    if body is None:
+        return there
+    name = body.removeprefix("body:")
+    if not (hit := [b for b in there if b.Name == name]):
+        raise SwError(f"No visible solid body named '{name}'. Bodies: {[b.Name for b in there][:30]}")
+    return hit
+
+
+@tool(WRITES, changes=lambda a: a["process"] == "sheet_metal" and bool(a["stock"] or a["gauge_table"]))
+def dfm_check(
+    process: Annotated[Literal["sheet_metal", "machined", "printed"], Field(description="How the part is made.")],
+    limits: Annotated[dict[str, float] | None, Field(description=(
+        "The shop's own limits, instead of the defaults. sheet_metal, in thicknesses t: hole_to_bend_t 2.5 (edge of a hole to where the bend begins), hole_diameter_t 1, "
+        "hole_to_edge_t 2, web_t 2 (between openings), flange_t 4 (outside height), bend_radius_t (inside radius; default by alloy), and edge_distance_d 2 (hole centre to edge, in "
+        "diameters). machined: corner_depth_r 6 (depth of an inside corner / its radius), hole_depth_d 5 (depth / diameter). printed: overhang_deg 45 (from horizontal; give 0 for SLS and MJF, which need no supports)."))] = None,
+    up: Annotated[str, Field(description="printed: the build direction, '+z', '-x' ... or 'x,y,z'.")] = "+z",
+    stock: Annotated[list[float] | None, Field(description="Largest size available, mm. sheet_metal: [length, width] of the sheet the flat blank is cut from; machined: [a, b, c] of the block; printed: [width, depth, height] of the printer.")] = None,
+    gauge_table: Annotated[str | None, Field(description="sheet_metal: also compare thickness, bend radii and K-factor with this gauge table (see the gauge_table tool): the sheets and bending tools the shop has.")] = None,
+    body: Annotated[str | None, Field(description="Check only this body ('body:Name'); default is every visible solid body.")] = None,
+) -> dict:
+    """Check a part for manufacture against limits you can set: sheet metal (holes near bends and edges, small holes, short
+    flanges, tight bend radii, blank size), machined (inside corners too tight for their depth, deep holes) or 3D printed
+    (overhangs). Every finding gives the rule and its source, the measured value, the limit and a face or edge to go to;
+    'not_checked' says what was not looked at. The model is not changed (stock and gauge_table flatten a sheet metal part and
+    fold it again). 'ok' is true only when nothing fails and every rule could be applied wherever it belongs: 'incomplete' names
+    the rules that could not, and 'not_checked' begins with the places and the reasons."""
+    wanted = _limits(process, limits)
+    if process != "sheet_metal" and gauge_table:
+        raise SwError("gauge_table is for process='sheet_metal'.")
+    size = {"sheet_metal": 2, "machined": 3, "printed": 3}[process]
+    if stock is not None and (len(stock) != size or min(stock) <= 0):
+        raise SwError(f"stock: give {size} positive sizes in mm for process='{process}'.")
+    way = _up(up)
+    if process != "printed" and up != "+z":
+        raise SwError("up is the build direction for process='printed'.")
+    doc = SW.active("part")
+    bodies = _chosen(doc, body)
+    if process == "sheet_metal":
+        out = _check_sheet(doc, bodies, wanted, limits, stock, gauge_table)
+    else:
+        out = _check_machined(bodies, wanted, limits, stock) if process == "machined" else _check_printed(bodies, wanted, limits, stock, way, _material(doc))
+    out["findings"].sort(key=lambda r: r["severity"] != "fail")
+    return {"process": process} | {k: out[k] for k in ("ok", "incomplete") if k in out} | out
+
+
+def _add(out: dict[str, Any], rule: str, what: str, value: Any, limit: Any, unit: str, at: str, source: str, severity: str = "fail") -> None:
+    out["findings"].append({"rule": rule, "severity": severity, "what": what, "value": value, "limit": limit, "unit": unit, "at": at, "source": source})
+    out["ok"] = out["ok"] and severity != "fail"
+
+
+def _material(doc: Any) -> str | None:
+    m = SW.part(doc).GetMaterialPropertyName2("")
+    return (m[0] if isinstance(m, tuple) else m) or None
+
+
+def _check_sheet(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None, gauge_table: str | None) -> dict[str, Any]:
+    _sheet_metal_feature(doc)
+    if flat := [fp.Name for fp in _flat_patterns(doc) if _is_flat(fp)]:
+        raise SwError(f"The part is shown flat ({', '.join(flat)}), where its bends cannot be measured: fold it with flat_pattern(action='fold') first.")
+    names = {b.Name for b in bodies}
+    sheets = [(n, SW.cast(sm.GetDefinition(), "ISheetMetalFeatureData").Thickness * 1000) for n, sm, _ in _sheet_bodies(doc) if n in names]
+    if not sheets:
+        raise SwError("None of these bodies is sheet metal. convert_to_sheet_metal makes one of a bent plate.")
+    gaps: list[tuple[str, tuple[str, ...]]] = [(f"{n}: not a sheet metal body", ()) for n in sorted(names - {n for n, _ in sheets})]
+    every = tuple(wanted)
+    material, sources, good = _material(doc), {}, None
+    if wanted["bend_radius_t"] is None and (alloy := _alloy(material)):
+        wanted["bend_radius_t"], good = alloy
+        sources["bend_radius_t"] = f"design_guide('sheet_metal') for {material}, a rule of thumb: {alloy[0]:g} to {alloy[1]:g} t"
+    found: list[Reading] = []
+    facts = {}
+    for b in bodies:
+        if (t := dict(sheets).get(b.Name)) is not None:
+            faces = _read(b)
+            readings, facts[b.Name] = _sheet_readings(faces, t, wanted, good)
+            found += readings
+            gaps += _alone(faces, b.Name, wanted)
+    out = _report("sheet_metal", found, wanted, given, sources)
+    out["sheets"] = [{"body": n, "thickness_mm": round(t, 4), "bends": len(facts[n]["bends"]), "bend_radii_mm": facts[n]["radii"], "flat_regions": facts[n]["flats"]} for n, t in sheets]
+    for n, _ in sheets:
+        f = facts[n]
+        if len(f["radii"]) > 1:
+            _add(out, "one_radius", f"{n} is bent with several radii", f["radii"], 1, "radii", _point(max(f["bends"], key=lambda b: b.inner.radius).inner), _GUIDE.format("sheet_metal"), "warn")
+        if not f["flats"]:
+            gaps.append((f"{n}: its flat sides were not recognised, so nothing was measured on it", every))
+        elif f["rest"]:
+            gaps.append((f"{n}: {len(f['rest'])} face(s) that were not recognised as flat sheet, bend or cut edge (lofted, swept or conical bends, for example), and what is in or beside them: {_places(f['rest'])}", every))
+        if f["low"]:
+            gaps.append((f"{n}: the height of {len(f['low'])} low flat(s) beside a bend whose angle was not found: {_places(f['low'])}", ("flange_t",)))
+        if f["forms"]:
+            gaps.append((f"{n}: the forms themselves (louvres, dimples, ribs), only their distance from edges, bends and each other", ()))
+    if wanted["bend_radius_t"] is None and any(f["bends"] for f in facts.values()):
+        gaps.append((f"bend radii: no limit is known for {material or 'a part without a material'}; give limits={{'bend_radius_t': ...}} (6061-T6 takes 1.5 to 3)", ("bend_radius_t",)))
+    if stock or gauge_table:
+        _check_blank(out, [n for n, _ in sheets], facts, stock, gauge_table, gaps)
+    _settle(out, gaps, ["width, depth and distance from bends of notches and cut-outs that are open at the edge of the sheet, strips between two arms of one opening",
+                        "distance between two bends (the height of a flat between them), flanges that hit the press brake or each other, bend order, grain direction, tolerances, cost"], wanted)
+    out["note"] = "Measured on the folded part, holes from their edge to the line where the bend begins (for a bend of 90 degrees that is the inside radius from the other flange). Arcs are followed to 0.002 mm."
+    return out
+
+
+def _check_blank(out: dict[str, Any], names: list[str], facts: dict, stock: list[float] | None, gauge_table: str | None, gaps: list[tuple[str, tuple[str, ...]]]) -> None:
+    """The flat blank against the sheet it is cut from, and the part's sheet and bends against the shop's gauge table."""
+    info = flat_pattern("info")
+    rows = {r["body"]: r for r in info["bodies"]} if "bodies" in info else {names[0]: info}
+    for n in names:
+        row = rows.get(n)
+        if row is None:
+            gaps.append((f"{n}: its blank, because SolidWorks gave no flat pattern of it", (*(("stock",) if stock else ()), *(("gauge_table",) if gauge_table else ()))))
+            continue
+        size, face = row["flat_size_mm"], f"body:{n}"
+        if stock:
+            out.setdefault("blank_mm", {})[n] = size
+            if any(a > b for a, b in zip(sorted(size), sorted(stock))):
+                _add(out, "stock", "flat blank", size, sorted(stock, reverse=True), "mm", face, "your stock")
+        if gauge_table:
+            table = _gauge(gauge_table)
+            _compare_gauge(out, table, row["thickness"], facts[n]["radii"], row.get("default_k_factor"), face, table.get("file") or gauge_table, gaps)
+
+
+def _compare_gauge(out: dict[str, Any], table: dict, thickness: float, radii: list[float], k: float | None, at: str, source: str, gaps: list[tuple[str, tuple[str, ...]]]) -> None:
+    close = lambda a, b: abs(a - b) <= max(0.01, 0.01 * b)
+    row = next((x for x in table["gauges"] if close(thickness, x["thickness_mm"])), None)
+    out["checked"]["gauge_table"] = {"source": source, "gauge": row["gauge"] if row else None}
+    if row is None:
+        near = sorted({x["thickness_mm"] for x in table["gauges"]}, key=lambda x: abs(x - thickness))[:3]
+        _add(out, "gauge_thickness", "sheet thickness that is not in the gauge table", thickness, near, "mm", at, source)
+        return
+    for r in radii:
+        if not any(close(r, x) for x in row["bend_radii_mm"]):
+            _add(out, "gauge_radius", f"bend radius the table does not have for {row['gauge']}", r, row["bend_radii_mm"], "mm", at, source)
+    if not radii:
+        return
+    if table.get("k_factor") is None or k is None:
+        gaps.append(("K-factor: the table gives it by angle and radius, or the part uses a bend allowance or deduction, so it was not compared", ("k_factor",)))
+    elif abs(table["k_factor"] - k) > 0.005:
+        _add(out, "k_factor", "the part's K-factor differs from the table's, so the blank comes out another size", k, table["k_factor"], "", at, source, "warn")
+
+
+def _extent(body: Any, axes: tuple[Vec, ...]) -> list[float]:
+    return [round(to_mm(hi - lo), 3) for lo, hi in (_span(body, a) for a in axes)]
+
+
+def _face_area(face: Face) -> float:
+    return face.com.GetArea() * 1e6
+
+
+def _check_machined(bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None) -> dict[str, Any]:
+    found: list[Reading] = []
+    missed: Missed = []
+    gaps: list[tuple[str, tuple[str, ...]]] = []
+    for b in bodies:
+        faces = _read(b)
+        corners = list(_corner_readings(faces, wanted["corner_depth_r"], missed))
+        holes = list(_drill_readings(faces, _face_area, wanted["hole_depth_d"], missed))
+        missed += _shut_in(faces, [r.ref for r in corners + holes], wanted["corner_depth_r"])
+        found += corners + holes
+        gaps += _alone(faces, b.Name, wanted)
+    out = _report("machined", found, wanted, given, {})
+    for rule, what in (("corner_depth_r", "inside corner(s) that a cutter can only come in along, if at all, whose depth was not read (undercuts, slots open at an end, compartments, walls with a free-form outline)"),
+                       ("hole_depth_d", "deep hole(s) that are tapered or open along the side")):
+        if refs := [r for r, k in missed if k == rule]:
+            gaps.append((f"{len(refs)} {what}: {_places(refs)}", (rule,)))
+    for b in bodies if stock else []:
+        size = _extent(b, ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]))
+        out.setdefault("size_mm", {})[b.Name] = size
+        if any(a > s + 1e-6 for a, s in zip(sorted(size), sorted(stock))):
+            _add(out, "stock", "size along X, Y and Z", size, stock, "mm", f"body:{b.Name}", "your stock")
+    _settle(out, gaps, ["wall and floor thickness, whether a tool reaches each face, and pockets in a curved face with conical or free-form walls", "tolerances, threads, holes on a slope, clamping, number of set-ups, cost"], wanted)
+    out["note"] = ("Corners are those of pockets and windows with a closed outline in a flat face, where the cutter has to come in through the opening; their depth is that of the wall. "
+                   "A corner has to have a radius of at least depth / corner_depth_r.")
+    return out
+
+
+def _check_printed(bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None, way: Vec, material: str | None) -> dict[str, Any]:
+    found: list[Reading] = []
+    stands, unseen = {}, 0
+    sources = {}
+    scope = ["wall thickness, small holes and gaps, trapped powder or resin, warping, strength across the layers"]
+    if re.search(r"\b(?:SLS|MJF)\b", material or "") and "overhang_deg" not in (given or {}):
+        wanted["overhang_deg"] = 0.0
+        sources["overhang_deg"] = f"{material}: the powder it is printed in holds the part up"
+        scope.insert(0, f"overhangs, which need no support in the powder bed of {material}; limits={{'overhang_deg': 45}} lists them all the same")
+    else:
+        scope.append("bridges: a ceiling held at both sides, or the roof of a small hole lying flat, is listed although many printers close a few millimetres without support")
+    for b in bodies:
+        readings, area, dark = _print_readings(b, way, wanted["overhang_deg"])
+        found += readings
+        stands[b.Name] = round(area, 3)
+        unseen += dark
+    out = _report("printed", found, wanted, given, sources)
+    out["up"] = [round(c, 6) + 0.0 for c in way]
+    out["overhang_area_mm2"] = round(sum(r.area for r in found), 3)
+    out["stands_on_mm2"] = stands
+    for n, area in stands.items():
+        if not area and wanted["overhang_deg"]:
+            _add(out, "build_plate", "no flat face lies on the build plate, so the part needs support to stand on", 0.0, 0.0, "mm2", f"body:{n}", "geometry; not for SLS and MJF", "warn")
+    for b in bodies if stock else []:
+        size = _extent(b, (*_axes_beside(way), way))
+        out.setdefault("size_mm", {})[b.Name] = size
+        if size[2] > stock[2] + 1e-6 or any(a > s + 1e-6 for a, s in zip(sorted(size[:2]), sorted(stock[:2]))):
+            _add(out, "stock", "width, depth and height as printed", size, stock, "mm", f"body:{b.Name}", "your stock")
+    _settle(out, [(f"{unseen} curved face(s) that SolidWorks shows without triangles", ("overhang_deg",))] if unseen else [], scope, wanted)
+    out["note"] = "Flat faces are exact. Curved faces are judged on the triangles they are displayed with, so their angles and areas are approximate."
+    if wanted["overhang_deg"]:
+        out["note"] += (" Overhangs and the build plate matter where a part needs supports: FDM, resin and metal powder bed (LPBF). "
+                        "Nylon printed in a powder bed (SLS, MJF) needs none: limits={'overhang_deg': 0} switches both off.")
+    return out
+
+
+def _axes_beside(way: Vec) -> tuple[Vec, ...]:
+    """Two directions across the build direction: the model's own axes where it is one of them."""
+    k = max(range(3), key=lambda i: abs(way[i]))
+    return tuple([float(i == j) for i in range(3)] for j in range(3) if j != k) if abs(way[k]) > 1 - 1e-9 else _in_plane(way)

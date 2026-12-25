@@ -539,12 +539,18 @@ def sweep(
     guides: Annotated[list[str] | None, Field(description="Optional guide curves (sketch names or edges).")] = None,
     cut: bool = False,
     twist: Annotated[float, Field(description="Constant twist along the path, degrees.")] = 0.0,
+    thin: Annotated[float | None, Field(gt=0, description="With circular_diameter: hollow, with this wall thickness in mm inside the diameter (a tube). edit_feature(diameter=) then sets the bore.")] = None,
+    merge: Annotated[bool, Field(description="Merge with the bodies it touches (bosses only).")] = True,
 ) -> dict:
     """Swept boss or cut along a path."""
     if profile is not None and circular_diameter is not None:
         raise SwError("profile and circular_diameter are two sections: give the sketch, or the diameter of a round one.")
     if guides and profile is None:
         raise SwError("guides shape a drawn profile, and a section made with circular_diameter does not follow them: draw the circle and give it as profile.")
+    if thin and (profile is not None or cut or not circular_diameter):
+        raise SwError("thin makes a hollow boss of a round section: give it with circular_diameter, without profile and cut.")
+    if thin and thin >= circular_diameter / 2:
+        raise SwError(f"A wall of {thin:g} mm leaves no bore in a diameter of {circular_diameter:g} mm: leave thin out for a solid section.")
     doc = SW.active("part")
     C = SW.C
     if doc.SketchManager.ActiveSketch is not None:
@@ -564,7 +570,8 @@ def sweep(
     if cut:
         f = fm.InsertCutSwept5(False, True, twist_opt, False, False, 0, 0, False, 0.0, 0.0, 0, 0, True, True, rad(twist), True, True, True, False, circular, d, 0)
     else:
-        f = fm.InsertProtrusionSwept4(False, True, twist_opt, False, False, 0, 0, False, 0.0, 0.0, 0, 0, True, True, True, rad(twist), True, circular, d, 0)
+        wall = (bool(thin), mm(thin), 0.0, C.swThinWallOneDirection)  # it grows outwards, so SolidWorks is given the bore
+        f = fm.InsertProtrusionSwept4(False, True, twist_opt, False, False, 0, 0, *wall, 0, merge, True, True, rad(twist), True, circular, d - 2 * mm(thin), 0)
     return result(doc, f, "sweep", "The profile should be perpendicular to the path start and the path must not self-intersect.")
 
 
