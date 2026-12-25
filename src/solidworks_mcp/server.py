@@ -43,16 +43,17 @@ For a design request ("build an interceptor drone frame", "design a bracket for 
 then the matching one (multirotor, fixed_wing, structures, sheet_metal, fasteners, materials, release). Topic 'tools' says which tool
 does what, with the details left out here. Choose missing numbers yourself, state them as assumptions, and build part by part.
 
-1. Start: sw_info, new_document, open_document, import_file (STEP, IGES, Parasolid, STL). recognize_features reads the holes,
-   pockets and bosses of an imported part, convert_to_features makes them features with dimensions.
+1. Start: sw_info, new_document, open_document, import_file (STEP, IGES, Parasolid, STL; repair=true mends missing faces).
+   recognize_features reads the holes, pockets and bosses of an imported part, convert_to_features makes the whole part, or
+   single ones of them, features with dimensions.
 2. Sketch: start_sketch(on='plane:Top' | 'face@x,y,z' | '3d') tells how the sketch axes lie in the model, sketch(entities=[...])
    draws (polyline with radius for rounded outlines, mirror for symmetry, bolt circles, airfoils, text, DXF outlines),
    finish_sketch(fully_define=true) closes it. edit_sketch, list_sketch and modify_sketch change one; list_sketch(check=true)
    says why an outline does not extrude.
 3. Features use the latest sketch unless one is named: extrude, revolve, sweep, loft, hole (Hole Wizard), fillet, chamfer, shell,
-   draft, rib, wrap, helix, patterns, mirror, ref_plane, tube_route. Bodies: combine, split_body, move_body, surface, thicken,
-   mould_split, delete_faces, move_faces. Sheet metal: sheet_metal_base, edge_flange, miter_flange, hem, flat_pattern.
-   Weldments: structural_member, trim_members, end_cap, gusset, cut_list.
+   draft, rib, wrap, helix, patterns, mirror, ref_plane, tube_route. Bodies: combine, split_body, move_body, indent, surface,
+   thicken, mould_split, delete_faces, move_faces. Sheet metal: sheet_metal_base, edge_flange, miter_flange, hem, cross_break,
+   sheet_metal_gusset, flat_pattern. Weldments: structural_member, trim_members, end_cap, gusset, weld_bead, cut_list.
    edit_feature and set_dimensions change what is there. Read note, warning and broken_later in every result.
 4. References: 'face@x,y,z' and 'edge@x,y,z' (a point on it), or indices from list_faces and list_edges, which change after
    every feature; 'plane:Front|Top|Right' or any plane name; 'body:Name'; in an assembly 'face:Part-1/7', 'plane:Part-1/Top'.
@@ -61,13 +62,14 @@ does what, with the details left out here. Choose missing numbers yourself, stat
    dfm_check, tolerance_stack. Strength by hand formulas: member_check, frame_check, joint_check, plate_check. ok: null means that
    something was not checked: read not_checked and tell the user.
 6. Assemblies: insert_component, add_mate, list_mates, edit_component, interference_check (minimum_clearance for gaps), bom,
-   motion_range (positions over a travel), motion_study, exploded_view, subassembly.
+   motion_range (positions over a travel), motion_study (motors, gravity, contact, springs), exploded_view, subassembly.
 7. Data: set_material, custom_properties (part number, revision, export-control marking), configurations, configuration_table
    (dash numbers, also from .xlsx or .csv), equations, add_datum, add_geometric_tolerance, dimxpert.
 8. Output: save_document (replaces an existing SolidWorks file only with overwrite=true), export, create_drawing and the view,
    dimension and table tools, drawing_check before a drawing goes out, release (dry_run=true first) for issued revisions.
 
-A call that fails leaves nothing behind unless it says so; feature_action(action='delete'), and undo in a part, take back what succeeded.
+A call that fails leaves nothing behind unless it says so; feature_action(action='delete'), and undo in a part, take back what
+succeeded, but not a whole import made into features (convert_to_features) or a repair of a solid one: save before those.
 A memory_warning means that Windows is nearly out of memory: save at once and tell the user.
 Results are proposals for an engineer to review; check every model and drawing before release.
 """

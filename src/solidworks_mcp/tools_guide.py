@@ -326,9 +326,10 @@ WHICH TOOL DOES WHAT
 DOCUMENTS AND THE MODEL TREE
 - sw_info: SolidWorks version, licences and open documents. new_document, open_document, activate_document, save_document, close_document.
 - import_file: STEP, IGES, Parasolid, STL and other neutral files of bought-in parts; an import has no features to edit by dimension.
-  replace='motor.step<1>' reads the file again once its new revision was saved over it; own features stay where the faces are still in the
-  same place. convert_to_features(faces=[...]) replaces holes, fillets and pockets of an import by real features, whose dimensions can
-  then be set.
+  repair=true mends missing faces, openings and loose surfaces, also in the open part (no path); check_geometry says what is wrong and
+  where. replace='motor.step<1>' reads the file again once its new revision was saved over it; own features stay where the faces are still
+  in the same place. convert_to_features() turns a whole imported part into features with dimensions (it breaks mates and dimensions on
+  the part; save first), convert_to_features(faces=[...], what='holes'|'fillets'|'pockets') single ones of them.
 - list_features (rebuild errors, broken mates), dimensions and set_dimensions, edit_feature, feature_action (suppress, unsuppress,
   delete), undo, rebuild. list_faces and list_edges give references with position, size and direction.
 
@@ -412,8 +413,9 @@ ASSEMBLIES
 - interference_check: also inside sub-assemblies; minimum_clearance also gives what comes too close; contacts are in touching, parts it
   could not check in file_missing. bom: mass budget; one line per configuration, top_level_only=false lists the parts of every level.
 - motion_range: exact positions, ratios, clearances and end stops of a mechanism over the travel of a mate or a part; use it first.
-  motion_study: motion over time (rpm, a set move, a swing, a table or a formula; limit_mates_off tells which angle limits were passed),
-  exploded_view (incl. radial steps, and steps that turn), subassembly (form, dissolve, save_out).
+  motion_study: motion over time (motors by rpm, a set move, a swing, a table or a formula; gravity, contacts between named parts,
+  springs; limit_mates_off tells which angle limits were passed), exploded_view (incl. radial steps, and steps that turn), subassembly
+  (form, dissolve, save_out).
 
 ENGINEERING DATA
 - set_material, list_materials, custom_properties (part number, revision, export-control marking), document_settings (units, ASME or ISO).
@@ -423,14 +425,16 @@ ENGINEERING DATA
   (save_as).
 - add_datum first, then add_geometric_tolerance (composite frames, projected zones), add_datum_target, add_surface_finish: on part faces
   and on component faces in an assembly, carried into drawings. annotation_views groups them in named views by viewing direction; dimxpert
-  applies a complete scheme from chosen datum faces (values={'position': 0.1, ...} in mm), changes single tolerances (set_tolerance) and
-  writes an inspection list (export_list).
+  applies a complete scheme from chosen datum faces (values={'position': 0.1, ...} in mm), puts on or takes off single datums, sizes,
+  places and frames (add, remove), takes over a scheme (import_scheme), changes single tolerances (set_tolerance) and writes an inspection
+  list (export_list).
 
 OUTPUT
 - save_document: another existing file is only replaced with overwrite=true. close_document: a part that an open assembly or drawing uses
   stays loaded with its unsaved changes; close those first to discard them.
-- export (pmi_warning: tolerances did not get into the STEP file, so send a drawing or an .eprt as well): STEP AP242/AP214/AP203, IGES,
-  Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF, DXF, DWG, PNG; replaces a file of the same name and says so.
+- export (its warning names envelopes that go out and hidden parts that do not; pmi_warning: tolerances did not get into the STEP file, so
+  send a drawing or an .eprt as well): STEP AP242/AP214/AP203, IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF, DXF, DWG,
+  PNG; replaces a file of the same name and says so.
 - create_drawing: standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds border and title block (ISO formats for A4
   are portrait: sheet='A4V'). section_view (exclude=[shafts, bolts] leaves components uncut), detail_view, projected_view, auxiliary_view,
   broken_view, breakout_section, add_view (also flat_pattern and exploded), edit_view (move, rescale, configuration, display, centre
