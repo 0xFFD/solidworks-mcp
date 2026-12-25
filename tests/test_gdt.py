@@ -154,6 +154,35 @@ def test_properties_through_the_table_of_methods(monkeypatch):
         pythoncom.CoUninitialize()
 
 
+
+def test_methods_through_the_table(monkeypatch):
+    """Whole numbers given to a method and read from it, on a table made of functions of our own, laid out as COM has it."""
+    import ctypes
+
+    held, long = {"rate": 16}, ctypes.c_long
+
+    def put(this, rate, done):
+        held["rate"], done[0] = rate, 1
+        return 0 if rate else -2147024809  # E_INVALIDARG
+
+    def get(this, rate):
+        rate[0] = held["rate"]
+        return 0
+
+    functions = [ctypes.WINFUNCTYPE(long, ctypes.c_void_p, ctypes.POINTER(long))(get), ctypes.WINFUNCTYPE(long, ctypes.c_void_p, long, ctypes.POINTER(long))(put)]
+    table = (ctypes.c_void_p * 2)(*(ctypes.cast(f, ctypes.c_void_p).value for f in functions))
+    this = ctypes.c_void_p(ctypes.addressof(table))
+    pointer = type("Pointer", (), {"__repr__": lambda self: f"<PyIDispatch at 0x1 with obj at 0x{ctypes.addressof(this):x}>"})()
+    monkeypatch.setattr(vtable, "_slots", lambda iface: {("GetRate", 1): 0, ("SetRate", 1): ctypes.sizeof(ctypes.c_void_p)})
+    monkeypatch.setattr(vtable.SW, "_module_for", lambda iface: SimpleNamespace(IRates=SimpleNamespace(CLSID=None)))
+    rates = vtable.Interface(SimpleNamespace(QueryInterface=lambda iid, want: pointer), "IRates")
+    assert rates.ask("GetRate") == 16 and rates.ask("SetRate", 40) == 1 and rates.ask("GetRate") == 40
+    with pytest.raises(SwError, match="refused to call IRates.SetRate .0x80070057."):
+        rates.ask("SetRate", 0)
+    with pytest.raises(SwError, match="has no IRates.Rate"):
+        rates.ask("Rate")
+
+
 COMPOSITE = ("<GtolFrame><ToleranceSymbol>GTOL-POSI</ToleranceSymbol><ToleranceRangeInfo><PrimaryToleranceValue>0.508</PrimaryToleranceValue>"
              "<PrimaryRangeSymbol>phi</PrimaryRangeSymbol></ToleranceRangeInfo><MaterialCondition><MaximumMaterialCondition>true</MaximumMaterialCondition>"
              "</MaterialCondition><DatumCompartment><DatumDetail><DatumLetter>A</DatumLetter></DatumDetail></DatumCompartment></GtolFrame>")
@@ -204,6 +233,8 @@ def test_values_for_a_scheme():
 class Xpert:
     """A DimXpert size, location or angle: its values as DimXpert gives them, and the model dimensions it shows as. The location
     of a pattern has the limits that its spacing was made with (`pitch`) and its holes; as in SolidWorks the spacing itself is always 0."""
+
+    DimensionType = 10  # plus and minus, without a nominal of its own; 8 when it has no tolerance
 
     def __init__(self, name, kind, nominal, plus, minus, shown=None, pitch=None, **members):
         self.Name, self.Type, self.nominal, self.tolerance, self.pitch = name, kind, nominal, (True, plus, minus), pitch
@@ -266,7 +297,7 @@ def xpert(monkeypatch):
     in high): xpert(annotation, ...) makes them its annotations and returns what dimxpert uses."""
     kinds = ("DistanceBetween", "CompositeDistanceBetween", "Diameter", "Depth", "CounterBore", "CounterSinkDiameter", "ChamferDimension", "Length", "Width", *td._XPERT_ANGLES)
     consts = {f"swDimXpertDimTol_{k}": 100 + i for i, k in enumerate(kinds)}
-    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(**consts, swDimXpertChamferDimensionType_Angle=1, swDisplayDimension=5, swGTol=6, swTolSYMMETRIC=4, swTolBILAT=2,
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(**consts, swDimXpertChamferDimensionType_Angle=1, swDimXpertDimTolType_BlockTolerance=1, swDimXpertDimTolType_BlockToleranceNoNominal=2, swDimXpertDimTolType_NoTolerance=8, swTolBASIC=1, swDisplayDimension=5, swGTol=6, swTolSYMMETRIC=4, swTolBILAT=2, swTolGeneral=11, swTolBLOCK=10,
                                                      swDimensionParamTypeDoubleAngular=ANGULAR, swDimXpertMCM_MMC=2, swDimXpertMCM_LMC=1))
     monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
     monkeypatch.setattr(td.SW, "cast_all", lambda objects, iface: list(objects), raising=False)
@@ -311,6 +342,38 @@ def test_dimxpert_angles_that_nothing_shows_are_taken_for_radians(xpert):
     a, b, c = (Xpert(f"ConeAngle{v}@Cone1({v})", "ConeAngle", math.radians(v), 0.0, 0.0, dims) for v, dims in ((30, None), (1, [shown(0.0)]), (60, [shown(0.0)])))
     c.GetDisplayEntity = fails
     assert [r["nominal"] for r in td._dimxpert_annotations(model(), xpert(a, b, c))] == [30, 1, 60]
+
+
+def test_general_tolerances_are_read_from_their_limits(xpert):
+    """As SolidWorks 2026 gives them for ISO 2768-1, class fine: the limits go by the size, while plus and minus are still those that the options have for the kind."""
+    part = xpert(Xpert("DistanceBetween9@Plane34(120)", "DistanceBetween", 120.0, 0.3, 0.2, DimensionType=2, limits=(True, 120.15, 119.85)),
+                 Xpert("Diameter9@Simple Hole9(10)", "Diameter", 10.0, 0.1, -0.127, DimensionType=2, limits=(True, 10.1, 9.9)),
+                 Xpert("AngleBetween9@Plane36(150)", "AngleBetween", math.radians(150), 0.00873, -0.00873, [shown(math.radians(150))], DimensionType=2, limits=(True, math.radians(151), math.radians(149))),
+                 Xpert("Diameter1@Boss1(16)", "Diameter", 16.0, 0.1, -0.1, limits=(True, 16.1, 15.9)))
+    rows = td._dimxpert_annotations(model(), part)
+    assert [(r["plus"], r["minus"], r.get("general")) for r in rows] == [(0.15, -0.15, True), (0.1, -0.1, True), (1.0, -1.0, True), (0.1, -0.1, None)]
+    assert [(r[2], *r[5:7]) for r in pmi.characteristics(rows, {})][1:] == [("Diameter (general tolerance)", 9.9, 10.1), ("Angle between (general tolerance)", 149.0, 151.0), ("Diameter", 15.9, 16.1)]
+
+
+def test_a_scheme_takes_the_general_tolerances(xpert, monkeypatch):
+    """An automatic scheme has limits of its own on most sizes. All that a dimension shows are turned to the general tolerance, and the width that none shows is named.
+    DimXpert gives the distance to a pattern, 15, the 0.5 of class c, and nothing right for the spacing: 50 has 0.8 in that class."""
+
+    class Made(Xpert):
+        DimensionType = property(lambda self: 2 if self.dims and self.dims[0].Tolerance.Type == 11 else 10)
+
+    holes = pattern(*([round_face(x, z)] for x in (15, 65) for z in (-15, -30)))
+    bore, width = Made("Diameter1@Boss1(16)", "Diameter", 16.0, 0.127, -0.127, [shown(0.016, 0)], limits=(True, 16.5, 15.5)), Made("Width1@Slot1(6)", "Width", 6.0, 0.127, -0.127)
+    row = Made("DistanceBetween2@Hole Pattern2(15)", "CompositeDistanceBetween", 15.0, 0.2, -0.2, [shown(0.015, 0), shown(0.05, 0)], pitch=(0.2, -0.2), Feature=holes, way=(1, 0, 0), limits=(True, 15.5, 14.5))
+    part, doc = xpert(carries(bore), width, carries(row)), model(bore, width, row)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    assert td._take_general(doc) == ["Width1@Slot1(6)"]
+    rows = td._dimxpert_annotations(doc, part)
+    assert [(r["plus"], r["minus"], r.get("general")) for r in rows] == [(0.5, -0.5, True), (0.127, -0.127, None), (0.5, -0.5, True)]
+    assert rows[2]["spacing"] == {"nominal": 50.0, "plus": 0.8, "minus": -0.8, "general": True}
+    for limits, dim in (((True, 15.4, 14.6), 11), (row.limits, 10)):  # no class has 0.4 there, and block tolerances do not go by the length
+        row.limits, row.dims[1].Tolerance.Type = limits, dim
+        assert td._dimxpert_annotations(doc, part)[2]["spacing"] == {"nominal": 50.0, "general": True}
 
 
 def test_the_spacing_of_a_pattern_and_limits_of_size(xpert, monkeypatch, tmp_path):
@@ -569,6 +632,23 @@ def test_the_profile_of_a_pocket(xpert, monkeypatch, text, unit, listed):
     assert td._dimxpert_annotations(model(), SimpleNamespace(GetAnnotations=lambda: [pocket]))[0]["tolerance"] == listed
 
 
+@pytest.mark.parametrize("joined, lower", [(True, 0.08), (True, 0), (False, 0.08)])
+def test_a_second_segment_that_dimxpert_does_not_know(xpert, monkeypatch, tmp_path, joined, lower):
+    """It has a composite frame from outside as a position of 0.25 to A, B and C; the 0.08 to A in the segment joined to it, or 0 as at MMC, is in the frame alone. A frame of its own below is not that."""
+    segments = ("0.25", "", "A", "B", "C<MOD-MMC>"), (str(lower), "", "A", "", "")
+    gt = SimpleNamespace(GetFrameValues=lambda i: segments[i - 1], GetFrameSymbols3=lambda i: ("", "", "", "", "", "<MOD-MMC>" if i == 1 else ""), GetCompositeFrame2=lambda i: joined)
+    row = SimpleNamespace(Name="Position1@Hole Pattern1", Type=201, Tolerance=0.25, ZoneType=1, Modifier=0, GetDisplayEntity=lambda: SimpleNamespace(GetType=lambda: 6, GetSpecificAnnotation=lambda: gt))
+    xpert()
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(swGTol=6, swDimXpertMCM_MMC=2, swDimXpertMCM_LMC=1, swDimXpertPositionZoneType_CylindricalPosition=1, swDimXpertStraightnessZoneType_Cylindrical=1, swDimXpertOrientationZoneType_Cylindrical=1))
+    monkeypatch.setattr(td.SW, "try_cast", lambda obj, iface: obj if iface in ("IAnnotation", "IDimXpertTolerance", "IDimXpertPositionTolerance") else None)
+    monkeypatch.setattr(td, "_length_unit", lambda doc: (1.0, "mm"))
+    listed = td._dimxpert_annotations(model(), part := SimpleNamespace(GetAnnotations=lambda: [row]))
+    assert listed[0].get("lower") == (lower if joined else None)
+    monkeypatch.setattr(pmi, "annotations", lambda doc: [])
+    rows = pmi.write_list(SimpleNamespace(), part, listed, tmp_path / "c.csv", "")["rows"]
+    assert [(r["type"], r["datum references"], r["upper"]) for r in rows] == [("Position Ø", "A | B | C(M)", 0.25), ("Position Ø, lower segment", "A", lower)][:1 + joined]
+
+
 class XpertFrame:
     """A geometric tolerance of a DimXpert scheme with its frame. As in SolidWorks every look at the frame gives another object,
     and a segment is of no use once the object it came from is let go: seen to throw, and to give the value of another frame."""
@@ -657,7 +737,7 @@ def test_a_scheme_is_deleted_only_for_one_that_can_be_made(monkeypatch):
     monkeypatch.setattr(td.SW, "active", lambda kind: doc)
     monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
     monkeypatch.setattr(td.SW, "_C", SimpleNamespace(**{f"swDimXpertAutoDimScheme{k}": 1 for k in (
-        "PartType_Prismatic", "ToleranceType_Geometric", "PatternType_Linear")}))
+        "PartType_Prismatic", "ToleranceType_Geometric", "PatternType_Linear")}, swPartDimXpertGeometricPrimaryTolValue=1))
     monkeypatch.setattr(td.g, "resolve", lambda doc, name: refs[name])
     monkeypatch.setattr(td, "_dimxpert_part", lambda doc, create=True: part)
     monkeypatch.setattr(td, "_dimxpert_annotations", lambda doc, part: list(part.GetAnnotations()))

@@ -199,7 +199,7 @@ def characteristics(annotated: list[dict], more: dict[str, dict]) -> list[list[A
         extra = more.get(a["name"], {})
         own = re.sub(r"\([^()]*\)$", "", a["name"].partition("@")[2]) or a["name"]
         feature = f"{extra['from']} to {own}" if extra.get("from") else own
-        kind = " ".join(filter(None, (_words(a["kind"]), extra.get("modifiers"))))
+        kind = " ".join(filter(None, (_words(a["kind"]), extra.get("modifiers"), "(basic)" if a.get("basic") else "(general tolerance)" if a.get("general") else None)))
         if "nominal" in a:
             add(feature, kind, None, *sizes(a)[0], a["unit"])
             number = len(rows)
@@ -221,13 +221,19 @@ def _frame(annotation: Any) -> dict[str, str]:
     sign = {C.swDimXpertMCM_MMC: "(M)", C.swDimXpertMCM_LMC: "(L)"}
     if SW.try_cast(annotation, "IDimXpertTolerance") is not None:
         shown = SW.cast(SW.cast(annotation.GetDisplayEntity(), "IAnnotation").GetSpecificAnnotation(), "IGtol")
-        letters, signs = shown.GetFrameValues(1)[2:5], shown.GetFrameSymbols3(1)[3:6]  # after the tolerances, and the symbols of these
-        cells = [d + "".join(f"({m[0]})" for m in ("MMC", "LMC") if m in s) if d else "" for d, s in zip(letters, signs)]
+
+        def refers(segment: int) -> list[str]:
+            letters, signs = shown.GetFrameValues(segment)[2:5], shown.GetFrameSymbols3(segment)[3:6]  # after the tolerances, and the symbols of these
+            return [d.partition("<")[0] + "".join(f"({m[0]})" for m in ("MMC", "LMC") if m in s) if d else "" for d, s in zip(letters, signs)]  # a frame filled as data has 'E<MOD-MMC>' for a letter
+
+        cells = refers(1)
         out["datums"] = " | ".join(filter(None, cells))
         for kind in ("Position", "SurfaceProfile", "LineProfile"):
             if (c := SW.try_cast(annotation, f"IDimXpertComposite{kind}Tolerance")) is not None:
                 again = (c.PrimaryInLowerTier, c.SecondaryInLowerTier, c.TertiaryInLowerTier)
                 out["lower_datums"] = " | ".join(cell for cell, there in zip(cells, again) if cell and there)
+        if "lower_datums" not in out and shown.GetCompositeFrame2(1):  # DimXpert has it as a tolerance with one segment
+            out["lower_datums"] = " | ".join(filter(None, refers(2)))
         for iface, round_zone in (("IDimXpertPositionTolerance", C.swDimXpertPositionZoneType_CylindricalPosition),
                                   ("IDimXpertStraightnessTolerance", C.swDimXpertStraightnessZoneType_Cylindrical),
                                   ("IDimXpertOrientationTolerance", C.swDimXpertOrientationZoneType_Cylindrical)):
@@ -270,11 +276,11 @@ def write_list(doc: Any, part: Any, annotated: list[dict], path: Path, mark: str
         out["datums_not_read"] = unread
     if bare := [a["name"] for a in annotated if not {"nominal", "tolerance", "label"} & a.keys() or None in (a.get("nominal", 0), a.get("spacing", {}).get("nominal", 0))]:
         out["without_values"] = bare
-    if free := [a["name"] for a in annotated if any(size.get("nominal") is not None and "plus" not in size for size in (a, a.get("spacing", {})))]:
+    if free := [a["name"] for a in annotated if not a.get("basic") and any(size.get("nominal") is not None and "plus" not in size for size in (a, a.get("spacing", {})))]:
         out["without_limits"] = free
     names = {a["name"] for a in annotated}
     if other := [a.GetName() for a in annotations(doc) if a.GetName() not in drawn and not _of_scheme(a, names)]:
         out["not_listed"] = other
     out["note"] = ("These are the DimXpert annotations of the part, in mm and degrees; upper is the zone of a geometric tolerance, and a row for a hole pattern stands for every hole in it. "
-                   "Projected zones, notes and general tolerances are not in the list" + ("; nor are the annotations in not_listed, which were placed one by one. Add them." if other else "."))
+                   "Projected zones, notes and what only a general tolerance holds are not in the list" + ("; nor are the annotations in not_listed, which were placed one by one. Add them." if other else "."))
     return out

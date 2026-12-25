@@ -8,6 +8,8 @@ import functools
 import itertools
 import math
 import re
+import shutil
+import tempfile
 from collections.abc import Iterable, Iterator
 from fractions import Fraction
 from functools import partial
@@ -17,7 +19,7 @@ from typing import Annotated, Any, Literal
 import pywintypes
 from pydantic import Field
 
-from . import callout, fits, pmi, shapes, vtable
+from . import callout, fits, pmi, shapes, vtable, xpert
 from . import geometry as g
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
@@ -149,16 +151,20 @@ def add_datum(
     return {"datum": letter, "face": face}
 
 
-def _datum_letters(doc: Any) -> set[str]:
-    """Letters of the datum symbols on a model."""
-    out = set()
+def _datum_tags(doc: Any) -> dict[str, Any]:
+    """The datum symbols on a model by the names of their annotations."""
+    out = {}
     a = doc.GetFirstAnnotation2()
     while a is not None:
         a = SW.cast(a, "IAnnotation")
         if a.GetType() == SW.C.swDatumTag:
-            out.add(SW.cast(a.GetSpecificAnnotation(), "IDatumTag").GetLabel())
+            out[a.GetName()] = SW.cast(a.GetSpecificAnnotation(), "IDatumTag")
         a = a.GetNext3()
     return out
+
+
+def _datum_letters(doc: Any) -> set[str]:
+    return {tag.GetLabel() for tag in _datum_tags(doc).values()}
 
 
 def _annotated_doc() -> Any:
@@ -239,6 +245,144 @@ def _datum(s: str | None) -> str:
     return m.group(1).upper() + {"M": MC["mmc"], "L": MC["lmc"]}.get(mod, "")
 
 
+@dataclasses.dataclass(frozen=True)
+class _Frame:
+    """A feature control frame that a standard has: lengths in mm, datum references as the texts of the frame's three cells."""
+
+    characteristic: str
+    tolerance: float
+    datums: list[str]
+    diameter_zone: bool
+    condition: str
+    lower: tuple[float, list[str], str] | None  # the second segment: tolerance, datum references, material condition
+    projected_zone: float | None
+    applies_to: str
+    ends: list[str]
+    unequal: float | None
+
+
+def _frame(characteristic: str, tolerance: float, datums: Any = None, diameter_zone: bool = False, material_condition: str = "none", composite: dict[str, Any] | None = None,
+           projected_zone: float | None = None, applies_to: str = "face", between: list[str] | None = None, unequal: float | None = None) -> _Frame:
+    """What add_geometric_tolerance was given, checked."""
+    ds = _datums(datums, "A frame")
+    if not math.isfinite(tolerance) or tolerance < 0 or tolerance == 0 and material_condition == "none":
+        raise SwError("The tolerance must be above 0 (0 needs material_condition mmc or lmc).")
+    if characteristic in ("flatness", "straightness", "circularity", "cylindricity") and any(ds):
+        raise SwError(f"{characteristic} is a form tolerance and takes no datum references.")
+    if characteristic in _FROM_DATUMS and not any(ds):
+        raise SwError(f"{characteristic} is measured from a datum and says nothing without one: give datums, e.g. ['A'] (add_datum puts them on the model).")
+    lower_condition = str((composite or {}).get("material_condition") or material_condition).lower()
+    for option, given, can in (("diameter_zone", diameter_zone, _ROUND_ZONE), ("projected_zone", projected_zone is not None, _PROJECTED),
+                               ("material_condition", {material_condition, lower_condition} != {"none"}, _MODIFIED)):
+        if given and characteristic not in can:
+            raise SwError(f"{option} does not go with {characteristic}; it is for {', '.join(c for c in GCS if c in can)}.")
+    if composite and characteristic not in ("position", "profile_surface", "profile_line"):
+        raise SwError("Composite frames apply to position and profile tolerances.")
+    lower = None
+    if composite:
+        if unknown := sorted(set(composite) - {"tolerance", "datums", "material_condition"}):
+            raise SwError(f"composite takes tolerance, datums and material_condition, not {', '.join(unknown)}.")
+        try:
+            lower_tol = float(composite.get("tolerance", 0))
+        except (TypeError, ValueError):
+            raise SwError(f"composite: the tolerance is a number in mm, not {composite.get('tolerance')!r}.") from None
+        if lower_condition not in MC:
+            raise SwError(f"composite: material_condition is one of {', '.join(MC)}, not '{lower_condition}'.")
+        if not (0 < lower_tol <= tolerance or lower_tol == 0 and lower_condition != "none"):
+            raise SwError("The composite lower segment needs a tolerance above 0 and no larger than the upper one.")
+        lower = lower_tol, _datums(composite.get("datums"), "The composite lower segment"), lower_condition
+    if (applies_to != "face" or between) and characteristic not in ("profile_surface", "profile_line"):
+        raise SwError("all_around, all_over and between apply to profile tolerances.")
+    if unequal is not None and (characteristic not in ("profile_surface", "profile_line") or not 0 <= unequal <= tolerance):
+        raise SwError("unequal applies to profile tolerances and must be between 0 and the tolerance.")
+    if between is not None and len(between) != 2:
+        raise SwError("between needs two point labels, e.g. ['X', 'Y'].")
+    if projected_zone is not None and not (math.isfinite(projected_zone) and projected_zone > 0):
+        raise SwError("projected_zone is a height in mm, above 0.")
+    return _Frame(characteristic, tolerance, ds, diameter_zone, material_condition, lower, projected_zone, applies_to, [str(b).upper() for b in between or []], unequal)
+
+
+def _fill_frame(doc: Any, gt: Any, ann: Any, f: _Frame) -> dict[str, Any]:
+    """Fills an empty frame on the model (IGtol, and its IAnnotation); the answer is what the frame says. When it throws, the
+    frame is half filled."""
+    unit = _length_unit(doc)
+
+    def text(t: float) -> str:
+        return _length_text(t, unit)
+
+    def frame(tol: str, mc: str, datum_texts: list[str]) -> str:
+        """A segment as text for the answer: '|position|Ø0.1(M)|A|B(M)'."""
+        mod = {"mmc": "(M)", "lmc": "(L)"}
+        refs = [d.replace(MC["mmc"], "(M)").replace(MC["lmc"], "(L)") for d in datum_texts if d]
+        return f"|{f.characteristic}|{'Ø' if f.diameter_zone else ''}{tol}{mod.get(mc, '')}|" + "|".join(refs)
+
+    def fill(segment: int, tol: str, datum_texts: list[str]) -> None:
+        if not gt.SetFrameValues2(segment, tol, "", *datum_texts):  # it then leaves the frame empty
+            there = ", ".join(sorted(_datum_letters(doc))) or "none"
+            raise SwError("SolidWorks does not take the values of this frame; each datum it refers to must be on the model before it "
+                          f"(add_datum). Datums on it now: {there}.")
+
+    def bent() -> bool:
+        return ann.GetLeaderStyle() == SW.C.swBENT or bool(ann.GetLeaderPerpendicular())
+
+    def cover() -> bool:
+        """What of the part the frame is for, and whether the frame has it: the calls that set it answer nothing."""
+        if f.applies_to == "all_around":
+            gt.SetAllAroundThisSide(True)
+        elif f.applies_to == "all_over":
+            gt.SetAllOver(True)
+        if f.ends:
+            gt.SetBetweenTwoPoints(True, *f.ends)
+        around = f.applies_to == "face" or bent() and (gt.GetAllOver() if f.applies_to == "all_over" else gt.GetAllAroundThisSide())
+        return bool(around and (not f.ends or gt.GetBetweenTwoPoints() and [gt.GetBetweenTwoPointsText(i) for i in (0, 1)] == f.ends))
+
+    gt.SetFrameSymbols2(1, f"<IGTOL-{GCS[f.characteristic]}>", f.diameter_zone, MC[f.condition], False, "", "", "", "")
+    tol = text(f.tolerance)
+    out: dict[str, Any] = {"feature_control_frame": frame(tol if f.unequal is None else f"{tol}(U){text(f.unequal)}", f.condition, f.datums), "unit": unit[1]}
+    fill(1, tol, f.datums)
+    as_data = f.unequal is not None and hasattr(gt, "CanConvertFormat") and bool(gt.CanConvertFormat())  # no for an empty frame
+    if f.unequal is not None and not as_data:
+        # the GD&T font has no circled U, so it comes from Segoe UI Symbol and the frame font is restored after it
+        fmt = SW.cast(ann.GetTextFormat(0), "ITextFormat")
+        font = (fmt.TypeFaceName if fmt is not None else "") or "Century Gothic"
+        fill(1, f'{tol} <FONT name="Segoe UI Symbol">Ⓤ<FONT name="{font}"> {text(f.unequal)}', f.datums)
+    shown = gt.GetFrameSymbols3(1) if hasattr(gt, "GetFrameSymbols3") else None
+    if shown is not None and GCS[f.characteristic] not in str(shown):
+        raise SwError(f"SolidWorks did not accept the {f.characteristic} symbol (frame reads {shown}).")
+    if f.projected_zone:
+        height = text(f.projected_zone)
+        taken = gt.SetPTZHeight2(1, 1, True, height)
+        readable, displayed, got = gt.GetPTZHeight2(1, 1)
+        if not taken or readable and not (displayed and got.strip() == height):
+            raise SwError(f"SolidWorks did not take the projected zone of {height} {unit[1]} into the frame.")
+        out["projected_zone"] = f.projected_zone
+    if f.applies_to != "face":
+        if f.applies_to == "all_over" and not hasattr(gt, "SetAllOver"):
+            raise SwError("all_over needs SOLIDWORKS 2026 SP2 or later; with this one give the profile tolerance to each face, or say it in a note.")
+        if not bent():  # the circle stands at the bend; a straight leader has none
+            ann.SetLeader3(SW.C.swBENT, SW.C.swLS_SMART, ann.GetSmartArrowHeadStyle(), False, False, False)
+        out["applies_to"] = f.applies_to
+    if f.ends:
+        out["between"] = f.ends
+    cover()
+    if f.lower:
+        lower_tol, lower_ds, lower_condition = f.lower
+        gt.SetFrameSymbols2(2, f"<IGTOL-{GCS[f.characteristic]}>", f.diameter_zone, MC[lower_condition], False, "", "", "", "")
+        fill(2, text(lower_tol), lower_ds)
+        gt.SetCompositeFrame(True)
+        if not gt.GetCompositeFrame():
+            raise SwError("SolidWorks did not join the two segments into a composite frame.")
+        out["composite_lower"] = frame(text(lower_tol), lower_condition, lower_ds)
+    if as_data:
+        out["unequal_mm"] = round(_set_unequal(gt, text(f.unequal)) * unit[0], 4)
+    elif f.unequal is not None:
+        out["note"] = "This SolidWorks keeps the unequally disposed zone as text in the frame, not as data."
+    if not cover():  # once more, as becoming data changes the frame
+        asked = ([f.applies_to.replace("_", " ")] if f.applies_to != "face" else []) + ([f"between {' and '.join(f.ends)}"] if f.ends else [])
+        raise SwError(f"SolidWorks did not take '{', '.join(asked)}' into the frame, so the frame was taken off the model again.")
+    return out
+
+
 @tool(WRITES)
 def add_geometric_tolerance(
     face: Annotated[str, Field(description="Toleranced feature: a face reference.")],
@@ -264,72 +408,7 @@ def add_geometric_tolerance(
     ref = g.resolve(doc, face)
     if ref.kind != "face":
         raise SwError(f"{face} is not a face.")
-    ds = _datums(datums, "A frame")
-    if not math.isfinite(tolerance) or tolerance < 0 or tolerance == 0 and material_condition == "none":
-        raise SwError("The tolerance must be above 0 (0 needs material_condition mmc or lmc).")
-    if characteristic in ("flatness", "straightness", "circularity", "cylindricity") and any(ds):
-        raise SwError(f"{characteristic} is a form tolerance and takes no datum references.")
-    if characteristic in _FROM_DATUMS and not any(ds):
-        raise SwError(f"{characteristic} is measured from a datum and says nothing without one: give datums, e.g. ['A'] (add_datum puts them on the model).")
-    lower_condition = str((composite or {}).get("material_condition") or material_condition).lower()
-    for option, given, can in (("diameter_zone", diameter_zone, _ROUND_ZONE), ("projected_zone", projected_zone is not None, _PROJECTED),
-                               ("material_condition", {material_condition, lower_condition} != {"none"}, _MODIFIED)):
-        if given and characteristic not in can:
-            raise SwError(f"{option} does not go with {characteristic}; it is for {', '.join(c for c in GCS if c in can)}.")
-    if composite and characteristic not in ("position", "profile_surface", "profile_line"):
-        raise SwError("Composite frames apply to position and profile tolerances.")
-    if composite:
-        if unknown := sorted(set(composite) - {"tolerance", "datums", "material_condition"}):
-            raise SwError(f"composite takes tolerance, datums and material_condition, not {', '.join(unknown)}.")
-        try:
-            lower_tol = float(composite.get("tolerance", 0))
-        except (TypeError, ValueError):
-            raise SwError(f"composite: the tolerance is a number in mm, not {composite.get('tolerance')!r}.") from None
-        if lower_condition not in MC:
-            raise SwError(f"composite: material_condition is one of {', '.join(MC)}, not '{lower_condition}'.")
-        if not (0 < lower_tol <= tolerance or lower_tol == 0 and lower_condition != "none"):
-            raise SwError("The composite lower segment needs a tolerance above 0 and no larger than the upper one.")
-        lower_ds = _datums(composite.get("datums"), "The composite lower segment")
-    if (applies_to != "face" or between) and characteristic not in ("profile_surface", "profile_line"):
-        raise SwError("all_around, all_over and between apply to profile tolerances.")
-    if unequal is not None and (characteristic not in ("profile_surface", "profile_line") or not 0 <= unequal <= tolerance):
-        raise SwError("unequal applies to profile tolerances and must be between 0 and the tolerance.")
-    if between is not None and len(between) != 2:
-        raise SwError("between needs two point labels, e.g. ['X', 'Y'].")
-    if projected_zone is not None and not (math.isfinite(projected_zone) and projected_zone > 0):
-        raise SwError("projected_zone is a height in mm, above 0.")
-    ends = [str(b).upper() for b in between or []]
-    unit = _length_unit(doc)
-
-    def text(t: float) -> str:
-        return _length_text(t, unit)
-
-    def frame(tol: str, mc: str, datum_texts: list[str]) -> str:
-        """A segment as text for the answer: '|position|Ø0.1(M)|A|B(M)'."""
-        mod = {"mmc": "(M)", "lmc": "(L)"}
-        refs = [d.replace(MC["mmc"], "(M)").replace(MC["lmc"], "(L)") for d in datum_texts if d]
-        return f"|{characteristic}|{'Ø' if diameter_zone else ''}{tol}{mod.get(mc, '')}|" + "|".join(refs)
-
-    def fill(segment: int, tol: str, datum_texts: list[str]) -> None:
-        if not gt.SetFrameValues2(segment, tol, "", *datum_texts):  # it then leaves the frame empty
-            there = ", ".join(sorted(_datum_letters(doc))) or "none"
-            raise SwError("SolidWorks does not take the values of this frame; each datum it refers to must be on the model before it "
-                          f"(add_datum). Datums on it now: {there}.")
-
-    def bent() -> bool:
-        return ann.GetLeaderStyle() == SW.C.swBENT or bool(ann.GetLeaderPerpendicular())
-
-    def cover() -> bool:
-        """What of the part the frame is for, and whether the frame has it: the calls that set it answer nothing."""
-        if applies_to == "all_around":
-            gt.SetAllAroundThisSide(True)
-        elif applies_to == "all_over":
-            gt.SetAllOver(True)
-        if ends:
-            gt.SetBetweenTwoPoints(True, *ends)
-        around = applies_to == "face" or bent() and (gt.GetAllOver() if applies_to == "all_over" else gt.GetAllAroundThisSide())
-        return bool(around and (not ends or gt.GetBetweenTwoPoints() and [gt.GetBetweenTwoPointsText(i) for i in (0, 1)] == ends))
-
+    frame = _frame(characteristic, tolerance, datums, diameter_zone, material_condition, composite, projected_zone, applies_to, between, unequal)
     doc.ClearSelection2(True)
     ref.select(doc, append=False)
     gt = doc.InsertGtol()
@@ -339,55 +418,12 @@ def add_geometric_tolerance(
     gt = SW.cast(gt, "IGtol")
     ann = SW.cast(gt.GetAnnotation(), "IAnnotation")
     try:
-        gt.SetFrameSymbols2(1, f"<IGTOL-{GCS[characteristic]}>", diameter_zone, MC[material_condition], False, "", "", "", "")
-        tol = text(tolerance)
-        out: dict[str, Any] = {"feature_control_frame": frame(tol if unequal is None else f"{tol}(U){text(unequal)}", material_condition, ds),
-                               "unit": unit[1], "face": face}
-        fill(1, tol, ds)
-        as_data = unequal is not None and hasattr(gt, "CanConvertFormat") and bool(gt.CanConvertFormat())  # no for an empty frame
-        if unequal is not None and not as_data:
-            # the GD&T font has no circled U, so it comes from Segoe UI Symbol and the frame font is restored after it
-            fmt = SW.cast(ann.GetTextFormat(0), "ITextFormat")
-            font = (fmt.TypeFaceName if fmt is not None else "") or "Century Gothic"
-            fill(1, f'{tol} <FONT name="Segoe UI Symbol">Ⓤ<FONT name="{font}"> {text(unequal)}', ds)
-        shown = gt.GetFrameSymbols3(1) if hasattr(gt, "GetFrameSymbols3") else None
-        if shown is not None and GCS[characteristic] not in str(shown):
-            raise SwError(f"SolidWorks did not accept the {characteristic} symbol (frame reads {shown}).")
-        if projected_zone:
-            height = text(projected_zone)
-            taken = gt.SetPTZHeight2(1, 1, True, height)
-            readable, displayed, got = gt.GetPTZHeight2(1, 1)
-            if not taken or readable and not (displayed and got.strip() == height):
-                raise SwError(f"SolidWorks did not take the projected zone of {height} {unit[1]} into the frame.")
-            out["projected_zone"] = projected_zone
-        if applies_to != "face":
-            if applies_to == "all_over" and not hasattr(gt, "SetAllOver"):
-                raise SwError("all_over needs SOLIDWORKS 2026 SP2 or later; with this one give the profile tolerance to each face, or say it in a note.")
-            if not bent():  # the circle stands at the bend; a straight leader has none
-                ann.SetLeader3(SW.C.swBENT, SW.C.swLS_SMART, ann.GetSmartArrowHeadStyle(), False, False, False)
-            out["applies_to"] = applies_to
-        if ends:
-            out["between"] = ends
-        cover()
-        if composite:
-            gt.SetFrameSymbols2(2, f"<IGTOL-{GCS[characteristic]}>", diameter_zone, MC[lower_condition], False, "", "", "", "")
-            fill(2, text(lower_tol), lower_ds)
-            gt.SetCompositeFrame(True)
-            if not gt.GetCompositeFrame():
-                raise SwError("SolidWorks did not join the two segments into a composite frame.")
-            out["composite_lower"] = frame(text(lower_tol), lower_condition, lower_ds)
-        if as_data:
-            out["unequal_mm"] = round(_set_unequal(gt, text(unequal)) * unit[0], 4)
-        elif unequal is not None:
-            out["note"] = "This SolidWorks keeps the unequally disposed zone as text in the frame, not as data."
-        if not cover():  # once more, as becoming data changes the frame
-            asked = ([applies_to.replace("_", " ")] if applies_to != "face" else []) + ([f"between {' and '.join(ends)}"] if ends else [])
-            raise SwError(f"SolidWorks did not take '{', '.join(asked)}' into the frame, so the frame was taken off the model again.")
+        out = _fill_frame(doc, gt, ann, frame)
     except Exception:
         _delete(doc, ann)  # no half-filled frame stays on the model
         raise
     _place(ann, ref.obj, 0.03, g.placement(doc, g.component_of(face)))
-    return out
+    return {**{k: out.pop(k) for k in ("feature_control_frame", "unit")}, "face": face, **out}
 
 
 @tool(WRITES)
@@ -537,9 +573,9 @@ def _put_tolerance(on: Any, kind: int, low: float, high: float) -> bool:
 
 
 def _depth_limits(a: Any) -> tuple[float, float] | None:
-    """The limits of the depth of a hole as the text has them, None for another size. DimXpert itself has a tolerance set on the
-    depth of a counterbore for that of the hole under it too, and none that is set on the latter."""
-    if a.Type == SW.C.swDimXpertDimTol_Depth:
+    """The limits of the depth of a hole as the text has them, None for another size and for a general tolerance. DimXpert itself has a
+    tolerance set on the depth of a counterbore for that of the hole under it too, and none that is set on the latter."""
+    if a.Type == SW.C.swDimXpertDimTol_Depth and not _is_general(SW.cast(a, "IDimXpertDimensionTolerance")):
         with contextlib.suppress(pywintypes.com_error, SwError, OSError):
             on = _xpert_tolerance(a)
             if isinstance(on, callout.Size) and on.what == 2 and (now := _limits_now(on))[0] > now[1]:
@@ -547,11 +583,13 @@ def _depth_limits(a: Any) -> tuple[float, float] | None:
     return None
 
 
-def _in_frame(doc: Any, a: Any) -> float:
-    """The tolerance in the frame that a DimXpert annotation shows as, in mm; 0 when it has none that can be read."""
+def _in_frame(doc: Any, a: Any, segment: int = 1) -> float | None:
+    """The tolerance in the frame that a DimXpert annotation shows as, in mm, or in the segment joined to that; None when there is none that can be read."""
     with contextlib.suppress(pywintypes.com_error, SwError, AttributeError, TypeError, ValueError):
-        return float(SW.cast(_shown_as(a, SW.C.swGTol).GetSpecificAnnotation(), "IGtol").GetFrameValues(1)[0].replace(",", ".")) * _length_unit(doc)[0]
-    return 0.0
+        gt = SW.cast(_shown_as(a, SW.C.swGTol).GetSpecificAnnotation(), "IGtol")
+        if segment == 1 or gt.GetCompositeFrame2(1):
+            return float(gt.GetFrameValues(segment)[0].replace(",", ".")) * _length_unit(doc)[0]
+    return None
 
 
 def _to_degrees(a: Any, nominal: float) -> float:
@@ -567,10 +605,16 @@ def _to_degrees(a: Any, nominal: float) -> float:
     return min((math.degrees(1), 1.0), key=lambda f: min(abs(abs(nominal) * f - s) for s in (shown, abs(180 - shown), 360 - shown)))
 
 
+def _is_general(d: Any) -> bool:
+    """Whether a DimXpert dimension has its limits from the general or block tolerances of the document."""
+    return d.DimensionType in (SW.C.swDimXpertDimTolType_BlockTolerance, SW.C.swDimXpertDimTolType_BlockToleranceNoNominal)
+
+
 def _xpert_limits(d: Any, nominal: float) -> tuple[float, float] | None:
     """How far a DimXpert dimension may be above and (negative) below its nominal, None when it has no limits. One that is
-    given by its limits has them as upper and lower size."""
-    ok, *pair = d.GetPlusAndMinusTolerance(0.0, 0.0)
+    given by its limits, and one with a general tolerance, has them as upper and lower size; the latter keeps those of its kind
+    in the options as plus and minus, which it does not go by."""
+    ok, *pair = (False, 0.0, 0.0) if _is_general(d) else d.GetPlusAndMinusTolerance(0.0, 0.0)
     if not ok or pair[0] <= pair[1]:
         ok, *sizes = d.GetUpperAndLowerLimit(0.0, 0.0)
         pair = [size - nominal for size in sizes]
@@ -586,17 +630,24 @@ def _dims_shown(doc: Any) -> dict[str, list[Any]]:
     return out
 
 
-def _spacing_limits(location: Any, dims: list[Any], steps: list[float]) -> dict[str, float]:
+def _spacing_limits(location: Any, dims: list[Any], steps: list[float], own: tuple[float, float]) -> dict[str, float | bool]:
     """The limits of the spacing in a pattern as its dimension shows them, the last of those of the location. DimXpert's own number
-    for them stays what the scheme was made with, also when the location gets a tolerance and the shown spacing with it."""
+    for them stays what the scheme was made with, also when the location gets a tolerance and the shown spacing with it. A general
+    tolerance goes by the length, and neither of them says what it comes to for the spacing: that is worked out from what DimXpert
+    gives the location, its nominal and limit in mm."""
     if dims := [d for d in dims if any(abs(to_mm(d.SystemValue) - s) < 1e-3 for s in steps)] or dims:
-        ok, (plus, minus) = True, _limits_now(SW.cast(dims[-1].Tolerance, "IDimensionTolerance"))
+        tolerance = SW.cast(dims[-1].Tolerance, "IDimensionTolerance")
+        if tolerance.Type in (SW.C.swTolGeneral, SW.C.swTolBLOCK):
+            limits = {xpert.general_like(*own, s) for s in steps} if tolerance.Type == SW.C.swTolGeneral else {None}
+            limit = limits.pop() if len(limits) == 1 else None  # one for all, or none is given
+            return ({"plus": limit, "minus": -limit} if limit else {}) | {"general": True}
+        ok, (plus, minus) = True, _limits_now(tolerance)
     else:
         ok, plus, minus = location.GetPlusAndMinusToleranceIntraFeature(0.0, 0.0)
     return {"plus": round(plus, 4), "minus": round(minus, 4)} if ok and plus > minus else {}
 
 
-def _spacing(a: Any, location: Any, dims: list[Any]) -> dict[str, Any] | None:
+def _spacing(a: Any, location: Any, dims: list[Any], own: tuple[float, float]) -> dict[str, Any] | None:
     """The spacing of the holes of a pattern in the direction of its location, which `dims` show, with its tolerance; None when they
     are in one line across. It is worked out from where the holes are: SolidWorks gives 0 for it, and shows it in dimensions that
     nothing tells from those of the location when both are of one size. For openings that are not round its nominal is None."""
@@ -611,14 +662,14 @@ def _spacing(a: Any, location: Any, dims: list[Any]) -> dict[str, Any] | None:
                 if abs(sum(x * y for x, y in zip(p[3:6], way))) < 1e-6:
                     at.append(to_mm(sum(x * y for x, y in zip(p[:3], way))))
         if not at:
-            return {"nominal": None, **_spacing_limits(location, dims, [])}
+            return {"nominal": None, **_spacing_limits(location, dims, [], own)}
         places.append((min(at) + max(at)) / 2)  # of a slot, the middle between its ends
     places.sort()
     steps: list[float] = []
     for step in (round(far - near, 4) for near, far in zip(places, places[1:])):
         if step > 1e-3 and all(abs(step - s) > 1e-3 for s in steps):
             steps.append(step)
-    return {"nominal": steps[0] if len(steps) == 1 else steps, **_spacing_limits(location, dims, steps)} if steps else None
+    return {"nominal": steps[0] if len(steps) == 1 else steps, **_spacing_limits(location, dims, steps, own)} if steps else None
 
 
 def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
@@ -640,17 +691,23 @@ def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
             if not uneven and (limits := _depth_limits(a) or _xpert_limits(d, nominal)):
                 row |= {"plus": round(limits[0] * f, 4), "minus": round(limits[1] * f, 4)}
             row["unit"] = "deg" if angle else "mm"
+            if d.DimensionType == SW.C.swDimXpertDimTolType_NoTolerance and (dim := _xpert_dim(a)) is not None and SW.cast(dim.Tolerance, "IDimensionTolerance").Type == SW.C.swTolBASIC:
+                row["basic"] = True
+            if _is_general(d):
+                row["general"] = True
             if uneven:
                 row["note"] = "DimXpert made one pattern of holes that are not of one depth. A depth shown for the pattern is not that of every hole; state the depths elsewhere."
             location = SW.try_cast(a, "IDimXpertCompositeDistanceBetweenDimTol")
             if location is not None:
                 dims = _dims_shown(doc) if dims is None else dims  # one pass for all patterns: it takes seconds in a large part
-                if spacing := _spacing(a, location, dims.get(name, [])):
+                if spacing := _spacing(a, location, dims.get(name, []), (nominal, row.get("plus", 0.0))):
                     row["spacing"] = spacing
         elif (t := SW.try_cast(a, "IDimXpertTolerance")) is not None:
-            row["tolerance"] = round(t.Tolerance or _in_frame(doc, a), 4)  # DimXpert gives 0 for the profile of a pocket (SolidWorks 2026)
+            row["tolerance"] = round(t.Tolerance or _in_frame(doc, a) or 0.0, 4)  # DimXpert gives 0 for the profile of a pocket (SolidWorks 2026)
             if (lower := _lower_segment(a)) is not None:
                 row["lower"] = round(lower.ToleranceLowerTier, 4)
+            elif (joined := _in_frame(doc, a, 2)) is not None:  # only its automatic scheme makes tolerances of two segments: of other frames DimXpert knows the first
+                row["lower"] = round(joined, 4)
         out.append(row)
     return out
 
@@ -723,13 +780,15 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
         if size:
             conv = math.radians if _is_angle(a) else mm
             values = _dimxpert_values(name, spec, "dimension")
+            if was[name].get("basic"):  # with limits it could hold a feature twice, which SolidWorks says in a message box
+                raise SwError(f"{name} is a basic dimension, and the frames of its features have the tolerance. For limits remove it and add it again with plus and minus.")
             now = [was[name].get(k, 0.0) for k in ("plus", "minus")]
             if now[0] * now[1] > 0 and "upper" not in spec:  # plus and minus cannot say this, and would move one limit to the other side
                 raise SwError(f"{name} has both limits on one side, {now[0]:+g} and {now[1]:+g}: give the new ones with their sign as upper and lower.")
             kind = C.swTolSYMMETRIC if abs(values["plus"] + values["minus"]) < 1e-12 else C.swTolBILAT
             jobs.append((name, values, (shown, kind, conv(values["minus"]), conv(values["plus"])), None))
         else:
-            values = _dimxpert_values(name, spec, "frame" if _lower_segment(a) is None else "composite")
+            values = _dimxpert_values(name, spec, "composite" if "lower" in was[name] else "frame")
             gt = SW.cast(shown.GetSpecificAnnotation(), "IGtol")
             frames = [(gt, i, _length_text(values[k], unit)) for i, k in ((1, "tolerance"), (2, "lower")) if k in values]
             if any(_segment(gt, i) is None for _, i, _ in frames):
@@ -808,33 +867,726 @@ def _scheme_values(values: dict[str, Any] | None, tolerance: str) -> dict[str, f
     return out
 
 
+def _take_general(doc: Any) -> list[str]:
+    """Has the sizes, places and angles of a scheme take the general tolerances: an automatic one gives most of them limits of their
+    own, whatever the options say. The names of those that have not taken them."""
+    for a in SW.cast_all(_dimxpert_part(doc).GetAnnotations() or [], "IDimXpertAnnotation"):
+        d = SW.try_cast(a, "IDimXpertDimensionTolerance")
+        if d is None or _is_general(d) or (on := _xpert_tolerance(a)) is None:
+            continue
+        if isinstance(on, callout.Size):
+            on.set_tolerance(SW.C.swTolGeneral, (0.0, 0.0), None)
+        else:
+            on.Type = SW.C.swTolGeneral
+    doc.ForceRebuild3(False)
+    return [r["name"] for r in _dimxpert_annotations(doc, _dimxpert_part(doc)) if "plus" in r and not r.get("general")]
+
+
 def _scheme_option(name: str) -> int:
     return getattr(SW.C, f"swPartDimXpertGeometric{_SCHEME_VALUES[name]}TolValue")
 
 
+# what has limits of its own kind in the options, as in swPartDimXpert...TolType
+_LIMITS_BY_KIND = ("SizeDiameter", "SizeCounterboreDiameter", "SizeCountersinkDiameter", "SizeCountersinkAngle", "SizeLengthSlot", "SizeWidthSlot", "SizeDepth", "SizeFilletRadius",
+                   "ChamferDistance", "ChamferAngle", "LocationDistance", "LocationAngle", "ChainPatternLoc", "ChainInner")
+
+
+def _scheme_settings(values: dict[str, float], general: str | None) -> list[tuple[str, int, float]]:
+    """Tolerance values (mm) of a new scheme, and the class of the general tolerances for sizes and places that get no limits, as
+    options of the document: what they are, the option, its value."""
+    C = SW.C
+    out: list[tuple[str, int, float]] = [(f"{name} = {v:g} mm", _scheme_option(name), mm(v)) for name, v in values.items()]
+    if general:
+        says = f"general tolerances of class {general}"
+        out += [(says, C.swPartDimXpertToleranceMethod, C.swPartDimXpertToleranceMethod_GeneralTolerance),
+                (says, C.swPartDimXpertGeneralToleranceClass, getattr(C, f"swDimXpertGeneralTolClass_{general.title().replace('_', '')}")),
+                *((says, getattr(C, f"swPartDimXpert{kind}TolType"), C.swDimXpertTolType_GeneralOrBlock) for kind in _LIMITS_BY_KIND)]
+    return out
+
+
 @contextlib.contextmanager
-def _scheme_options(doc: Any, values: dict[str, float]) -> Iterator[None]:
-    """Puts tolerance values (mm) into the document's DimXpert options for a new scheme, and the old ones back when it fails."""
-    ext = SW.cast(doc.Extension, "IModelDocExtension")
+def _scheme_options(doc: Any, settings: list[tuple[str, int, float]]) -> Iterator[None]:
+    """Puts these into the document's DimXpert options, and the old ones back when what is made with them fails."""
+    ext, no = SW.cast(doc.Extension, "IModelDocExtension"), SW.C.swDetailingNoOptionSpecified
     was = []
+
+    def put(option: int, value: float) -> float:
+        kind = "Integer" if isinstance(value, int) else "Double"
+        getattr(ext, f"SetUserPreference{kind}")(option, no, value)
+        return getattr(ext, f"GetUserPreference{kind}")(option, no)
+
     try:
-        for name, v in values.items():
-            option = _scheme_option(name)
-            was.append((option, ext.GetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified)))
-            ext.SetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified, mm(v))
-            if abs(ext.GetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified) - mm(v)) > 1e-9:
-                raise SwError(f"SolidWorks did not take {name} = {v:g} mm into the DimXpert options of the document.")
+        for says, option, value in settings:
+            was.append((option, (ext.GetUserPreferenceInteger if isinstance(value, int) else ext.GetUserPreferenceDouble)(option, no)))
+            if abs(put(option, value) - value) > 1e-9:
+                raise SwError(f"SolidWorks did not take {says} into the DimXpert options of the document.")
         yield
     except Exception:
-        for option, v in reversed(was):
-            ext.SetUserPreferenceDouble(option, SW.C.swDetailingNoOptionSpecified, v)
+        for option, value in reversed(was):
+            put(option, value)
+        if was:
+            doc.ForceRebuild3(False)  # what has a general tolerance took the new class over
         raise
+
+
+_LIMITS = ("plus", "minus", "upper", "lower")
+_FRAME_KEYS = ("tolerance", "datums", "diameter_zone", "material_condition", "composite")
+# The frames that DimXpert was seen to put on each kind of face. Of others it is not known whether it answers with a message box.
+_XPERT_FRAMES = {"plane": ("flatness", "profile_surface", "angularity", "perpendicularity", "parallelism"),
+                 "round": ("position", "perpendicularity", "cylindricity", "circular_runout")}
+_XPERT_NAMES = {"profile_surface": "SurfaceProfile", "profile_line": "LineProfile", "circular_runout": "CircularRunout", "total_runout": "TotalRunout"}
+
+
+@dataclasses.dataclass(frozen=True)
+class _Adding:
+    """One thing to be added to a DimXpert scheme, checked; `says` names it in messages."""
+
+    kind: str
+    says: str
+    faces: list[str]
+    refs: list[Any]
+    shapes: list[xpert.Shape]
+    label: str = ""
+    along: str | None = None
+    basic: bool = False
+    alone: bool = False  # for this hole and not for the pattern of its equals
+    limits: dict[str, float] = dataclasses.field(default_factory=dict)
+    sizes: dict[str, dict[str, float]] = dataclasses.field(default_factory=dict)  # by the kind of the size
+    frame: _Frame | None = None
+
+    @property
+    def turn(self) -> int:
+        """Datums come before the frames that refer to them, and sizes before places and frames: the size of one hole of several
+        makes the pattern that these are then for."""
+        return ("datum", "size", "location", "angle").index(self.kind) if self.frame is None else 4
+
+
+def _adding(doc: Any, spec: Any, number: int) -> _Adding:
+    """An entry of `add` as something DimXpert can make: what it would answer with a message box is refused here."""
+    kind = spec.get("kind") if isinstance(spec, dict) else None
+    says = f"add, entry {number} ({kind})"
+    faces = ("from", "to") if kind in ("location", "angle") else ("face",)
+    takes = {"datum": ("label", "alone"), "size": (*_LIMITS, "sizes", "alone"), "location": ("along", "basic", *_LIMITS), "angle": ("basic", *_LIMITS)}.get(kind, _FRAME_KEYS if kind in GCS else None)
+    if takes is None:
+        frames = dict.fromkeys(k for its in _XPERT_FRAMES.values() for k in its)
+        raise SwError(f"add, entry {number}: kind is one of datum, size, location, angle, {', '.join(frames)}, not {kind!r}. add_geometric_tolerance puts the other frames on a face, beside the scheme.")
+    if unknown := sorted(set(spec) - {"kind", *faces, *takes}):
+        raise SwError(f"{says} takes {', '.join((*faces, *takes))}, not {', '.join(unknown)}.")
+    if missing := [f for f in faces if not isinstance(spec.get(f), str)]:
+        raise SwError(f"{says} needs {' and '.join(missing)}, a face as 'face@x,y,z'.")
+    refs = [g.resolve(doc, spec[f]) for f in faces]
+    shapes = []
+    for f, r in zip(faces, refs):
+        s = xpert.shape(r.obj) if r.kind == "face" else None
+        if s is None:
+            raise SwError(f"{says}: {spec[f]} is neither a plane, a whole hole or boss, a fillet, a chamfer nor a slot with round ends, and DimXpert is not asked about "
+                          "others here. add_datum and add_geometric_tolerance put symbols on any face, beside the scheme.")
+        shapes.append(s)
+    flat = [s.kind in ("plane", "chamfer") for s in shapes]
+    limits = {k: spec[k] for k in _LIMITS if spec.get(k) is not None}
+    if spec.get("basic") and limits:
+        raise SwError(f"{says}: a basic dimension has no limits; the frames that refer to it have the tolerance.")
+    if spec.get("alone") and (shapes[0].kind != "hole" or xpert.head(refs[0].obj)):
+        raise SwError(f"{says}: alone is for a plain hole that has equals beside it, not for a {shapes[0]}{' with a head' if shapes[0].kind == 'hole' else ''}.")
+    out: dict[str, Any] = {"basic": bool(spec.get("basic")), "alone": bool(spec.get("alone")), "limits": _dimxpert_values(says, limits, "dimension") and limits if limits else {}}
+    if kind == "datum":
+        letter = str(spec.get("label") or "").strip().upper()
+        if not _DATUM_LETTER_RE.match(letter):
+            raise SwError(f"{says} needs a label, one or two letters without I, O and Q, not {spec.get('label')!r}.")
+        if letter == "X":
+            raise SwError(f"{says}: a datum with the letter X does not stay in a DimXpert scheme; use another letter.")
+        if not (flat[0] or shapes[0].round):
+            raise SwError(f"{says}: a datum here is a plane, a hole or a boss, not a {shapes[0]}.")
+        out["label"] = letter
+    elif kind == "size":
+        if shapes[0].kind in ("plane", "floor"):
+            raise SwError(f"{says}: {spec['face']} is a {shapes[0]}, which has no size of its own; for a hole or slot give a face of its wall. A thickness or width is {{'kind': 'location', 'from': face, 'to': face}}.")
+        sizes = spec.get("sizes") or {}
+        if sizes and limits or not isinstance(sizes, dict) or not all(isinstance(v, dict) for v in sizes.values()):
+            raise SwError(f"{says}: give plus and minus where there is one size, or sizes={{'Diameter': {{'plus': 0.1, 'minus': 0}}, 'Depth': {{'plus': 0.2, 'minus': 0.2}}}} where there are several.")
+        for name, limit in sizes.items():
+            _dimxpert_values(f"{says}, {name}", limit, "dimension")
+        out["sizes"] = sizes
+    elif kind in ("location", "angle"):
+        try:
+            if SW.app.IsSame(refs[0].obj, refs[1].obj) == 1:
+                raise SwError("from and to are one face.")
+            if kind == "angle":
+                if not all(flat):
+                    raise SwError("an angle is between two planes.")
+                xpert.angle(*shapes)
+            else:
+                if bad := next((s for s, is_flat in zip(shapes, flat) if not is_flat and not s.round), None):
+                    raise SwError(f"a location is between planes, holes and bosses, not to a {bad}.")
+                along = spec.get("along")
+                if along is not None and along not in xpert.AXES:
+                    raise SwError(f"along is 'x', 'y' or 'z', not {along!r}.")
+                if xpert.distance(*shapes, along)[0] < 1e-7:
+                    raise SwError(f"the distance{f' along {along}' if along else ''} is 0.")
+                out["along"] = along
+        except SwError as e:
+            raise SwError(f"{says}: {e}") from None
+    else:
+        try:
+            f = _frame(kind, float(spec.get("tolerance", math.nan)), **{k: spec[k] for k in _FRAME_KEYS[1:] if spec.get(k) is not None})
+            if any("-" in d.partition("<")[0] for d in (*f.datums, *(f.lower[1] if f.lower else []))):
+                raise SwError("two datums in one cell (A-B) are not put into a frame of DimXpert here; add_geometric_tolerance puts such a frame on the face, beside the scheme.")
+            unit = _length_unit(doc)
+            reads = lambda t: float(_length_text(t, unit)) * unit[0]  # a frame has its numbers as text in the unit of the document: 0.12 mm is .0047 in there, 0.1194 mm
+            out["frame"] = dataclasses.replace(f, tolerance=reads(f.tolerance), lower=f.lower and (reads(f.lower[0]), *f.lower[1:]))
+        except (TypeError, ValueError):
+            raise SwError(f"{says}: tolerance is a number of mm, not {spec.get('tolerance')!r}.") from None
+        except SwError as e:
+            raise SwError(f"{says}: {e}") from None
+        can = _XPERT_FRAMES.get("plane" if flat[0] else "round" if shapes[0].round else "", ())
+        if kind not in can:
+            raise SwError(f"{says}: for a {shapes[0]} DimXpert is asked for {', '.join(can) or 'no frame'} here, not {kind}. add_geometric_tolerance puts that frame on the face, beside the scheme.")
+    return _Adding(kind, says, [spec[f] for f in faces], refs, shapes, **out)
+
+
+def _xpert_shown(part: Any) -> dict[tuple[str, str], Any]:
+    """The annotations of a scheme by what stays the same: a name changes with the letter of a datum, the feature it is on and its value."""
+    out = {}
+    for a in SW.cast_all(part.GetAnnotations() or [], "IDimXpertAnnotation"):
+        entity = a.GetDisplayEntity()
+        ann = SW.try_cast(entity, "IAnnotation") if entity is not None else None
+        out[ann.GetName() if ann is not None else a.Name, _xpert_kind(a)] = a  # not its type, which depth and angle of a chamfer share in one text
+    return out
+
+
+def _xpert_rows(doc: Any) -> dict[tuple[str, str], dict]:
+    """What `list` has of the annotations of a scheme, by the keys of _xpert_shown."""
+    part = _dimxpert_part(doc)
+    rows = {r["name"]: r for r in _dimxpert_annotations(doc, part)}
+    return {k: rows[a.Name] for k, a in _xpert_shown(part).items()}
+
+
+def _xpert_altered(was: dict[tuple[str, str], dict], now: dict[tuple[str, str], dict]) -> dict[str, dict[str, float]]:
+    """The limits that sizes and places of a scheme had and have no more, as set_tolerance takes them. With the size of a tapped hole
+    DimXpert gives the one made last before it its usual limits back. A general tolerance goes by the class of the document."""
+    says = lambda r: tuple(r.get(k) for k in ("plus", "minus", "general"))
+    return {now[k]["name"]: {"upper": r["plus"], "lower": r["minus"]} for k, r in was.items() if "plus" in r and not r.get("general") and k in now and says(now[k]) != says(r)}
+
+
+def _xpert_kind(a: Any) -> str:
+    """Diameter1@Hole Pattern1(6.6) -> Diameter, as in what `list` gives."""
+    return re.sub(r"\d*(@.*)?$", "", a.Name)
+
+
+def _xpert_says(a: Any) -> str:
+    """What an annotation of a scheme says of its feature: datum, size, place (a distance or angle with limits), basic (one without),
+    form, or zone for the frames that place or turn it."""
+    C, kind = SW.C, a.Type
+    if kind == C.swDimXpertDatum:
+        return "datum"
+    if kind in [getattr(C, f"swDimXpertDimTol_{n}") for n in ("DistanceBetween", "CompositeDistanceBetween", "AngleBetween", "PatternAngleBetween", "AngleBetweenCircular")]:
+        return "basic" if SW.cast(a, "IDimXpertDimensionTolerance").DimensionType == C.swDimXpertDimTolType_NoTolerance else "place"
+    if SW.try_cast(a, "IDimXpertDimensionTolerance") is not None:
+        return "size"
+    return "form" if _xpert_kind(a).lower() in ("flatness", "straightness", "circularity", "cylindricity") else "zone"
+
+
+def _xpert_places(part: Any, way: Any) -> list[tuple[str, str, str]]:
+    """The distances and angles with limits in a direction: their name, the feature they hold and the one they are measured from.
+    `way` is None for an angle, which every one of them can have a part in."""
+    out = []
+    for x in SW.cast_all(part.GetAnnotations() or [], "IDimXpertAnnotation"):
+        if _xpert_says(x) != "place":
+            continue
+        d = next((d for k in ("CompositeDistanceBetween", "DistanceBetween", "AngleBetween", "AngleBetweenCircular") if (d := SW.try_cast(x, f"IDimXpert{k}DimTol")) is not None), None)
+        angle = _is_angle(x)
+        origin = None if d is None else d.OriginFeature if angle else d.GetOriginFeature(None, 0)[1]
+        across = way is not None and not angle and abs(sum(u * v for u, v in zip(way, d.GetDirectionVector(0.0, 0.0, 0.0)[1:]))) < 1e-6
+        if origin is not None and not across:
+            out.append((x.Name, SW.cast(x.Feature, "IDimXpertFeature").Name, SW.cast(origin, "IDimXpertFeature").Name))
+    return out
+
+
+def _xpert_same(features: list[Any], names: set[str]) -> set[str]:
+    """Features with the patterns they are in and the other holes of these: what places one of them places all."""
+    out = set(names)
+    for f in features:
+        for kind in ("IDimXpertPatternFeature", "IDimXpertCompoundHoleFeature"):
+            if (whole := SW.try_cast(f, kind)) is not None:
+                group = {f.Name, *(sub.Name for sub in SW.cast_all(whole.GetSubFeatures() or [], "IDimXpertFeature"))}
+                out |= group if group & names else set()
+    return out
+
+
+def _xpert_linked(places: list[tuple[str, str, str]], features: list[Any], a: set[str], b: set[str]) -> list[str]:
+    """The names of those that say how two features stand to each other already, from one to the next; [] when none do."""
+    reached, names = set(a), []
+    while more := next((p for p in places if len({*p[1:]} & reached) == 1), None):
+        reached |= _xpert_same(features, {*more[1:]})
+        names.append(more[0])
+        if reached & b:
+            return names
+    return []
+
+
+def _xpert_against(part: Any, job: _Adding) -> str | None:
+    """Why the scheme does not take something: it has it already, or it would hold a feature twice, which SolidWorks says in a
+    message box ('Added tolerance has overconstrained the part'). What was not seen to go without one is refused too."""
+    every = SW.cast_all(part.GetFeatures() or [], "IDimXpertFeature")
+    features = [f for f in every if SW.try_cast(f, "IDimXpertPatternFeature") is None or f.GetAppliedAnnotationCount() or f.GetAppliedFeatureCount()]  # a pattern stays when what was on it is removed, and holds nothing then
+    faces = [(f, SW.cast_all(f.GetFaces() or [], "IFace2")) for f in features]
+    owners, on = [], []
+    for r in job.refs:
+        own = [f for f, its in faces if any(SW.app.IsSame(r.obj, x) == 1 for x in its)]
+        owners.append(_xpert_same(features, {f.Name for f in own}))
+        on.append({a.Name: (a, _xpert_says(a)) for f in own for a in SW.cast_all(f.GetAppliedAnnotations() or [], "IDimXpertAnnotation")})
+    there = [{what: name for name, (_, what) in of.items()} for of in on]  # by what they say, one name of each
+    named, wanted = (lambda a: _xpert_kind(a).replace(" ", "").removeprefix("Composite")), _XPERT_NAMES.get(job.kind, job.kind.capitalize())
+    if job.kind == "datum":
+        same = there[0].get("datum")
+        if same is None and (held := next((name for name, feature, _ in _xpert_places(part, None) if feature in owners[0]), None)):
+            return (f"{held} holds this already with its limits, and a datum on it would be another hold on what that is measured from. Remove {held}, then place the datum by basic dimensions "
+                    "(basic: true) and a frame.")
+    elif job.kind == "size":
+        same = there[0].get("size")
+    elif job.frame is not None:
+        same = next((name for name, (a, _) in on[0].items() if named(a) == wanted), None)
+    else:
+        same = next((name for name, (a, what) in on[0].items() if what in ("place", "basic") and name in on[1] and _xpert_comes_to(a, job)), None)
+    if same:
+        change = "" if job.kind == "datum" or job.basic else "action='set_tolerance' changes its tolerance, "
+        return f"the scheme has {same} for that already; {change}action='remove' takes it off."
+    placing = job.frame is not None and job.kind not in ("flatness", "straightness", "circularity", "cylindricity")
+    if job.kind == "size" and job.shapes[0].kind == "chamfer" and (other := there[0].get("place") or there[0].get("zone") or there[0].get("datum")):
+        return f"{other} takes this face as a plane already, and the sizes of a chamfer would place it again."
+    if (placing or job.kind == "datum") and job.shapes[0].kind == "chamfer" and (size := there[0].get("size")):
+        return (f"{size} places this face already, and whether a {'datum' if job.kind == 'datum' else f'{job.kind} frame'} goes beside that SolidWorks tells in a message box only, so it is not asked. Remove the sizes of the "
+                f"chamfer first, or put the symbol on the face beside the scheme: {'add_datum' if job.kind == 'datum' else 'add_geometric_tolerance'}.")
+    if (job.kind in ("datum", "size") or job.frame is not None) and job.shapes[0].round and xpert.has_equals(job.refs[0].obj):
+        shape, head = job.shapes[0], xpert.head(job.refs[0].obj)
+        whole = any(f.Name in owners[0] and SW.try_cast(f, "IDimXpertPatternFeature") is not None for f in features)
+        if job.alone and whole:
+            return f"{next(iter(on[0]), 'Another feature')} is on the pattern that this hole belongs to. Leave alone out for a {job.kind} of the pattern, or remove what is on it first."
+        counts = ("datum", "size", "place", "zone", *(["basic"] if job.frame is None else []))
+        equals = [f for f, its in faces if f.Name not in owners[0] and any((s := xpert.shape(x)) is not None and s.kind == shape.kind and abs(s.size - shape.size) < 1e-7 and xpert.head(x) == head for x in its)]
+        others = [a.Name for f in equals for a in SW.cast_all(f.GetAppliedAnnotations() or [], "IDimXpertAnnotation") if _xpert_says(a) in counts]
+        if job.frame is None:
+            others = [name for name, (_, what) in on[0].items() if what in counts] + others
+        elif on[0] and not whole:  # the frame goes on a hole that is in the scheme by itself, but for a pattern that is left
+            others = []
+            if left := next((f.Name for f in every if f not in features and any(SW.app.IsSame(job.refs[0].obj, x) == 1 for x in f.GetFaces() or [])), None):
+                return (f"DimXpert has {left} still from what was removed, and would put the frame on all of its holes. Put the whole scheme on again after action='clear', "
+                        "or this frame on the hole beside the scheme: add_geometric_tolerance.")
+        if others and not whole and not job.alone:
+            of_one = " Remove that, and the pattern can have it." if shape.kind != "hole" or head else f" Give alone: true for a {job.kind} of this hole only." if job.frame is None else (
+                f" For a frame on this hole only add a size of its own in the same call: {{'kind': 'size', 'face': '{job.faces[0]}', 'alone': true}}.")
+            return f"it makes a pattern of the {shape} and its equals, and {others[0]} is on one of them.{of_one}"
+    if job.kind in ("location", "angle"):
+        places = _xpert_places(part, xpert.distance(*job.shapes, job.along)[1] if job.kind == "location" else None)
+        if held := next((name for name, feature, _ in places if feature in owners[1]), None):  # DimXpert holds the second of two faces from the first
+            if held not in on[1]:
+                return f"{held} holds another hole of the same pattern with its limits already. For places of single holes give each of them a size of its own, with alone: true, and not one for the pattern."
+            return (f"{held} holds the face given as to with its limits already, and a feature is held once in each direction. "
+                    "Remove it first, or have the other face held by giving from and to the other way round.")
+        if not job.basic and (datum := there[1].get("datum")):
+            return f"the face given as to is {datum}, and a datum with limits on its place would be held twice. Measure from it (from: the datum), or give a basic dimension (basic: true)."
+    if job.kind in ("location", "angle") and not job.basic:
+        if zone := there[1].get("zone"):
+            return f"{zone} has the tolerance for where this is; the dimension to it is a basic one, without limits (basic: true)."
+        if zone := there[0].get("zone"):
+            return (f"{zone} is on the face that this is measured from, and whether limits go beside it SolidWorks tells in a message box only, so it is not asked. Give a basic dimension "
+                    "(basic: true) and a position frame, or have that frame beside the scheme: remove it and use add_geometric_tolerance.")
+        if size := next((has["size"] for has, s in zip(there, job.shapes) if "size" in has and not s.round), None):
+            return f"{size} is a size that this face belongs to, and limits on its place would say the same again."
+        if both := next((f for f in features if f.Name in owners[0] & owners[1] and SW.try_cast(f, "IDimXpertPatternFeature") is not None), None):
+            return f"both holes are in {both.Name}. For places of single holes give each of them a size of its own, with alone: true, and not one for the pattern."
+        if both := sorted(owners[0] & owners[1]):
+            return f"both faces belong to {both[0]}, and its sizes say how they stand to each other."
+        if chain := _xpert_linked(places, features, *owners):
+            return f"{', '.join(chain)} give that already with their limits, and a feature is held once in each direction. Give a basic one (basic: true), or remove one of them."
+    if placing and (other := next((name for name, (a, what) in on[0].items() if what == "zone" and {named(a), wanted} != {"Angularity", "SurfaceProfile"}), None)):
+        return (f"{other} says already where this is or how it stands, and whether a {job.kind} frame goes beside that SolidWorks tells in a message box only, so it is not asked. "
+                "A position or profile with composite={...} has a second, finer tolerance in its own frame; add_geometric_tolerance puts another frame on the face, beside the scheme.")
+    if placing and (place := there[0].get("place")):
+        if held := ", ".join(name for name, feature, _ in _xpert_places(part, None) if feature in owners[0]):
+            return f"{held} has limits for where this is. A feature takes either those or a {job.kind} frame: remove {held} and give the distance again with basic: true."
+        return (f"{place} with its limits is measured from this face, and whether a {job.kind} frame goes beside that SolidWorks tells in a message box only, so it is not asked. "
+                "add_geometric_tolerance puts the frame on the face, beside the scheme.")
+    return None
+
+
+def _xpert_comes_to(a: Any, job: _Adding) -> bool:
+    """Whether a distance or angle of DimXpert is that between the two faces."""
+    value = SW.cast(a, "IDimXpertDimensionTolerance").GetNominalValue()
+    if job.kind == "angle":
+        want, value = xpert.angle(*job.shapes), value * _to_degrees(a, value)
+        return _is_angle(a) and min(abs(value - want), abs(180 - value - want)) < 1e-2
+    return not _is_angle(a) and abs(value - to_mm(xpert.distance(*job.shapes, job.along)[0])) < 1e-3
+
+
+def _segment_xml(symbol: str, tolerance: str, diameter_zone: bool, condition: str, datums: list[str]) -> str:
+    """A segment of a frame as data, by swGtolFrameXmlSchema-2.xsd; one without a symbol is joined to the one above it."""
+    conditions = {MC["mmc"]: "MaximumMaterialCondition", MC["lmc"]: "LeastMaterialCondition"}
+    modifier = f"<MaterialCondition><{conditions[MC[condition]]}>true</{conditions[MC[condition]]}></MaterialCondition>" if MC[condition] else ""
+    cells = ""
+    for d in filter(None, datums):
+        letter = d.partition("<")[0]
+        boundary = f"<DatumMaterialCondition>{conditions[d[len(letter):]]}</DatumMaterialCondition>" if d != letter else ""
+        cells += f"<DatumCompartment><DatumDetail><DatumLetter>{letter}</DatumLetter>{boundary}</DatumDetail></DatumCompartment>"
+    return (f"<GtolFrame><ToleranceSymbol>{symbol}</ToleranceSymbol><ToleranceRangeInfo><PrimaryToleranceValue>{tolerance}</PrimaryToleranceValue>"
+            f"{'<PrimaryRangeSymbol>phi</PrimaryRangeSymbol>' if diameter_zone else ''}</ToleranceRangeInfo>{modifier}{cells}</GtolFrame>")
+
+
+def _fill_xpert_frame(doc: Any, gt: Any, f: _Frame, says: str) -> None:
+    """Fills an empty frame of DimXpert as data. Filled with texts (_fill_frame) it looks the same, but DimXpert reads 0.12 as 120 mm,
+    has no diameter zone or material condition, and makes two frames of a composite one."""
+    unit = _length_unit(doc)
+    segments = [(f"GTOL-{GCS[f.characteristic]}", f.tolerance, f.condition, f.datums)]
+    if f.lower:
+        segments.append(("", f.lower[0], f.lower[2], f.lower[1]))
+    for i, (symbol, tolerance, condition, datums) in enumerate(segments, 1):
+        if i > 1 and not gt.AddFrame() or (seg := _segment(gt, i)) is None:
+            raise SwError(f"{says}: SolidWorks does not give the frame as data (that needs SOLIDWORKS 2023).")
+        text = _length_text(tolerance, unit)
+        taken = seg.SetSymbolXml(_segment_xml(symbol, text, f.diameter_zone, condition, datums))
+        now = seg.GetSymbolXml() or ""
+        want = [f"<PrimaryToleranceValue>{text}<", *(["<PrimaryRangeSymbol>phi<"] if f.diameter_zone else []), *(["<MaterialCondition>"] if MC[condition] else [])]
+        if not taken or any(w not in now for w in want) or re.findall("<DatumLetter>([^<]*)", now) != [d.partition("<")[0] for d in datums if d]:
+            raise SwError(f"{says}: SolidWorks did not take the frame; it reads {now}.")
+
+
+def _xpert_datum(doc: Any, job: _Adding, option: Any) -> None:
+    """Has DimXpert make a datum and gives it its letter. DimXpert counts the letters on from the last datum it made. When another one has the
+    counted letter by now, both are out of the scheme until the new one is deleted, and the next try gets the letter after that. I, O, Q and X are
+    counted too, and with them a datum is not in the scheme until it has another letter."""
+    there = _datum_tags(doc)
+    taken = {tag.GetLabel() for tag in there.values()}
+    in_scheme = lambda name: name in {shown for shown, _ in _xpert_shown(_dimxpert_part(doc))}
+    for _ in range(len(there) + 1):
+        doc.ClearSelection2(True)
+        for r in job.refs:
+            r.select(doc)
+        _dimxpert_part(doc).InsertDatum(option)
+        name, tag = next(((k, t) for k, t in _datum_tags(doc).items() if k not in there), (None, None))
+        if tag is None:
+            return
+        if in_scheme(name) or tag.GetLabel() not in taken:
+            break
+        _delete(doc, tag.GetAnnotation())
+    else:
+        return
+    if tag.GetLabel() != job.label and tag.SetLabel(job.label) and tag.GetLabel() == job.label:
+        doc.ForceRebuild3(False)  # DimXpert knows the new letter only then, and without it the next datum can put this one out of the scheme
+        tag = _datum_tags(doc)[name]  # the rebuild disconnects the one from before
+    reads = tag.GetLabel()
+    if reads != job.label or not in_scheme(name):
+        _delete(doc, tag.GetAnnotation())
+    if reads != job.label:
+        raise SwError(f"{job.says}: SolidWorks did not accept the datum letter {job.label} (the symbol reads '{reads}').")
+
+
+def _xpert_half(part: Any, ref: g.Ref) -> g.Ref:
+    """The half of a bore that is in the scheme, for the other one, which DimXpert would take for another hole."""
+    held = [x for f in SW.cast_all(part.GetFeatures() or [], "IDimXpertFeature") if f.GetAppliedAnnotationCount() for x in f.GetFaces() or []]
+    here = lambda face: any(SW.app.IsSame(face, x) == 1 for x in held)
+    half = None if here(ref.obj) else next(filter(here, xpert.halves(ref.obj)), None)
+    return dataclasses.replace(ref, obj=half) if half is not None else ref
+
+
+def _xpert_insert(doc: Any, job: _Adding, box: Any, line: int) -> list[tuple[str, str]]:
+    """Has DimXpert make one thing and says what came of it, by the keys of _xpert_shown, after a look at it: the answers of these
+    calls say nothing, most are False for what is there. When it throws, there can be something new."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    C, part = SW.C, _dimxpert_part(doc)
+    job = dataclasses.replace(job, refs=[_xpert_half(part, g.resolve(doc, face)) for face in job.faces])  # the model can have been rebuilt since they were looked up
+    if why := _xpert_against(part, job):
+        raise SwError(f"{job.says}: {why}")
+    before = _xpert_shown(part)
+    option = SW.cast(part.GetDimOption(), "IDimXpertDimensionOption")
+    option.FeatureSelectorOptions = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_I4, [C.swDimXpertFeatureSelectorOption_SimpleHole if job.alone else C.swDimXpertFeatureSelectorOption_Default])
+    at = tuple(sum(p) / len(p) for p in zip(*(s.point for s in job.shapes)))
+    measured = xpert.distance(*job.shapes, job.along)[1] if job.kind == "location" else None
+    clear = xpert.spot(box, at, measured, next((s.way for s in job.shapes if s.round), None), line)
+    doc.ClearSelection2(True)
+    for r in job.refs:
+        r.select(doc)
+    if job.kind == "datum":
+        option.DatumLength = 0.08 * math.dist(box[:3], box[3:])
+        _xpert_datum(doc, job, option)
+    elif job.kind == "size":
+        part.InsertSizeDimension(option)
+    elif job.kind == "location":
+        way = job.along.upper() if job.along and all(s.round for s in job.shapes) else "N"  # N is across planes, or straight from axis to axis
+        option.DimensionPositionOption2 = getattr(C, f"swDimXpertDimensionPositionOption_{way}")
+        (part.InsertBasicDimension if job.basic else part.InsertLocationDimension)(option)
+    elif job.kind == "angle":
+        option.TextPosition = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, list(clear))
+        (part.InsertBasicDimension if job.basic else part.InsertAngleDimension)(option)
+    else:
+        part.InsertGtol(getattr(C, f"swDimXpertGtolType_{_XPERT_NAMES.get(job.kind, job.kind.capitalize())}"))
+    doc.ClearSelection2(True)
+    made = {k: a for k, a in _xpert_shown(_dimxpert_part(doc)).items() if k not in before}
+    new = list(made.values())
+    if not new:
+        raise SwError(f"{job.says}: DimXpert made nothing of it.")
+    if job.kind in ("location", "angle") and not (len(new) == 1 and _xpert_comes_to(new[0], job)):
+        raise SwError(f"{job.says}: DimXpert made {', '.join(a.Name for a in new)} of it, which is not what is between the two faces.")
+    if job.kind == "size" and job.shapes[0].size and not any(abs(SW.cast(a, "IDimXpertDimensionTolerance").GetNominalValue() - to_mm(job.shapes[0].size)) < 1e-3 for a in new):
+        raise SwError(f"{job.says}: DimXpert made {', '.join(a.Name for a in new)} of a {job.shapes[0]}.")
+    if job.alone and SW.try_cast(new[0].Feature, "IDimXpertPatternFeature") is not None:
+        raise SwError(f"{job.says}: DimXpert made {new[0].Name} of it, a size of the pattern of its equals.")
+    if new[0].GetDisplayEntity() is None:
+        raise SwError(f"{job.says}: DimXpert made {new[0].Name} of it, which shows as nothing in the model.")
+    shown = SW.cast(new[0].GetDisplayEntity(), "IAnnotation")
+    if job.frame is not None:
+        _fill_xpert_frame(doc, SW.cast(shown.GetSpecificAnnotation(), "IGtol"), job.frame, job.says)
+    if job.kind not in ("datum", "angle") and job.shapes[0].kind != "chamfer":  # the text of a chamfer is lost: its place reads as nan afterwards
+        shown.SetPosition2(*clear)  # DimXpert puts these near the origin; it moves in the plane the text is in
+    if job.frame is not None and not set(made) <= set(_xpert_shown(_dimxpert_part(doc))):
+        doc.ForceRebuild3(False)  # an orientation or runout frame is out of the scheme from when it is filled to the next rebuild, and what comes next is checked against the scheme
+    return list(made)
+
+
+def _xpert_limits_for(job: _Adding, names: dict[str, str]) -> dict[str, dict[str, float]]:
+    """The limits that were given, by the names of the annotations they are for; `names` has these by their kinds."""
+    if job.limits and len(names) > 1:
+        example = ", ".join(f"'{k}': {job.limits}" for k in names)
+        raise SwError(f"{job.says}: a {job.shapes[0]} came out with {len(names)} sizes. Say which limits are for which: sizes={{{example}}}.")
+    if unknown := sorted(set(job.sizes) - set(names)):
+        raise SwError(f"{job.says}: there is no {', '.join(unknown)}; the sizes are {', '.join(names)}.")
+    return {names[k]: v for k, v in job.sizes.items()} or ({name: job.limits for name in names.values()} if job.limits else {})
+
+
+def _xpert_lost(job: _Adding) -> SwError:
+    """For what is not in the scheme any more after a rebuild, with what was missing whenever that was seen."""
+    why = ""
+    if job.kind == "circular_runout":
+        why = " A runout goes round an axis: refer to a datum that is a hole or a boss, not a plane alone."
+    elif job.frame is not None and (MC[job.frame.condition] or any("<" in d for d in job.frame.datums)):  # B<MOD-MMC>
+        size = f"{{'kind': 'size', 'face': '{job.faces[0]}'}}" if MC[job.frame.condition] else "the size of that hole or boss"
+        why = f" A material condition goes by the size of the hole or boss, on a datum by that of the datum, and that size has to be in the scheme: add {size} in the same call."
+    return SwError(f"{job.says}: DimXpert took it out of the scheme again when the part was rebuilt.{why}")
+
+
+def _dimxpert_add(doc: Any, add: list[dict[str, Any]]) -> dict:
+    """Adds single datums, dimensions and frames to the DimXpert scheme of the part: all of them, or none when one fails."""
+    if not add:
+        raise SwError("Give add=[...], e.g. [{'kind': 'datum', 'face': 'face@60,0,-10', 'label': 'A'}, {'kind': 'size', 'face': 'face@65,15,-40', 'plus': 0.05, 'minus': 0}].")
+    jobs = sorted((_adding(doc, spec, n) for n, spec in enumerate(add, 1)), key=lambda j: j.turn)
+    was, rows = _xpert_shown(_dimxpert_part(doc)), _xpert_rows(doc)
+    letters = _datum_letters(doc)
+    scheme = {SW.cast(a, "IDimXpertDatum").Identifier for a in was.values() if a.Type == SW.C.swDimXpertDatum}
+    for j in jobs:
+        if j.label in letters:  # SolidWorks takes it, and the frames then refer to two features
+            raise SwError(f"{j.says}: datum {j.label} is on the model already; use another letter.")
+        if j.label:
+            letters.add(j.label)
+            scheme.add(j.label)
+        if j.frame is not None:
+            texts = [*j.frame.datums, *(j.frame.lower[1] if j.frame.lower else [])]
+            if lost := sorted(_frame_letters(texts) - scheme):
+                if beside := [letter for letter in lost if letter in letters]:
+                    raise SwError(f"{j.says}: {', '.join(beside)} is on the model beside the scheme (add_datum), and DimXpert does not go by that symbol. Give the scheme a datum with another letter in the same call, "
+                                  "or have the frame beside the scheme too: add_geometric_tolerance.")
+                raise SwError(f"{j.says}: {', '.join(lost)} is no datum of the scheme; add {{'kind': 'datum', 'face': 'face@x,y,z', 'label': '{lost[0]}'}} in the same call.")
+    box = SW.part(doc).GetPartBox(True)
+    symbols = {a.GetName() for a in pmi.annotations(doc)}
+    try:
+        made = [_xpert_insert(doc, job, box, line) for line, job in enumerate(jobs)]
+        doc.ForceRebuild3(False)  # names follow the letters and features only now, and an annotation from before does not say its new one
+        now = _xpert_shown(_dimxpert_part(doc))
+        if lost := next((job for job, keys in zip(jobs, made) if not set(keys) <= set(now)), None):
+            raise _xpert_lost(lost)
+        names = [{kind: now[shown, kind].Name for shown, kind in keys} for keys in made]
+        limits = {name: v for job, its in zip(jobs, names) for name, v in _xpert_limits_for(job, its).items()} | _xpert_altered(rows, there := _xpert_rows(doc))
+        anns = _dimxpert_set_tolerances(doc, limits)["annotations"] if limits else list(there.values())
+        added = sorted(a.Name for k, a in _xpert_shown(_dimxpert_part(doc)).items() if k not in was)
+        got = {r["name"]: r for r in anns}
+        for job, its in zip(jobs, names):
+            r = got.get(next(iter(its.values())), {})
+            if job.label and r.get("label") != job.label:
+                raise SwError(f"{job.says}: the datum reads back as {r.get('label')}, not {job.label}.")
+            if job.frame is not None and not abs(r.get("tolerance", math.inf) - job.frame.tolerance) < 1e-4 or job.basic and not r.get("basic"):
+                raise SwError(f"{job.says} reads back as {r}.")
+            if job.frame is not None and job.frame.lower and not abs(r.get("lower", math.inf) - job.frame.lower[0]) < 1e-4:
+                raise SwError(f"{job.says}: the second segment reads back as {r.get('lower')}.")
+    except Exception as e:
+        if not was:
+            _dimxpert_part(doc).DeleteAllTolerances()  # with the features it found, which deleting the annotations leaves
+        new = lambda: [a for a in pmi.annotations(doc) if a.GetName() not in symbols]  # the symbol of what DimXpert took out of the scheme is in the model still
+        if extra := new():
+            _delete(doc, *extra)
+        doc.ForceRebuild3(False)
+        why, altered = f"{e}", {}
+        with contextlib.suppress(SwError, pywintypes.com_error):
+            if altered := _xpert_altered(rows, _xpert_rows(doc)):
+                _dimxpert_set_tolerances(doc, altered)
+                altered = _xpert_altered(rows, _xpert_rows(doc))
+        if altered:
+            why += f" {', '.join(sorted(altered))} came to other limits with it, which could not be put back: {altered}."
+        if left := sorted(a.Name for k, a in _xpert_shown(_dimxpert_part(doc)).items() if k not in was) or [pmi.label(a) for a in new()]:
+            raise SwError(f"{why} {', '.join(left)} could not be taken off again; see dimxpert(action='list') for what the scheme has now.") from e
+        raise SwError(f"{why} Nothing was added.") from e
+    out: dict[str, Any] = {"added": added, "annotations": anns}
+    if joined := [name for job, its in zip(jobs, names) if job.frame is not None and job.frame.lower for name in its.values()]:
+        out["note"] = f"{', '.join(joined)}: the second segment is in the frame, and so in this list and in drawings. DimXpert itself has the tolerance as one with the first segment only."
+    return out
+
+
+def _frame_letters(texts: Iterable[str]) -> set[str]:
+    """The datum letters that the cells of a frame refer to: A-B<MOD-MMC> -> A, B."""
+    return {letter for t in texts for letter in re.findall(r"[A-Z]+", re.sub(r"<[^>]*>", "", t or ""))}
+
+
+def _refers_to(frame: Any) -> set[str]:
+    """The datum letters in a feature control frame on the model (IAnnotation)."""
+    gt = SW.cast(frame.GetSpecificAnnotation(), "IGtol")
+    return _frame_letters(v for n in (1, 2) for v in list(gt.GetFrameValues(n) or [])[2:5])
+
+
+def _dimxpert_remove(doc: Any, names: list[str]) -> dict:
+    """Takes single annotations off the DimXpert scheme of the part."""
+    part = _dimxpert_part(doc, create=False)
+    there = {a.Name: a for a in SW.cast_all(part.GetAnnotations() or [], "IDimXpertAnnotation")} if part is not None else {}
+    if not names or (unknown := sorted(set(names) - set(there))):
+        raise SwError(f"{f'No DimXpert annotation {unknown}' if names else 'Give remove=[annotation names]'}. Annotations: {sorted(there)}")
+    shown = {name: _shown_as(a, SW.C.swDisplayDimension) or _shown_as(a, SW.C.swGTol) or _shown_as(a, SW.C.swDatumTag) for name, a in there.items()}
+    if bare := sorted(name for name in names if shown[name] is None):
+        raise SwError(f"{', '.join(bare)} shows as nothing in the model that could be deleted.")
+    texts = {shown[name].GetName() for name in names}
+    if shared := sorted(name for name, ann in shown.items() if ann is not None and ann.GetName() in texts and name not in names):
+        raise SwError(f"{', '.join(shared)} would go too, being in the text of what is to be removed: name all of them, or change what they say with action='set_tolerance'.")
+    letters = {SW.cast(there[name], "IDimXpertDatum").Identifier for name in names if there[name].Type == SW.C.swDimXpertDatum}
+    on = lambda name: SW.cast(there[name].Feature, "IDimXpertFeature").Name
+    sizes = {on(name): name for name in names if _xpert_says(there[name]) == "size"}
+    datums = {SW.cast(a, "IDimXpertDatum").Identifier: on(name) for name, a in there.items() if a.Type == SW.C.swDimXpertDatum}
+    for name, ann in shown.items():
+        if name not in names and ann is not None and ann.GetType() == SW.C.swGTol:
+            f = pmi._frame(there[name]) if sizes else {}
+            goes_by = [on(name)] if "(" in f.get("modifiers", "") else []  # Ø(M)
+            goes_by += [datums.get(letter) for letter in re.findall(r"([A-Z]+)\(", f.get("datums", ""))]  # A | E(M)
+            if size := next((sizes[feature] for feature in goes_by if feature in sizes), None):
+                raise SwError(f"{name} has a material condition, which goes by {size}, and DimXpert would take it out of the scheme too. Remove both, or keep the size.")
+            if used := sorted(letters & _refers_to(ann)):
+                raise SwError(f"{name} refers to datum {', '.join(used)}. Remove it too, or keep the datum.")
+    in_scheme = {ann.GetName() for ann in shown.values() if ann is not None}
+    lost = {pmi.label(a): used for a in pmi.annotations(doc) if letters and a.GetType() == SW.C.swGTol and a.GetName() not in in_scheme and (used := letters & _refers_to(a))}
+    _delete(doc, *{shown[name].GetName(): shown[name] for name in names}.values())
+    doc.ForceRebuild3(False)
+    anns = _dimxpert_annotations(doc, _dimxpert_part(doc))
+    if left := sorted(set(names) & {a["name"] for a in anns}):
+        raise SwError(f"SolidWorks did not delete {', '.join(left)}; see dimxpert(action='list') for what the scheme has now.")
+    if not anns:
+        _dimxpert_part(doc).DeleteAllTolerances()  # the features stay when their annotations go, and a pattern among them stands in the way of its single holes
+    out = {"removed": sorted(names), "annotations": anns}
+    warnings = []
+    if gone := sorted(set(there) - set(names) - {a["name"] for a in anns}):
+        warnings.append(f"DimXpert took {', '.join(gone)} out of the scheme too when the part was rebuilt, having gone by what was removed. The symbol is in the model still.")
+    if lost:
+        warnings.append(f"{', '.join(lost)}, on the model beside the scheme, refers to datum {', '.join(sorted(set().union(*lost.values())))} still. Put a datum with that letter on again, or delete the frame in SolidWorks.")
+    if warnings:
+        out["warning"] = " ".join(warnings)
+    return out
+
+
+@contextlib.contextmanager
+def _copy_of(doc: Any, path: Path | None, configuration: str) -> Iterator[tuple[Any, str]]:
+    """A part file, or without `path` the part `doc` as it is now, opened with one configuration from a copy: the file itself can be
+    open with another one, and SolidWorks has one document of a name."""
+    C = SW.C
+    with tempfile.TemporaryDirectory(prefix="solidworks-mcp-", ignore_cleanup_errors=True) as folder:
+        copy = str(Path(folder) / f"scheme of {Path(folder).name}.sldprt")
+        loaded = doc if path is None else SW.app.GetOpenDocumentByName(str(path))
+        if loaded is None:
+            shutil.copyfile(path, copy)
+        elif not (saved := SW.cast(loaded, "IModelDoc2").Extension.SaveAs3(copy, 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, None, None, 0, 0))[0]:
+            raise SwError(f"SolidWorks could not write a copy to read the scheme from (error code {saved[1]}).")
+        res = SW.app.OpenDoc6(copy, C.swDocPART, C.swOpenDocOptions_Silent | C.swOpenDocOptions_ReadOnly, configuration, 0, 0)
+        if res[0] is None:
+            raise SwError(f"SolidWorks could not open a copy of {path or 'the part'} (error code {res[1]}).")
+        SW.activate(doc)
+        try:
+            yield SW.cast(res[0], "IModelDoc2"), copy
+        finally:
+            SW.app.CloseDoc(copy)
+            SW.activate(doc)
+
+
+def _not_in(doc: Any, source: Any, scheme: Any) -> list[str]:
+    """The annotations of another part's scheme on faces that `doc` does not have, or has in another place or size. A face is found by
+    its lasting reference, which a file has in common with its copies, and a configuration with the others."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    theirs, ours = (SW.cast(d.Extension, "IModelDocExtension") for d in (source, doc))
+    lost = set()
+    for f in SW.cast_all(scheme.GetFeatures() or [], "IDimXpertFeature"):
+        names = [a.Name for a in SW.cast_all(f.GetAppliedAnnotations() or [], "IDimXpertAnnotation")]
+        for face in (f.GetFaces() or []) if names else ():
+            found = ours.GetObjectByPersistReference3(VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_UI1, bytes(theirs.GetPersistReference3(face))))
+            here = SW.try_cast(found[0], "IFace2") if found[0] is not None else None
+            if here is None or not xpert.same_surface(SW.cast(face, "IFace2"), here):
+                lost.update(names)
+    return sorted(lost)
+
+
+def _dimxpert_import(doc: Any, path: str | None, configuration: str | None) -> dict:
+    """Takes the DimXpert scheme of another configuration, or of a copy of the part, over into the active configuration."""
+    active = doc.ConfigurationManager.ActiveConfiguration.Name
+    source = known_as(app().path(path, must_exist=True, suffixes=(".sldprt",))) if path else None
+    if source is not None and str(source) == doc.GetPathName():
+        source = None
+    where = source.name if source else "the part"
+    known = list((SW.app.GetConfigurationNames(str(source)) if source else doc.GetConfigurationNames()) or [])
+    if configuration is None and source is not None and len(known) == 1:
+        configuration = known[0]
+    if configuration not in known or source is None and configuration == active:
+        raise SwError(f"import_scheme needs configuration, the one whose scheme is taken into {active}, which is active: {', '.join(n for n in known if source or n != active) or 'there is no other'} of {where}.")
+    part = _dimxpert_part(doc, create=False)
+    if part is not None and part.GetAnnotations():
+        raise SwError(f"Configuration {active} has a DimXpert scheme of its own. Delete it with action='clear' first if the other one is to take its place.")
+    with _copy_of(doc, source, configuration) as (other, copy):
+        scheme = _dimxpert_part(other, create=False)
+        theirs = _dimxpert_annotations(other, scheme) if scheme is not None else []
+        if not theirs:
+            raise SwError(f"Configuration {configuration} of {where} has no DimXpert scheme.")
+        if lost := _not_in(doc, other, scheme):
+            raise SwError(f"{', '.join(lost)}: configuration {active} does not have the faces these are on, or has them elsewhere or in another size. A scheme is taken over whole, onto "
+                          "the same faces in a configuration or a file that is a copy of this one. Put the datums and tolerances on with action='add' instead.")
+        if twice := sorted({r["label"] for r in theirs if "label" in r} & _datum_letters(doc)):
+            raise SwError(f"Datum {', '.join(twice)} of that scheme is on this model already, beside a scheme (add_datum), and a frame that refers to it would mean two features. Delete that symbol in SolidWorks first.")
+        _dimxpert_part(doc).ImportScheme(copy, configuration)
+    doc.ForceRebuild3(False)
+    anns = _dimxpert_annotations(doc, _dimxpert_part(doc))
+    kinds = [sorted(a["kind"] for a in rows) for rows in (anns, theirs)]
+    if kinds[0] != kinds[1]:
+        _dimxpert_part(doc).DeleteAllTolerances()
+        raise SwError(f"SolidWorks took over {len(anns)} of the {len(theirs)} annotations; they were deleted again.")
+    out: dict[str, Any] = {"from": f"{where}, configuration {configuration}", "into": active, "annotations": anns}
+    says = lambda row: {k: v for k, v in row.items() if k != "name"}  # a name has a number of its own in each scheme
+    if other := [r["name"] for r in anns if says(r) not in map(says, theirs)]:
+        had = [f"{r['name']} {r['plus']:+g}/{r['minus']:+g}" for r in theirs if "plus" in r and says(r) not in map(says, anns)]
+        out["warning"] = (f"{', '.join(other)} came out with other values than in {where}, which has {', '.join(had) or 'others'}. A general tolerance goes by the class in the options of each document; "
+                          "action='set_tolerance' gives a size limits of its own.")
+    return out
+
+
+# the parameters of dimxpert that each action goes by
+_DIMXPERT_TAKES = {"auto": ("datums", "tolerance", "part_type", "pattern", "values", "general"), "add": ("add", "general"), "remove": ("remove",), "import_scheme": ("path", "configuration"),
+                   "list": (), "clear": (), "set_tolerance": ("tolerances",), "export_list": ("path", "overwrite")}
+
+
+def _check_dimxpert(action: str, given: dict[str, Any]) -> None:
+    """Refuse what this action would ignore, above all things to add where the action is left out: that is 'auto', which replaces the scheme."""
+    usual = {"tolerance": "geometric", "part_type": "prismatic", "pattern": "linear"}
+    if wrong := next((n for n, v in given.items() if v and v != usual.get(n) and n not in _DIMXPERT_TAKES[action]), None):
+        home = " or ".join(f"action='{a}'" for a, takes in _DIMXPERT_TAKES.items() if wrong in takes)
+        raise SwError(f"{wrong} goes with {home}, not with '{action}'{', which is the default and replaces the whole scheme' if action == 'auto' else ''}. Nothing was changed.")
 
 
 @tool(WRITES, changes=lambda a: a["action"] != "list")
 def dimxpert(
-    action: Annotated[Literal["auto", "list", "clear", "set_tolerance", "export_list"], Field(description=(
-        "auto: apply an automatic dimension scheme; list: report the scheme; clear: delete it, which undo does not take back; set_tolerance: change the "
+    action: Annotated[Literal["auto", "add", "remove", "import_scheme", "list", "clear", "set_tolerance", "export_list"], Field(description=(
+        "auto: apply an automatic dimension scheme; add: put single datums, sizes, locations, angles and geometric tolerances on faces, as a scheme "
+        "of their own or beside what is there; remove: take single ones off again, for which undo is not to be relied on; import_scheme: take over the scheme of another configuration or of a "
+        "file that is a copy of the part, into the active configuration; list: report the scheme; clear: delete it, which undo does not take back; set_tolerance: change the "
         "tolerances of single annotations by name; export_list: write the scheme as a table for inspection (first article, AS9102 "
         "Form 3): number, feature, type, datums, nominal, limits, and empty columns for the result and the gauge."))] = "auto",
     datums: Annotated[list[str] | None, Field(description="auto: primary, secondary and tertiary datum faces ('face@x,y,z', planar or cylindrical); at least the primary.")] = None,
@@ -851,14 +1603,29 @@ def dimxpert(
         "form (flatness or cylindricity of the primary datum), second_plane and third_plane, second_size and third_size (orientation of a "
         "secondary or tertiary datum that is a plane, or a hole or boss), position, profile, runout. They stay in the document's DimXpert "
         "options; what is left out keeps the value there."))] = None,
-    path: Annotated[str | None, Field(description="export_list: the file to write, .xlsx or .csv, e.g. 'brk-1001-characteristics.xlsx'.")] = None,
+    general: Annotated[Literal["fine", "medium", "coarse", "very_coarse"] | None, Field(description=(
+        "auto, add: sizes, places and angles that get no limits here take the general tolerances of ISO 2768-1 in this class (f, m, c, v), which go by the size. It is one class for "
+        "the part, which stays in the document's DimXpert options: those that have a general tolerance already change with it. Without it they take the limits in these options."))] = None,
+    add: Annotated[list[dict[str, Any]] | None, Field(description=(
+        "add: what to put on, all or nothing: {kind: 'datum', face, label}; {kind: 'size', face, plus, minus} for a hole or boss (one that has equals beside it stands for the pattern "
+        "of them, as a datum too; alone: true, for a plain hole, is for itself, e.g. two dowel holes as datums B and C), fillet, chamfer or slot, with sizes: {'Diameter': {plus, minus}, 'Depth': {...}} where there are several; {kind: 'location', from, to, along, plus, minus} "
+        "between planes, holes and bosses, along 'x', 'y' or 'z' from hole to hole (straight without it), from plane to plane also a thickness or width; {kind: 'angle', from, to, plus, minus} "
+        "between two planes; location and angle take basic: true instead of limits; {kind: 'position', 'cylindricity' or 'circular_runout' (holes, bosses; a runout to a datum hole or boss), "
+        "'flatness', 'parallelism', 'angularity' or 'profile_surface' (planes) or 'perpendicularity' (both), face, tolerance, datums, diameter_zone, material_condition, composite} "
+        "as in add_geometric_tolerance, for what the size of the hole is for, the pattern or itself; a material_condition, and one on a datum ('B(M)'), needs the size of that hole or boss in the scheme. Limits that are left out come from general, or else from the DimXpert options of the document."))] = None,
+    remove: Annotated[list[str] | None, Field(description="remove: annotation names from list.")] = None,
+    path: Annotated[str | None, Field(description="export_list: the file to write, .xlsx or .csv, e.g. 'brk-1001-characteristics.xlsx'. import_scheme: the part file to take the scheme from; left out, it is this part.")] = None,
+    configuration: Annotated[str | None, Field(description="import_scheme: the configuration whose scheme is taken over.")] = None,
     overwrite: Annotated[bool, Field(description="export_list: replace a file of that name; results that somebody wrote into it are lost.")] = False,
 ) -> dict:
     """DimXpert model-based definition: recognises manufacturing features (planes, holes, patterns) and applies a
-    complete datum, size and geometric tolerance scheme to the 3D model for MBD and inspection (ASME Y14.41 style).
-    Faces turn green when fully toleranced. Replaces any existing DimXpert scheme. Tolerance values come from the
-    DimXpert options of the document (block tolerances, default ASME inch), so review them against the drawing's
-    general tolerances: give the geometric ones as values, and adjust any of them one by one with action='set_tolerance'."""
+    complete datum, size and geometric tolerance scheme to the 3D model for MBD and inspection (ASME Y14.41 style),
+    or with action='add' the single datums, dimensions and frames you name. Faces turn green when fully toleranced.
+    'auto' replaces any existing DimXpert scheme. Tolerance values come from the DimXpert options of the document
+    (default ASME inch), so review them against the drawing's general tolerances: give the geometric ones as values and the
+    class of the general ones as general, and adjust any of them one by one with action='set_tolerance'."""
+    _check_dimxpert(action, {"datums": datums, "tolerance": tolerance, "part_type": part_type, "pattern": pattern, "values": values, "general": general, "add": add, "remove": remove,
+                             "tolerances": tolerances, "path": path, "configuration": configuration, "overwrite": overwrite})
     doc = SW.active("part")
     if action == "clear":
         if (part := _dimxpert_part(doc, create=False)) is not None:
@@ -867,6 +1634,13 @@ def dimxpert(
     if action == "list":
         part = _dimxpert_part(doc, create=False)
         return {"features": part.GetFeatureCount(), "annotations": _dimxpert_annotations(doc, part)} if part is not None else {"features": 0, "annotations": []}
+    if action == "add":
+        with _scheme_options(doc, _scheme_settings({}, general)):
+            return _dimxpert_add(doc, add or [])
+    if action == "remove":
+        return _dimxpert_remove(doc, remove or [])
+    if action == "import_scheme":
+        return _dimxpert_import(doc, path, configuration)
     if action == "set_tolerance":
         return _dimxpert_set_tolerances(doc, tolerances or {})
     if action == "export_list":
@@ -879,7 +1653,7 @@ def dimxpert(
         return pmi.write_list(doc, part, _dimxpert_annotations(doc, part), target, export_marking(doc, target.suffix)[0])
     if not datums or len(datums) > 3:
         raise SwError("An automatic scheme needs 1 to 3 datum faces, primary first.")
-    given = _scheme_values(values, tolerance)
+    given = _scheme_settings(_scheme_values(values, tolerance), general)
     refs = [g.resolve(doc, r) for r in datums]
     for name, r in zip(datums, refs):
         surface = SW.cast(r.obj.GetSurface(), "ISurface") if r.kind == "face" else None
@@ -900,6 +1674,7 @@ def dimxpert(
             r.select(doc, mark=i + 1)
         part.AutoDimensionScheme(opt)  # returns False even when the scheme is applied; judge by the annotations
         doc.ClearSelection2(True)
+        own = _take_general(doc) if general else []
         part = _dimxpert_part(doc)
         anns = _dimxpert_annotations(doc, part)
         if not anns:
@@ -907,6 +1682,8 @@ def dimxpert(
                 " The scheme the part had before is gone, with the tolerances changed in it; to have it back, close the part without "
                 "saving and open the file again, if it was saved with the scheme." if earlier else ""))
     out = {"features": part.GetFeatureCount(), "annotations": anns}
+    if own:
+        out["note"] = f"{', '.join(own)} did not take the general tolerance and has limits of its own; action='set_tolerance' changes them where a dimension shows them."
     if tolerance == "geometric":
         ext = SW.cast(doc.Extension, "IModelDocExtension")
         out["values_mm"] = {name: round(to_mm(ext.GetUserPreferenceDouble(_scheme_option(name), dc.swDetailingNoOptionSpecified)), 4) for name in _SCHEME_VALUES}

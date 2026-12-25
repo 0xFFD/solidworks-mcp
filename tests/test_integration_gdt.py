@@ -321,6 +321,338 @@ def test_dimxpert_angles_are_degrees(tmp_path: Path):
     run(tmp_path, body)
 
 
+def by_kind(rows: list[dict]) -> dict[tuple[str, float], tuple]:
+    """(kind, nominal or tolerance) of each row of a DimXpert scheme but the datums, with its limits or what it has instead."""
+    return {(r["kind"], round(r.get("nominal", r.get("tolerance", 0)), 3)): (r["plus"], r["minus"]) if "plus" in r else r.get("basic") or r.get("lower") for r in rows if "label" not in r}
+
+
+def held_already(*what: dict) -> list[str | None]:
+    """What the tool finds in the scheme against each of these. SolidWorks is not asked for them, which a test would find out by a message box if the tool found nothing."""
+
+    def look(SW):
+        from solidworks_mcp import tools_drawing as td
+
+        doc = SW.active("part")
+        return [td._xpert_against(td._dimxpert_part(doc), td._adding(doc, spec, 1)) for spec in what]
+
+    return solidworks(look)
+
+
+def test_single_things_on_a_dimxpert_scheme(tmp_path: Path):
+    """A block 80 x 50 x 10 with a hole of 10 in the middle, four of 6.6 and a face that leaves 150 degrees to the back. Datums, sizes, places,
+    an angle and frames go on one by one, and DimXpert reads the values that were asked for. C is left out of the letters, which
+    DimXpert counts on for itself. What is there already, or would hold a feature twice, is refused before SolidWorks puts up a
+    message box, and a call that fails leaves nothing."""
+
+    async def body(c: Session):
+        await plate(c, [*HOLES, (40, -25, 10)])
+        try:
+            await c.call("chamfer", distance=4, angle=30, edges=["edge@40,10,-50"])
+            bottom, front, left, hole, small, slant = "face@30,0,-25", "face@40,5,0", "face@0,5,-25", "face@45,5,-25", "face@18.3,5,-15", "face@40,8,-48.845"
+
+            async def add(*what):
+                return await c.call("dimxpert", action="add", add=list(what))
+
+            datums = [{"kind": "datum", "face": f, "label": n} for f, n in ((bottom, "A"), (left, "B"), (front, "D"), (hole, "E"))]
+            out = await add({"kind": "position", "face": hole, "tolerance": 0.12, "datums": ["A", "B", "D"], "diameter_zone": True, "material_condition": "mmc"}, *datums,
+                            {"kind": "size", "face": hole, "plus": 0.05, "minus": 0}, {"kind": "size", "face": small, "plus": 0.1, "minus": 0.02},
+                            {"kind": "location", "from": left, "to": hole, "basic": True}, {"kind": "location", "from": front, "to": hole, "basic": True},
+                            {"kind": "position", "face": small, "tolerance": 0.25, "datums": ["A", "B", "D"], "diameter_zone": True, "composite": {"tolerance": 0.08, "datums": ["A"]}},
+                            {"kind": "flatness", "face": bottom, "tolerance": 0.03})
+            assert len(out["added"]) == 11 and by_kind(out["annotations"]) == {
+                ("Diameter", 10): (0.05, 0), ("Diameter", 6.6): (0.1, -0.02), ("DistanceBetween", 40): True, ("DistanceBetween", 25): True,
+                ("Position", 0.12): None, ("Position", 0.25): 0.08, ("Flatness", 0.03): None}, out
+            assert sorted(r["label"] for r in out["annotations"] if "label" in r) == ["A", "B", "D", "E"] and "the second segment is in the frame" in out["note"]
+            assert any("Hole Pattern" in r["name"] for r in out["annotations"] if r.get("nominal") == 6.6)  # one of the four stands for all
+            shown = next(x for x in solidworks(frames) if "<PrimaryToleranceValue>0.12<" in x)
+            assert "GTOL-POSI" in shown and "phi" in shown and "<MaximumMaterialCondition>true<" in shown and re.findall("<DatumLetter>(.)", shown) == ["A", "B", "D"], shown
+            shown = next(x for x in solidworks(frames) if "<PrimaryToleranceValue>0.25<" in x)
+            assert "<PrimaryToleranceValue>0.08<" in shown and re.findall("<DatumLetter>(.)", shown) == ["A", "B", "D", "A"], shown
+
+            was = out["annotations"]
+            says = held_already({"kind": "datum", "face": bottom, "label": "F"}, {"kind": "size", "face": hole}, {"kind": "size", "face": "face@68.3,5,-35"}, {"kind": "location", "from": left, "to": hole, "plus": 0.1},
+                                {"kind": "location", "from": left, "to": small, "plus": 0.1}, {"kind": "position", "face": small, "tolerance": 0.1, "datums": ["A"]})
+            assert all(says) and ["for that already" in s for s in says] == [True, True, True, True, False, True] and "has the tolerance for where this is" in says[4], says
+            for what, says in ({"kind": "datum", "face": slant, "label": "A"}, "on the model already"), ({"kind": "location", "from": slant, "to": hole}, "axis is not parallel"), ({"kind": "size", "face": bottom}, "is a plane, which has no size"):
+                assert says in await c.fails("dimxpert", action="add", add=[{"kind": "datum", "face": "face@30,10,-25", "label": "F"}, what])
+                assert (await c.call("dimxpert", action="list"))["annotations"] == was
+
+            out = await add({"kind": "location", "from": bottom, "to": "face@30,10,-25", "plus": 0.2, "minus": 0.1}, {"kind": "location", "from": left, "to": "face@80,5,-25", "upper": -0.1, "lower": -0.3},
+                            {"kind": "angle", "from": "face@40,3,-50", "to": slant, "plus": 0.5, "minus": 0.25}, {"kind": "datum", "face": "face@40,3,-50", "label": "G"})
+            assert [r for r in out["annotations"] if r["name"] not in out["added"]] == was and [r["label"] for r in out["annotations"] if "label" in r and r["name"] in out["added"]] == ["G"], out
+            two = next(r["name"] for r in was if "lower" in r)
+            out = {**out, **await c.call("dimxpert", action="set_tolerance", tolerances={two: {"tolerance": 0.2, "lower": 0.05}})}
+            rows = by_kind(out["annotations"])
+            assert ("Position", 0.25) not in rows and rows["Position", 0.2] == 0.05
+            assert len(out["added"]) == 4 and (rows["DistanceBetween", 10], rows["DistanceBetween", 80], rows["AngleBetween", 150]) == ((0.2, -0.1), (-0.1, -0.3), (0.5, -0.25)), out
+            says = held_already({"kind": "location", "from": "face@30,10,-25", "to": bottom, "plus": 0.1}, {"kind": "datum", "face": slant, "label": "F"}, {"kind": "location", "from": small, "to": "face@80,5,-25", "plus": 0.1})
+            assert "for that already" in says[0] and "holds this already with its limits" in says[1] and "holds the face given as to with its limits already" in says[2], says
+            await c.call("save_document", path="single.sldprt")
+            await c.call("close_document")
+            await c.call("open_document", path="single.sldprt")
+            assert (await c.call("dimxpert", action="list"))["annotations"] == out["annotations"]
+            listed = await c.call("dimxpert", action="export_list", path="single.csv")
+            got = {(r["type"], *(r.get(k) for k in ("nominal", "lower", "upper"))) for r in listed["rows"]}
+            assert {("Distance between (basic)", 40.0, None, None), ("Diameter", 10.0, 10.0, 10.05), ("Angle between", 150.0, 149.75, 150.5), ("Position Ø, lower segment", None, None, 0.05)} <= got, got
+
+            place, frame = (next(r["name"] for r in out["annotations"] if (r.get("nominal"), r.get("tolerance")) == v) for v in ((80, None), (None, 0.12)))
+            datum = next(r["name"] for r in out["annotations"] if r.get("label") == "D")
+            assert "refers to datum D" in await c.fails("dimxpert", action="remove", remove=[datum])
+            left_over = await c.call("dimxpert", action="remove", remove=[place, frame])
+            assert left_over["removed"] == sorted([place, frame]) and left_over["annotations"] == [r for r in out["annotations"] if r["name"] not in (place, frame)] and "warning" not in left_over
+
+            await c.call("add_datum", face="face@80,5,-25", label="H")
+            assert "H is on the model beside the scheme (add_datum)" in await c.fails("dimxpert", action="add", add=[{"kind": "position", "face": hole, "tolerance": 0.1, "datums": ["A", "H"]}])
+            await c.call("add_geometric_tolerance", face="face@30,10,-25", characteristic="perpendicularity", tolerance=0.1, datums=["G"])
+            back = next(r["name"] for r in out["annotations"] if r.get("label") == "G")
+            assert "on the model beside the scheme, refers to datum G still" in (await c.call("dimxpert", action="remove", remove=[back]))["warning"]
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_single_things_on_equal_holes(tmp_path: Path):
+    """Two of four holes at x 15 and 65, z -15 and -35 have a size and a place of their own, 15 and 50 + 15 mm from the left; the size of the other two together would be that of all four.
+    The other two are the datums B and C, and a frame goes on one of them. A size of all four that is taken off leaves a pattern, which would get the frame, until nothing is left in the scheme."""
+
+    async def body(c: Session):
+        await plate(c, HOLES)
+        try:
+            near, far = ({"kind": "size", "face": f"face@{x + 3.3},5,-15", "alone": True, "plus": plus, "minus": 0} for x, plus in ((15, 0.05), (65, 0.1)))
+            bottom, upright = {"kind": "datum", "face": "face@30,0,-25", "label": "A"}, {"kind": "perpendicularity", "face": "face@18.3,5,-35", "tolerance": 0.03, "datums": ["A"], "diameter_zone": True}
+            whole = (await c.call("dimxpert", action="add", add=[bottom, {"kind": "size", "face": near["face"]}]))["added"]
+            assert "@Hole Pattern" in whole[1] and len((await c.call("dimxpert", action="remove", remove=whole[1:]))["annotations"]) == 1
+            await c.call("dimxpert", action="add", add=[{**near, "face": upright["face"]}])
+            assert "still from what was removed, and would put the frame on all of its holes" in held_already(upright)[0]
+            await c.call("dimxpert", action="remove", remove=[r["name"] for r in (await c.call("dimxpert", action="list"))["annotations"]])  # the pattern goes with the last of them
+            out = await c.call("dimxpert", action="add", add=[near, far, {"kind": "location", "from": "face@0,5,-25", "to": near["face"], "plus": 0.2}, {"kind": "location", "from": near["face"], "to": far["face"], "plus": 0.3}])
+            assert sorted((r["kind"], r["nominal"], r["plus"], r["minus"]) for r in out["annotations"]) == [
+                ("Diameter", 6.6, 0.05, 0), ("Diameter", 6.6, 0.1, 0), ("DistanceBetween", 15, 0.2, -0.2), ("DistanceBetween", 50, 0.3, -0.3)] and not any("Pattern" in n for n in out["added"]), out
+            says = held_already({"kind": "size", "face": "face@18.3,5,-35"}, {"kind": "location", "from": "face@0,5,-25", "to": far["face"]}, {"kind": "size", "face": "face@18.3,5,-35", "alone": True})
+            assert "Give alone: true" in says[0] and "holds the face given as to with its limits already" in says[1] and says[2] is None, says
+
+            one, two = ("face@18.3,5,-35", "face@68.3,5,-35")
+            out = await c.call("dimxpert", action="add", add=[bottom, *({"kind": "datum", "face": f, "label": n, "alone": True} for f, n in ((one, "B"), (two, "C"))),
+                                                               {"kind": "location", "from": one, "to": two, "basic": True}, upright])
+            on = {re.sub(r"\d+@", "@", n) for n in out["added"]}
+            assert len(on) == 5 and not any("Pattern" in n for n in on) and [r["nominal"] for r in out["annotations"] if r.get("basic")] == [50] and by_kind(out["annotations"])["Perpendicularity", 0.03] is None, out
+            b, axis = (next(n.split("@")[1] for n in out["added"] if n.startswith(kind) and n.endswith(end)) for kind, end in (("Datum", "(B)"), ("Perpendicularity", "")))
+            assert b == f"{axis}(B)", out
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_single_sizes_of_holes_with_one_bore(tmp_path: Path):
+    """Two drilled holes of 5 and 8 deep, each with limits of its own, keep them when a tapped hole, whose drill is 5 too, gets a size: SolidWorks gives one of them its usual limits then. A counterbore and a
+    countersink with bores of 5.5 are no pattern, and each has its sizes."""
+
+    async def body(c: Session):
+        await plate(c, [(5, -45, 3)], h=20)
+        try:
+            for hole in ({"size": "Ø5", "depth": 8, "positions": [[15, 20, -15], [65, 20, -15]]}, {"size": "M6", "kind": "tapped", "depth": 10, "positions": [[40, 20, -35]]},
+                         {"size": "M5", "kind": "counterbore", "positions": [[60, 20, -35]]}, {"size": "M5", "kind": "countersink", "positions": [[20, 20, -35]]}):
+                await c.call("hole", **hole)
+            one, two, tapped, bore, sink = "face@17.5,16,-15", "face@67.5,16,-15", "face@42.5,16,-35", "face@62.75,3,-35", "face@22.75,3,-35"
+            out = await c.call("dimxpert", action="add", add=[{"kind": "size", "face": one, "alone": True, "sizes": {"Diameter": {"plus": 0.02, "minus": 0}, "Depth": {"plus": 0.5, "minus": 0}}},
+                                                               {"kind": "size", "face": two, "alone": True, "sizes": {"Diameter": {"plus": 0.01, "minus": 0}, "Depth": {"plus": 0.3, "minus": 0.1}}}])
+            was = out["annotations"]
+            assert sorted((r["kind"], r["nominal"], r["plus"], r["minus"]) for r in was) == [("Depth", 8, 0.3, -0.1), ("Depth", 8, 0.5, 0), ("Diameter", 5, 0.01, 0), ("Diameter", 5, 0.02, 0)], out
+            out = await c.call("dimxpert", action="add", add=[{"kind": "size", "face": tapped, "alone": True}])
+            assert [r for r in out["annotations"] if r["name"] not in out["added"]] == was and {(r["kind"], r["nominal"]) for r in out["annotations"] if r["name"] in out["added"]} >= {("Diameter", 5)}, out
+            out = await c.call("dimxpert", action="add", add=[{"kind": "size", "face": bore}, {"kind": "size", "face": sink}])
+            assert {n.split("@")[1][:11] for n in out["added"] if "(5.5)" in n} == {"CounterBore", "CounterSink"} and [r for r in out["annotations"] if r in was] == was, out
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_the_halves_of_a_bore_on_a_dimxpert_scheme(tmp_path: Path):
+    """In a part from a STEP file the hole of 10 is two faces. The size on one and the frame at MMC on the other are of one hole, 40 mm from the left."""
+
+    async def body(c: Session):
+        await plate(c, [(40, -25, 10)])
+        await c.call("export", path="halves.step")
+        await c.call("close_document")
+        await c.call("import_file", path="halves.step")
+        try:
+            one, other = "face@45,5,-25", "face@35,5,-25"
+            out = await c.call("dimxpert", action="add", add=[
+                {"kind": "datum", "face": "face@30,0,-25", "label": "A"}, {"kind": "size", "face": one, "plus": 0.05, "minus": 0}, {"kind": "location", "from": "face@0,5,-25", "to": other, "basic": True},
+                {"kind": "position", "face": other, "tolerance": 0.12, "datums": ["A"], "diameter_zone": True, "material_condition": "mmc"}])
+            assert by_kind(out["annotations"]) == {("Diameter", 10): (0.05, 0), ("DistanceBetween", 40): True, ("Position", 0.12): None}, out
+            assert len({n.split("@")[1].partition("(")[0] for n in out["added"] if not n.startswith("Datum")}) == 1, out
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_frames_of_every_kind_on_a_dimxpert_scheme(tmp_path: Path):
+    """Those that DimXpert puts on planes and on holes and bosses, in one call before the datums they refer to: it has the values that were asked
+    for, and has them when the part is opened again. A runout to a plane, and MMC without the size it goes by, it takes out of the scheme
+    when the part is rebuilt, which leaves nothing in the model either."""
+
+    async def body(c: Session):
+        await plate(c, [(20, -25, 10)])
+        try:
+            bottom, left, top, slant, boss, hole, bore = "face@30,0,-25", "face@0,5,-25", "face@5,10,-5", "face@40,8,-48.845", "face@68,14,-25", "face@25,5,-25", "face@64,5,-25"
+            await c.call("start_sketch", on=top)
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [60, 10, -25], "diameter": 16}])
+            await c.call("finish_sketch", fully_define=True)
+            await c.call("extrude", depth=8)
+            await c.call("start_sketch", on="face@60,18,-25")
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [60, 18, -25], "diameter": 8}])
+            await c.call("finish_sketch", fully_define=True)
+            await c.call("extrude", cut=True, end="through_all")
+            await c.call("chamfer", distance=4, angle=30, edges=["edge@40,10,-50"])
+
+            def frame(kind, face, tolerance, *datums, **more):
+                return {"kind": kind, "face": face, "tolerance": tolerance, "datums": list(datums), **more}
+
+            async def add(*what):
+                return await c.call("dimxpert", action="add", add=list(what))
+
+            def shown(SW):
+                return sorted((a.GetName(), a.GetType()) for a in SW.cast_all(SW.cast(SW.active().Extension, "IModelDocExtension").GetAnnotations() or [], "IAnnotation"))
+
+            upright = frame("perpendicularity", hole, 0.05, "A", diameter_zone=True, material_condition="mmc")
+            await add({"kind": "datum", "face": bottom, "label": "A"})
+            was = solidworks(shown)
+            axis = {"kind": "datum", "face": bore, "label": "C"}
+            for what, says in (([upright], "add {'kind': 'size'"), ([axis, frame("position", hole, 0.12, "A", "C(M)")], "add the size of that hole or boss"), ([frame("circular_runout", boss, 0.09, "A")], "A runout goes round an axis")):
+                refused = await c.fails("dimxpert", action="add", add=what)
+                assert says in refused and "Nothing was added" in refused, refused
+                assert solidworks(shown) == was and [r["label"] for r in (await c.call("dimxpert", action="list"))["annotations"]] == ["A"]
+            refused = await c.fails("dimxpert", action="add", add=[frame("parallelism", top, 0.07, "A"), frame("parallelism", top, 0.06, "A")])
+            assert "entry 2 (parallelism): the scheme has Parallelism" in refused and solidworks(shown) == was, refused
+
+            out = await add(frame("perpendicularity", left, 0.06, "A"), frame("parallelism", top, 0.07, "A"), frame("angularity", slant, 0.08, "A"), frame("cylindricity", boss, 0.02),
+                            frame("circular_runout", boss, 0.09, "C"), frame("profile_surface", slant, 0.11, "A", "B", composite={"tolerance": 0.04, "datums": ["A"]}), upright,
+                            {"kind": "size", "face": hole, "plus": 0.05, "minus": 0}, {"kind": "datum", "face": left, "label": "B"}, axis)
+            assert by_kind(out["annotations"]) == {("Diameter", 10): (0.05, 0), ("Perpendicularity", 0.06): None, ("Parallelism", 0.07): None, ("Angularity", 0.08): None, ("Cylindricity", 0.02): None,
+                                                   ("CircularRunout", 0.09): None, ("Surface Profile", 0.11): 0.04, ("Perpendicularity", 0.05): None}, out
+            assert len(out["added"]) == 10 and sorted(r["label"] for r in out["annotations"] if "label" in r) == ["A", "B", "C"], out
+            assert "has a material condition, which goes by Diameter" in await c.fails("dimxpert", action="remove", remove=[r["name"] for r in out["annotations"] if r["kind"] == "Diameter"])
+            await c.call("save_document", path="frames.sldprt")
+            await c.call("close_document")
+            await c.call("open_document", path="frames.sldprt")
+            assert (await c.call("dimxpert", action="list"))["annotations"] == out["annotations"]
+            rows = {(r["type"], r.get("datum references"), r.get("upper")) for r in (await c.call("dimxpert", action="export_list", path="frames.csv"))["rows"]}
+            assert {("Perpendicularity Ø(M)", "A", 0.05), ("Perpendicularity", "A", 0.06), ("Circular runout", "C", 0.09), ("Surface profile", "A | B", 0.11), ("Surface profile, lower segment", "A", 0.04),
+                    ("Parallelism", "A", 0.07), ("Angularity", "A", 0.08)} <= rows, rows
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_frames_on_an_inch_part(tmp_path: Path):
+    """A frame has four decimals of an inch: 0.12 mm is .0047 in there, which is 0.1194 mm, 0.03 is .0012 and 0.0305, and 0.25 with 0.08 below is .0098 and .0031, 0.2489 and 0.0787. Limits of sizes are kept as given."""
+
+    async def body(c: Session):
+        await plate(c, [(40, -25, 10)])
+        try:
+            await c.call("document_settings", units="ips")
+            bottom, hole = "face@30,0,-25", "face@45,5,-25"
+            out = await c.call("dimxpert", action="add", add=[
+                {"kind": "datum", "face": bottom, "label": "A"}, {"kind": "size", "face": hole, "plus": 0.05, "minus": 0}, {"kind": "parallelism", "face": "face@30,10,-25", "tolerance": 0.12, "datums": ["A"]},
+                {"kind": "flatness", "face": bottom, "tolerance": 0.03}, {"kind": "position", "face": hole, "tolerance": 0.25, "datums": ["A"], "diameter_zone": True, "composite": {"tolerance": 0.08}}])
+            assert by_kind(out["annotations"])["Diameter", 10] == (0.05, 0) and {r["kind"]: (r["tolerance"], r.get("lower")) for r in out["annotations"] if "tolerance" in r} == {
+                "Parallelism": (0.1194, None), "Flatness": (0.0305, None), "Position": (0.2489, 0.0787)}, out
+            assert {t for x in solidworks(frames) for t in re.findall("<PrimaryToleranceValue>([^<]*)<", x)} == {".0047", ".0012", ".0098", ".0031"}
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_dimxpert_general_tolerances(tmp_path: Path):
+    """Sizes and places without limits of their own have those of ISO 2768-1 for their length: 80 mm +/-0.3 and 10 mm +/-0.2 in
+    class medium, 0.15 and 0.1 in fine; 6.6, 10 and 15 mm +/-0.5 and 50 and 80 mm +/-0.8 in coarse,
+    where the spacings of the four holes, 20 and 50 mm, differ too. A scheme from a file in class fine has the class of the part that takes it over, which is said."""
+
+    async def body(c: Session):
+        await plate(c, [*HOLES, (40, -25, 10)])
+        try:
+            wide, hole = {"kind": "location", "from": "face@0,5,-25", "to": "face@80,5,-25"}, {"kind": "size", "face": "face@45,5,-25"}
+            out = await c.call("dimxpert", action="add", add=[wide, hole], general="medium")
+            assert by_kind(out["annotations"]) == {("DistanceBetween", 80): (0.3, -0.3), ("Diameter", 10): (0.2, -0.2)} and all(r["general"] for r in out["annotations"]), out
+            out = await c.call("dimxpert", action="add", add=[{"kind": "location", "from": "face@30,0,-25", "to": "face@30,10,-25", "plus": 0.05}], general="fine")
+            assert by_kind(out["annotations"]) == {("DistanceBetween", 80): (0.15, -0.15), ("Diameter", 10): (0.1, -0.1), ("DistanceBetween", 10): (0.05, -0.05)}, out
+            with_no_width = [{"kind": "size", "face": "face@18.3,5,-15", "sizes": {"Width": {"plus": 1}}}]  # known only when it is there, and then the class is that of the call
+            assert "there is no Width; the sizes are Diameter. Nothing was added" in await c.fails("dimxpert", action="add", add=with_no_width, general="medium")
+            assert (await c.call("dimxpert", action="list"))["annotations"] == out["annotations"]
+            size = next(r["name"] for r in out["annotations"] if r["kind"] == "Diameter")
+            out = await c.call("dimxpert", action="set_tolerance", tolerances={size: {"plus": 0.03, "minus": 0}})
+            assert by_kind(out["annotations"])["Diameter", 10] == (0.03, 0) and [r.get("general") for r in out["annotations"] if r["kind"] == "Diameter"] == [None], out
+            await c.call("save_document", path="general.sldprt")
+            await c.call("close_document")
+            await c.call("open_document", path="general.sldprt")
+            assert (await c.call("dimxpert", action="list"))["annotations"] == out["annotations"]
+
+            out = await c.call("dimxpert", datums=["face@30,0,-25", *DATUMS[1:]], tolerance="plus_minus", general="coarse")
+            rows = [(r["nominal"], r["plus"], r["minus"], r.get("general")) for r in out["annotations"] if "nominal" in r]
+            assert {r[0] for r in rows} >= {6.6, 10, 15, 50, 80} and set(rows) == {(n, limit, -limit, True) for n in {r[0] for r in rows} for limit in [0.5 if n <= 30 else 0.8]}, out
+            spacings = [r["spacing"] for r in out["annotations"] if "spacing" in r]
+            assert {(round(s["nominal"], 3), s["plus"], s["minus"], s["general"]) for s in spacings} == {(20, 0.5, -0.5, True), (50, 0.8, -0.8, True)}, spacings
+
+            await c.call("save_document", path="coarse.sldprt")
+            await c.call("dimxpert", action="clear")
+            out = await c.call("dimxpert", action="import_scheme", path="general.sldprt")
+            assert by_kind(out["annotations"]) == {("DistanceBetween", 80): (0.8, -0.8), ("Diameter", 10): (0.03, 0), ("DistanceBetween", 10): (0.05, -0.05)}, out
+            assert re.search(r"(?i)^DistanceBetween\d+@\S+\(80\) came out with other values than in general.sldprt, which has DistanceBetween\d+@\S+\(80\) \+0.15/-0.15\.", out["warning"]), out
+            out = await c.call("dimxpert", action="add", add=[{"kind": "size", "face": "face@18.3,5,-15"}], general="very_coarse")
+            assert by_kind(out["annotations"]) == {("DistanceBetween", 80): (1.5, -1.5), ("Diameter", 6.6): (1, -1), ("Diameter", 10): (0.03, 0), ("DistanceBetween", 10): (0.05, -0.05)}, out
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_dimxpert_scheme_taken_over(tmp_path: Path):
+    """Into a configuration with a deeper hole beside the scheme, and from the file into a copy of it; not into a configuration that is thicker,
+    whose upper face the scheme holds. The configuration it comes from keeps it, and no copy stays open."""
+
+    async def body(c: Session):
+        await plate(c, [(40, -25, 10)])
+        try:
+            await c.call("hole", size="Ø8", depth=5, positions=[[65, 10, -15]])
+            depth = next(d["name"] for dims in (await c.call("dimensions"))["dimensions"].values() for d in dims if d["value"] == 5)
+            what = [{"kind": "datum", "face": "face@30,0,-25", "label": "A"}, {"kind": "datum", "face": "face@0,5,-25", "label": "B"}, {"kind": "size", "face": "face@45,5,-25", "plus": 0.05, "minus": 0},
+                    {"kind": "location", "from": "face@0,5,-25", "to": "face@45,5,-25", "basic": True}, {"kind": "location", "from": "face@30,0,-25", "to": "face@30,10,-25", "plus": 0.2, "minus": 0.1},
+                    {"kind": "position", "face": "face@45,5,-25", "tolerance": 0.12, "datums": ["A", "B"], "diameter_zone": True}]
+            scheme = by_kind((await c.call("dimxpert", action="add", add=what))["annotations"])
+            assert len(scheme) == 4
+            for name, dimension, value in (("deeper", depth, 7), ("thicker", "D1@Boss-Extrude1", 12)):
+                await c.call("configurations", action="add", name=name)
+                await c.call("set_dimensions", values={dimension: value}, configurations=[name])
+                await c.call("dimxpert", action="clear")
+                if name == "deeper":
+                    out = await c.call("dimxpert", action="import_scheme", configuration="Default")
+                    assert (out["from"], out["into"]) == ("the part, configuration Default", "deeper") and by_kind(out["annotations"]) == scheme, out
+                    assert "has a DimXpert scheme of its own" in await c.fails("dimxpert", action="import_scheme", configuration="Default")
+                else:
+                    says = await c.fails("dimxpert", action="import_scheme", configuration="Default")
+                    assert re.search(r"^.*DistanceBetween\d+@Plane\d+\(10\): configuration thicker does not have the faces", says), says
+            await c.call("configurations", action="activate", name="Default")
+            assert by_kind((await c.call("dimxpert", action="list"))["annotations"]) == scheme
+            await c.call("save_document", path="source.sldprt")
+            await c.call("save_document", path="copy.sldprt")
+            await c.call("dimxpert", action="clear")
+            assert "has no DimXpert scheme" in await c.fails("dimxpert", action="import_scheme", configuration="thicker")
+            out = await c.call("dimxpert", action="import_scheme", path="source.sldprt", configuration="Default")
+            assert out["from"].lower() == "source.sldprt, configuration default" and by_kind(out["annotations"]) == scheme
+            assert [Path(p).name.lower() for p in solidworks(lambda SW: [SW.cast(d, "IModelDoc2").GetPathName() for d in SW.app.GetDocuments()])] == ["copy.sldprt"]
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
 def test_dimxpert_gives_the_spacing_of_a_pattern(tmp_path: Path):
     """Holes at x 15 and 65, z -15 and -35: the pattern stands 15 from two sides, and its holes are 50 and 20 apart, on a mm
     and on an inch part. A tolerance set on the distance is on the dimensions of the spacing too, and what the table gives is
