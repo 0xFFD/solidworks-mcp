@@ -500,6 +500,10 @@ def test_edited_material_values_are_kept(sw, monkeypatch, tmp_path):
     sw.docs = [part]
     out = tools_doc.set_material("CFRP tested", database="aerospace materials")
     assert f"The values are those of {copy}, which differs" in out["note"]
+    assert tools_doc.set_material("cfrp", database="Aerospace Materials.sldmat") | {"note": ""} == {"material": "CFRP tested", "database": "aerospace materials", "note": ""}
+    for name, database, told in (("CFRP tested", "nonsense", "No material database 'nonsense'. There are: .*aerospace materials"), ("6061", "aerospace materials", "No material named '6061' in aerospace")):
+        with pytest.raises(SwError, match=told):  # SolidWorks would take both without a word
+            tools_doc.set_material(name, database=database)
 
 
 def test_an_export_tells_of_the_users_own_output_frame(sw, model, monkeypatch):

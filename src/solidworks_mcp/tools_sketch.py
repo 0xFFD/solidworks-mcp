@@ -244,6 +244,162 @@ def _arc_text(doc: Any, sm: Any, e: dict) -> list[Any]:
     return [g_[0] for g_ in glyphs if g_]
 
 
+def _curve_points(doc: Any, ref: str) -> tuple[list[tuple[float, float]], bool]:
+    """Many points (metres, sketch space) along an edge or a segment of the open sketch, and whether it is closed. All of them
+    are read here, before any text is made: SolidWorks drops the curves of a sketch as soon as text is put into it."""
+    sk = active_sketch(doc)
+    ref = ref.strip()
+    steps = [k / 720 for k in range(721)]
+    if _SEG_RE.match(ref):
+        seg = SW.try_cast(_sketch_item(sk, ref), "ISketchSegment")
+        kind = seg.GetType() if seg is not None else None
+        if kind == SW.C.swSketchSPLINE:
+            curve = SW.cast(seg.GetCurve(), "ICurve")
+            _, t0, t1, _, _ = curve.GetEndParams()
+            pts = [tuple(list(curve.Evaluate2(t0 + (t1 - t0) * k, 0))[:2]) for k in steps]
+        elif kind == SW.C.swSketchELLIPSE:
+            points, way = _ellipse(seg)
+            pts = shapes.ellipse_path(*(p[:2] for p in points), *way, steps=720)
+        elif kind in (SW.C.swSketchLINE, SW.C.swSketchARC):
+            shape = _seg_geom(seg)["_pick"]
+            pts = [(mm(x), mm(y)) for x, y in (shapes.curve_point(shape, k) for k in steps)]
+        else:
+            raise SwError(f"text.along: {ref} is no curve; give a line, arc, ellipse or spline of this sketch ('seg@x,y') or an edge ('edge@x,y,z').")
+    else:
+        found = g.resolve(doc, ref)
+        if found.kind != "edge":
+            raise SwError(f"text.along takes one edge ('edge@x,y,z') or a segment of this sketch ('seg@x,y'), not {ref}.")
+        frame, xf = SketchFrame(sk), g.placement(doc, g.component_of(ref))
+        cp = SW.cast(found.obj.GetCurveParams3(), "ICurveParamData")
+        space = [list(found.obj.Evaluate2(cp.UMinValue + (cp.UMaxValue - cp.UMinValue) * k, 0))[:3] for k in steps]
+        flat = [frame.to_sketch(xf.point(p) if xf else p) for p in space]
+        off = max(abs(p[2]) for p in flat)
+        if off > mm(0.01):
+            raise SwError(f"text.along: {ref} leaves the plane of the sketch by {to_mm(off):.3g} mm; choose an edge that lies in it, or convert the edge into the sketch first.")
+        pts = [(p[0], p[1]) for p in flat]
+    return pts, math.dist(pts[0], pts[-1]) < 1e-7
+
+
+def _text_along(doc: Any, sm: Any, e: dict) -> list[Any]:
+    """Text that follows an edge or a sketch curve, letter by letter: each is measured, turned to the direction of the curve
+    where it stands, measured again (its outline changes a little when it is turned) and moved to its final place."""
+    text = str(e.get("text", ""))
+    if not text.strip():
+        raise SwError("text needs a non-empty text.")
+    if e.get("font"):
+        _check_font(str(e["font"]))
+    h, spacing = mm(e.get("height", 5)), float(e.get("spacing", 1.0))
+    off = mm(e["offset"]) if e.get("offset") is not None else 0.3 * h
+    side = str(e.get("side") or "above").lower()
+    if h <= 0 or off < 0 or side not in ("above", "below"):
+        raise SwError("text.along needs a height above 0, an offset of at least 0 (mm between the curve and the letters), and side 'above' or 'below' (of the curve, as the text reads).")
+    pts, closed = _curve_points(doc, str(e["along"]))
+    if e.get("at") is None and closed:
+        raise SwError("text.along: the curve is closed, so give at:[x, y], the place on it that the middle of the text goes to.")
+    length = sum(map(math.dist, pts, pts[1:]))
+    if e.get("at") is None:
+        run, mid = 0.0, 0
+        while run < length / 2:
+            run, mid = run + math.dist(pts[mid], pts[mid + 1]), mid + 1
+    else:
+        mid = min(range(len(pts)), key=lambda i: math.dist(pts[i], _pt(e, "at")))
+    a, b = pts[max(mid - 1, 0)], pts[min(mid + 1, len(pts) - 1)]
+    backwards = b[0] - a[0] < -1e-6 * math.dist(a, b) or abs(b[0] - a[0]) <= 1e-6 * math.dist(a, b) and b[1] < a[1]
+    if backwards != bool(e.get("reverse")):  # it reads from left to right where its middle is, or upwards
+        pts, mid = pts[::-1], len(pts) - 1 - mid
+    line = shapes.letter_line(pts, closed, off if side == "above" else -off - h)
+    room, centre = line[-1][0], line[mid][0]
+    gap = 0.14 * h * spacing
+    space = lambda ch: 0.5 * h * spacing if ch.isspace() else None  # noqa: E731
+    rough = sum(space(ch) or h * _GLYPH_ADVANCE.get(ch.upper(), 0.8) for ch in text)
+
+    def fits(size: float, exact: bool = True) -> None:
+        """Whether text of this length has its place on the line; an estimate may be a fifth out."""
+        slack = 1.0 if exact else 0.8
+        if size * slack > room * (0.95 if closed else 1.0):
+            raise SwError(f"the text is {'' if exact else 'about '}{to_mm(size):.1f} mm long and the curve has {to_mm(room):.1f} mm where it stands. Make it shorter or smaller.")
+        s0, s1 = centre - size * slack / 2, centre + size * slack / 2
+        if not closed and (s0 < -1e-9 or s1 > room + 1e-9):
+            raise SwError(f"the text is {'' if exact else 'about '}{to_mm(size):.1f} mm long and runs over an end of the curve; move at towards the middle of the curve, or leave it out.")
+        inner, outer = shapes.bend_to_letters(line, s0, s1, closed)
+        if inner < 2 * h or outer < h:
+            raise SwError(f"the curve bends too tightly for letters {to_mm(h):g} mm high: where the text stands its radius goes down to {to_mm(min(inner, outer)):.2f} mm"
+                          f"{' on the side of the letters, which then run into each other (at least two heights are needed there)' if inner < 2 * h else ' (at least one height is needed)'}. "
+                          "Use smaller letters, the other side, or a straighter part of the curve.")
+
+    fits(rough, exact=False)
+    frame = SketchFrame(active_sketch(doc))
+    letters: list[Any] = []
+    sm.DisplayWhenAdded = True  # text outlines are only generated when the text is displayed
+    try:
+        for ch in text:
+            if ch.isspace():
+                letters.append(None)
+                continue
+            st = doc.InsertSketchText(line[mid][1], line[mid][2], 0, ch, 0, 0, 0, 100, 0)
+            if st is None:
+                raise SwError(f"SolidWorks rejected the character '{ch}'.")
+            st = SW.cast(st, "ISketchText")
+            fmt = SW.cast(st.GetTextFormat(), "ITextFormat")
+            fmt.CharHeight = h
+            if e.get("font"):
+                fmt.TypeFaceName = str(e["font"])
+            if e.get("bold"):
+                fmt.Bold = True
+            st.SetTextFormat(False, fmt)
+            letters.append(st)
+
+        def spans(rows: list[tuple[float, float, float] | None]) -> list[tuple[float, float]]:
+            """Where each letter begins and ends along its own direction, from the point it is placed at."""
+            out = []
+            for ch, st, row in zip(text, letters, rows):
+                if st is None:
+                    out.append((0.0, space(ch)))
+                elif (span := _glyph_span(st, frame, row[:2], (math.cos(row[2]), math.sin(row[2])))) is None:
+                    raise SwError(f"SolidWorks drew no outline for the character '{ch}'.")
+                else:
+                    out.append(span)
+            return out
+
+        def lay_out(spans: list[tuple[float, float]]) -> tuple[list[tuple[float, float, float]], float]:
+            """The place of each letter's middle on the line, and the length of the text."""
+            widths = [b - a for a, b in spans]
+            size = sum(widths) + gap * (sum(1 for x in letters if x is not None) - 1)
+            fits(size)
+            out, pos = [], centre - size / 2
+            for st, w in zip(letters, widths):
+                out.append(shapes.at_length(line, pos + w / 2, closed))
+                pos += w + (gap if st is not None else 0.0)
+            return out, size
+
+        def place(rows: list[tuple[float, float, float]], spans: list[tuple[float, float]]) -> list[tuple[float, float, float]]:
+            """Put the middle of each letter at its place; the point the letter is placed at is returned."""
+            out = []
+            for st, (x, y, angle), (a, b) in zip(letters, rows, spans):
+                x, y = x - (a + b) / 2 * math.cos(angle), y - (a + b) / 2 * math.sin(angle)
+                if st is not None:
+                    st.SetCoordinates(x, y, 0)
+                    fmt = SW.cast(st.GetTextFormat(), "ITextFormat")
+                    fmt.Escapement = angle
+                    st.SetTextFormat(False, fmt)
+                out.append((x, y, angle))
+            return out
+
+        upright = spans([(line[mid][1], line[mid][2], 0.0)] * len(text))
+        rows, _ = lay_out(upright)
+        turned = spans(place(rows, upright))
+        rows, size = lay_out(turned)
+        stand = place(rows, turned)
+        for ch, (a, b), (p, q) in zip(text, turned, spans(stand)):
+            if abs(a + b - p - q) / 2 > 0.03 * h:
+                raise SwError(f"SolidWorks put the character '{ch}' {to_mm(abs(a + b - p - q) / 2):.3g} mm beside its place on the curve.")
+    finally:
+        sm.DisplayWhenAdded = False
+    at = lambda s: [round(to_mm(v), 3) + 0.0 for v in shapes.at_length(line, s, closed)[:2]]  # noqa: E731
+    e.get("_along", {}).update(curve_length=round(to_mm(length), 3), text_length=round(to_mm(size), 3), offset=round(to_mm(off), 3), starts_at=at(centre - size / 2), ends_at=at(centre + size / 2))
+    return [st for st in letters if st is not None]
+
+
 def _glyph_span(st: Any, frame: SketchFrame, origin: tuple[float, float], u: tuple[float, float]) -> tuple[float, float] | None:
     """Extent (metres) of a sketch text's outline along the text direction u, measured from origin; None when
     SolidWorks has not generated the outline."""
@@ -393,6 +549,12 @@ def _with_drawing(e: dict) -> dict:
     """A dxf entity with the curves of its file (mm, the chosen origin at 0,0) and what there is to say about them;
     other entities as they are."""
     t = (e.get("type") or "").lower()
+    if t == "text" and e.get("along"):
+        if e.get("arc") or e.get("angle"):
+            raise SwError("text takes one of arc, along and angle.")
+        return {**e, "_along": {}}  # what drawing it finds out goes here
+    if t == "text" and (odd := [k for k in ("side", "offset", "reverse") if e.get(k) is not None]):
+        raise SwError(f"text: {', '.join(odd)} go with along, the curve that the text follows.")
     if t != "dxf":
         return e
     if odd := [k for k in e if k not in _DXF_KEYS]:  # a misspelt layers or units would quietly give another outline
@@ -552,6 +714,8 @@ def _read_back(e: dict, made: list[Any], copies: list[dict] | None = None) -> di
     """What the answer says about an entity beyond its number of segments, for the agent to check; `copies` are the entity
     and its mirror images, which may make one outline only together."""
     t = (e.get("type") or "").lower()
+    if t == "text" and e.get("_along"):
+        return {"along": e["_along"]}
     if t == "dxf":
         curves = [c for x in copies or [e] for c in _placed_drawing(x)]
         return {"dxf": {**e["_report"], "box": [round(v, 4) + 0.0 for v in shapes.curves_box(curves)], **dxf.joints(curves)}}
@@ -695,6 +859,8 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
         segs += _outline(sm, e)
     elif t == "text" and e.get("arc"):
         segs += _arc_text(doc, sm, e)
+    elif t == "text" and e.get("along"):
+        segs += _text_along(doc, sm, e)
     elif t == "text":
         (x, y) = P("at")
         txt = str(e.get("text", ""))
@@ -925,7 +1091,7 @@ _ENTITY_KEYS = {
     "ellipse": "center radius_x radius_y angle", "polygon": "center sides radius across_flats angle inscribed",
     "slot": "start end width length center direction", "point": "at", "spline": "points", "equation": "x y z range t",
     "airfoil": "naca file chord origin angle te_thickness points flip",
-    "text": "at text height angle spacing font bold arc",
+    "text": "at text height angle spacing font bold arc along offset side reverse",
 }
 
 
@@ -1016,7 +1182,9 @@ def sketch(
         "{type:'dxf', file:'panel.dxf', layers:['CUT'] (default: all visible), units:'auto' (what the file says)|'mm'|'inch'|'cm'|'m'|'ft', at, origin:'file'|'center'|'corner' (the point of the drawing that goes to at, default its 0,0), scale, angle, "
         "broken_lines:'construction'|'skip'|'solid' (shapes with a broken line type: bend, centre and hidden lines)} "
         "(outlines from a DXF file: lines, arcs, circles, polylines, ellipses, splines and blocks of them; answers size, layers, closed_outlines and open_ends (with mirror, of all copies together) and what was left out: compare the size with what the part should measure), "
-        "{type:'text', at, text, height, angle, spacing, font, bold, arc: {center:[x, y], radius, angle (deg, where the text is centred), direction:'cw'|'ccw'}} (part number marking, at = start of the baseline, characters are spaced from their measured outlines, spacing scales the gap between them, default 1.0, font a Windows font name such as 'Arial' or a stencil font; extrude-cut it about 0.3 mm). "
+        "{type:'text', at, text, height, angle, spacing, font, bold, arc: {center:[x, y], radius, angle (deg, where the text is centred), direction:'cw'|'ccw'}, "
+        "along:'edge@x,y,z'|'seg@x,y'} (part number marking; along: follows an edge in the sketch plane or a curve of this sketch, centred on it or, with at, at the point nearest to at, reading left to right; "
+        "side:'above'|'below' the curve, offset (mm from it, default 0.3 height), reverse:true; at = start of the baseline, characters are spaced from their measured outlines, spacing scales the gap between them, default 1.0, font a Windows font name such as 'Arial' or a stencil font; extrude-cut it about 0.3 mm). "
         "Any entity can carry construction:true to make it construction geometry and, in a 2D sketch, "
         "mirror:'left_right' | 'up_down' | 'both' to add copies mirrored about the sketch axes (not text or equation). In a 3D sketch (start_sketch on='3d') points are [x, y, z] in model mm "
         "and the types are line, centerline, polyline (radius bends the corners, for tube and harness runs), arc {start, mid, end}, spline, equation and point."))],
@@ -1824,7 +1992,7 @@ def _check(sk: Any, limit: int = 20) -> dict:
 def list_sketch(
     sketch: Annotated[str | None, Field(description="Sketch name; default is the open sketch.")] = None,
     near: Annotated[list[float] | None, Field(description="Sort by distance from this sketch point [x, y] (mm; [x, y, z] model mm in a 3D sketch).")] = None,
-    limit: Annotated[int, Field(ge=1, le=500)] = 100,
+    limit: Annotated[int, Field(ge=1, le=500, description="At most this many segments and points; the counts in the result are the numbers there are.")] = 100,
     relations: Annotated[bool | Literal["over_defining", "dangling"], Field(description="Also list the relations and dimensions with their items and values ('rel:N' and 'dim:D1' for modify_sketch delete), and which segments and points are still under_defined. 'over_defining' or 'dangling' lists only those at fault.")] = False,
     check: Annotated[bool, Field(description="Also say whether the sketch does for extrude and revolve and what is wrong: open ends with their gaps, crossings, segments drawn twice, contours (2D sketches).")] = False,
 ) -> dict:

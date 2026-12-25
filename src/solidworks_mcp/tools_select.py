@@ -127,12 +127,15 @@ def what_changed(then: dict[str, Any], now: dict[str, Any]) -> str | None:
     return None
 
 
-def remember(doc: Any, captured: tuple[int, int], box: tuple[float, float, float, float], size: tuple[int, int]) -> Picture | None:
+def remember(doc: Any, captured: tuple[int, int], box: tuple[float, float, float, float], size: tuple[int, int], cut: bool = False) -> Picture | None:
     """Keep what a screenshot shows for `pick`. A picture that cannot be read back later is no reason to fail now."""
     global LAST, WHY_NOT
     LAST = None
     if doc_kind(doc) == "drawing":
         WHY_NOT = "The last screenshot shows a drawing, and pick works in parts and assemblies. Take one of the model."
+        return None
+    if cut:
+        WHY_NOT = "The last screenshot was cut open with section=, and what it shows cannot be picked. Take one without section."
         return None
     try:
         LAST = Picture(_name(doc), state_of(doc), captured, box, size)

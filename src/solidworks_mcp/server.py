@@ -67,7 +67,7 @@ does what, with the details left out here. Choose missing numbers yourself, stat
 8. Output: save_document (replaces an existing SolidWorks file only with overwrite=true), export, create_drawing and the view,
    dimension and table tools, drawing_check before a drawing goes out, release (dry_run=true first) for issued revisions.
 
-A call that fails leaves nothing behind unless it says so; undo and feature_action(action='delete') take back what succeeded.
+A call that fails leaves nothing behind unless it says so; feature_action(action='delete'), and undo in a part, take back what succeeded.
 A memory_warning means that Windows is nearly out of memory: save at once and tell the user.
 Results are proposals for an engineer to review; check every model and drawing before release.
 """

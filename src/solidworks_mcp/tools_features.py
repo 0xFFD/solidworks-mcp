@@ -414,7 +414,7 @@ def extrude(
     reverse: Annotated[bool, Field(description="Extrude to the other side of the sketch plane.")] = False,
     depth2: Annotated[float | None, Field(ge=0, description="Also extrude this far in the opposite direction (blind); not with midplane or through_all_both.")] = None,
     draft: Annotated[float, Field(description="Draft angle in degrees (0 for none; negative drafts the other way, as draft_outward does).")] = 0.0,
-    draft_outward: bool = False,
+    draft_outward: Annotated[bool, Field(description="With draft: the walls lean outward, so the end is larger than the sketch.")] = False,
     merge: Annotated[bool, Field(description="Merge with existing bodies (bosses only).")] = True,
     up_to: Annotated[str | None, Field(description="Where to stop: 'face@x,y,z' (flat or curved), 'plane:Name', 'body:Name' or 'vertex@x,y,z'. A face or body has to cover the whole profile. Sets end='up_to'.")] = None,
     offset: Annotated[float, Field(description="With up_to a face or plane: stop this far short of it, mm; negative goes that far past it (a constant floor under a curved skin).")] = 0.0,
@@ -529,9 +529,9 @@ def revolve(
     angle: Annotated[float, Field(description="Revolve angle in degrees.")] = 360.0,
     sketch: Annotated[str | None, Field(description="Sketch name; default is the latest sketch.")] = None,
     axis: Annotated[str | None, Field(description="Axis reference ('axis:Axis1', 'edge:N'); omit when the sketch contains one centerline.")] = None,
-    cut: bool = False,
+    cut: Annotated[bool, Field(description="Remove material instead of adding it.")] = False,
     midplane: Annotated[bool, Field(description="Revolve half the angle each way.")] = False,
-    reverse: bool = False,
+    reverse: Annotated[bool, Field(description="Turn the other way about the axis.")] = False,
     merge: Annotated[bool, Field(description="Merge with existing bodies (bosses only).")] = True,
     thin: Annotated[float | None, Field(gt=0, description="Wall thickness in mm: makes a shell of revolution along the profile's lines instead of filling it. The profile may then be open.")] = None,
     thin_side: ThinSide = "middle",
@@ -594,7 +594,7 @@ def sweep(
     profile: Annotated[str | None, Field(description="Profile: a closed sketch or a planar face ('face@x,y,z'). Omit and give circular_diameter for a round section (tubes, ducts, harness runs).")] = None,
     circular_diameter: Annotated[float | None, Field(description="Diameter in mm of a circular profile swept along the path.")] = None,
     guides: Annotated[list[str] | None, Field(description="Optional guide curves (sketch names or edges).")] = None,
-    cut: bool = False,
+    cut: Annotated[bool, Field(description="Remove material along the path instead of adding it.")] = False,
     twist: Annotated[float, Field(description="Constant twist along the path, degrees.")] = 0.0,
     thin: Annotated[float | None, Field(gt=0, description="With circular_diameter: hollow, with this wall thickness in mm inside the diameter (a tube). edit_feature(diameter=) then sets the bore.")] = None,
     merge: Annotated[bool, Field(description="Merge with the bodies it touches (bosses only).")] = True,
@@ -638,11 +638,11 @@ def helix(
     revolutions: Annotated[float | None, Field(description="Number of turns.")] = None,
     height: Annotated[float | None, Field(description="Total height in mm. Give two of pitch, revolutions and height.")] = None,
     sketch: Annotated[str | None, Field(description="Sketch holding exactly one circle (its diameter is the helix diameter); default is the latest sketch.")] = None,
-    clockwise: bool = False,
+    clockwise: Annotated[bool, Field(description="Turn the other way round the circle. By itself this makes a left-hand thread instead of the usual right-hand one (hand in the result says which); reverse=true swaps the two.")] = False,
     reverse: Annotated[bool, Field(description="Grow the helix to the other side of the sketch plane.")] = False,
     start_angle: Annotated[float, Field(description="Angle in degrees where the helix starts on the circle (0 = sketch +X on the Front plane; other planes can differ, start_point in the result says where it is).")] = 0.0,
     taper_angle: Annotated[float, Field(description="Taper in degrees for a conical helix (0 for none).")] = 0.0,
-    taper_outward: bool = False,
+    taper_outward: Annotated[bool, Field(description="With taper_angle: the helix gets wider instead of narrower.")] = False,
     spiral: Annotated[bool, Field(description="Flat spiral in the sketch plane instead (pitch = radial growth per turn).")] = False,
 ) -> dict:
     """Helix or spiral curve from a sketched circle, used as a sweep path for springs, coils, augers
@@ -679,7 +679,7 @@ def helix(
     out.pop("volume_mm3", None)
     out.update(pitch=pitch, revolutions=revolutions, height=None if spiral else height)
     try:
-        out.update(_helix_ends(g.feature_by_name(doc, out["feature"])))
+        out.update(_helix_ends(g.feature_by_name(doc, out["feature"]), revolutions))
         out["hint"] = ("Sketch the sweep profile centred on start_point, on a plane through the helix axis and start_point "
                        "(a default plane when start_point lies on one; otherwise ref_plane).")
     except Exception:
@@ -687,22 +687,28 @@ def helix(
     return out
 
 
-def _helix_ends(feat: Any) -> dict[str, list[float]]:
-    """Where the curve starts and which way it leaves, so the sweep profile can be placed there."""
+def _helix_ends(feat: Any, turns: float) -> dict[str, Any]:
+    """Where the curve starts and which way it leaves, so the sweep profile can be placed there, and whether it winds like a
+    right-hand thread: then the box of the steps between four points of its first part of a turn has a positive volume."""
     edge = SW.cast(SW.cast(feat.GetSpecificFeature2(), "IReferenceCurve").GetFirstSegment(), "IEdge")
     prm = SW.cast(edge.GetCurveParams3(), "ICurveParamData")
-    tan = list(SW.cast(edge.GetCurve(), "ICurve").Evaluate2(prm.UMinValue, 1))[3:6]
+    curve = SW.cast(edge.GetCurve(), "ICurve")
+    tan = list(curve.Evaluate2(prm.UMinValue, 1))[3:6]
+    at = [list(curve.Evaluate2(prm.UMinValue + (prm.UMaxValue - prm.UMinValue) * k * min(0.1 / turns, 1 / 3), 0))[:3] for k in range(4)]
+    a, b, c = ([q - p for p, q in zip(at[0], x)] for x in at[1:])
+    box = sum(x * y for x, y in zip(a, (b[1] * c[2] - b[2] * c[1], b[2] * c[0] - b[0] * c[2], b[0] * c[1] - b[1] * c[0])))
+    flat = abs(box) < 1e-6 * math.hypot(*a) * math.hypot(*b) * math.hypot(*c)  # a spiral has no hand
     n = math.sqrt(sum(c * c for c in tan)) or 1.0
     return {"start_point": [round(to_mm(c), 4) + 0.0 for c in list(prm.StartPoint)[:3]],
             "end_point": [round(to_mm(c), 4) + 0.0 for c in list(prm.EndPoint)[:3]],
-            "start_tangent": [round(c / n, 4) + 0.0 for c in tan]}
+            "start_tangent": [round(c / n, 4) + 0.0 for c in tan], **({} if flat else {"hand": "right" if box > 0 else "left"})}
 
 
 def _helix_facts(feat: Any) -> dict[str, Any]:
     data = SW.cast(feat.GetDefinition(), "IHelixFeatureData")
     out: dict[str, Any] = {"pitch": round(to_mm(data.Pitch), 6), "revolutions": round(data.Revolution, 6),
                            "height": None if data.DefinedBy == SW.C.swHelixDefinedBySpiral else round(to_mm(data.Height), 6)}
-    return {**out, **_helix_ends(feat)}
+    return {**out, **_helix_ends(feat, data.Revolution)}
 
 
 _End = Literal["free", "normal", "tangent"]
@@ -723,7 +729,7 @@ def _check_ends(closed: bool, ends: tuple[str, str], lengths: tuple[float, float
 def loft(
     profiles: Annotated[list[str], Field(description="Two or more profile sketches (or planar faces, 'face@x,y,z') in order.")],
     guides: Annotated[list[str] | None, Field(description="Optional guide curves (sketch names or edges).")] = None,
-    cut: bool = False,
+    cut: Annotated[bool, Field(description="Remove material between the profiles instead of adding it.")] = False,
     closed: Annotated[bool, Field(description="Close the loft back to the first profile.")] = False,
     start: Annotated[_End, Field(description=(
         "How it leaves the first profile: 'free'; 'normal': square to the profile's plane; 'tangent': on from the walls round it without a crease "
@@ -953,7 +959,7 @@ def fillet(
     faces2: Annotated[list[str] | None, Field(description="Face fillet: the second face set.")] = None,
     distance2: Annotated[float | None, Field(description="Constant: makes an asymmetric fillet with legs radius and distance2 (mm).")] = None,
     conic_rho: Annotated[float | None, Field(gt=0, lt=1, description="Constant: conic profile with this rho instead of a circular arc (0.5 is a parabola, below is flatter, above is fuller).")] = None,
-    tangent_propagation: bool = True,
+    tangent_propagation: Annotated[bool, Field(description="Go on along the edges that run on tangentially.")] = True,
     setback: Annotated[list[dict[str, Any]] | None, Field(description=(
         "Constant: setback corners where three or more filleted edges meet, [{vertex: [x, y, z], distance: mm}]; the blend "
         "starts that far back along each edge for a smoother corner (castings, machined pockets). SolidWorks takes them without tangent "
@@ -1144,7 +1150,7 @@ def chamfer(
     faces: Annotated[list[str] | None, Field(description="Chamfer every edge of these faces.")] = None,
     angle: Annotated[float | None, Field(description="Angle in degrees for a distance x angle chamfer (default 45).")] = 45.0,
     distance2: Annotated[float | None, Field(description="Second distance for a distance x distance chamfer (overrides angle).")] = None,
-    flip: bool = False,
+    flip: Annotated[bool, Field(description="Swap the two faces, when the sides of the chamfer differ (an angle other than 45, or distance2).")] = False,
 ) -> dict:
     """Edge chamfer: distance x angle, or distance x distance."""
     doc = SW.active("part")
@@ -1165,7 +1171,7 @@ def chamfer(
 def shell(
     thickness: Annotated[float, Field(description="Wall thickness in mm.")],
     remove_faces: Annotated[list[str] | None, Field(description="Faces to open up; omit for a closed hollow body.")] = None,
-    outward: bool = False,
+    outward: Annotated[bool, Field(description="Add the wall on the outside, so that the solid becomes the hollow and the outside grows.")] = False,
 ) -> dict:
     """Hollow the part with a uniform wall."""
     doc = SW.active("part")
@@ -1607,7 +1613,16 @@ def hole(
         if own:  # named after a screw it would mislead
             name = f"Ø{diameter:g} Hole" if kind == "simple" else f"{kind.capitalize()} {' x '.join(f'{v:g}' for v in own.values())} Hole"
             feat.Name = next(n for i in range(1, 10000) if g.feature_by_name(doc, n := f"{name}{i}") is None)
+        if kind == "tapped" and not cosmetic_thread:  # HoleWizard5 draws one whatever it is told
+            data = _hole_data(feat)
+            data.AccessSelections(doc, None)
+            data.CosmeticThreadType = C.swCosmeticThreadNone
+            if not feat.ModifyDefinition(data, doc, None):
+                data.ReleaseSelectionAccess()
+                raise SwError("SolidWorks did not leave out the cosmetic thread, so nothing was created.")
         out = result(doc, feat, "hole")
+    if kind == "tapped":
+        out["cosmetic_thread"] = _hole_data(feat).CosmeticThreadType != C.swCosmeticThreadNone
     if own:
         out["own_sizes"] = own
     out["holes"] = len(pts)
@@ -1850,11 +1865,11 @@ def linear_pattern(
     direction: Annotated[str, Field(description="Direction: a linear edge, axis, or plane/planar face (its normal).")],
     count: Annotated[int, Field(ge=2, description="Instances in direction 1, including the seed.")],
     spacing: Annotated[float, Field(description="Spacing in mm.")],
-    reverse: bool = False,
+    reverse: Annotated[bool, Field(description="Go the other way along direction.")] = False,
     direction2: Annotated[str | None, Field(description="Optional second direction.")] = None,
     count2: Annotated[int, Field(ge=1, description="Instances in direction 2, including the seed.")] = 1,
     spacing2: Annotated[float, Field(description="Spacing in direction 2, mm.")] = 0.0,
-    reverse2: bool = False,
+    reverse2: Annotated[bool, Field(description="Go the other way along direction2.")] = False,
     skip: Skip = None,
 ) -> dict:
     """Linear (or rectangular) pattern of features or bodies, with instances left out where skip says."""
@@ -1902,8 +1917,8 @@ def circular_pattern(
     axis: Annotated[str, Field(description="Axis, cylindrical face or circular edge.")],
     count: Annotated[int, Field(ge=2, description="Total instances including the seed.")],
     angle: Annotated[float, Field(description="Total angle in degrees when equal_spacing, otherwise the angle between instances.")] = 360.0,
-    equal_spacing: bool = True,
-    reverse: bool = False,
+    equal_spacing: Annotated[bool, Field(description="true: the instances share angle evenly (at 360 without one on top of the seed); false: angle is the step from one instance to the next.")] = True,
+    reverse: Annotated[bool, Field(description="Go round the axis the other way.")] = False,
     skip: Annotated[list[int] | None, Field(description="Instances to leave out, counted from 1 with the seed as the first, e.g. [3]. With symmetric only on the side the pattern turns to: 2 to (count+1)/2.")] = None,
     symmetric: Annotated[bool, Field(description="Put the seed in the middle, with as many instances on either side of it (count is odd then): count=5, angle=80 stands at -40, -20, 0, 20 and 40 degrees.")] = False,
 ) -> dict:
@@ -2615,6 +2630,8 @@ def _definition_now(feat: Any, iface: str) -> dict[str, Any]:
     out: dict[str, Any] = {n: (to_deg if n == "angle" else to_mm)(getattr(data, prop)) for n, prop in _MEASURES.get(iface, {}).items()}
     if iface in _TURNED_ROUND:
         out["reverse"] = bool(getattr(data, _TURNED_ROUND[iface]))
+    if iface == "IBaseFlangeFeatureData" and _half_each_way(data):
+        out["depth"] *= 2
     if iface == "ISurfExtrudeFeatureData":
         out["depth"] = to_mm(data.GetDepth(True))
     if iface == "ICurveDrivenPatternFeatureData":
@@ -2658,8 +2675,16 @@ def _set_measures(iface: str, data: Any, given: dict[str, float]) -> list[str]:
             raise SwError(f"{n} must be above 0{' and below 180 degrees' if n == 'angle' else ''}, got {given[n]:g}." + (" reverse goes the other way." if iface in _TURNED_ROUND else ""))
         if n == "radius" and iface != "IBaseFlangeFeatureData":  # the base flange has the part's own radius
             data.UseDefaultBendRadius = False
+        if n == "depth" and iface == "IBaseFlangeFeatureData" and _half_each_way(data):
+            data.D1OffsetDistance = data.D2OffsetDistance = mm(given[n]) / 2
+            continue
         setattr(data, _MEASURES[iface][n], (rad if n == "angle" else mm)(given[n]))
     return names
+
+
+def _half_each_way(data: Any) -> bool:
+    """Whether a sheet metal base goes the same way out to both sides of its sketch (sheet_metal_base(midplane=true))."""
+    return data.OffsetDirections == 2 and abs(data.D1OffsetDistance - data.D2OffsetDistance) < 1e-9
 
 
 def _check_earlier(doc: Any, feat: Any, names: list[str]) -> None:
@@ -3707,13 +3732,14 @@ def _knit(doc: Any, bodies: list[str] | None, form_solid: bool, tolerance: float
     picked = _select_bodies(doc, bodies, 1)
     if len(picked) < 2 and not form_solid:
         raise SwError("Knit needs two or more surface bodies.")
-    # forming a solid only happens with the gap filters on
-    f = doc.FeatureManager.InsertSewRefSurface(form_solid, form_solid, True, mm(tolerance), mm(tolerance))
+    # without the gap filters the tolerance counts for nothing (any gap up to 0.1 mm is closed) and no solid is formed; with
+    # them faces in one plane are merged into one unless that is switched off
+    f = doc.FeatureManager.InsertSewRefSurface(True, form_solid, form_solid, mm(tolerance), mm(tolerance))
     out = result(doc, f, "surface knit", "The surfaces must meet along shared edges (within the tolerance).")
     after_s, after_solid = len(g.surface_bodies(doc)), len(g.bodies(doc))
     out.update(surface_bodies=after_s, solid_bodies=after_solid, solid=after_solid > before_solid)
     if not out["solid"] and len(picked) > 1 and after_s >= before_s:
-        raise SwError("The surfaces were not joined; they must share edges within the tolerance.")
+        raise SwError(f"The surfaces were not joined; they must share edges within the tolerance ({tolerance:g} mm)." + (" tolerance=0.1 closes the widest gaps that SolidWorks knits." if tolerance < 0.1 else ""))
     return out
 
 

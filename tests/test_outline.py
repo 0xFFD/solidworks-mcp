@@ -549,6 +549,70 @@ def test_what_the_entity_refuses(drawn, more, message):
     assert not log
 
 
+# ------------------------------------------------------------------------------------------ text along a curve
+
+
+def _arc_points(r, start, turn, n=720):
+    return [(r * math.cos(math.radians(start + turn * k / n)), r * math.sin(math.radians(start + turn * k / n))) for k in range(n + 1)]
+
+
+def test_letters_stand_square_to_the_curve():
+    quarter = _arc_points(30, 90, -90)  # clockwise over the top: the letters stand outside
+    line = shapes.letter_line(quarter, False, 0)
+    assert line[-1][0] == pytest.approx(15 * math.pi, rel=1e-5) and math.degrees(line[0][3] - line[-1][3]) == pytest.approx(90, abs=1e-3)
+    x, y, angle = shapes.at_length(line, 7.5 * math.pi)
+    assert (x, y, math.degrees(angle)) == pytest.approx((30 * math.sqrt(0.5), 30 * math.sqrt(0.5), -45), abs=1e-3)
+    assert shapes.bend_to_letters(line, 0, 20) == (math.inf, pytest.approx(30, rel=1e-3))
+    out = shapes.letter_line(quarter, False, 2)  # 2 mm outside it is longer
+    assert out[-1][0] == pytest.approx(16 * math.pi, rel=1e-5) and out[360][1:3] == pytest.approx((32 * math.sqrt(0.5),) * 2, abs=1e-3)
+    inner = shapes.letter_line(quarter[::-1], False, 5)  # the other way round the letters stand inside
+    assert inner[-1][0] == pytest.approx(12.5 * math.pi, rel=1e-5) and shapes.bend_to_letters(inner, 0, 20)[0] == pytest.approx(25, rel=1e-3)
+    straight = shapes.letter_line([(k * 0.1, 0.0) for k in range(1001)], False, 1)
+    assert [shapes.at_length(straight, s) for s in (0, 25, 100)] == [pytest.approx((s, 1, 0)) for s in (0, 25, 100)] and shapes.bend_to_letters(straight, 0, 100) == (math.inf, math.inf)
+
+
+def test_letters_round_a_closed_curve():
+    ring = _arc_points(10, 0, 360)
+    line = shapes.letter_line(ring, True, -1)
+    total = line[-1][0]
+    assert total == pytest.approx(22 * math.pi, rel=1e-5)
+    assert shapes.at_length(line, total + 3, True) == pytest.approx(shapes.at_length(line, 3, True))
+    assert shapes.at_length(line, -1, True)[:2] == pytest.approx((11 * math.cos(1 / 11), -11 * math.sin(1 / 11)), abs=1e-3)
+    # an oval is tight at its ends only, also when the text runs over the place where the curve starts
+    oval = shapes.letter_line([(40 * math.cos(t), 10 * math.sin(t)) for t in (2 * math.pi * k / 720 for k in range(721))], True, 0)
+    assert shapes.bend_to_letters(oval, -2, 2, True)[0] == pytest.approx(10**2 / 40, rel=0.05)
+    top = shapes.at_length(oval, oval[180][0], True)
+    assert top[:2] == pytest.approx((0, 10), abs=1e-6) and shapes.bend_to_letters(oval, oval[180][0] - 2, oval[180][0] + 2, True)[0] > 100
+    # letters further inside than the curve is wide have no room at all
+    assert shapes.bend_to_letters(shapes.letter_line(ring, True, 12), 0, 1, True)[0] == 0
+
+
+def test_text_goes_along_the_part_of_an_ellipse_that_is_drawn(fake):  # noqa: F811
+    ts, sk = fake()
+    c, a, b, s, e = [(x / 1000, y / 1000) for x, y in HALF]
+    sk.segments = [FakeArc(1, c, s, e, 1, (a, b)), FakeArc(2, c, s, e, -1, (a, b)), FakeArc(3, c, a, a, 1, (a, b)), FakeArc(4, c, a, a, 1, (a, b))]
+    sk.segments[3].pts = (None, None)  # SolidWorks need not have ends for a whole one
+    for k, middle in ((0, (0, 0.01)), (1, (0, -0.01))):
+        pts, closed = ts._curve_points(sk, f"seg:{k}")
+        assert not closed and [*pts[0], *pts[len(pts) // 2], *pts[-1]] == pytest.approx([*s, *middle, *e]) and len(pts) > 300
+    for k in (2, 3):
+        pts, closed = ts._curve_points(sk, f"seg:{k}")
+        assert closed and {round(1e3 * f(p[i] for p in pts), 6) + 0.0 for i in (0, 1) for f in (min, max)} == {-20, 20, -10, 10}
+
+
+def test_which_text_follows_a_curve(drawn):
+    ts, _, _ = drawn
+    text = {"type": "text", "text": "A", "along": "seg@0,0"}
+    assert ts._with_drawing(text) == {**text, "_along": {}} and "_along" not in text
+    with pytest.raises(SwError, match="one of arc, along and angle"):
+        ts._with_drawing({**text, "angle": 30})
+    with pytest.raises(SwError, match="text: side, offset go with along"):
+        ts._with_drawing({"type": "text", "text": "A", "at": [0, 0], "side": "below", "offset": 2})
+    for more, message in (({"text": " "}, "non-empty"), ({"side": "left"}, "side 'above' or 'below'"), ({"offset": -1}, "at least 0"), ({"height": 0}, "above 0")):
+        with pytest.raises(SwError, match=message):
+            ts._text_along(None, None, {**text, **more})
+
+
 # ------------------------------------------------------------------------------------------ profiles with parts of ellipses
 
 

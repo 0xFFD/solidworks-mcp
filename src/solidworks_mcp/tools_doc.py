@@ -1413,7 +1413,7 @@ def materials() -> list[dict]:
 @tool(READ_ONLY)
 def list_materials(
     search: Annotated[str | None, Field(description="Case-insensitive text to match in the material or class name, e.g. '7075', 'titanium', 'CFRP', 'PA12', 'generic'; everyday names such as 'carbon fibre', 'kevlar' or 'fibreglass' also find their technical names.")] = None,
-    limit: Annotated[int, Field(ge=1, le=500)] = 60,
+    limit: Annotated[int, Field(ge=1, le=500, description="At most this many rows; count in the result is the number there are.")] = 60,
 ) -> dict:
     """Materials available in the SolidWorks material databases, with density, yield and tensile strength.
     Includes a bundled 'aerospace materials' database of generic composites and engineering polymers
@@ -1440,6 +1440,25 @@ def _material_terms(search: str) -> list[str]:
     return [s] + [t for key, alts in _MATERIAL_SYNONYMS.items() if key == s or key in s for t in alts]
 
 
+def _material_named(name: str, database: str | None) -> dict:
+    """The entry of the material databases with this name, in one of them when that is given. SolidWorks says nothing about a
+    database it does not have."""
+    global _MATERIALS
+    for fresh in (False, True):
+        if fresh:  # it may have been put into its folder since they were read
+            _MATERIALS = None
+        found = [m for m in materials() if database is None or m["database"].lower() == database.lower().removesuffix(".sldmat")]
+        if hit := next((m for m in found if (m["name"] or "").lower() == name.lower()), None):
+            return hit
+        # '6061-T6' -> '6061-T6 (SS)': accept a name that matches exactly one entry up to its suffix
+        if len(starts := [m for m in found if (m["name"] or "").lower().startswith(name.lower().strip() + " ")]) == 1:
+            return starts[0]
+    if not found:
+        raise SwError(f"No material database '{database}'. There are: {', '.join(sorted({m['database'] for m in materials()}))}.")
+    near = [m["name"] for m in found if name.lower()[:4] in (m["name"] or "").lower()][:10]
+    raise SwError(f"No material named '{name}'{f' in {database}' if database else ''}. Similar: {near}. Use list_materials(search=...).")
+
+
 @tool(WRITES)
 def set_material(
     name: Annotated[str, Field(description="Exact material name from list_materials, e.g. '7075-T6 (SN)', 'Ti-6Al-4VSolution treated and aged (SS)' or 'CFRP plate quasi-isotropic (generic)'.")] = "",
@@ -1453,17 +1472,8 @@ def set_material(
         raise SwError("Give the material name, e.g. set_material(name='6061-T6 (SS)').")
     doc = SW.active("part")
     requested = name
-    if database is None:
-        hit = next((m for m in materials() if (m["name"] or "").lower() == name.lower()), None)
-        if hit is None:
-            # '6061-T6' -> '6061-T6 (SS)': accept a name that matches exactly one entry up to its suffix
-            starts = [m for m in materials() if (m["name"] or "").lower().startswith(name.lower().strip() + " ")]
-            if len(starts) == 1:
-                hit = starts[0]
-        if hit is None:
-            near = [m["name"] for m in materials() if name.lower()[:4] in (m["name"] or "").lower()][:10]
-            raise SwError(f"No material named '{name}'. Similar: {near}. Use list_materials(search=...).")
-        name, database = hit["name"], hit["database"]
+    hit = _material_named(name, database)
+    name, database = hit["name"], hit["database"]
     edited = None
     if database.lower() == BUNDLED_DB.stem.lower():
         copy, differs = ensure_bundled_materials()

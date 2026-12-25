@@ -30,7 +30,8 @@ All notable changes to this project are documented here. The format follows
   the features built on it; when some lose their faces the part is put back, unless `keep_broken=true`. `mesh_as`
   makes meshes solids (the default), surfaces or graphics; `mesh_units` is the unit of an STL.
 - **Working with the user.** `selection` reads what the user has selected in SolidWorks, highlights things there, and
-  turns pixels of the last screenshot into references. `screenshot(labels=...)` numbers faces, holes or components.
+  turns pixels of the last screenshot into references. `screenshot(labels=...)` numbers faces, holes or components, and
+  `screenshot(section=...)` cuts the model open for the picture, to look at walls, blind holes and fits.
 - **Tubes.** `tube_route` models a bent tube, pipe, rod or harness run from corner points and bend radii, with cut
   length and bend table (XYZ and LRA, also as CSV); `action='table'` reads the table off a modelled or imported tube.
 - **Extrude, revolve, sweep.** `extrude` stops at a face, plane, body or corner (`up_to`), short of it or past it
@@ -238,7 +239,8 @@ All notable changes to this project are documented here. The format follows
   dialog that blocked the server. `delete` could reach features outside the sketch. `insert_block` placed old versions
   of changed files.
 - **Holes.** `fit` was ignored for plain holes, and 'Ø4' or 'Ø5' could drill 0.4 or 47 mm; a hole is kept only in the
-  size asked for (`diameter_mm`). Through holes keep `thread_depth`, and `edit_feature` keeps the fit.
+  size asked for (`diameter_mm`). Through holes keep `thread_depth`, `edit_feature` keeps the fit, and
+  `cosmetic_thread=false` leaves the thread out.
 - **Features.** `edit_feature` changed nothing for a depth on a through-all cut or an angle on a two-distance chamfer.
   A negative plane offset was taken as 0, and `move_body` lost the shift when it also turned. `fillet` warns when a
   radius swallows the face beside it, and takes the start of an edge from its start vertex.
@@ -246,10 +248,12 @@ All notable changes to this project are documented here. The format follows
   too; `move_faces` opened half of a split bore. STL and 3MF files came in without mass.
 - **Surfaces and moulds.** `trim_surface` refused trims where the point to keep lies in the bounding boxes of both
   pieces. `fill_surface(knit=true)` failed on a skin that is still open and took in surfaces the patch does not meet.
-  Shrinkage moved the base off the parting plane.
+  Shrinkage moved the base off the parting plane. `knit_surfaces` closed every gap up to 0.1 mm, whatever `tolerance` said.
 - **Sheet metal.** `edge_flange` reported flanges without material and made faulty bodies on edges that meet; `jog`
   failed on short landings; `forming_tool` ignored `flip`. `flat_pattern` gave too large a blank for tilted sheets and
-  left out all but the first body. A second `sheet_metal_base` changed the first sheet.
+  left out all but the first body. A second `sheet_metal_base` changed the first sheet. `sketched_bend` and `jog` bent
+  with K-factor 0.5 instead of the sheet's, `midplane` and the `reverse` of `hem` did nothing, and
+  `convert_to_sheet_metal` missed walls in sound trays.
 - **Gauge tables** by bend angle or in inches were misread; fractions (7/64) are read now, and gauges that cannot be
   read are refused or listed (`unread`).
 - **Weldments.** `cut_list` gave lengths in the document's unit as mm. `end_cap` capped walls with holes in them.
@@ -257,6 +261,8 @@ All notable changes to this project are documented here. The format follows
 - **Assemblies.** `insert_component` left a window open for each part, `feature_action` did nothing on components,
   `add_mate` dropped `alignment` for hinge, slot and screw mates, and path mates misplaced chains of curves that were
   not on the Front plane.
+- **Undo.** `undo` reported steps that SolidWorks had not taken back, such as mates, components and what is drawn in an
+  open sketch. It names what went and what came back now, or says that nothing did.
 - **Motion.** `motion_study` lost whole turns and read 270 degrees as 90 the other way, and nothing moved with limit
   mates; they are off during the study now, and passed limits are named. Later mates could go into the study.
 - **Tolerance stacks.** With numbers only, `tolerance_stack` no longer needs SolidWorks. The worst case of a formula
@@ -283,7 +289,8 @@ All notable changes to this project are documented here. The format follows
 - **Releases.** A release that failed left the revision stamped, and a retry added a second row; it is taken back now.
   The first view's model was released whatever was active, and B after A1 was refused.
 - **Properties and equations.** Date, Number and Yes/No properties could end up empty. `equations` flagged SW-Mass and
-  custom properties as missing; it names the unit of its values. `set_dimensions` took pattern counts as mm.
+  custom properties as missing; it names the unit of its values. `set_dimensions` took pattern counts as mm, and
+  `set_material` a `database` that does not exist.
 - **Configurations.** `configuration_table` changed the active configuration and showed 0 for a dimension without a
   value in a configuration. `feature_action(action='unsuppress')` brings back only what is named and lists the rest in
   `still_suppressed`.

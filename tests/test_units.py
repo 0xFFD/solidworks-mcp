@@ -189,6 +189,9 @@ def test_tools_registered_with_annotations():
 
     tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
     assert len(tools) >= 50
+    for name, t in tools.items():
+        blank = [k for k, p in (getattr(t, "input_schema", None) or t.inputSchema)["properties"].items() if not p.get("description")]
+        assert not blank, f"say what {', '.join(blank)} of {name} does"
     for name in ("sw_info", "list_faces", "mass_properties", "screenshot", "check_geometry", "list_materials", "list_sketch", "list_bodies"):
         assert tools[name].annotations.read_only_hint is True, name
     for name in ("close_document", "feature_action", "undo", "delete_body", "configurations"):
@@ -489,3 +492,34 @@ def test_solidworks_is_started_with_windir(monkeypatch):
         assert thread.run(lambda: os.environ.get("windir")) == os.environ["SystemRoot"]
     finally:
         thread._pool.shutdown()
+
+
+def test_undo_says_what_it_took_back(monkeypatch):
+    """SolidWorks answers nothing, and has no step for much of what a program does: only a look at the model tells."""
+    from types import SimpleNamespace
+
+    from solidworks_mcp import tools_inspect as ti
+
+    feature = lambda n: SimpleNamespace(Name=n)
+    doc = SimpleNamespace(names=["Sketch1", "Boss1", "Fillet1"], stamp=5, drawn=None, mates=[], at=0.0)
+    doc.GetUpdateStamp = lambda: doc.stamp
+    doc.GetActiveSketch2 = lambda: doc.drawn and SimpleNamespace(GetSketchSegments=lambda: doc.drawn, GetSketchPoints2=lambda: None)
+    doc.FeatureByPositionReverse = lambda i: feature(doc.names[-1])
+    monkeypatch.setattr(ti, "SW", SimpleNamespace(active=lambda: doc, cast=lambda obj, name: obj))
+    monkeypatch.setattr(ti, "doc_kind", lambda d: "assembly" if doc.mates else "part")
+    monkeypatch.setattr(ti.g, "iter_features", lambda d: map(feature, doc.names))
+    monkeypatch.setattr(ti.g, "mates", lambda d: doc.mates)
+    monkeypatch.setattr(ti.g, "components", lambda d: [SimpleNamespace(Name2="b-1", Transform2=SimpleNamespace(ArrayData=(doc.at,)))])
+
+    def taking(**new):
+        doc.EditUndo2 = lambda n: vars(doc).update(new)
+        return ti.undo(2)
+
+    assert taking(names=["Sketch1", "Boss1"], stamp=6) == {"undone_steps": 2, "last_feature": "Boss1", "removed": ["Fillet1"]}
+    assert taking(names=["Sketch1", "Boss1", "Cut1"], stamp=7)["restored"] == ["Cut1"]
+    assert "warning" not in taking(stamp=8)  # a dimension is back
+    doc.drawn = [1, 2]
+    assert "modify_sketch" in taking()["warning"] and "warning" not in taking(drawn=[1])
+    doc.mates = [feature("Distance1")]
+    out = taking()
+    assert out["undone_steps"] == 0 and "no undo step" in out["warning"] and "warning" not in taking(at=0.01)

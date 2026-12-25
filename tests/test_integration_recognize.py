@@ -389,3 +389,41 @@ def test_picks_in_a_picture_of_an_assembly(tmp_path: Path):
             await c.call("close_document", save=False)
 
     run(tmp_path, body)
+
+
+def test_a_picture_cut_open(tmp_path: Path):
+    """section shows the inside for one picture; the view, the model and its unsaved-changes flag are as before."""
+
+    async def body(c: Session):
+        await block(c, 100, 60, 20)
+        try:
+            await outline(c, "face@0,20,0", {"type": "circle", "center": [0, 0], "radius": 10})
+            await c.call("extrude", cut=True, depth=10)
+            await c.call("save_document", path="p.sldprt")
+            _, images = await c.call("screenshot", view="front")
+            whole = picture(images)
+            volume = (await c.call("mass_properties"))["volume_mm3"]
+            meta, images = await c.call("screenshot", view="front", section="plane:Front")
+            cut = picture(images)
+            assert meta["section"] == {"plane": "plane:Front", "offset": 0}
+            changed = lambda x, y: max(abs(a - b) for a, b in zip(cut.getpixel((x, y)), whole.getpixel((x, y)))) > 12
+            px = cut.width * 0.88 / 100  # the 100 mm wide block fills the picture but for its margins
+            x, y = cut.width / 2, cut.height / 2
+            across = [cut.getpixel((round(x + d * px), round(y - 5 * px))) for d in (-20, 0, 20)]  # material, pocket, material
+            assert across[0] == across[2] != across[1] and changed(round(x), round(y - 5 * px)) and not changed(round(x), round(y + 5 * px))  # in the pocket, and below it
+            assert "out of date" not in (said := await c.fails("selection", action="pick", points=[[500, 350]])) and "cut open" in said
+            assert "from -30 to 30 mm" in await c.fails("screenshot", view="front", section="plane:Front", section_offset=50)
+            # the pocket is 20 wide in its middle, 12 wide 8 off it and gone 15 off; with the other side kept it shows from behind
+            for view, offset, flip, half in (("front", 8, False, 6), ("front", -8, False, 6), ("front", 15, False, 0), ("front", 0, True, 0), ("back", 0, True, 10)):
+                _, images = await c.call("screenshot", view=view, section="plane:Front", section_offset=offset, section_flip=flip)
+                deep = picture(images)
+                row = [deep.getpixel((i, round(y - 5 * px))) for i in range(round(x - 15 * px), round(x + 15 * px))]
+                assert sum(p != row[0] for p in row) / px == pytest.approx(2 * half, abs=1), (view, offset, flip)
+            _, images = await c.call("screenshot", view="front")
+            assert picture(images).tobytes() == whole.tobytes()
+            assert (await c.call("mass_properties"))["volume_mm3"] == volume
+            assert not next(d for d in (await c.call("sw_info"))["documents"] if d["title"].lower().startswith("p")).get("unsaved_changes")
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)

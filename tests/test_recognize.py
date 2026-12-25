@@ -11,6 +11,7 @@ import pytest
 
 from solidworks_mcp import geometry as g
 from solidworks_mcp import registry
+from solidworks_mcp import tools_inspect as ti
 from solidworks_mcp import tools_recognize as rec
 from solidworks_mcp import tools_select as sel
 from solidworks_mcp.com import SW
@@ -884,3 +885,67 @@ def test_picking_only_looks(tmp_path, monkeypatch):
     for name in ("selection", "recognize_features"):
         with pytest.raises(SwError, match="tried to connect"):  # not refused in read-only mode: it goes on to SolidWorks
             next(t for t, _ in registry.TOOLS if t.__name__ == name)()
+
+
+class Views:
+    """A model window that a section view can be opened in."""
+
+    def __init__(self, cuts=True, stays=False):
+        self.cuts, self.stays, self.open = cuts, stays, None
+
+    def GetSectionViewData(self, name):
+        return self.open
+
+    def CreateSectionView(self, data):
+        self.open = data  # also without a valid cut
+        return self.cuts
+
+    def RemoveSectionView(self):
+        self.open = self.open if self.stays else None
+        return not self.stays
+
+
+def test_a_section_view_is_taken_away_again(monkeypatch):
+    """Whatever happens while the picture is taken, the window is as before, or the caller is told."""
+    monkeypatch.setattr(ti.SW, "cast", lambda obj, name: obj)
+    monkeypatch.setattr(ti, "doc_kind", lambda doc: "part")
+    doc = lambda **k: SimpleNamespace(ModelViewManager=Views(**k), GraphicsRedraw2=lambda: None)
+    d = doc()
+    with ti._cut_open(d, "cut", "plane:Front"):
+        assert d.ModelViewManager.open == "cut"
+    assert d.ModelViewManager.open is None
+    with pytest.raises(ValueError), ti._cut_open(d, "cut", "plane:Front"):
+        raise ValueError
+    assert d.ModelViewManager.open is None
+    d = doc(cuts=False)
+    with pytest.raises(SwError, match="could not cut"), ti._cut_open(d, "cut", "plane:Front"):
+        pass
+    assert d.ModelViewManager.open is None
+    with pytest.raises(SwError, match="did not take"), ti._cut_open(doc(stays=True), "cut", "plane:Front"):
+        pass
+    d = doc()
+    d.ModelViewManager.open = "the user's"
+    with pytest.raises(SwError, match="already open"):
+        ti._section_data(d, "plane:Front", 0, False)
+    with ti._cut_open(d, None, None):
+        pass
+    assert d.ModelViewManager.open == "the user's"
+    d = doc()
+    d.ModelViewManager.CreateSectionViewData = SimpleNamespace
+    named = lambda kind, what: monkeypatch.setattr(ti.g, "resolve", lambda doc, ref: SimpleNamespace(kind=kind, obj=what, component=None))
+    a_plane = SimpleNamespace(GetTypeName2=lambda: "RefPlane", GetSpecificFeature2=lambda: SimpleNamespace(Transform=SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0.004])))
+    monkeypatch.setattr(ti, "bounding_box", lambda: {"min": [-50, 0, -30], "max": [50, 20, 30]})
+    named("feature", a_plane)  # what 'plane:Front' resolves to
+    assert ti._section_data(d, "plane:Front", 5, True).FirstPlane is a_plane
+    for offset in (26, -34, 50):
+        with pytest.raises(SwError, match=f"moved by {offset} mm does not cut the model, which lies from -34 to 26 mm along"):
+            ti._section_data(d, "plane:Front", offset, False)
+    named("face", SimpleNamespace(GetSurface=lambda: SimpleNamespace(IsPlane=lambda: False)))
+    with pytest.raises(SwError, match="neither"):
+        ti._section_data(d, "face@0,0,0", 0, False)
+    named("feature", SimpleNamespace(GetTypeName2=lambda: "Fillet"))
+    with pytest.raises(SwError, match="neither"):
+        ti._section_data(d, "feature:Fillet1", 0, False)
+    for wrong in ({"section_offset": 5.0}, {"section_flip": True}, {"section": "plane:Front", "labels": "faces"}):
+        with pytest.raises(SwError, match="section"):
+            ti.screenshot(**wrong)

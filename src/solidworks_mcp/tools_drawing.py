@@ -2900,7 +2900,7 @@ def auxiliary_view(
     view: Annotated[str, Field(description="Parent view name.")],
     edge: Annotated[str, Field(description="Model edge seen as a line in the parent view; the new view looks perpendicular to it ('edge@x,y,z' in model mm).")],
     label: Annotated[str | None, Field(description="View label letter; default is the next letter free on all sheets, from C.")] = None,
-    flip: bool = False,
+    flip: Annotated[bool, Field(description="Look at the edge from the other side.")] = False,
     position: Annotated[list[float] | None, Field(description="View centre [x, y] in sheet mm (off the projection line the view loses its alignment); default is a free area on that line.")] = None,
 ) -> dict:
     """Auxiliary view looking square onto an inclined face, perpendicular to an edge in the parent view."""

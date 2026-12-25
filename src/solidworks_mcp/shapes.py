@@ -982,6 +982,52 @@ def placed_curves(curves: list[Curve], at: Point, angle_deg: float = 0.0, flip: 
     return out
 
 
+def letter_line(points: Points, closed: bool, away: float) -> list[tuple[float, float, float, float]]:
+    """The line letters stand on beside a curve, `away` to its left (below 0: to its right). The curve is given by many
+    points, the first one again at the end if it is closed. Rows of running length, x, y and direction (radians, without jumps)."""
+    n = len(points) - 1
+    rows: list[tuple[float, float, float, float]] = []
+    for i, p in enumerate(points):
+        a, b = (points[(i - 1) % n], points[(i + 1) % n]) if closed else (points[max(i - 1, 0)], points[min(i + 1, n)])
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        if not closed and i in (0, n) and n > 1:  # a chord points along the middle of its arc: carry on from the next one to the end
+            q, r = (points[0], points[2]) if i == 0 else (points[n - 2], points[n])
+            ex, ey = r[0] - q[0], r[1] - q[1]
+            turn = 2 * math.atan2(ex * dy - ey * dx, ex * dx + ey * dy)
+            dx, dy = ex * math.cos(turn) - ey * math.sin(turn), ex * math.sin(turn) + ey * math.cos(turn)
+        angle = math.atan2(dy, dx)
+        if rows:
+            angle = rows[-1][3] + (angle - rows[-1][3] + math.pi) % (2 * math.pi) - math.pi
+        q = (p[0] - away * math.sin(angle), p[1] + away * math.cos(angle))
+        s = 0.0
+        if rows:
+            s, x, y, _ = rows[-1]
+            if (q[0] - x) * math.cos(angle) + (q[1] - y) * math.sin(angle) > 0:  # inside a bend tighter than `away` the line runs back: no room there
+                s += math.dist(q, (x, y))
+        rows.append((s, *q, angle))
+    return rows
+
+
+def at_length(rows: list[tuple[float, float, float, float]], s: float, closed: bool = False) -> tuple[float, float, float]:
+    """x, y and direction at a running length of a line from letter_line; a closed one goes round again."""
+    if closed:
+        s %= rows[-1][0]
+    i = min(max(bisect.bisect_right(rows, s, key=lambda r: r[0]) - 1, 0), len(rows) - 2)
+    a, b = rows[i], rows[i + 1]
+    k = (s - a[0]) / (b[0] - a[0]) if b[0] > a[0] else 0.0
+    return tuple(p + k * (q - p) for p, q in zip(a[1:], b[1:]))
+
+
+def bend_to_letters(rows: list[tuple[float, float, float, float]], s0: float, s1: float, closed: bool = False) -> tuple[float, float]:
+    """The smallest radius between two running lengths where the line bends towards the letters on its left, and where it bends away from them."""
+    total, tight = rows[-1][0], [math.inf, math.inf]
+    for a, b in zip(rows, rows[1:]):
+        mid, bend = (a[0] + b[0]) / 2, b[3] - a[3]
+        if abs(bend) > 1e-9 and any(s0 <= mid + k * total <= s1 for k in ((-1, 0, 1) if closed else (0,))):
+            tight[bend < 0] = min(tight[bend < 0], (b[0] - a[0]) / abs(bend))
+    return tight[0], tight[1]
+
+
 # ---------------------------------------------------------------------------------------------- frames
 
 

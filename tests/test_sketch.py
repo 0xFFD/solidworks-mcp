@@ -498,7 +498,6 @@ def test_any_fault_names_the_entity(fake, entity, message):
     ({"type": "bolt_circle", "center": [0, 0], "pcd": 30, "hole_radius": 2}, r"hole_radius \(did you mean hole_diameter\?\)"),
     ({"type": "arc", "start": [0, 0], "mid": [5, 5], "end": [10, 0]}, "arc does not take mid; it takes center, start, end, direction"),
     ({"type": "text", "at": [0, 0], "text": "A", "arc": {"center": [0, 0], "radius": 30, "dir": "cw"}}, r"text\.arc does not take dir \(did you mean direction\?\)"),
-    ({"type": "text", "at": [0, 0], "text": "A", "along": "seg@0,0", "side": "below"}, "text does not take along .*, side; it takes at, text, height, angle, spacing, font, bold, arc"),
     ({"type": "text", "text": "A", "angle": 90, "arc": {"center": [0, 0], "radius": 30}}, "text on an arc takes its angle inside arc"),
 ])
 def test_keys_an_entity_does_not_take_are_refused(fake, entity, message):

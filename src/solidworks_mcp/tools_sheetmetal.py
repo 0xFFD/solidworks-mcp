@@ -246,8 +246,12 @@ def sheet_metal_base(
     if depth is None:  # a flat tab is thickened along its extrusion, where only this turns it to the other side
         data.ReverseDirection = reverse_thickness
     else:
-        data.D1EndConditionType = C.swEndCondMidPlane if midplane else C.swEndCondBlind
-        data.D1EndConditionDistance = mm(depth)
+        data.D1EndConditionType = C.swEndCondBlind
+        data.D1EndConditionDistance = mm(depth) / (2 if midplane else 1)
+        if midplane:  # SolidWorks takes its end condition for this, but then goes one way all the same
+            data.OffsetDirections = 2
+            data.D2EndConditionType = C.swEndCondBlind
+            data.D2EndConditionDistance = mm(depth) / 2
     with _all_or_nothing(doc):
         f = fm.CreateFeature(data)
         out = result(doc, f, "base flange", f"{name} needs one closed outline, or an open profile with depth=.")
@@ -1259,7 +1263,7 @@ def hem(
     radius: Annotated[float, Field(ge=0, description="Radius in mm (teardrop and rolled hems).")] = 1.0,
     angle: Annotated[float, Field(description="Angle in degrees (teardrop and rolled hems).")] = 200.0,
     outside: Annotated[bool, Field(description="Put the hem outside the edge instead of inside the existing outline.")] = False,
-    reverse: Annotated[bool, Field(description="Fold to the other side of the sheet.")] = False,
+    reverse: Annotated[bool, Field(description="Fold to the other side of the sheet than the one the picked edge lies on.")] = False,
     k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for the hem's bend; default is the sheet's. Give it where that is a bend deduction or allowance, which is for other bends.")] = None,
 ) -> dict:
     """Hem along sheet edges: stiffens and removes the sharp edge of covers, panels and access doors."""
@@ -1273,11 +1277,16 @@ def hem(
             raise SwError(f"{ref.label} is not an edge.")
     default = next((d for ref in refs if (d := _default_bends(doc, _sheet_under(doc, ref.obj)))[0] != "k_factor"), None) if k_factor is None else None
     own = _own_bend(doc, ("k_factor", k_factor) if k_factor is not None else None)
+    if reverse:  # SolidWorks folds to the side of the picked edge and takes no notice of its own switch
+        for ref in refs:
+            ref.obj = _other_side(ref.obj, _sheet_size(_sheet_under(doc, ref.obj))[0] / 1000)
+            if ref.obj is None:
+                raise SwError(f"{ref.label} has no edge across the sheet's thickness from it. Pick the edge on the other side, without reverse.")
     doc.ClearSelection2(True)
     for ref in refs:
         ref.select(doc)
     pos = C.swHemPositionTypeOutside if outside else C.swHemPositionTypeInside
-    f = doc.FeatureManager.InsertSheetMetalHem2(getattr(C, _HEMS[kind]), pos, reverse, mm(length), mm(gap), rad(angle), mm(radius), 0.0, own,
+    f = doc.FeatureManager.InsertSheetMetalHem2(getattr(C, _HEMS[kind]), pos, False, mm(length), mm(gap), rad(angle), mm(radius), 0.0, own,
                                                 True, 0, 0, False, 0.5, 0.0, 0.0)
     if f is None:
         doc.ClearSelection2(True)
@@ -1337,8 +1346,19 @@ def sketched_bend(
         data.UseDefaultBendAllowance = False
         data.SetCustomBendAllowance(_own_bend(doc, given))
     data.SetFixedFace(p[0], p[1], p[2], face)
-    f = doc.FeatureManager.CreateFeature(data)
-    out = result(doc, f, "sketched bend", f"{name} needs straight lines on a flat face of the sheet.")
+    with _all_or_nothing(doc):
+        f = doc.FeatureManager.CreateFeature(data)
+        out = result(doc, f, "sketched bend", f"{name} needs straight lines on a flat face of the sheet.")
+        if not given:  # a new one has a K-factor of its own, 0.5, whatever its definition said
+            f = SW.cast(f, "IFeature")
+            data = SW.cast(f.GetDefinition(), "ISketchedBendFeatureData")
+            data.AccessSelections(doc, None)
+            data.UseDefaultBendAllowance = True
+            if not f.ModifyDefinition(data, doc, None):
+                data.ReleaseSelectionAccess()
+                raise SwError("SolidWorks did not give the bend the sheet's default. Give its k_factor.")
+            SW.rebuild(doc)
+            out = result(doc, f, "sketched bend")
     out["angle"] = angle
     return _report(out, value)
 
@@ -1414,6 +1434,41 @@ def square_walls(feat: Any) -> int:
     return square
 
 
+def _other_side(edge: Any, thickness: float) -> Any:
+    """The edge across the cut face of a sheet from this one, on the sheet's other side; None when there is no such edge.
+    Metres."""
+    ends = lambda e: [list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (e.GetStartVertex(), e.GetEndVertex()) if v is not None]
+    if len(at := ends(edge)) < 2:
+        return None
+    along, mid = _unit([b - a for a, b in zip(*at)]), [(a + b) / 2 for a, b in zip(*at)]
+    for f in SW.cast_all(edge.GetTwoAdjacentFaces2(), "IFace2"):
+        for e in SW.cast_all(f.GetEdges(), "IEdge") if _is_plane(f) else ():
+            if len(to := ends(e)) == 2 and abs(_dot(_unit([b - a for a, b in zip(*to)]), along)) > 0.9999:
+                step = [a - m for a, m in zip(to[0], mid)]
+                off = _dot(step, along)
+                if abs(math.hypot(*(x - off * d for x, d in zip(step, along))) - thickness) < 1e-6:
+                    return e
+    return None
+
+
+def _corner_loss(edges: list[Any], thickness: float, radius: float, gap: float) -> float:
+    """Material (m3) that the corners between two bends lose: the walls no longer meet, and the sheet is relieved there."""
+    at = lambda v: tuple(round(x, 7) for x in list(SW.cast(v, "IVertex").GetPoint())[:3])
+    corners: dict[tuple, list[Any]] = {}
+    for e in edges:
+        for v in (e.GetStartVertex(), e.GetEndVertex()):
+            corners.setdefault(at(v), []).append(v)
+    loss = 0.0
+    for same in corners.values():
+        if len(same) < 2:
+            continue
+        for e in SW.cast_all(SW.cast(same[0], "IVertex").GetEdges(), "IEdge"):
+            if not any(SW.app.IsSame(e, bent) == 1 for bent in edges) and e.GetStartVertex() is not None:  # the upright one, where the walls met
+                height = math.dist(at(e.GetStartVertex()), at(e.GetEndVertex()))
+                loss += (thickness ** 2 + math.sqrt(2) * thickness * gap) * max(0.0, height - thickness - radius) + (radius + 1.5 * thickness) ** 2 * thickness
+    return loss
+
+
 def _rounding_loss(edge: Any, thickness: float, radius: float) -> float:
     """Material (m3) that a sharp corner of a wall loses when it becomes a bend of this inside radius."""
     a, b = (_unit(list(f.Normal)) for f in SW.cast_all(edge.GetTwoAdjacentFaces2(), "IFace2"))
@@ -1449,7 +1504,7 @@ def convert_to_sheet_metal(
         raise SwError(f"The wall behind {fixed_face} is {to_mm(wall):.4g} mm thick, not {thickness}; the part would be rebuilt in the wrong "
                       f"thickness. Give thickness={to_mm(wall):.4g}, or a fixed_face on the sheet itself.")
     solid = SW.cast(face.obj.GetBody(), "IBody2").GetMassProperties(1.0)[3]
-    expected = solid - sum(_rounding_loss(ref.obj, mm(thickness), mm(bend_radius)) for ref in edges)
+    expected = solid - sum(_rounding_loss(ref.obj, mm(thickness), mm(bend_radius)) for ref in edges) - _corner_loss([ref.obj for ref in edges], mm(thickness), mm(bend_radius), mm(gap))
     before = _last_feature(doc).Name
     with _all_or_nothing(doc):
         doc.ClearSelection2(True)

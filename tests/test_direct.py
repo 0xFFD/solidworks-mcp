@@ -217,7 +217,7 @@ def wizard(monkeypatch):
         def created(*args):
             doc.names.append("Hole1")
             if len(args) > 1:
-                data.EndCondition, data.thread = end or args[4], args[15]
+                data.EndCondition, data.thread, data.CosmeticThreadType = end or args[4], args[15], "with callout"  # whatever args[14] says
             return feat
 
         data.InitializeHole = initialize
@@ -229,7 +229,7 @@ def wizard(monkeypatch):
         monkeypatch.setattr(tf, "_place_on_plane", lambda *a: None)
         monkeypatch.setattr(tf, "const_name", lambda prefix, value: value)
         monkeypatch.setattr(tf, "result", lambda doc, feat, what: {"feature": feat.Name})
-        return SimpleNamespace(doc=doc, data=data)
+        return SimpleNamespace(doc=doc, data=data, feat=feat)
 
     return install
 
@@ -244,6 +244,9 @@ def test_a_hole_that_is_to_stop_at_the_next_face_does(wizard):
     w = wizard(wall=5)
     tf.hole("M6", [[0, 0, 0]], kind="tapped", end="up_to_next")
     assert (w.data.EndCondition, w.data.thread) == ("swEndCondUpToNext", "swEndThreadTypeTHROUGH_NEXT")
+    w.data.AccessSelections = lambda doc, comp: True
+    w.feat.ModifyDefinition = lambda data, doc, comp: True
+    assert [tf.hole("M6", [[0, 0, 0]], kind="tapped", cosmetic_thread=wanted)["cosmetic_thread"] for wanted in (True, False)] == [True, False]
     for says, other in (("another end .swEndCondThroughAll. than the next face", {"end": "swEndCondThroughAll"}), ("made walls of Ø6.5 instead of Ø6.6", {"wall": 6.5, "tells": False})):
         w = wizard(**other)
         with pytest.raises(SwError, match=says):

@@ -822,7 +822,10 @@ def edit_component(
             c.SetSuppression2(C.swComponentFullyResolved)
         if stuck := [c.Name2 for c in comps if c.GetSuppression2() not in (C.swComponentFullyResolved, C.swComponentResolved)]:
             raise SwError(f"SolidWorks did not load {', '.join(stuck)} fully.")
-    if unsure := [c for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsFixed() and c.GetConstrainedStatus() == C.swNoSolution]:
+    unsolved = lambda: [c for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsFixed() and c.GetConstrainedStatus() == C.swNoSolution]  # noqa: E731
+    for c in unsolved():  # what it says of a replaced component until that is placed, be it where it stands
+        c.SetTransformAndSolve2(c.Transform2)
+    if unsure := unsolved():
         # after a move SolidWorks says this of components whose mates are fine, until it solves them anew: fixing and floating one
         # makes it do so. A forced rebuild would too, but marks every part as changed.
         _set_fixed(doc, unsure[0], True)

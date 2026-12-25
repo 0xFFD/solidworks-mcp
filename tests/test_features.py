@@ -1019,7 +1019,8 @@ BEND = {"BendAngle": 1.5, "BendRadius": 0.001, "UseDefaultBendRadius": True}
      {"OffsetDistance": 0.025, "BendAngle": math.pi / 3, "BendRadius": 0.004, "UseDefaultBendRadius": False}),
     ("EdgeFlange", {"OffsetDistance": 0.015, **BEND}, {"length": 25}, {"OffsetDistance": 0.025, **BEND}),
     ("SM3dBend", {"ReverseDirection": False, **BEND}, {"angle": 45, "reverse": True}, {"BendAngle": math.pi / 4, "ReverseDirection": True, "UseDefaultBendRadius": True}),
-    ("SMBaseFlange", {"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.04}, {"thickness": 2, "radius": 3, "depth": 60}, {"Thickness": 0.002, "BendRadius": 0.003, "D1OffsetDistance": 0.06}),
+    ("SMBaseFlange", {"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.04, "D2OffsetDistance": 0.001, "OffsetDirections": 1}, {"thickness": 2, "radius": 3, "depth": 60}, {"Thickness": 0.002, "BendRadius": 0.003, "D1OffsetDistance": 0.06, "D2OffsetDistance": 0.001}),
+    ("SMBaseFlange", {"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.02, "D2OffsetDistance": 0.02, "OffsetDirections": 2}, {"depth": 60}, {"D1OffsetDistance": 0.03, "D2OffsetDistance": 0.03}),
     ("CurvePattern", {"D1Spacing": 0.01, "D1InstanceCount": 3, "D1ReverseDirection": False, "D1IsEqualSpaced": False, "PatternFeatureArray": None},
      {"count": 4, "spacing": 12, "reverse": True}, {"D1Spacing": 0.012, "D1InstanceCount": 4, "D1ReverseDirection": True}),
     ("OffsetRefSurface", {"Distance": 0.005, "Flip": False}, {"distance": 8}, {"Distance": 0.008, "Flip": False}),
@@ -1072,7 +1073,7 @@ def test_an_edit_without_effect_is_no_success(edit):
         edit("MoveFace", now={"D1": 0.005, "MoveType": "swMoveFaceTypeOffset", "ReverseDirection": False}, keeps=["D1"], distance=8)
     out, _ = edit("Rib", moves=False, now={"Thickness": 0.004}, thickness=4)
     assert "like that before" in out["note"]
-    out, _ = edit("SMBaseFlange", moves=False, now={"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.0}, radius=2)
+    out, _ = edit("SMBaseFlange", moves=False, now={"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.0, "OffsetDirections": 1}, radius=2)
     assert "No bend has changed" in out["note"]
     out, data = edit("MirrorPattern", now={"PatternFeatureArray": [SimpleNamespace(Name="Seed1")]}, features=["Seed1", "Seed2"])
     assert out["now"] == {"features": ["Seed1", "Seed2"]} and len(data.PatternFeatureArray) == 2 and "note" not in out
@@ -1408,3 +1409,19 @@ def test_an_export_in_a_coordinate_system_is_refused_before_it_is_written(framed
     with pytest.raises(SwError, match=says):
         framed.export(name, **{"coordinate_system": "CNC zero", **args})
     assert framed.used is None and framed.frame == "Mine"
+
+
+@pytest.mark.parametrize("way, rise, hand", [(1, 1, "right"), (-1, 1, "left"), (1, -1, "left"), (-1, -1, "right"), (1, 0, None)])
+def test_the_hand_of_a_helix(monkeypatch, way, rise, hand):
+    """Four turns of radius 10 and pitch 5 about Y, seen from +Y counterclockwise for way 1; without a rise it is a flat spiral."""
+    monkeypatch.setattr(tf.SW, "cast", lambda obj, iface: obj)
+
+    def at(u, n):
+        r, a = 0.01 + (0.003 * u if not rise else 0), way * 2 * math.pi * u
+        slope = [r * way * 2 * math.pi * math.cos(a), 0.005 * rise, -r * way * 2 * math.pi * math.sin(a)]
+        return [r * math.sin(a), 0.005 * rise * u, r * math.cos(a), *(slope if n else ()), 0.0]
+
+    ends = SimpleNamespace(UMinValue=0, UMaxValue=4, StartPoint=at(0, 0), EndPoint=at(4, 0))
+    edge = SimpleNamespace(GetCurveParams3=lambda: ends, GetCurve=lambda: SimpleNamespace(Evaluate2=at))
+    out = tf._helix_ends(SimpleNamespace(GetSpecificFeature2=lambda: SimpleNamespace(GetFirstSegment=lambda: edge)), 4)
+    assert out.get("hand") == hand and out["start_point"] == [0, 0, 10] and out["end_point"][1] == 20 * rise

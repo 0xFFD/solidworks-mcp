@@ -1,4 +1,4 @@
-"""Outlines from DXF files against a real SolidWorks: areas and places compared with values worked out by hand."""
+"""Outlines from DXF files and text along curves against a real SolidWorks: areas and places compared with values worked out by hand."""
 
 import math
 from pathlib import Path
@@ -134,6 +134,75 @@ def test_flat_pattern_comes_back_as_an_outline(tmp_path: Path):
             size, said = await _thicker_by(c, {"type": "dxf", "file": "blank.dxf", "origin": "center"})
             assert size == pytest.approx(math.prod(blank) - 36 * math.pi, rel=1e-5)
             assert sorted(said["dxf"]["size"]) == pytest.approx(sorted(blank), abs=1e-3) and said["dxf"]["line_types"] and said["dxf"]["units"] == "mm"
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_text_along_curves(tmp_path: Path):
+    """Letters along an arc stand where arc text puts them; along a line they stand on it, along a parabola as far from it;
+    along an oval edge they are cut."""
+
+    async def letters(c: Session, *entities: dict) -> tuple[list[dict], dict]:
+        """Every letter as a body of its own, from left to right, and what the sketch tool said about the last entity."""
+        await c.call("start_sketch", on="plane:Front")
+        said = (await c.call("sketch", entities=list(entities)))["added"][-1]
+        await c.call("finish_sketch")
+        made = await c.call("extrude", depth=1, merge=False)
+        bodies = sorted((await c.call("list_bodies"))["bodies"], key=lambda b: b["box_min"])
+        await c.call("feature_action", features=[made["feature"]], action="delete")
+        return bodies, said
+
+    async def body(c: Session):
+        text = {"type": "text", "text": "PN 4471", "height": 4, "font": "Arial"}
+        await c.call("new_document", kind="part")
+        try:
+            by_arc, _ = await letters(c, {**text, "arc": {"center": [0, 0], "radius": 30}})
+            ring = {"type": "arc", "center": [0, 0], "start": [30, 0], "end": [-30, 0], "construction": True}
+            by_curve, said = await letters(c, ring, {**text, "along": "seg@0,30", "offset": 0})
+            assert len(by_arc) == len(by_curve) == 6 and said["along"]["curve_length"] == pytest.approx(30 * math.pi, abs=0.01)
+            for one, other in zip(by_arc, by_curve):
+                assert other["volume_mm3"] == pytest.approx(one["volume_mm3"], rel=0.01)
+                assert other["box_min"] + other["box_max"] == pytest.approx(one["box_min"] + one["box_max"], abs=0.1)  # this one measures the letters again once they are turned
+
+            row = {"type": "line", "from": [0, 0], "to": [60, 0], "construction": True}
+            word = {**text, "text": "HILE", "along": "seg@30,0"}
+            above, said = await letters(c, row, {**word, "offset": 1})
+            assert [b["box_min"][1] for b in above] == pytest.approx([1] * 4, abs=0.02)
+            left, right = above[0]["box_min"][0], above[-1]["box_max"][0]
+            assert (left + right) / 2 == pytest.approx(30, abs=0.02) and right - left == pytest.approx(said["along"]["text_length"], abs=0.02)
+            below, _ = await letters(c, row, {**word, "offset": 1, "side": "below"})
+            assert max(b["box_max"][1] for b in below) < -0.9
+
+            # letters that look the same upside down have their middle in the middle of their box however they are turned; two
+            # texts on one curve, the second one once there are letters in the sketch
+            high = above[1]["box_max"][1] - above[1]["box_min"][1]  # of a capital I
+            bow = {"type": "equation", "y": "0.01*x*x", "range": [-30, 30], "construction": True}
+            both, said = await letters(c, bow, {**word, "text": "HINOX", "along": "seg@0,0", "offset": 1}, {**word, "text": "HINOX", "along": "seg@0,0", "offset": 1, "side": "below"})
+            curve = [(x / 100, x * x / 1e6) for x in range(-3000, 3001)]
+            away = {}
+            for b in both:
+                x, y = ((p + q) / 2 for p, q in zip(b["box_min"][:2], b["box_max"][:2]))
+                away.setdefault(y > x * x / 100, []).append(min(math.dist((x, y), p) for p in curve))
+            assert away[True] == pytest.approx([1 + high / 2] * 5, abs=0.05) and away[False] == pytest.approx([1 + 4 - high / 2] * 5, abs=0.05)
+            assert said["along"]["curve_length"] == pytest.approx(63.427, abs=0.02)  # 25 (2u + sinh 2u) with sinh u = 0.6
+
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "ellipse", "center": [0, 0], "radius_x": 40, "radius_y": 22}])
+            await c.call("finish_sketch")
+            whole = (await c.call("extrude", depth=5))["volume_mm3"]
+            await c.call("start_sketch", on="face@0,0,5")
+            sign = {**text, "text": "NO STEP", "along": "edge@40,0,5", "side": "below", "offset": 2}
+            assert "the curve is closed" in await c.fails("sketch", entities=[sign])
+            assert "bends too tightly" in await c.fails("sketch", entities=[{**sign, "text": "TIGHT", "height": 9, "at": [40, 0]}])
+            assert "the text is about" in await c.fails("sketch", entities=[{**sign, "text": "X" * 80, "at": [0, 22]}])
+            assert (await c.call("list_sketch"))["segment_count"] == 0
+            assert (await c.call("sketch", entities=[{**sign, "at": [0, 22]}]))["added"][0]["segments"] == 6
+            await c.call("finish_sketch")
+            cut = await c.call("extrude", cut=True, depth=0.3)
+            assert 0.3 * 10 < whole - cut["volume_mm3"] < 0.3 * 60  # six letters 4 mm high
+            assert (await c.call("bounding_box"))["size"] == pytest.approx([80, 44, 5], abs=1e-3)  # none runs over the edge
         finally:
             await c.call("close_document")
 

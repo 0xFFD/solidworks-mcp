@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import difflib
 import io
+import itertools
 import math
 import re
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Image
@@ -104,7 +106,7 @@ def list_faces(
     feature: Annotated[str | None, Field(description="Only faces created by this feature.")] = None,
     type: Annotated[Literal["plane", "cylinder", "cone", "sphere", "torus", "freeform"] | None, Field(description="Only faces of this surface type.")] = None,
     near: Annotated[list[float] | None, Field(description="Sort by distance to this [x, y, z] point (mm); distance_mm says how far each is.")] = None,
-    limit: Annotated[int, Field(ge=1, le=2000)] = 200,
+    limit: Annotated[int, Field(ge=1, le=2000, description="At most this many rows; count in the result is the number there are.")] = 200,
 ) -> dict:
     """Faces of the solid bodies with index, surface type, outward normal (planes), radius and axis
     (cylinders, 'hole': true for bores), area and a point on the face. Use 'face:<i>' to reference them."""
@@ -143,7 +145,7 @@ def list_edges(
     face: Annotated[str | None, Field(description="Only edges bounding this face ('face:N' or 'face@x,y,z', of the component when one is given).")] = None,
     type: Annotated[Literal["line", "circle", "arc", "ellipse", "spline"] | None, Field(description="Only edges of this curve type.")] = None,
     near: Annotated[list[float] | None, Field(description="Sort by distance to this [x, y, z] point (mm); distance_mm says how far each is.")] = None,
-    limit: Annotated[int, Field(ge=1, le=2000)] = 200,
+    limit: Annotated[int, Field(ge=1, le=2000, description="At most this many rows; count in the result is the number there are.")] = 200,
 ) -> dict:
     """Edges with index, curve type, length, mid point, end points (open edges) and centre/radius
     (circles and arcs). Use 'edge:<i>' to reference them."""
@@ -505,13 +507,45 @@ def configurations(
     return {"active": SW.cast(cm.ActiveConfiguration, "IConfiguration").Name, "configurations": rows}
 
 
+def _undo_marks(doc: Any) -> dict[str, Any]:
+    """What tells that a step was taken back: names in the tree, the stamp that every change of the geometry moves, and what a
+    sketch being drawn, an assembly or a drawing has besides."""
+    kind = doc_kind(doc)
+    out: dict[str, Any] = {"names": [f.Name for f in g.iter_features(doc)], "stamp": doc.GetUpdateStamp()}
+    if (sketch := SW.cast(doc.GetActiveSketch2(), "ISketch")) is not None:
+        out["sketch"] = [len(sketch.GetSketchSegments() or ()), len(sketch.GetSketchPoints2() or ())]
+    if kind == "assembly":
+        out["names"] += [m.Name for m in g.mates(doc)]
+        out["places"] = {c.Name2: [round(v, 9) for v in SW.cast(c.Transform2, "IMathTransform").ArrayData] for c in g.components(doc) if c.Transform2 is not None}
+    elif kind == "drawing":
+        drawing = SW.cast(doc, "IDrawingDoc")
+        rows = [SW.cast(v, "IView") for sheet in drawing.GetViews() or () for v in sheet]
+        out["views"] = [(v.Name, v.GetAnnotationCount(), [round(x, 7) for x in v.GetOutline()]) for v in rows]
+        out["names"] += [v.Name for v in rows]
+    return out
+
+
 @tool(DESTRUCTIVE)
-def undo(steps: Annotated[int, Field(ge=1, le=50)] = 1) -> dict:
-    """Undo the last operations in the active document."""
+def undo(steps: Annotated[int, Field(ge=1, le=50, description="How many steps to take back. A tool call can be several of them, or none: the result says what went.")] = 1) -> dict:
+    """Undo the last operations in a part, or the last annotations in a drawing. SolidWorks keeps no step for a custom
+    property, a new view, what is drawn in a sketch that is still open, nor for components, mates and moves in an assembly:
+    undo then takes back what came before that, or nothing. Take those back with feature_action(action='delete'), modify_sketch
+    or edit_component."""
     doc = SW.active()
+    before = _undo_marks(doc)
     doc.EditUndo2(steps)
+    now = _undo_marks(doc)
     last = SW.cast(doc.FeatureByPositionReverse(0), "IFeature")
-    return {"undone_steps": steps, "last_feature": last.Name if last else None}
+    out: dict[str, Any] = {"undone_steps": steps, "last_feature": last.Name if last else None}
+    if gone := [n for n in before["names"] if n not in now["names"]]:
+        out["removed"] = gone
+    if back := [n for n in now["names"] if n not in before["names"]]:
+        out["restored"] = back
+    if now == before:
+        out["undone_steps"] = 0
+        out["warning"] = ("Nothing was taken back that shows in the tree, the geometry, the places of components, the views or their annotations: SolidWorks keeps no undo step "
+                          "for what was done last. Delete it with feature_action(action='delete') or modify_sketch, or set it back.")
+    return out
 
 
 @tool(WRITES)
@@ -836,27 +870,91 @@ def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
     return im.crop(crop_box(im, width, height, margin)).resize((width, height), PILImage.LANCZOS)
 
 
+def _section_data(doc: Any, plane: str, offset: float, flip: bool) -> Any:
+    """What a picture is to be cut open with, checked before anything changes."""
+    if doc_kind(doc) == "drawing":
+        raise SwError("section is for pictures of parts and assemblies. In a drawing use section_view.")
+    views = SW.cast(doc.ModelViewManager, "IModelViewManager")
+    if views.GetSectionViewData("") is not None:
+        raise SwError("A section view is already open in the SolidWorks window, and it would be lost. Close it there first, or take the picture without section: it shows the open one.")
+    r = g.resolve(doc, plane)
+    if r.kind == "face" and SW.cast(r.obj.GetSurface(), "ISurface").IsPlane():
+        at, way = list(r.obj.GetClosestPointOn(0.0, 0.0, 0.0))[:3], list(r.obj.Normal)[:3]
+    elif r.kind == "feature" and r.obj.GetTypeName2() == "RefPlane":
+        frame = list(SW.cast(SW.cast(r.obj.GetSpecificFeature2(), "IRefPlane").Transform, "IMathTransform").ArrayData)
+        at, way = frame[9:12], frame[6:9]
+    else:
+        raise SwError(f"section needs a plane or a flat face; {plane} is neither.")
+    if comp := r.component or g.component_of(plane):
+        put = g.Placement(g.find_component(doc, comp))
+        at, way = put.point(at), put.direction(way)
+    # SolidWorks answers that it cut the model when it did not: the plane has to pass between the corners of its box
+    box = bounding_box()
+    corners = [sum(c * n for c, n in zip(corner, way)) for corner in itertools.product(*zip(box["min"], box["max"]))]
+    here = to_mm(sum(a * n for a, n in zip(at, way))) + offset
+    if not min(corners) < here < max(corners):
+        raise SwError(f"{plane}{f' moved by {offset:g} mm' if offset else ''} does not cut the model, which lies from {min(corners) - here + offset:.4g} to "
+                      f"{max(corners) - here + offset:.4g} mm along its normal: give section_offset a value between them.")
+    d = SW.cast(views.CreateSectionViewData(), "ISectionViewData")
+    d.FirstPlane = r.obj
+    d.FirstOffset = mm(offset)
+    d.FirstReverseDirection = flip
+    d.ShowSectionCap = True
+    d.Redraw = True  # CreateSectionView then tells whether the plane cuts anything
+    d.GraphicsOnlySection = False  # that kind cannot be taken away again: RemoveSectionView returns False for it
+    return d
+
+
+@contextmanager
+def _cut_open(doc: Any, cut: Any, plane: str | None) -> Iterator[None]:
+    """The section view for as long as the picture takes; nothing without `cut`."""
+    if cut is None:
+        yield
+        return
+    views = SW.cast(doc.ModelViewManager, "IModelViewManager")
+    try:
+        if not views.CreateSectionView(cut):
+            raise SwError(f"SolidWorks could not cut the model open along {plane}.")
+        yield
+    finally:
+        if views.GetSectionViewData("") is not None:
+            views.RemoveSectionView()
+        doc.GraphicsRedraw2()
+        if views.GetSectionViewData("") is not None:
+            raise SwError("SolidWorks did not take the section view away again. The model is unchanged; switch it off with View > Display > Section View.")
+
+
 @tool(READ_ONLY, changes=lambda a: a["save_as"] is not None)
 def screenshot(
     view: Annotated[Literal["current", "isometric", "trimetric", "dimetric", "front", "back", "top", "bottom", "left", "right"], Field(description="Standard view orientation.")] = "isometric",
-    width: Annotated[int, Field(ge=200, le=2400)] = 1000,
-    height: Annotated[int, Field(ge=200, le=2400)] = 700,
-    zoom_to_fit: bool = True,
+    width: Annotated[int, Field(ge=200, le=2400, description="Width of the picture in pixels.")] = 1000,
+    height: Annotated[int, Field(ge=200, le=2400, description="Height of the picture in pixels.")] = 700,
+    zoom_to_fit: Annotated[bool, Field(description="Fit the whole model into the picture; false keeps the zoom and place of the view.")] = True,
     clean: Annotated[bool, Field(description="Hide planes, axes, origins and sketches for the capture (restored afterwards).")] = True,
     save_as: Annotated[str | None, Field(description="Also save the PNG to this path.")] = None,
     labels: Annotated[Literal["faces", "holes", "components"] | list[str] | None, Field(description=(
         "Number things in the picture; `labels` in the result says what each number is. 'faces' or 'holes' of a part, 'components' of an "
         "assembly, or a list of references, e.g. ['face@10,0,5', 'comp:Bolt-1']. What is hidden from this side gets no number."))] = None,
+    section: Annotated[str | None, Field(description=(
+        "Cut a part or assembly open for this picture only, to look inside: a plane or flat face, e.g. 'plane:Front'. The model stays as it is."))] = None,
+    section_offset: Annotated[float, Field(description="section: move the cut this far along the plane's normal, mm.")] = 0.0,
+    section_flip: Annotated[bool, Field(description="section: keep the other side.")] = False,
 ) -> list:
     """Image of the active document as SolidWorks shows it, to check the model visually. To learn what something in the
-    picture is, number it with labels, or give its pixel to selection(action='pick'). The SolidWorks window keeps the view
+    picture is, number it with labels, or give its pixel to selection(action='pick'). To see wall thickness, blind
+    holes and fits inside, cut it open with section='plane:Front'. The SolidWorks window keeps the view
     of the picture; to see what the user sees there, without changing it, use view='current', zoom_to_fit=false, clean=false."""
     from PIL import Image as PILImage
 
     from . import tools_select as sel
 
+    if section is None and (section_offset or section_flip):
+        raise SwError("section_offset and section_flip need section, e.g. section='plane:Front'.")
+    if section and labels:
+        raise SwError("labels cannot be placed in a picture that is cut open. Take two pictures: one with section, one with labels.")
     a = app()
     doc = SW.active()
+    cut = _section_data(doc, section, section_offset, section_flip) if section else None
     save_to, said = None, []
     if save_as:
         save_to = a.path(save_as, suffixes=(".png",))
@@ -887,7 +985,8 @@ def screenshot(
     model = zoom_to_fit
     k = 2 if model and max(width, height) <= 1200 else 1  # oversample so the crop to the model (or sheet) keeps detail
     try:
-        captured = doc.SaveBMP(str(bmp), width * k, height * k)
+        with _cut_open(doc, cut, section):
+            captured = doc.SaveBMP(str(bmp), width * k, height * k)
     finally:
         if hide_was is not None:
             ext.SetUserPreferenceToggle(C.swViewDisplayHideAllTypes, 0, hide_was)
@@ -900,7 +999,7 @@ def screenshot(
         if model:
             box = crop_box(im, width, height, margin=0.02 if doc_kind(doc) == "drawing" else 0.06)
             im = im.crop(box).resize((width, height), PILImage.LANCZOS)
-        picture = sel.remember(doc, captured_size, box, im.size)
+        picture = sel.remember(doc, captured_size, box, im.size, cut is not None)
         numbered = {}
         if labels:
             if picture is None:
@@ -912,6 +1011,8 @@ def screenshot(
     finally:
         bmp.unlink(missing_ok=True)
     meta: dict[str, Any] = {"document": doc.GetTitle(), "view": view, "size": [im.width, im.height], **numbered}
+    if section:
+        meta["section"] = {"plane": section, "offset": section_offset, **({"flipped": True} if section_flip else {})}
     if save_to:
         replaced = save_to.exists()
         save_to.write_bytes(buf.getvalue())

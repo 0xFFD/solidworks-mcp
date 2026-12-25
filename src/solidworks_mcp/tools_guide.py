@@ -335,8 +335,9 @@ SKETCHES
 - start_sketch(on='plane:Top' | 'face:N' | 'face@x,y,z' | '3d') returns how sketch X/Y map to model space. sketch() takes sketch
   coordinates, or model coordinates with coords='model'. Entities: lines, circles, arcs, rectangles, slots (straight or on an arc),
   polygons (radius or across_flats), splines, curves from equations, bolt circles, hole grids, airfoils (NACA or a .dat file), engraved
-  text, and outlines from DXF files (type dxf: compare the size it answers with what the part should measure). polyline with radius draws
-  any rounded outline; mirror:'both' makes symmetric copies (2D sketches, not text). A call that fails draws nothing.
+  text (straight, round an arc, or along an edge or curve), and outlines from DXF files (type dxf: compare the size it answers with what
+  the part should measure). polyline with radius draws any rounded outline; mirror:'both' makes symmetric copies (2D sketches, not text).
+  A call that fails draws nothing.
 - modify_sketch: trim, offset, mirror, convert edges, relations and driving dimensions (add, delete), move or delete items.
   list_sketch(check=true) says where an outline is open, crossed or doubled; list_sketch(relations=true) shows what holds it.
 - A 3D sketch gives sweep paths; its relations (along_x/y/z) and dimensions (true length) define routes fully.
@@ -381,8 +382,9 @@ SHEET METAL AND WELDMENTS
   cut_list (masses, plate sizes, stock_length for a saw plan, CSV).
 
 CHECKS
-- screenshot returns an image; labels='faces'|'holes'|'components' numbers them. selection(action='pick', points=[[x, y]]) turns pixels of
-  the last screenshot into references; selection() reads what the user has selected.
+- screenshot returns an image; section='plane:Front' cuts the model open for it; labels='faces'|'holes'|'components' numbers them.
+  selection(action='pick', points=[[x, y]]) turns pixels of the last screenshot into references; selection() reads what the user has
+  selected.
 - recognize_features: holes, pockets, slots and bosses with sizes, positions and references from any part, also an imported one; skipped
   and face_counts say what was not recognised.
 - mass_properties (components=[...], about=[x,y,z], by_component for balance), bounding_box, check_geometry, measure (distance_mm is the
