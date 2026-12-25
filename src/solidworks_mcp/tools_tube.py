@@ -428,8 +428,13 @@ def _ends(face: Any, bent: bool, centre: Vec, axis: Vec, radius: float, r: float
 
 def _circles(face: Any) -> list[tuple[Vec, float]]:
     """Centre and radius of the round edges of a face."""
-    curves = [SW.cast(e.GetCurve(), "ICurve") for e in SW.cast_all(face.GetEdges(), "IEdge")]
-    return [(_mm(p), p[6] * 1000) for p in (list(c.CircleParams) for c in curves if c.IsCircle())]
+    out = []
+    for e in SW.cast_all(face.GetEdges(), "IEdge"):  # a curve is gone as soon as its edge is
+        curve = SW.cast(e.GetCurve(), "ICurve")
+        if curve.IsCircle():
+            p = list(curve.CircleParams)
+            out.append((_mm(p), p[6] * 1000))
+    return out
 
 
 def _middle(a: Vec, b: Vec, centre: Vec, axis: Vec, radius: float, r: float, faces: list[Any]) -> Vec:

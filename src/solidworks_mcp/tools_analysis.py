@@ -374,6 +374,12 @@ def _named(members: dict[str, fr.Member], name: Any, what: str) -> fr.Member:
 _SHOWN = 60  # members in a result
 
 
+def _before(members: list[dict], key: str, does: str) -> str:
+    """Which members buckle before which factor on the limit load, by m[key]."""
+    groups = [(f, [m["name"] for m in members if m[key] == f]) for f in sorted({m[key] for m in members})]
+    return "; ".join(f"{', '.join(names[:10])}{' and others' if len(names) > 10 else ''}: {does} before {f:g} times the limit load" for f, names in groups)
+
+
 def _frame_results(model: fr.Frame, fty: float, ftu: float | None, yield_factor: float, ultimate_factor: float, max_deflection: float | None,
                    details: list[str], warnings: list[str]) -> dict[str, Any]:
     r = fr.assess(model, fty, ftu, yield_factor, ultimate_factor)
@@ -426,12 +432,24 @@ def _frame_results(model: fr.Frame, fty: float, ftu: float | None, yield_factor:
     if r["loose"]:
         warnings.append(f"{', '.join(r['loose'][:10])}: no joint or support by itself keeps it from turning about its own line, so sideways buckling is not checked, nor what "
                         "its twist does to its bending. Fix that turn at a support (rx, ry or rz), or join the member to one that is held.")
-    if low < 0 and by == "sideways buckling":
-        warnings.append(f"{worst['member']} buckles sideways, or twists so far that its load bends it sideways too much. Hold it against twist at more points than its twist_held_at (a joint with a "
-                        "member that is itself held, or a support that fixes the turn about its line), use a closed profile, or bring the load to its shear centre.")
+    def stiffer(members: list[dict]) -> str:  # a rectangular tube is closed as it is
+        tubes = {model.members[m["number"]].sec["shape"] == "rect_tube" for m in members}
+        return "take a stiffer section or a shorter span" if tubes == {True} else "use a closed profile" + (" or, for a tube, a stiffer section or a shorter span" if True in tubes else "")
+
+    hold = "Hold it against twist at more points than its twist_held_at (a joint with a member that is itself held, or a support that fixes the turn about its line)"
+    if early := [m for m in r["members"] if m["sideways_by"] is not None]:
+        warnings.append(f"{_before(early, 'sideways_by', 'buckles sideways')}. The margins at that load say how much of it the member stands. {hold}, {stiffer(early)}, or bring the load to its shear centre.")
+    if columns := [m for m in r["members"] if m["column_by"] is not None]:
+        warnings.append(f"{_before(columns, 'column_by', 'buckles as a column')}: hold it across its weak axis{' and against twist' if any('torsional buckling' in m['margins'] for m in columns) else ''}, "
+                        "shorten the span or take a larger section.")
+    if low < 0 and by == "sideways buckling" and worst["member"] not in [m["name"] for m in early]:
+        m = next(m for m in r["members"] if m["name"] == worst["member"])
+        why = (f"{m['name']} twists so far that its load bends it sideways too much." if m["twist_factored"] > math.radians(1) else
+               f"{m['name']}: its bending, with any compression and bending about its weak axis, is more than it stands before it buckles sideways.")
+        warnings.append(f"{why} {hold}, hold it across its weak axis, {stiffer([m])}, or bring the load to its shear centre.")
     if far:
         warnings.append(f"{', '.join(m['name'] for m in far[:10])}{' and others' if len(far) > 10 else ''}: twisted by more than 10 degrees at the factored loads (up to "
-                        f"{math.degrees(far[0]['twist_factored']):.0f}), too much for these formulas. Use a closed profile, hold it against twist at more points, or bring the loads to the shear centre.")
+                        f"{math.degrees(far[0]['twist_factored']):.0f}), too much for these formulas. {stiffer(far).capitalize()}, hold it against twist at more points, or bring the loads to the shear centre.")
     if r["short"]:
         warnings.append(f"{', '.join(r['short'][:10])}: parts shorter than five times the profile's depth, which also give by shear, so the real deflection is larger there.")
     if details:

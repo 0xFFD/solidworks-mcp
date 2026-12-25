@@ -1,5 +1,6 @@
 """Releases of an assembly with its parts, and where a file is used, without SolidWorks (the stand-ins of test_doc.py)."""
 
+import datetime as dt
 import json
 import os
 import subprocess
@@ -10,13 +11,14 @@ from pathlib import Path
 
 import pytest
 import test_doc
-from test_doc import Doc, Properties, component
+from test_doc import Doc, Properties, RevisionTable, component
 
 from solidworks_mcp import (
     pmi,
     registry,
     relink,
     tools_doc,
+    tools_drawing,
     tools_features,
     tools_inspect,
     tools_release,
@@ -76,8 +78,13 @@ def kit(sw, monkeypatch):
         if model is not k.flat:
             raise SwError("A flat_dxf export needs a sheet metal part.")
 
+    add_row = tools_release._add_revision_row
+    vars(sw.C).update({f"swRevisionTableColumnType_{n}": i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"), 1)})
+    monkeypatch.setattr(tools_drawing, "SW", sw)
+    monkeypatch.setattr(tools_drawing, "_view_things", lambda drw: [])
+    monkeypatch.setattr(tools_drawing, "_fixed_things", lambda drw, table: [])
     monkeypatch.setattr(tools_release, "_check_flat", flat)
-    monkeypatch.setattr(tools_release, "_add_revision_row", lambda *a: "added")
+    monkeypatch.setattr(tools_release, "_add_revision_row", lambda d, *a: add_row(d, *a) if d.revision_tables else "added")
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: k.errors.get(Path(d.path).name, []))
     monkeypatch.setattr(tools_release, "export", export)
     monkeypatch.setattr(tools_sheetmetal, "flat_pattern", lambda export: {"exported": tools_release.export(export)})
@@ -189,6 +196,53 @@ def test_the_assembly_goes_out_without_what_it_has_no_drawing_for(kit):
     assert [f["file"] for f in kit.release("A")["files"]] == ["top.sldasm", "A-1_A.step"]
 
 
+def test_the_drawing_of_the_assembly_is_not_left_behind(kit, sw):
+    """It has another name than the assembly. As long as it is open, or was in the last release, the assembly does not go out without it."""
+    d = kit.draw("GENERAL ARRANGEMENT", of=kit.top)
+    plan = lambda rev, **kw: kit.release(rev, kw.pop("given", None), exports=["step", "pdf"], dry_run=True, **kw)
+    out = plan("A", given=ALL)
+    assert len(out["problems"]) == 1 and f"GENERAL ARRANGEMENT.slddrw is open and shows top.sldasm: make top.sldasm active again and pass drawing='{d.path}'" in out["problems"][0]
+    d.views.append(("Sheet1", kit.pin, "Default"))  # one that shows something else as well can be that of a larger assembly
+    assert plan("A", given=ALL)["ready"]
+    d.views.pop()
+    kit.release("A", ALL, exports=["step", "pdf"], drawing=d.path)
+    sw.docs.remove(d)
+    out = plan("B")
+    assert len(out["problems"]) == 1 and "A-1 A was issued with GENERAL ARRANGEMENT.slddrw: open it (open_document)" in out["problems"][0] and "If top.sldasm has no drawing any more" in out["problems"][0]
+    assert "A-1 A was issued with" in tools_release.release("B", "x", "QA", exports=["step", "pdf"], components="check", dry_run=True)["problems"][0]
+    kit.release("B")  # the way out that it names: once without
+    kit.pin.Save3()
+    assert plan("C", given={"P-1": "B"})["ready"]
+
+
+def test_a_part_whose_drawing_is_in_another_folder(kit):
+    (kit.ws / "drawings").mkdir()
+    d = kit.draw("drawings/block")
+    kit.alone(kit.block, drawing=d.path)
+    d.Save3()
+    given = {"P-1": "A", "S-1": "A"}
+    out = kit.release("A", given, dry_run=True)
+    assert out["ready"] and out["components"]["block.sldprt"] == "P-2 A"
+    assert "Whether the drawing changed since the release was not looked at for P-2 A (block.slddrw), because it is not beside the part." in out["warnings"]
+    kit.block.Save3()
+    out = kit.release("A", given | {"P-2": "B"}, dry_run=True)
+    assert len(out["problems"]) == 1 and out["problems"][0].startswith("block.sldprt (P-2): P-2 A was issued with block.slddrw, and no drawing beside the part shows P-2. Release it by itself")
+    kit.alone(kit.block, "B")  # it has no drawing any more
+    assert kit.release("A", given, dry_run=True)["ready"]
+
+
+def test_a_drawing_under_another_name(kit):
+    kit.release("A", ALL)
+    new = kit.ws / "P-1.slddrw"
+    Path(kit.drawing.path).rename(new)
+    kit.drawing.path = str(new)
+    out = kit.release("B", dry_run=True)
+    assert out["ready"] and "warnings" not in out  # the bytes are those that were issued
+    kit.drawing.Save3()
+    out = kit.release("B", dry_run=True)
+    assert out["ready"] and ["P-1 A was issued with pin.slddrw, which is not here any more. If P-1.slddrw is that drawing under a new name" in w for w in out["warnings"]] == [True]
+
+
 def test_a_drawing_that_changed_is_a_reason_for_a_release(kit):
     kit.release("A", ALL, exports=["step", "pdf"], dry_run=True)
     kit.release("A", ALL)
@@ -217,6 +271,241 @@ def test_two_dash_numbers_on_one_drawing(dashes):
     assert any("block.slddrw belongs to BRK-001 B, BRK-002 C, but a drawing has one Revision property and one revision block, which will say C" in w for w in out["warnings"])
     out = dashes.release("C", dry_run=True)  # nothing is to be done, but whether the drawing was edited in between is not known
     assert out["ready"] and out["plan"] == [] and any("block.slddrw was released again with BRK-002 C after BRK-001 B." in w for w in out["warnings"])
+
+
+def test_the_revision_block_of_a_shared_drawing_does_not_go_back(dashes):
+    """-001 is at B with the drawing. The new -002 goes on from there: at A the row that was issued would be written over."""
+    drawing, table, both = dashes.draw("block", "-001", "-002"), RevisionTable(), dashes.top.components
+    drawing.revision_tables = {"Sheet1": table}
+    rel = lambda rev, given, text, **kw: tools_release.release(rev, text, "QA", exports=["step"], components="release", component_revisions=given, **kw)
+    dashes.top.components = [c for c in both if c.ReferencedConfiguration != "-002"]
+    rel("A", {"P-1": "A", "S-1": "A", "BRK-001": "A"}, "INITIAL RELEASE")
+    dashes.block.Save3()
+    rel("B", {"BRK-001": "B"}, "ECO-1")
+    dashes.top.components = both
+    issued = [r[:2] for r in table.cells[2:]]
+    assert issued == [["A", "INITIAL RELEASE"], ["B", "ECO-1"]]
+    plan = rel("C", None, "ECO-2", dry_run=True)
+    assert plan["suggested_revisions"] == {"BRK-002": "C"} and any("block.slddrw belongs to BRK-001 B, BRK-002 C, but" in w and "which will say C" in w for w in plan["warnings"])
+    for rev, said in (("A", "block.slddrw went out with BRK-001 B, .* with BRK-002 A it would go back. Release BRK-002 at a revision after B \\('C'\\)"),
+                      ("B", "block.slddrw went out with BRK-001 B, 'ECO-1'. With BRK-002 B that row .* would be written over. Give BRK-002 the next revision \\('C'\\)")):
+        assert len(rel("C", {"BRK-002": rev}, "ECO-2", dry_run=True)["problems"]) == 1
+        with pytest.raises(SwError, match=said):
+            rel("C", {"BRK-002": rev}, "ECO-2")
+        dashes.block.active = "-002"  # nor by itself
+        with pytest.raises(SwError, match=said):
+            dashes.alone(dashes.block, rev, drawing=drawing.path)
+        dashes.block.active = "-001"
+    assert [r[:2] for r in table.cells[2:]] == issued and drawing.levels[""].rows["Revision"][1] == "B"
+    rel("C", plan["suggested_revisions"], "ECO-2")
+    assert [r[:2] for r in table.cells[2:]] == [*issued, ["C", "ECO-2"]] and drawing.levels[""].rows["Revision"][1] == "C"
+    # in one call the drawing goes out with the earlier revision first
+    drawing.Save3()
+    plan = rel("D", {"BRK-001": "E", "BRK-002": "D"}, "ECO-3", dry_run=True)
+    assert plan["ready"] and [s["part_no"] for s in plan["plan"]] == ["BRK-002", "BRK-001"] and any("which will say E" in w for w in plan["warnings"])
+    rel("D", {"BRK-001": "E", "BRK-002": "D"}, "ECO-3")
+    assert [r[0] for r in table.cells[2:]] == ["A", "B", "C", "D", "E"] and drawing.levels[""].rows["Revision"][1] == "E"
+
+
+def test_a_shared_drawing_when_the_second_number_fails(dashes):
+    """The first dash number is out with the drawing at A. The repeated call gives the second one the same revision and row."""
+    drawing, table = dashes.draw("block", "-001", "-002"), RevisionTable()
+    drawing.revision_tables = {"Sheet1": table}
+    dashes.fail = {"BRK-002_A.step"}
+    with pytest.raises(SwError, match="BRK-002 A. was not released.*stay released: P-1 A, BRK-001 A"):
+        dashes.release("A", DASHES)
+    dashes.fail = set()
+    dashes.release("A", {k: v for k, v in DASHES.items() if k not in ("P-1", "BRK-001")})
+    assert ("BRK-002", "A") in dashes.logged() and [r[:2] for r in table.cells[2:]] == [["A", "FIRST"]]
+
+
+def test_a_row_before_the_last_revision_is_not_filled_in(kit):
+    """Rows that the release log knows nothing of: the block on the drawing says itself which revision is the last."""
+    table = RevisionTable()
+    for rev in "1BA":
+        table.SetText(table.GetRowNumberForId(table.AddRevision(rev)), 1, f"{rev}, BY HAND")
+    kit.drawing.revision_tables = {"Sheet1": table}
+    said = "The revision block of pin.slddrw has A as its last revision, and a row for B before it"
+    assert [said in p for p in kit.alone(kit.pin, "B", drawing=kit.drawing.path, dry_run=True)["problems"]] == [True]
+    with pytest.raises(SwError, match=said):
+        kit.alone(kit.pin, "B", drawing=kit.drawing.path)
+    with pytest.raises(SwError, match=said):  # nor when it gets that far
+        tools_release._add_revision_row(kit.drawing, "B", "x", "QA", "3", [])
+    kit.alone(kit.pin, "A", drawing=kit.drawing.path)
+    assert [r[:2] for r in table.cells[2:]] == [["1", "1, BY HAND"], ["B", "B, BY HAND"], ["A", "FIRST"]]
+    table.cells.reverse()  # a block with its headers at the bottom
+    table.ids.reverse()
+    table.upwards, table.GetColumnType = True, lambda c: c + 2
+    kit.alone(kit.pin, "C", drawing=kit.drawing.path)
+    assert [r[:2] for r in table.cells[:2]] == [["C", "FIRST"], ["A", "FIRST"]]
+    with pytest.raises(SwError, match="has C as its last revision, and a row for A before it"):
+        tools_release._add_revision_row(kit.drawing, "A", "x", "QA", "3", [])
+
+
+class ApprovedTable(RevisionTable):
+    """A revision block with a column for who approved."""
+    ColumnCount = 4
+
+    def __init__(self):
+        super().__init__()
+        for row, text in zip(self.cells, ("", "APPROVED")):
+            row.append(text)
+
+    def AddRevision(self, rev):
+        new = super().AddRevision(rev)
+        self.cells[self.ids.index(new)].append("")
+        return new
+
+
+def test_an_issued_row_keeps_its_date_and_approver(dashes, monkeypatch):
+    """-001 went out at A in January. When -002 follows at A in June, the row on the drawing is still that of the issued one."""
+    class Day(dt.date):
+        month = 1
+        today = classmethod(lambda cls: dt.date(2026, cls.month, 10))
+
+    drawing, table, block = dashes.draw("block", "-001", "-002"), ApprovedTable(), dashes.block
+    drawing.revision_tables = {"Sheet1": table}
+    monkeypatch.setattr(tools_release, "dt", types.SimpleNamespace(date=Day, datetime=dt.datetime))
+    monkeypatch.setattr(tools_release.SW, "active", lambda kind=None: block)
+
+    def rel(number, rev, who, **kw):
+        block.active = number
+        return tools_release.release(rev, "FIRST", who, drawing=drawing.path, exports=["step"], **kw)
+
+    assert "warnings" not in rel("-001", "A", "J. SMITH")
+    issued = ["A", "FIRST", "2026-01-10", "J. SMITH"]
+    assert "warnings" not in rel("-002", "A", "J. SMITH", dry_run=True)  # as in one call for all
+    Day.month = 6
+    said = "Row A of the revision block of block.slddrw keeps 2026-01-10, J. SMITH, of BRK-001 A. The drawing's properties ReleaseDate and ApprovedBy become those of BRK-002"
+    out = rel("-002", "A", "M. KAYA", dry_run=True)
+    assert out["ready"] and [said in w for w in out["warnings"]] == [True]
+    assert ["keeps 2026-01-10, of BRK-001 A" in w for w in rel("-002", "A", "J. SMITH", dry_run=True)["warnings"]] == [True]  # repeated on another day
+    table.cells[2][3] = ""  # what the row does not say yet is filled in, and taken out again
+    dashes.fail = {"BRK-002_A.step"}
+    with pytest.raises(SwError, match="The revision stamp was taken back"):
+        rel("-002", "A", "M. KAYA")
+    assert table.cells[2:] == [[*issued[:3], ""]]
+    dashes.fail = set()
+    done = rel("-002", "A", "M. KAYA")
+    assert table.cells[2:] == [[*issued[:3], "M. KAYA"]] and ["keeps 2026-01-10, of BRK-001 A" in w for w in done["warnings"]] == [True]
+    assert [drawing.levels[""].rows[n][1] for n in ("ReleaseDate", "ApprovedBy")] == ["2026-06-10", "M. KAYA"]
+    table.SetText(table.GetRowNumberForId(table.AddRevision("B")), 3, "nobody")  # a row that was prepared, and not issued
+    assert "warnings" not in rel("-001", "B", "J. SMITH") and table.cells[3] == ["B", "FIRST", "2026-06-10", "J. SMITH"]
+
+
+def test_an_unrelated_drawing_of_the_same_name(dashes):
+    """block.slddrw went out with -001 at A and B. The block.slddrw of Q-9, in another folder, went out after it."""
+    drawing, table, block = dashes.draw("block", "-001", "-002"), RevisionTable(), dashes.block
+    drawing.revision_tables = {"Sheet1": table}
+    for rev in "AB":
+        dashes.alone(block, rev, drawing=drawing.path)
+    (dashes.ws / "other").mkdir()
+    q = Doc(dashes.ws / "other" / "q.sldprt", 1, PartNo="Q-9")
+    q.levels["Default"] = Properties()
+    Path(q.path).write_text("q")
+    tools_release.SW.docs.append(q)
+    other, given = dashes.draw("other/block", of=q).path, {"P-1": "A", "S-1": "A", "BRK-002": "B"}
+    for rev in "AF":
+        dashes.alone(q, rev, drawing=other)
+        assert dashes.release("A", dry_run=True)["suggested_revisions"]["BRK-002"] == "C"
+        out = tools_release.release("A", "OTHER TEXT", "QA", exports=["step"], components="release", component_revisions=given, dry_run=True)
+        assert len(out["problems"]) == 1 and "block.slddrw went out with BRK-001 B, 'FIRST'. With BRK-002 B that row of its revision block would be written over" in out["problems"][0]
+    table.SetText(table.GetRowNumberForId(table.AddRevision("F")), 1, "BY HAND")  # the F that was issued is that of Q-9: this row is filled in
+    dashes.release("A", given | {"BRK-002": "F"})
+    assert [r[:2] for r in table.cells[2:]] == [["A", "FIRST"], ["B", "FIRST"], ["F", "FIRST"]]
+
+
+@pytest.mark.parametrize("rows, following", [("ABC", "D"), ("CD", "E"), ("A", "A"), (["REV. C"], "A"), ("-", "A")])
+def test_a_revision_block_from_before_the_log(kit, rows, following):
+    """Rows by hand, of which the oldest may be gone. The one of a revision that has not been issued is filled in."""
+    table = RevisionTable()
+    for rev in rows:
+        table.SetText(table.GetRowNumberForId(table.AddRevision(rev)), 1, "BY HAND")
+    kit.drawing.revision_tables = {"Sheet1": table}
+    plan = kit.release("A", dry_run=True)
+    assert plan["suggested_revisions"] == ALL | {"P-1": following} and [f"('{following}' would be next)" in plan["problems"][0], len(plan["problems"])] == [True, 3]
+    assert "goes back" not in str(plan)
+    kit.release("A", plan["suggested_revisions"])
+    assert table.cells[-1][:2] == [following, "FIRST"] and all(r[1] == "BY HAND" for r in table.cells[2:-1])
+
+
+def test_a_revision_block_that_goes_back_is_told(kit):
+    table = RevisionTable()
+    for rev in "CD":
+        table.AddRevision(rev)
+    kit.drawing.revision_tables = {"Sheet1": table}
+    said = ("With P-1 A the revision block of pin.slddrw goes back from D to A, and so does the drawing's Revision. Release a revision after D ('E') instead, unless A begins a new "
+            "revision scheme.")
+    for dry in (True, False):  # it can be meant so, and there is no release that after= could name
+        assert said in kit.alone(kit.pin, "A", drawing=kit.drawing.path, dry_run=dry)["warnings"]
+    assert [r[0] for r in table.cells[2:]] == ["C", "D", "A"]
+    for kw, back in (({}, True), ({"after": "A"}, False)):
+        assert ("goes back from A to 1" in str(kit.alone(kit.pin, "1", drawing=kit.drawing.path, dry_run=True, **kw))) is back
+
+
+def test_a_drawing_with_a_title_in_its_name(kit):
+    """P-2 BRACKET.slddrw has neither the number nor the name of block.sldprt, but the block went out with it."""
+    d, given = kit.draw("P-2 BRACKET"), {"P-1": "A", "S-1": "A"}
+    kit.alone(kit.block, drawing=d.path)
+    out = kit.release("A", given, dry_run=True)
+    assert out["ready"] and "BRACKET" not in str(out)
+    d.Save3()
+    out = kit.release("A", given, dry_run=True)
+    assert out["suggested_revisions"] == {"P-2": "B"} and [(s["state"], s["drawing"]) for s in out["plan"] if s["part_no"] == "P-2"] == [
+        ("its drawing changed since its release", "P-2 BRACKET.slddrw")]
+    kit.block.Save3()
+    done = kit.release("A", given | {"P-2": "B"})
+    assert [f for r in done["released"] for f in r["files"] if f.endswith("slddrw")] == ["pin.slddrw", "P-2 BRACKET.slddrw"]
+    Path(d.path).write_text(f"{d.title}\n{kit.pin.path}")  # it is still there, and shows something else
+    out = kit.release("B", dry_run=True)
+    assert "block.sldprt: P-2 BRACKET.slddrw beside it does not show it and is left out." in out["warnings"] and "not beside the part" not in str(out)
+
+
+def test_two_parts_on_one_drawing(kit):
+    """pin.slddrw shows the pin and the block. Whichever goes out, the revision block goes on from the last one of both."""
+    kit.drawing.views.append(("Sheet1", kit.block, "Default"))
+    Path(kit.drawing.path).write_text("\n".join([kit.drawing.title, kit.pin.path, kit.block.path]))
+    table = RevisionTable()
+    kit.drawing.revision_tables = {"Sheet1": table}
+    for doc, rev in ((kit.pin, "A"), (kit.block, "A"), (kit.block, "B")):
+        kit.alone(doc, rev, drawing=kit.drawing.path)
+    kit.release("A", {"S-1": "A"})
+    kit.pin.Save3()
+    plan = kit.release("B", dry_run=True)
+    assert plan["suggested_revisions"] == {"P-1": "C"} and len(plan["problems"]) == 1 and "('C' would be next)" in plan["problems"][0]
+    assert any("S-1 A was issued with P-1 A (now C)" in w for w in plan["warnings"])
+    kit.release("B", plan["suggested_revisions"])
+    kit.pin.Save3()
+    kit.block.Save3()
+    logged = kit.logged()
+    out = kit.release("C", {"P-1": "E", "P-2": "D"}, dry_run=True)
+    said = "pin.slddrw goes out with P-1 E before it, and has one revision block for all its part numbers: with P-2 D it would go back. Give P-2 the same revision or a later one."
+    assert out["problems"] == [f"block.sldprt (P-2): {said}"]
+    with pytest.raises(SwError, match="Nothing was released"):
+        kit.release("C", {"P-1": "E", "P-2": "D"})
+    assert kit.logged() == logged and kit.release("C", {"P-1": "D", "P-2": "E"}, dry_run=True)["ready"]
+    kit.alone(kit.pin, "G")  # without the drawing, which is then at C still
+    kit.pin.Save3()
+    plan = kit.release("C", dry_run=True)
+    assert plan["suggested_revisions"] == {"P-1": "H", "P-2": "H"}
+    kit.release("C", plan["suggested_revisions"])
+    assert [r[0] for r in table.cells[2:]] == ["A", "B", "C", "H"]
+
+
+def test_a_dash_number_that_the_drawing_does_not_show(dashes):
+    """block.slddrw shows -001 only and is at C. -002 is at A without a drawing, so B follows."""
+    drawing, block = dashes.draw("block", "-001"), dashes.block
+    for rev in "ABC":
+        dashes.alone(block, rev, drawing=drawing.path)
+    block.active = "-002"
+    dashes.alone(block, "A")
+    block.active = "-001"
+    block.Save3()
+    plan = dashes.release("A", dry_run=True)
+    assert plan["suggested_revisions"] == {"P-1": "A", "S-1": "A", "BRK-001": "D", "BRK-002": "B"}
+    assert any("(BRK-002): changed since its release A; give its revision in component_revisions ('B' would be next)." in p for p in plan["problems"])
+    dashes.release("A", plan["suggested_revisions"])
+    assert [r for n, r in dashes.logged() if n == "BRK-002"] == ["A", "B"]
 
 
 def test_a_dash_number_with_a_drawing_of_its_own(dashes):
@@ -269,6 +558,31 @@ def test_a_sub_assembly_whose_release_has_no_list(kit):
     assert [any(said in w for w in kit.release("A", {"P-1": "B"}, dry_run=dry)["warnings"]) for dry in (True, False)] == [True, True]
     out = tools_release.release("B", "x", "QA", exports=[], components="check", dry_run=True)
     assert out["ready"] and any(said in w for w in out["warnings"])
+
+
+def test_first_releases_in_another_order_show_nothing_old(kit):
+    """The block is made from the pin, and goes out before it. Only a new revision of the pin makes it old."""
+    Path(kit.block.path).write_text(f"block\n{kit.pin.path}")
+    for d in (kit.block, kit.sub, kit.pin):
+        kit.alone(d, drawing=kit.drawing.path if d is kit.pin else None)
+    news = lambda rev: [w for w in kit.release(rev, dry_run=True).get("warnings", []) if "refers to" in w or "may show" in w]
+    assert news("A") == []
+    kit.pin.Save3()
+    kit.alone(kit.pin, "B", drawing=kit.drawing.path)
+    assert [w[:44] for w in news("A")] == ["P-2 A refers to pin.sldprt (now P-1 B). If i", "S-1 A may show an older part in its issued f"]
+
+
+def test_parts_that_refer_to_each_other(kit):
+    Path(kit.block.path).write_text(f"block\n{kit.pin.path}")
+    Path(kit.pin.path).write_text(f"pin\n{kit.block.path}")
+    kit.release("A", ALL)
+    news = lambda rev: [w[:38] for w in kit.release(rev, dry_run=True).get("warnings", []) if "refers to" in w]
+    assert news("B") == []
+    kit.pin.Save3()
+    kit.release("B", {"P-1": "B"})
+    assert news("C") == ["P-2 A refers to pin.sldprt (now P-1 B)"]
+    kit.release("C", {"P-1": "C", "P-2": "B"})  # one of them has to go first
+    assert news("D") == []
 
 
 def test_a_part_outside_the_allowed_folders(kit, tmp_path: Path):
@@ -331,6 +645,35 @@ def test_everything_is_checked_before_the_first_release(kit):
     kit.pin.Save3()
     for rev, said in (("C", "revision C is already released"), ("B", "revision B does not come after its last release C")):
         assert [said in p for p in kit.release("C", {"P-1": rev}, dry_run=True)["problems"]] == [True]
+
+
+def test_files_opened_through_a_junction(kit, sw, monkeypatch, tmp_path: Path):
+    """The assembly is open under Z, which stands for the workspace. SolidWorks knows a document only by the path it was opened with: under
+    the other one it finds none, closes none and opens no second one."""
+    z = tmp_path / "Z"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(z), str(kit.ws)], check=True, capture_output=True)
+    for d in (kit.top, kit.sub, kit.pin, kit.block):
+        d.path = str(z / Path(d.path).name)
+
+    def opened(path, *_):
+        if any(Path(d.path).name.lower() == Path(path).name.lower() for d in sw.docs):
+            return None, 65536, 0
+        kit.drawing.path = path
+        sw.docs.append(kit.drawing)
+        return kit.drawing, 0, 0
+
+    sw.app.OpenDoc6 = opened
+    sw.app.CloseDoc = lambda path: sw.docs.__setitem__(slice(None), [d for d in sw.docs if d.kind != 3 or d.path.lower() != path.lower()])
+    monkeypatch.setattr(sw, "active", lambda kind=None: sw.activated[-1] if sw.activated else kit.top)
+    sw.activated.append(kit.top)
+    kit.drawing.changed = True  # somebody works on it
+    assert kit.release("A", ALL, dry_run=True, exports=["step", "pdf"])["ready"] and kit.drawing in sw.docs and kit.drawing.changed
+    sw.activated.append(kit.pin)
+    assert tools_release._documents(str(z / "pin.slddrw")) == (kit.pin, kit.drawing)
+    sw.activated.append(kit.top)
+    sw.docs.remove(kit.drawing)  # nobody has it open
+    out = kit.release("A", ALL, dry_run=True, exports=["step", "pdf"])
+    assert out["ready"] and out["plan"][0]["exports"] == ["step", "pdf"] and kit.drawing not in sw.docs
 
 
 def test_bought_in_parts_and_shared_numbers(kit):
@@ -703,7 +1046,7 @@ def test_the_list_is_written(sw, annotated, tmp_path: Path):
     pos = Xpert("Position1@Hole Pattern1", "IDimXpertTolerance", "IDimXpertPositionTolerance", "IDimXpertCompositePositionTolerance", ZoneType=2, Modifier=2,
                 PrimaryInLowerTier=True, SecondaryInLowerTier=False, TertiaryInLowerTier=True, GetPrimaryDatums=lambda: (datum("A"), datum("B")),
                 GetPrimaryDatumModifiers=lambda: (4, 4), GetSecondaryDatums=lambda: (datum("C"),), GetSecondaryDatumModifiers=lambda: (2,), GetTertiaryDatums=lambda: None)
-    dist = Xpert("DistanceBetween1@Plane5(12)", "IDimXpertDistanceBetweenDimTol", GetOriginFeature=lambda: (True, types.SimpleNamespace(Name="Plane1"), 0))
+    dist = Xpert("DistanceBetween1@Plane5(12)", "IDimXpertDistanceBetweenDimTol", GetOriginFeature=lambda feature, usage: (True, types.SimpleNamespace(Name="Plane1"), 1))
     part = types.SimpleNamespace(GetAnnotations=lambda: [pos, dist, Xpert("Flatness1@Plane1", "IDimXpertTolerance")])  # the last one answers nothing
     out = pmi.write_list(annotated, part, BLOCK, tmp_path / "c.csv", "")
     text = (tmp_path / "c.csv").read_bytes()

@@ -61,7 +61,7 @@ def test_family_kept_in_a_workbook(tmp_path: Path):
             shown = {r["config"]: r for r in out["configurations"]}
             library = next(k for k in shown["-001"] if k.startswith("$LIBRARY"))  # with the name of the part, which has none yet
             assert shown["-001"] == {"config": "-001", "$PARENT": None, "$PARTNUMBER": "BRK-1001-001", depth: 10, f"$STATE@{hole}": "S", "$DESCRIPTION": "THIN, 2\" \u00d86",
-                                     "$PRP@PartNo": "007", library: "solidworks materials:6061-T6 (SS)"}
+                                     "$PRP@PartNo": "007", library: "SOLIDWORKS Materials:6061-T6 (SS)"}
             assert shown["Default"][depth] == 5 and shown["Default"][library] is None and shown["-002A"]["$PARENT"] == "-002" and shown["-002A"]["$PARTNUMBER"] == "$C"
             for name, v in volume.items():  # and as the other tools see it
                 await c.call("configurations", action="activate", name=name)
@@ -99,7 +99,7 @@ def test_family_kept_in_a_workbook(tmp_path: Path):
             assert out["saved_columns"] == ["$DESCRIPTION", "$PARTNUMBER", "$PARENT", depth, f"$STATE@{hole}", "$PRP@PartNo", "$LIBRARY:MATERIAL@disc"]
             saved = read(tmp_path / "saved.xlsx")
             assert list(saved)[-1] == "-002A" and saved["Default"] == {"$PARTNUMBER": saved["Default"]["$PARTNUMBER"], depth: 5.0, f"$STATE@{hole}": "U"}
-            assert saved["-001"] == {"$DESCRIPTION": "THIN, 2\" \u00d86", "$PARTNUMBER": "BRK-1001-001", depth: 10.0, f"$STATE@{hole}": "S", "$PRP@PartNo": "007", "$LIBRARY:MATERIAL@disc": "solidworks materials:6061-T6 (SS)"}
+            assert saved["-001"] == {"$DESCRIPTION": "THIN, 2\" \u00d86", "$PARTNUMBER": "BRK-1001-001", depth: 10.0, f"$STATE@{hole}": "S", "$PRP@PartNo": "007", "$LIBRARY:MATERIAL@disc": "SOLIDWORKS Materials:6061-T6 (SS)"}
             again = await c.call("configuration_table", from_file="saved.xlsx")
             assert again["changes"] == [] and again["applied"] == 0 and again["not_in_table"] == []
             assert "already exists" in await c.fails("configuration_table", save_as="saved.xlsx")
@@ -155,7 +155,7 @@ def test_assembly_table_and_part_numbers_in_a_bom(tmp_path: Path):
 
             out = await c.call("configuration_table", save_as="start.xlsx")  # one configuration: every dimension, to start from
             assert gap in out["saved_columns"] and depth not in out["saved_columns"]
-            write(tmp_path / "pair.xlsx", {"wide": {gap: 45, "$STATE@blk<2>": "U"}, "single": {"$STATE@BLK<2>": "Suppressed"}})
+            write(tmp_path / "pair.xlsx", {"wide": {gap: 45, "$STATE@BLK<2>": "U"}, "single": {"$STATE@BLK<2>": "Suppressed"}})  # named in other letters
             out = await c.call("configuration_table", from_file="pair.xlsx")
             assert out["new_configurations"] == ["wide", "single"] and [r["config"] for r in out["rebuilt"]] == ["wide", "single"]
             assert {r["config"]: (r[gap], r["$STATE@blk<2>"]) for r in out["configurations"]} == {"Default": (30, "U"), "wide": (45, "U"), "single": (30, "S")}

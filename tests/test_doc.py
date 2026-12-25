@@ -88,8 +88,9 @@ class Doc:
     ConfigurationManager = property(lambda self: types.SimpleNamespace(ActiveConfiguration=types.SimpleNamespace(Name=self.active)))
 
     def ShowConfiguration2(self, name):
-        self.active = name
-        return True
+        """As in SolidWorks, False for the one that is active already and for one that is not there."""
+        was, self.active = self.active, name if name in self.GetConfigurationNames() else self.active
+        return was != self.active
 
     def GetConfigurationByName(self, name):
         parent = name.removesuffix("SM-FLAT-PATTERN")
@@ -501,6 +502,10 @@ def test_edited_material_values_are_kept(sw, monkeypatch, tmp_path):
     out = tools_doc.set_material("CFRP tested", database="aerospace materials")
     assert f"The values are those of {copy}, which differs" in out["note"]
     assert tools_doc.set_material("cfrp", database="Aerospace Materials.sldmat") | {"note": ""} == {"material": "CFRP tested", "database": "aerospace materials", "note": ""}
+    for database in ("", str(copy), str(copy).upper()):
+        assert tools_doc.set_material("CFRP tested", database=database)["database"] == "aerospace materials"
+    with pytest.raises(SwError, match="is not one of the material databases SolidWorks reads: .*File Locations"):  # another file of that name
+        tools_doc.set_material("CFRP tested", database=str(tmp_path / "old" / copy.name))
     for name, database, told in (("CFRP tested", "nonsense", "No material database 'nonsense'. There are: .*aerospace materials"), ("6061", "aerospace materials", "No material named '6061' in aerospace")):
         with pytest.raises(SwError, match=told):  # SolidWorks would take both without a word
             tools_doc.set_material(name, database=database)
@@ -1061,7 +1066,7 @@ def shop(sw, monkeypatch):
         return {"file": path, **shop.says.get(kind, {})}
 
     shop.add_row = tools_release._add_revision_row
-    monkeypatch.setattr(tools_release, "_add_revision_row", lambda *a: row(*a[:-1], undo=a[-1]))
+    monkeypatch.setattr(tools_release, "_add_revision_row", lambda *a: row(*a[:5], undo=a[5]))
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
     monkeypatch.setattr(tools_release, "export", export)
     monkeypatch.setattr(tools_release, "export_marking", lambda *a: ("", []))
@@ -1196,7 +1201,7 @@ class RevisionTable:
     Anchored, AnchorType, ColumnCount = False, 2, 3
 
     def __init__(self):
-        self.cells = [["REVISIONS", "", ""], ["REV", "DESCRIPTION", "DATE"]]
+        self.cells, self.ids, self.upwards = [["REVISIONS", "", ""], ["REV", "DESCRIPTION", "DATE"]], [0, 0], False
 
     RowCount = property(lambda self: len(self.cells))
     GetColumnType = lambda self, c: 0  # noqa: E731 - a template can leave the types out
@@ -1208,11 +1213,16 @@ class RevisionTable:
         self.cells[r][c] = v
 
     def AddRevision(self, rev):
-        self.cells.append([rev, "", ""])
-        return len(self.cells) - 1
+        """The ids count up, and with the headers at the bottom the block grows upwards."""
+        at, new = 0 if self.upwards else len(self.cells), max(self.ids) + 1
+        self.cells.insert(at, [rev, "", "12/24/2026"])
+        self.ids.insert(at, new)
+        return new
 
-    GetRevisionForId = lambda self, i: self.cells[i][0]  # noqa: E731
-    GetRowNumberForId = lambda self, i: i  # noqa: E731
+    CurrentRevision = property(lambda self: " ABCDEFGH"[len(self.cells) - 2].strip())  # by the number of rows, whatever they say
+    GetIdForRowNumber = lambda self, r: self.ids[r]  # noqa: E731
+    GetRowNumberForId = lambda self, i: self.ids.index(i)  # noqa: E731
+    GetRevisionForId = lambda self, i: self.cells[self.ids.index(i)][0]  # noqa: E731
 
 
 def test_what_the_revision_block_does_not_show_is_told(sw, shop, monkeypatch):

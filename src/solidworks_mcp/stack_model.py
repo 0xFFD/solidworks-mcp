@@ -15,7 +15,7 @@ from . import tools_assembly as ta
 from . import tools_inspect as ti
 from .com import SW, doc_kind, mm, rad
 from .errors import SwError
-from .tools_motion import put_back
+from .tools_motion import by_hand, put_back
 
 Vec = list[float]
 
@@ -212,6 +212,8 @@ class Dial:
         self.doc, self.configuration, self.alike = doc, None, []
         self.dim = self._find(doc, where)
         if self.dim.DrivenState == C.swDimensionDriven:
+            if by := ta.equation_of(self.doc, self.name):
+                raise SwError(f"{where}: an equation sets {self.name} ({by}). Give the dimensions in it instead, or its limits as a nominal contributor.")
             raise SwError(f"{where}: {self.name} is a driven dimension; it shows a result. Give the dimensions that drive it.")
         given = bool(ti._STACK_LIMITS & set(spec))
         _, plus, minus, self.unit = ti._toleranced(self.dim, self.name, not given)
@@ -446,8 +448,8 @@ def analyse(trial: Trial, others: list[tuple[float, float, float, float, str]], 
     return {**found, "bends": bends, "corners": corners, "names": names, "more": more}
 
 
-def _not_back(names: list[str]) -> str:
-    return f"{g.some(names)} did not go back to where {'it' if len(names) == 1 else 'they'} stood: undo it, or close the assembly without saving."
+def _not_back(names: list[str], poses: dict[str, tuple[list[Vec], Vec]]) -> str:
+    return f"{g.some(names)} did not go back to where {'it' if len(names) == 1 else 'they'} stood. {by_hand(names, poses)}"
 
 
 def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, dict[str, Any], str], tuple[dict[str, Any], tuple]], result: dict[str, Any],
@@ -479,20 +481,21 @@ def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, di
     gap = Gap(value)
     began = time.monotonic()
     trial = Trial(doc, varied, lambda: gap(*(e.shape() for e in ends)))
+    repair = "Set it right with set_dimensions" + ("." if doc_kind(doc) == "assembly" else ", or undo.")  # in an assembly SolidWorks keeps no step for it
     try:
         found = analyse(trial, others, limits, samples)
     except BaseException as e:
         left, away = trial.restore()
-        lost = f" {_not_back(away)}" if away else ""
+        lost = f" {_not_back(away, trial.home)}" if away else ""
         if left:
-            raise SwError(f"{e} The model could not be put back completely: {left}. Set it right with set_dimensions, or undo.{lost}") from e
+            raise SwError(f"{e} The model could not be put back completely: {left}. {repair}{lost}") from e
         if isinstance(e, SwError):
             raise SwError(f"{e} Every dimension is back at its value.{lost}") from None
         raise
     left, away = trial.restore()
-    lost = f" {_not_back(away)}" if away else ""
+    lost = f" {_not_back(away, trial.home)}" if away else ""
     if left:
-        raise SwError(f"The stack was measured, but the model could not be put back completely: {left}. Set it right with set_dimensions, or undo.{lost}")
+        raise SwError(f"The stack was measured, but the model could not be put back completely: {left}. {repair}{lost}")
     if trial.pushed:
         raise SwError(f"The gap depends on where {g.some(trial.pushed)} stands, and the mates leave that open: moved to its limits a dimension pushed it along, and it stayed there, so there "
                       f"is no one result. Hold it with a mate where you mean it to be, and measure again. Every dimension is back at its value.{lost}")

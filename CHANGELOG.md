@@ -99,8 +99,8 @@ All notable changes to this project are documented here. The format follows
   `coordinate_system`, principal axes and the share of each component (`by_component`).
 - **Mechanisms.** `motion_range` takes a mechanism through its travel by a mate, or by turning or pushing a component,
   and gives exact positions, ratios, clearances, overlaps, where the travel ends (`blocked_at`) and where a part
-  jumps. `motion_study` runs motors in Basic Motion, at constant speed or with `move`, `oscillate`, `table` or
-  `formula`.
+  jumps. Parts inside a flexible sub-assembly may not come back and are then named. `motion_study` runs motors in
+  Basic Motion, at constant speed or with `move`, `oscillate`, `table` or `formula`.
 - **Tolerance stacks.** `tolerance_stack` gives worst case and RSS for 1D to 3D stacks with GD&T zones, from model
   dimensions or numbers. `expression` takes a formula and adds a Monte Carlo run, `result` measures the gap in the
   model with its dimensions at their limits, and `lower` and `upper` give limits on one side of nominal.
@@ -118,7 +118,8 @@ All notable changes to this project are documented here. The format follows
   further rows and symbols, hole, general, dash-number and cut list tables, and bend tables (`kind='bend'`).
 - **Weld symbols, notes and a check of the sheet.** `add_weld_symbol` (ISO 2553 or AWS); `add_note` with a leader
   (`view`, `attach`) or as a `flag`; `drawing_check` finds what a checker would mark, and what mends it: annotations
-  without their feature, overlaps, crossing leaders, missing or doubled dimensions, empty title block fields.
+  without their feature, overlaps, crossing leaders, dimension lines on top of each other, missing or doubled
+  dimensions, fits in hole callouts with the limits of another size, empty title block fields.
 - **GD&T.** Composite frames, projected zones, all-around, all-over (SOLIDWORKS 2026 SP2), between and `unequal`
   profiles, and datum targets (`add_datum_target`, also on the `far_side`), on assembly components too. `dimxpert`
   applies an automatic scheme with your `values`, changes single tolerances, lists the `spacing` within hole patterns
@@ -248,7 +249,8 @@ All notable changes to this project are documented here. The format follows
   too; `move_faces` opened half of a split bore. STL and 3MF files came in without mass.
 - **Surfaces and moulds.** `trim_surface` refused trims where the point to keep lies in the bounding boxes of both
   pieces. `fill_surface(knit=true)` failed on a skin that is still open and took in surfaces the patch does not meet.
-  Shrinkage moved the base off the parting plane. `knit_surfaces` closed every gap up to 0.1 mm, whatever `tolerance` said.
+  Shrinkage moved the base off the parting plane. `knit_surfaces` closed every gap up to 0.1 mm, whatever `tolerance`
+  said.
 - **Sheet metal.** `edge_flange` reported flanges without material and made faulty bodies on edges that meet; `jog`
   failed on short landings; `forming_tool` ignored `flip`. `flat_pattern` gave too large a blank for tilted sheets and
   left out all but the first body. A second `sheet_metal_base` changed the first sheet. `sketched_bend` and `jog` bent

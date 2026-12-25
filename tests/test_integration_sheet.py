@@ -25,14 +25,14 @@ def sheet_view(SW, name: str):
     return td._view(SW.drawing(SW.active("drawing")), name)
 
 
-def leader_ends(SW, view: str) -> list[float]:
-    """How high above the lowest edge of the part each leader in a view ends, in sheet mm."""
-    from solidworks_mcp.tools_check import _edges
+def leader_ends(SW, view: str) -> list[tuple[float, float]]:
+    """How far to the right of the part's left edge in a view, and above its lowest one, each leader there ends, in sheet mm."""
+    from solidworks_mcp.tools_check import drawn_box
 
     v = sheet_view(SW, view)
-    low = min(y for line in _edges(v) for _, y in line)
+    left, low, *_ = drawn_box(v)
     leaders = [list(a.GetLeaderPointsAtIndex(0)) for a in SW.cast_all(v.GetAnnotations() or [], "IAnnotation") if a.GetLeaderCount()]
-    return [(p[1] - low) * 1000 for p in leaders]
+    return sorted(((p[-3] - left) * 1000, (p[-2] - low) * 1000) for p in leaders)  # from the text to the feature
 
 
 async def plate(c: Session, w: float, d: float, h: float):
@@ -57,6 +57,17 @@ def drawn_in(SW, view: str) -> list[tuple[int, bool]]:
     from solidworks_mcp.tools_drawing import _drawn_in
 
     return [(s.GetType(), bool(s.ConstructionGeometry)) for s in _drawn_in(sheet_view(SW, view))]
+
+
+def drawn(SW, view: str) -> list[float]:
+    """The box round the lines of the model shown in a view, sheet mm."""
+    from solidworks_mcp.tools_check import drawn_box
+
+    return [1000 * c for c in drawn_box(sheet_view(SW, view))]
+
+
+def size(box) -> tuple[float, float]:
+    return box[2] - box[0], box[3] - box[1]
 
 
 def format_text(SW) -> tuple[str, list[float]]:
@@ -238,12 +249,12 @@ def test_labels_in_columns(tmp_path: Path):
             assert again["annotations"]["moved"] == 0
             assert all(math.dist(p["position_mm"], q["position_mm"]) < 0.3 for p, q in zip(r["dimensions"], again["dimensions"]))
             hand = next(n["name"] for n in again["dimensions"] if n["name"] not in rows)
-            await c.call("view_dimensions", view=top, move={hand: [x1 + 70, y1 + 40]})  # to where nothing is, by hand
+            await c.call("view_dimensions", view=top, move={hand: [x1 + 70, y1 - 5]})  # by hand, to where nothing is
             for side in (top, named(d, "Front")):
                 r = await c.call("view_dimensions", view=side, arrange=True)
                 crossed = [pair for pair in r["annotations"].get("crossings", []) if hand in pair]
                 at = next(n["position_mm"] for n in (await c.call("view_dimensions", view=top))["dimensions"] if n["name"] == hand)
-                assert crossed or math.dist(at, [x1 + 70, y1 + 40]) < 0.3, r["annotations"]
+                assert crossed or math.dist(at, [x1 + 70, y1 - 5]) < 0.3, r["annotations"]
         finally:
             await c.call("close_document", save=False)
 
@@ -251,7 +262,8 @@ def test_labels_in_columns(tmp_path: Path):
 
 
 def test_notes_with_leaders(tmp_path: Path):
-    """A note and a flag point at the edge asked for; a flag without its general note is told."""
+    """Notes and flags point at the places asked for, on an edge and within a face, and stand clear; a flag without its general
+    note is told."""
 
     async def body(c: Session):
         await plate(c, 100, 60, 20)
@@ -265,7 +277,12 @@ def test_notes_with_leaders(tmp_path: Path):
             f = await c.call("add_note", flag=2, view=front, attach="edge@50,10,30")
             assert "warning" not in f
             assert "warning" in await c.call("add_note", flag=9, view=front, attach="edge@-50,10,30")
-            assert sorted(solidworks(lambda SW: leader_ends(SW, front))) == pytest.approx([10, 10, 20], abs=0.5)
+            s = await c.call("add_note", text="BOND THIS SURFACE", view=front, attach="face@20,8,30")
+            ends = solidworks(lambda SW: leader_ends(SW, front))
+            assert [c for p in ends for c in p] == pytest.approx([0, 10, 50, 20, 70, 8, 100, 10], abs=0.5), ends
+            assert n["box_mm"][3] - n["box_mm"][1] < 6 and s["box_mm"][3] - s["box_mm"][1] < 6  # one line of text, without the leader
+            r = await c.call("drawing_check")
+            assert not [p for p in r["problems"] if "note" in p["what"]], r
         finally:
             await c.call("close_document", save=False)
 
@@ -285,14 +302,18 @@ def test_weld_symbols(tmp_path: Path):
             assert "z5" in await c.fails("add_weld_symbol", view=front, edge="edge@0,20,30", size="5")
             w = await c.call("add_weld_symbol", view=front, edge="edge@0,20,30", size="z5", length="3x50(100)", all_around=True, process="141")
             assert w["standard"] == "ISO" and w["arrow_side"] == "z5 fillet 3x50(100)" and "other_side" not in w, w
-            assert solidworks(lambda SW: leader_ends(SW, front)) == pytest.approx([20], abs=0.5)
+            assert solidworks(lambda SW: leader_ends(SW, front))[0] == pytest.approx((50, 20), abs=0.5)
+            texts, _ = solidworks(lambda SW: symbol_data(SW, front, w["weld_symbol"]))
+            assert sorted(texts) == ["141", "3x50(100)", "<WELD-FILL>", "z5"], texts
             w = await c.call("add_weld_symbol", view=front, edge="edge@0,20,30", size="z5", length="3x50(100)", side="both", other={"size": "z3"})
             assert (w["arrow_side"], w["other_side"]) == ("z5 fillet 3x50(100)", "z3 fillet 3x50(100)"), w
             x0, y0, x1, y1 = next(v["outline_mm"] for v in d["views"] if v["name"] == front)
             w = await c.call("add_weld_symbol", view=front, edge="edge@0,20,30", weld="v")  # without a text at all
-            print("V weld without a text:", w, solidworks(lambda SW: symbol_data(SW, front, w["weld_symbol"])))
+            assert solidworks(lambda SW: symbol_data(SW, front, w["weld_symbol"]))[0] == ["<WELD-BUSV>"]
             x, y = w["position_mm"]
-            assert w["arrow_side"] == "v" and ("warning" in w or not (x0 < x < x1 and y0 < y < y1)), w
+            assert w["arrow_side"] == "v" and "warning" not in w and not (x0 < x < x1 and y0 < y < y1), w
+            r = await c.call("drawing_check")
+            assert not [p for p in r["problems"] if "weld" in p["what"]], r
         finally:
             await c.call("close_document", save=False)
 
@@ -332,7 +353,8 @@ def test_weld_symbols_follow_their_own_standard(tmp_path: Path, overall: str, ow
 
             def texts(SW, name: str) -> list[str]:
                 a = next(a for a in SW.cast_all(sheet_view(SW, front).GetAnnotations() or [], "IAnnotation") if a.GetName() == name)
-                ws = SW.cast(a.GetSpecificAnnotation(), "IWeldSymbol")
+                ws, data = SW.cast(a.GetSpecificAnnotation(), "IWeldSymbol"), SW.cast(a.GetDisplayData(), "IDisplayData")
+                assert ("<WELD-FILL>" if iso else "<AWLD-FILL>") in [data.GetTextAtIndex(i) for i in range(data.GetTextCount())]
                 return [ws.GetText(SW.C.swWeldLeftTextAbove) or "", ws.GetText(SW.C.swWeldLeftTextBelow) or ""]
 
             for side, above in (("arrow", iso), ("other", not iso)):
@@ -366,13 +388,178 @@ def test_tolerance_inside_a_hole_callout(tmp_path: Path):
             assert bore == pytest.approx(5.5, abs=0.31), sizes  # clearance hole for M5, close to loose
             r = row(await c.call("view_dimensions", view=top, tolerance={first["name"]: {"type": "fit", "hole": "H7"}}))
             assert "H7" in r["text"] and r["text"].replace("H7", "").split() == first["text"].split(), (first["text"], r["text"])
-            assert [s.get("tolerance") for s in r["sizes"] if s["name"].endswith("diameter")][0] == {"type": "fit", "hole": "H7", "shaft": None}
+            held = [s.get("tolerance") for s in r["sizes"] if s["name"].endswith("diameter")]
+            assert held[0] == {"type": "fit", "hole": "H7", "shaft": None, "fit_limits_mm": {"hole": [0.0, 0.012]}} and held[1] is None, r  # ISO 286: H7 over 3 to 6 mm
             r = row(await c.call("view_dimensions", view=top, tolerance={first["name"]: {"plus": 0.1, "of": depth}}))
             assert "±" in r["text"] and "H7" in r["text"]
             error = await c.fails("view_dimensions", view=top, tolerance={first["name"]: {"plus": 0.1, "of": "slot width"}})
             assert depth in error
+            r = row(await c.call("view_dimensions", view=top, tolerance={first["name"]: {"type": "bilateral", "plus": 0.1, "minus": 0.05}}))
+            assert "+0.10" in r["text"] and "-0.05" in r["text"], r["text"]  # the lower one is written with its sign
+            r = row(await c.call("view_dimensions", view=top, tolerance={first["name"]: {"type": "fit_with_tolerance", "hole": "H7"}}))
+            held = next(s["tolerance"] for s in r["sizes"] if s["name"].endswith("diameter"))
+            assert "0.012" in r["text"] and (held["plus"], held["minus"]) == (0.012, 0) and "warning" not in held, r
+            await c.call("save_document", path="callout.slddrw")
+            await c.call("close_document")
+            await c.call("open_document", path="callout.slddrw")
+            kept = row(await c.call("view_dimensions", view=top))
+            assert (kept["text"], kept["sizes"]) == (r["text"], r["sizes"])
             r = row(await c.call("view_dimensions", view=top, tolerance={first["name"]: {"type": "none"}, }))
             assert "H7" not in r["text"]
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_wizard_holes_are_given_by_their_callouts(tmp_path: Path):
+    """Two counterbores in a pattern: with their callout no size of the plate is missing; without it the hole is, once."""
+
+    async def body(c: Session):
+        await plate(c, 80, 60, 20)
+        hole = (await c.call("hole", kind="counterbore", size="M5", positions=[[-20, 20, 0]]))["feature"]
+        await c.call("linear_pattern", features=[hole], direction="edge@0,20,30", count=2, spacing=40)
+        await c.call("save_document", path="wizard.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A3", scale="1:1", isometric=False)
+            top = named(d, "Top")
+
+            def callout(SW):
+                from solidworks_mcp import tools_drawing as td
+
+                return next(((dd, name) for name, dd, _ in td._view_dims(sheet_view(SW, top)) if dd.IsHoleCallout()), None)
+
+            def take_off(SW):
+                from solidworks_mcp import tools_drawing as td
+
+                return td._delete(SW.active("drawing"), SW.cast(callout(SW)[0].GetAnnotation(), "IAnnotation"))
+
+            r = await c.call("drawing_check")
+            assert "missing_dimension" not in kinds(r), r
+            assert solidworks(take_off)
+            missing = [p for p in (await c.call("drawing_check"))["problems"] if p["kind"] == "missing_dimension"]
+            assert len(missing) == 1 and hole in missing[0]["what"] and "hole_callout" in missing[0]["fix"], missing
+            await c.call("drawing_dimension", view=top, refs=["edge@-15,20,0"], kind="hole_callout")
+            r = await c.call("drawing_check")
+            assert "missing_dimension" not in kinds(r), r
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_a_mirrored_pattern_leads_back_to_its_hole(tmp_path: Path):
+    """The callout on a hole that a mirror made of a copy in a pattern gives the sizes of the hole both came from."""
+
+    async def body(c: Session):
+        await plate(c, 80, 60, 20)
+        hole = (await c.call("hole", kind="counterbore", size="M5", positions=[[-30, 20, 20]]))["feature"]
+        pattern = (await c.call("linear_pattern", features=[hole], direction="edge@0,20,30", count=2, spacing=20))["feature"]
+        await c.call("mirror", plane="plane:Front", features=[pattern])
+        await c.call("save_document", path="mirrored.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A3", scale="1:1", isometric=False, annotations=False)
+            top = named(d, "Top")
+            missing = lambda r: [p for p in r["problems"] if p["kind"] == "missing_dimension" and hole in p["what"]]
+            assert missing(await c.call("drawing_check"))
+            await c.call("drawing_dimension", view=top, refs=["edge@-5,20,-20"], kind="hole_callout")  # the rim of the counterbore at x -10, z -20
+
+            def features(SW) -> list[tuple]:
+                from solidworks_mcp import tools_check as tc
+                from solidworks_mcp import tools_drawing as td
+
+                dd = next(dd for _, dd, _ in td._view_dims(sheet_view(SW, top)) if dd.IsHoleCallout())
+                edges = SW.cast(dd.GetAnnotation(), "IAnnotation").GetAttachedEntities3() or []
+                name = lambda f: SW.cast(f, "IFeature").Name if f is not None else None
+                return [(name(f.GetFeature()), name(f.GetPatternSeedFeature()), [name(p) for p in SW.cast(f.GetFeature(), "IFeature").GetParents() or []])
+                        for e in edges for f in td._beside(SW.cast(e, "IEdge"))] + [sorted(tc._called_out(dd))]
+
+            print("faces at the callout (feature, seed of the pattern, parents), features found:", solidworks(features))
+            r = await c.call("drawing_check")
+            assert not missing(r), r
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_a_fit_in_a_callout_after_the_hole_changed(tmp_path: Path):
+    """H7 is +0.012 at 5.5 mm and +0.018 at 11 mm. When SolidWorks leaves the old limit in the callout, the listing and the check say so."""
+
+    async def body(c: Session):
+        await plate(c, 80, 60, 20)
+        hole = (await c.call("hole", kind="counterbore", size="M5", positions=[[0, 20, 0]]))["feature"]
+        await c.call("save_document", path="grown.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A3", scale="1:1", isometric=False, save_as="grown.slddrw")
+            top = named(d, "Top")
+
+            async def bore(**change) -> tuple[str, dict]:
+                r = await c.call("view_dimensions", view=top, **change)
+                row = next(n for n in r["dimensions"] if n.get("sizes"))
+                return row["name"], next(s for s in row["sizes"] if s["name"].endswith("diameter"))
+
+            outdated = lambda r: [p for p in r["problems"] if p["kind"] == "tolerance_outdated"]
+            name, _ = await bore()
+            fit = {name: {"type": "fit_with_tolerance", "hole": "H7"}}
+            _, held = await bore(tolerance=fit)
+            assert (held["tolerance"]["plus"], held["tolerance"]["minus"]) == (0.012, 0) and "warning" not in held["tolerance"], held
+            assert not outdated(await c.call("drawing_check"))
+            await c.call("activate_document", name="grown.sldprt")
+            await c.call("edit_feature", feature=hole, size="M10")
+            await c.call("activate_document", name="grown.slddrw")
+            await c.call("rebuild")
+            _, held = await bore()
+            print("the fit after the hole went from M5 to M10:", held)
+            assert held["value"] == pytest.approx(11, abs=0.6) and held["tolerance"]["hole"] == "H7", held
+            follows = held["tolerance"].get("plus") == 0.018
+            r = await c.call("drawing_check")
+            assert len(outdated(r)) == (0 if follows else 1) and ("+0.018/0 at" in held["tolerance"].get("warning", "")) is not follows, (held, r)
+            _, held = await bore(tolerance=fit)
+            assert held["tolerance"]["plus"] == 0.018 and "warning" not in held["tolerance"], held
+            assert not outdated(await c.call("drawing_check"))
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_what_broken_section_and_detail_views_draw(tmp_path: Path):
+    """Where a bar is in a view broken off centre, in a section and in a detail: within the outline, at the size drawn, and without
+    a fault in the check, whether SolidWorks tells its edges as they are drawn there or as they are in the whole part."""
+
+    async def body(c: Session):
+        await plate(c, 400, 30, 20)
+        await holes(c, 20, (180, 0, 5))
+        await c.call("save_document", path="long.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A2", scale="1:2", isometric=False, annotations=False)
+            top, front = named(d, "Top"), named(d, "Front")
+            cut = (await c.call("section_view", view=top, offset=180))["section_view"]
+            detail = (await c.call("detail_view", view=top, center=[180, 20, 0], radius=10, scale="2:1"))["view"]
+            whole = solidworks(lambda SW: drawn(SW, front))
+            assert size(whole) == pytest.approx((200, 10), abs=0.3)
+            await c.call("broken_view", view=front, start=[-150, 10, 15], end=[0, 10, 15])  # 75 mm of the 200 on the sheet, 10 mm of gap instead
+
+            def lines(SW, view: str) -> tuple:
+                from solidworks_mcp import tools_check as tc
+                from solidworks_mcp import tools_drawing as td
+
+                v = sheet_view(SW, view)
+                told = tc.bounds([p for line in tc._edges(v) for p in line])
+                return [round(1000 * x, 2) for x in td._outline(v)], [round(1000 * x, 2) for x in told], drawn(SW, view), tc._drawn(v)[1] is None
+
+            found = {n: solidworks(lambda SW, n=n: lines(SW, n)) for n in (front, cut, detail)}
+            for n, (outline, told, box, elsewhere) in found.items():
+                print(f"{n}: outline {outline}, edges told {told}, box taken {box}, edges left out {elsewhere}")
+            for outline, _, box, _ in found.values():
+                assert all(a <= b + 0.3 for a, b in zip((*outline[:2], *box[2:]), (*box[:2], *outline[2:]))), found
+            assert size(found[front][2]) == pytest.approx((135, 10), abs=0.6), found
+            assert size(found[cut][2]) == pytest.approx((10, 15), abs=0.3), found
+            r = await c.call("drawing_check")
+            assert not {"outside_area", "views_overlap", "line_through_text"} & set(kinds(r)), r
+            left_out = [n for n, (*_, elsewhere) in found.items() if elsewhere]
+            assert ("Texts on edges of the part are not found in" in r["note"]) is bool(left_out) and all(n in r["note"] for n in left_out), r
         finally:
             await c.call("close_document", save=False)
 
@@ -392,14 +579,14 @@ def test_view_cropped_and_whole_again(tmp_path: Path):
             assert "covers" in await c.fails("edit_view", view=top, crop=[x0 - 60, y0, 10])
             assert "call of its own" in await c.fails("edit_view", view=top, crop=[(x0 + x1) / 2, (y0 + y1) / 2, 20], scale="1:2")
             r = await c.call("edit_view", view=top, crop=[(x0 + x1) / 2, (y0 + y1) / 2, 20])
-            a = r["outline_mm"]
-            assert (a[2] - a[0], a[3] - a[1]) == pytest.approx((40, 40), abs=8)  # SolidWorks keeps a little air round a view
+            assert size(r["outline_mm"]) == pytest.approx((60, 60), abs=1)  # SolidWorks keeps 10 mm of air on every side
+            assert size(solidworks(lambda SW: drawn(SW, top))) == pytest.approx((40, 40), abs=0.3)
             assert "cropped already" in await c.fails("edit_view", view=top, crop=[(x0 + x1) / 2, (y0 + y1) / 2, 10])
             r = await c.call("edit_view", view=top, crop=False)
             assert r["outline_mm"] == pytest.approx([x0, y0, x1, y1], abs=0.5)
             strip = [[x0 + 50, y0 - 10], [x0 + 90, y0 - 10], [x0 + 90, y1 + 10], [x0 + 50, y1 + 10]]  # taller than the view
-            a = (await c.call("edit_view", view=top, crop=strip))["outline_mm"]
-            assert a[2] - a[0] == pytest.approx(40, abs=8), a
+            await c.call("edit_view", view=top, crop=strip)
+            assert size(solidworks(lambda SW: drawn(SW, top))) == pytest.approx((40, 60), abs=0.3)
             r = await c.call("edit_view", view=top, crop=False)
             assert r["outline_mm"] == pytest.approx([x0, y0, x1, y1], abs=0.5)
         finally:
@@ -408,8 +595,9 @@ def test_view_cropped_and_whole_again(tmp_path: Path):
     run(tmp_path, body)
 
 
-def test_whole_view_again_keeps_section_and_detail(tmp_path: Path):
-    """A cropped view with a cutting line, a detail circle and a line of the user's: only the crop goes."""
+def test_whole_view_again_keeps_section_and_line(tmp_path: Path):
+    """A cropped view with a cutting line and a line of the user's: only the crop goes. SolidWorks crops no view that a detail was
+    made from, which leaves nothing behind."""
 
     async def body(c: Session):
         await plate(c, 160, 60, 10)
@@ -419,7 +607,6 @@ def test_whole_view_again_keeps_section_and_detail(tmp_path: Path):
             d = await c.call("create_drawing", sheet="A2", scale="1:1", isometric=False)
             top = named(d, "Top")
             await c.call("section_view", view=top)
-            await c.call("detail_view", view=top, center=[-30, 10, 0], radius=12)
             x0, y0, x1, y1 = next(v["outline_mm"] for v in (await c.call("drawing_views"))["views"] if v["name"] == top)
             cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
 
@@ -436,13 +623,16 @@ def test_whole_view_again_keeps_section_and_detail(tmp_path: Path):
             solidworks(own_line)
             before = solidworks(lambda SW: drawn_in(SW, top))
             await c.call("edit_view", view=top, crop=[cx, cy, 28])
-            print("segments in the view (kind, construction): before", before, "cropped", cropped := solidworks(lambda SW: drawn_in(SW, top)))
-            assert len(cropped) == len(before) + 1
+            assert size(solidworks(lambda SW: drawn(SW, top))) == pytest.approx((56, 56), abs=0.3)
+            print("segments in the view (kind, construction): before", before, "cropped", solidworks(lambda SW: drawn_in(SW, top)))
             names = {v["name"] for v in (await c.call("drawing_views"))["views"]}
             r = await c.call("edit_view", view=top, crop=False)
-            assert r["outline_mm"] == pytest.approx([x0, y0, x1, y1], abs=0.5)
+            assert r["outline_mm"] == pytest.approx([x0, y0, x1, y1], abs=0.5) and "warning" not in r
             assert solidworks(lambda SW: drawn_in(SW, top)) == before
             assert {v["name"] for v in (await c.call("drawing_views"))["views"]} == names
+            await c.call("detail_view", view=top, center=[-30, 10, 0], radius=12)
+            assert "a detail view was made from it" in await c.fails("edit_view", view=top, crop=[cx, cy, 28])
+            assert solidworks(lambda SW: drawn_in(SW, top)) == before
         finally:
             await c.call("close_document", save=False)
 
@@ -450,7 +640,8 @@ def test_whole_view_again_keeps_section_and_detail(tmp_path: Path):
 
 
 def test_second_position_over_a_view(tmp_path: Path):
-    """An arm that slides 110 mm further in another configuration shows there too, and the assembly gets no new configuration."""
+    """An arm that slides 180 mm to the right in another configuration, 50 mm past the end of its base, shows there too, and the
+    assembly gets no new configuration."""
 
     async def body(c: Session):
         await plate(c, 60, 20, 10)
@@ -462,10 +653,10 @@ def test_second_position_over_a_view(tmp_path: Path):
         await c.call("insert_component", path="arm.sldprt", position=[0, 30, 0])
         await c.call("add_mate", type="coincident", refs=["face@base-1/0,10,0", "face@arm-1/0,30,0"], alignment="anti_aligned")
         await c.call("add_mate", type="coincident", refs=["face@base-1/0,5,30", "face@arm-1/0,15,10"], alignment="aligned")
-        await c.call("add_mate", type="distance", refs=["face@base-1/-100,5,0", "face@arm-1/-30,15,20"], distance=10)
+        await c.call("add_mate", type="distance", refs=["face@base-1/-100,5,0", "face@arm-1/-30,15,20"], distance=10, flip=True)  # to the inside of the base
         await c.call("save_document", path="slide.sldasm")
         await c.call("configurations", action="add", name="Out")
-        await c.call("set_dimensions", values={"D1@Distance1": 120}, configurations=["Out"])
+        await c.call("set_dimensions", values={"D1@Distance1": 190}, configurations=["Out"])
         await c.call("configurations", action="activate", name="Default")
         await c.call("save_document")
         try:
@@ -474,6 +665,7 @@ def test_second_position_over_a_view(tmp_path: Path):
             front = named(d, "Front")
             await c.fails("edit_view", view=front, alternate_position="Halfway")
             assert "already" in await c.fails("edit_view", view=front, alternate_position=solidworks(lambda SW: sheet_view(SW, front).ReferencedConfiguration))
+            x0, y0, x1, y1 = next(v["outline_mm"] for v in d["views"] if v["name"] == front)
             r = await c.call("edit_view", view=front, alternate_position="Out")
 
             def listed(SW) -> list[tuple]:
@@ -485,6 +677,7 @@ def test_second_position_over_a_view(tmp_path: Path):
 
             print("views (name, type, base view, picture, outline):", rows := solidworks(listed), r)
             assert r["configuration"] == "Default" and r["alternate_position"]["configuration"] == "Out", r
+            assert r["outline_mm"] == pytest.approx([x0, y0, x1 + 25, y1], abs=0.6), (x0, y0, x1, y1, r)  # at 1:2
             assert "overlaps" not in r and "also_changed" not in r, r
             assert all(picture == front for name, kind, _, picture, _ in rows if kind == 10)  # swDrawingAlternatePositionView
             check = await c.call("drawing_check")

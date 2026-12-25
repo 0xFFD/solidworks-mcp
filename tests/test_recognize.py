@@ -934,12 +934,18 @@ def test_a_section_view_is_taken_away_again(monkeypatch):
     d.ModelViewManager.CreateSectionViewData = SimpleNamespace
     named = lambda kind, what: monkeypatch.setattr(ti.g, "resolve", lambda doc, ref: SimpleNamespace(kind=kind, obj=what, component=None))
     a_plane = SimpleNamespace(GetTypeName2=lambda: "RefPlane", GetSpecificFeature2=lambda: SimpleNamespace(Transform=SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0.004])))
-    monkeypatch.setattr(ti, "bounding_box", lambda: {"min": [-50, 0, -30], "max": [50, 20, 30]})
+    box = lambda z0, z1: SimpleNamespace(GetExtremePoint=lambda x, y, z: (True, 0.0, 0.0, z1 if z > 0 else z0))
+    shown = [(box(-0.03, 0.0), None), (box(-0.01, 0.03), None)]
+    monkeypatch.setattr(ti, "_visible_bodies", lambda doc, out, assembled: (shown if not assembled else [], [], [], []))  # where an exploded view shows them
     named("feature", a_plane)  # what 'plane:Front' resolves to
     assert ti._section_data(d, "plane:Front", 5, True).FirstPlane is a_plane
     for offset in (26, -34, 50):
         with pytest.raises(SwError, match=f"moved by {offset} mm does not cut the model, which lies from -34 to 26 mm along"):
             ti._section_data(d, "plane:Front", offset, False)
+    shown.append((box(0.1, 0.11), SimpleNamespace(R=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], point=lambda p: [p[0], p[1], p[2] + 0.05])))  # a cover pulled off
+    assert ti._section_data(d, "plane:Front", 150, False).FirstOffset == pytest.approx(0.15)
+    with pytest.raises(SwError, match="lies from -34 to 26 mm, 146 to 156 mm along"):  # between the two nothing is cut
+        ti._section_data(d, "plane:Front", 60, False)
     named("face", SimpleNamespace(GetSurface=lambda: SimpleNamespace(IsPlane=lambda: False)))
     with pytest.raises(SwError, match="neither"):
         ti._section_data(d, "face@0,0,0", 0, False)

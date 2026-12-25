@@ -1326,12 +1326,12 @@ class Turned:
         return [v[0] * (1 - x) + v[1] * x for v in values]
 
 
-def _turned(frame: Frame, number: int, ends: list[Vec], moves: dict[tuple, float], f: float) -> tuple[list[Turned], float] | None:
+def _turned(frame: Frame, number: int, ends: list[Vec], moves: dict[tuple, float], f: float) -> tuple[list[Turned], float, bool] | None:
     """How a member twists and moves sideways when its loads act on the twisted member (second order), on top of the frame's own movements and end
     forces at f times the limit load, and what part of these loads it stands before it buckles sideways: 1, or less, and then the twist does not grow in
     the result. The rest of the frame holds it as in Frame.grips, and the loads act at the shear centre. The first result leaves its section free to
     warp. How far a joint or a support holds a channel against that is not known, so for each of them there is one more for the parts beside it, as if it
-    did so altogether. None when nothing keeps the member from turning as a whole."""
+    did so altogether. Last, whether the axial force alone buckles it, as in a column. None when nothing keeps the member from turning as a whole."""
     m, sec = frame.members[number], frame.members[number].sec
     ei, gj = frame.e * sec["imin"], shapes.shear_modulus(frame.e, frame.poisson) * sec["twist"][0]
     centre, _, cw = sec.get("torsion", (sec["centroid"], 0.0, 0.0))
@@ -1361,8 +1361,10 @@ def _turned(frame: Frame, number: int, ends: list[Vec], moves: dict[tuple, float
         return None
     there = [_dot_row(way, moves) if i % 3 == 2 else 0.0 for i, way in enumerate(frame.ways(number))]
     push = [_dot(row, there) + (torque[i // 3] if i % 3 == 2 else 0.0) for i, row in enumerate(member.hold)]
-    part, grows = 1.0, 1.0
+    part, grows, column = 1.0, 1.0, False
     if (found := member.moves(push, even, 1.0)) is None:
+        alone = Twisting([(p[0], 0.0, 0.0, 0.0) for p in pieces], places, frame.grips(number), ei, gj, ecw, press=press, kinks=not ecw)
+        column = alone.is_held() and not alone.stands(1.0)
         part, high, grows = 0.0, 1.0, 0.0
         while high - part > 1e-3:
             mid = (part + high) / 2
@@ -1377,7 +1379,7 @@ def _turned(frame: Frame, number: int, ends: list[Vec], moves: dict[tuple, float
             middle, a, b = where[n]
             turned.pieces.setdefault(middle, []).append((a, b, *member.taken(u, n, even[n], grows)))
         out.append(turned)
-    return out, part
+    return out, part, column
 
 
 def _stresses(m: Member, spots: list[tuple[float, float]], cuts: list[Forces], e: float, g: float, turned: list[Turned] | None = None) -> list[Cut]:
@@ -1426,13 +1428,11 @@ def assess(frame: Frame, fty: float, ftu: float | None, yield_factor: float, ult
     for number, m in enumerate(frame.members):
         spots = frame.spots(number)
         first = frame.cuts(number, frame.ends)
-        turned, part = {}, 1.0  # what of its loads a member stands before it buckles sideways
-        if weak := "torsion" in m.sec or shapes.may_buckle_sideways(m.sec):
+        turned, part, column = {}, {}, {}  # by the factor, and what of its loads at that factor a member stands before it buckles sideways, or as a column
+        if weak := shapes.turning_matters(m.sec):
             for f in grown:
                 if t := _turned(frame, number, grown[f] or [[f * v for v in p] for p in frame.ends], moves[f], f):
-                    turned[f], stands = t
-                    if f == ultimate_factor:
-                        part = stands
+                    turned[f], part[f], column[f] = t
         limit = _stresses(m, spots, first, frame.e, g, turned.get(1.0))
         cuts = {f: _stresses(m, spots, _scaled(first, f), frame.e, g, turned.get(f)) + (_stresses(m, spots, frame.cuts(number, grown[f], f), frame.e, g, turned.get(f)) if grown[f] else [])
                 for f in (yield_factor, ultimate_factor)}
@@ -1448,14 +1448,16 @@ def assess(frame: Frame, fty: float, ftu: float | None, yield_factor: float, ult
                 least(name, allowable / stress - 1 if stress > 0 else math.inf)
                 if grown[f] is None:  # buckled before that
                     least(name, critical / f - 1)
-        if part < 1:
-            least("sideways buckling", part - 1)
+                if part.get(f, 1.0) < 1:
+                    least(name, part[f] - 1)
+        if part.get(ultimate_factor, 1.0) < 1 and not column[ultimate_factor]:  # a column has margins of its own below
+            least("sideways buckling", part[ultimate_factor] - 1)
         _between_joints(frame, number, limit, cuts[ultimate_factor], ultimate_factor, critical, fty, least, out)
         top, stress = max(limit, key=lambda c: c[1].total)
         out["members"].append({
             "name": m.name, "number": number, "held": out["twist_held"].get(m.name, {}), "section": m.label, "length": m.length, "axial": max((f.n for f in first), key=abs), "moment": max(math.hypot(f.my, f.mz) for f in first),
             "shear": max(math.hypot(f.vx, f.vy) for f in first), "torque": max((f.t for f in first), key=abs), "stress": stress.total, "at": m.point(top.s),
-            "twist": twist[1.0],
+            "twist": twist[1.0], "sideways_by": min((f for f, v in part.items() if v < 1 and not column[f]), default=None), "column_by": min((f for f in column if column[f]), default=None),
             "twist_factored": twist[most] if weak else 0.0, "margins": margins})  # a round or square profile bends the same whichever way it is turned
     return out
 

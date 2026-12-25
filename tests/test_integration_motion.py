@@ -65,7 +65,7 @@ def test_motion_range_of_a_crank_slider(tmp_path: Path):
             turn = await c.call("motion_range", drive={"mate": lead, "values": [89, 90, 91, 181, 271, 361, 450]})
             assert turn["steps"][1]["components"]["slider-1"]["per_deg"]["mm"][0] == pytest.approx(-math.radians(20), abs=1e-4)
             assert [s["components"]["slider-1"]["origin_mm"][0] for s in turn["steps"][3:]] == pytest.approx([slider(v) for v in (181, 271, 361, 450)], abs=1e-3)
-            assert abs(turn["travel"]["crank-1"]["turned_deg"][0] + turn["travel"]["crank-1"]["turned_deg"][1]) == pytest.approx(440, abs=0.01), turn["travel"]  # from 10 to 450
+            assert sorted(map(abs, turn["travel"]["crank-1"]["turned_deg"])) == pytest.approx([79, 440], abs=0.01), turn["travel"]  # at 89 and at 450 deg, from 10
             # the slider stops at 50 mm: cos = (2500 + 400 - 3600) / 2000
             stop = (await c.call("add_mate", type="limit_distance", refs=["plane:slider-1/Right", "plane:Right"], minimum=50, maximum=100))["mate"]
             held = await c.call("motion_range", drive={"mate": lead, "from": 90, "to": 150, "steps": 2}, report=["slider-1"])
@@ -271,8 +271,10 @@ def test_stack_measured_on_a_part(tmp_path: Path):
             await c.call("equations", set={d: f'"{h}" / 8'})
             assert "an equation" in await c.fails("tolerance_stack", contributors=chain, result=wall)
             held = await c.call("tolerance_stack", contributors=[{"dimension": h}], result=wall)
-            assert held["contributors"][0]["sensitivity"] == pytest.approx(1 - 1 / 16, abs=1e-4) and await c.call("dimensions") == before
+            values = lambda out: {row["name"]: row["value"] for rows in out["dimensions"].values() for row in rows}  # noqa: E731
+            assert held["contributors"][0]["sensitivity"] == pytest.approx(1 - 1 / 16, abs=1e-4) and values(await c.call("dimensions")) == values(before)
             await c.call("equations", set={d: ""})
+            assert await c.call("dimensions") == before  # SolidWorks calls a dimension with an equation driven
         finally:
             await c.call("close_document")
 
@@ -398,6 +400,26 @@ def test_followers_of_a_path(tmp_path: Path):
             level = await c.call("add_mate", type="path", refs=["vertex@car-2/120,4,-8", f"sketch:{flat}"], path_orientation="tangent", forward="vertex@car-2/160,4,-8", up="plane:Top")
             vx, vy, vz = level["vertex_at_mm"]
             assert vy == pytest.approx(0, abs=1e-3) and math.hypot(vx - 100, abs(vz) - 100) == pytest.approx(100, abs=2e-3) and level["tangent_error_deg"] < 0.05 and vx > 100, level
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_follower_of_an_edge(tmp_path: Path):
+    """The rim of a disc of R 100 as the path: a chord of 40 on it, and a tangent to it."""
+
+    async def body(c: Session):
+        await part(c, "disc.sldprt", [{"type": "circle", "center": [0, 0], "radius": 100}], 20)
+        await part(c, "car.sldprt", [rectangle((0, 0), (40, 20))], 16)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="disc.sldprt", position=[0, 0, 0], fix=True)
+            await c.call("insert_component", path="car.sldprt", positions=[[0, 100, 20], [0, 100, 60]])
+            two = await c.call("add_mate", type="path", refs=["vertex@car-1/0,100,20", "edge@disc-1/100,0,20"], path_orientation="two_point", forward="vertex@car-1/40,100,20")
+            assert two["angle_to_tangent_deg"] == pytest.approx(11.537, abs=0.01) and two["mid_offset_mm"] == pytest.approx(2.0204, abs=2e-3), two
+            on = await c.call("add_mate", type="path", refs=["vertex@car-2/0,100,60", "edge@disc-1/100,0,0"], path_orientation="tangent", forward="vertex@car-2/40,100,60")
+            assert math.hypot(*on["vertex_at_mm"][:2]) == pytest.approx(100, abs=1e-3) and on["vertex_at_mm"][2] == pytest.approx(0, abs=1e-3) and on["tangent_error_deg"] < 0.05, on
         finally:
             await c.call("close_document")
 

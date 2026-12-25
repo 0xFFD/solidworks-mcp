@@ -171,7 +171,7 @@ class Led(tm.Drive):
     law, stop, about = staticmethod(lambda v: {}), math.inf, None
 
     def __init__(self, doc, name, line, unit):
-        self.name, self.unit, self.about, self.corrected, self.now = name, unit, line[1] if unit == "deg" else None, [], 0.0
+        self.name, self.unit, self.about, self.now = name, unit, line[1] if unit == "deg" else None, 0.0
         self.longest = 30.0 if unit == "deg" else math.inf
         self.doc, self.errors, self.trail, self.jumps, self.failed = doc, {}, [(0.0, self.poses(), {})], [], 0.0
 
@@ -272,6 +272,272 @@ def test_ignored_overlaps_and_missing_files_are_named(ranged, tmp_path):
     assert "arm-1 and pin-1 overlap where somebody marked it as ignored" in out["warning"] and "gone-1 is missing" in out["warning"]
     out = ranged(law, clashes=lambda doc: {"items": []}, drive={**TURN, "steps": 2}, interference=True)
     assert out["interferences"] == [] and not {"ignored", "file_missing", "warning"} & out.keys()
+
+
+def rigid(turn=0.0, way=0.0, arr=None):
+    return SimpleNamespace(ArrayData=list(arr) if arr else [*(c for row in turned(turn) for c in row), way / 1000, 0.0, 0.0, 1, 0, 0, 0])
+
+
+class Geared:
+    """An assembly as SolidWorks was seen to solve it: `slow-1` turns about Z or slides along X, and Gear1 ties `fast-1` to it,
+    `ratio` deg for each deg or mm. A drag takes the one alone, before and after the rebuild; the value of a mate takes the other
+    along. The value 90 of an angle mate and the distance from a plane at X = 30 or so fall while the drive goes up; from 0 or 180
+    deg an angle opens back to where it came from. `refuses`: how many mates do not work at first; `aside`: how many put the
+    component on the other side."""
+
+    def __init__(self, sw, monkeypatch, ratio, turns=True, refuses=0, aside=0, lean=0.0):  # noqa: F811
+        self.ratio, self.turns, self.refuses, self.aside, self.lean, self.selected, self.dim = ratio, turns, refuses, aside, lean, None, None
+        self.slow, self.fast = Located("slow-1"), Located("fast-1")
+        self.slow.Transform2 = self.fast.Transform2 = rigid()
+        self.tree = [Feature("Mates", "MateGroup"), self.feature("Gear1", 10)]
+        self.doc = sw(Doc("assembly", self.tree[:1], comps=[self.slow, self.fast]))
+        self.doc.FeatureByName = lambda name: next((f for f in self.tree if f.Name == name), None)
+        self.doc.Extension = SimpleNamespace(DeleteSelection2=lambda how: self.grow([f for f in self.tree if f.Name != self.selected]))
+        self.doc.FeatureManager = SimpleNamespace(InsertRefPlane=self.plane)
+        self.doc.GetDragOperator = lambda: self
+        self.grow(self.tree)
+        made = lambda axis, a: rigid(arr=[*(c for row in turned_about(axis, math.degrees(a)) for c in row), 0, 0, 0, 1, 0, 0, 0])
+        for where, name, stand in (
+                (SW, "math", lambda: SimpleNamespace(CreatePoint=list, CreateVector=list, CreateTransformRotateAxis=lambda p, w, a: made(w, a))), (SW, "assembly", lambda doc: doc),
+                (SW, "rebuild", self.rebuild), (ta, "_transform", lambda arr: rigid(arr=arr)), (ta, "_doubles", list), (ta, "add_mate", self.add_mate),
+                (tm, "_line_of", self.line), (tm.g, "select", lambda *a, **k: None)):
+            monkeypatch.setattr(where, name, stand)
+
+    def feature(self, name, kind, data=None):
+        f = Feature(name, "RefPlane" if data else "MateDim")
+        f.GetSpecificFeature2 = lambda: data or SimpleNamespace(Type=kind, DisplayDimension2=lambda i: SimpleNamespace(GetDimension2=lambda j: self.dim), GetMateEntityCount=lambda: 2,
+                                                                MateEntity=lambda i: SimpleNamespace(ReferenceComponent=(self.slow, self.fast)[i]))
+        f.Select2 = lambda append, mark: setattr(self, "selected", name)
+        return f
+
+    def grow(self, tree):  # the mates hang in their group, planes stand after it
+        self.tree, group, planes = tree, [f for f in tree[1:] if f.type != "RefPlane"], [f for f in tree if f.type == "RefPlane"]
+        tree[0].subs, tree[0].next = group, planes[0] if planes else None
+        for a, b in zip(group, [*group[1:], None]):
+            a.next = b
+        if not any(f.Name == "Lead1" for f in tree):
+            self.dim = None
+
+    def line(self, doc, ref):
+        own = "slow-1/" in ref
+        rows = ta._pose(self.slow)[0] if own else turned_about((0.6, 0.8, 0.0), self.lean)
+        k = next((k for k, w in enumerate(("Right", "Top", "Front")) if ref.endswith(w)), None)
+        return (None, rows[k]) if k is not None else (O, [0.0, 0.0, 1.0] if self.turns else [1.0, 0.0, 0.0])
+
+    def plane(self, how, offset, *rest):
+        self.grow([*self.tree, self.feature("Plane1", 0, SimpleNamespace(Transform=rigid(way=offset * 1000)))])
+
+    @property
+    def at(self):  # of the slow one: deg or mm
+        (x, *_), origin = ta._pose(self.slow)
+        return math.degrees(math.atan2(x[1], x[0])) if self.turns else origin[0] * 1000
+
+    def go(self, by):
+        self.slow.Transform2 = rigid(self.at + by) if self.turns else rigid(way=self.at + by)
+
+    def add_mate(self, type, refs, flip, angle=None, distance=None):
+        assert type == ("angle" if self.turns else "distance") and refs[0].startswith("plane:slow-1/")
+        if self.refuses:
+            self.refuses -= 1
+            raise SwError("The mate does not work with the others and was taken out again.")
+        self.dim = SimpleNamespace(SystemValue=math.radians(angle) if self.turns else distance / 1000)
+        self.dim.SetSystemValue3 = lambda v, where, names: setattr(self.dim, "SystemValue", v)
+        self.grow([*self.tree, self.feature("Lead1", 6)])
+        self.zero, self.way = self.at + self.size(), 1
+        if self.aside:
+            self.aside -= 1
+            self.go(2 * self.size())
+        self.solved = self.at, self.size()
+        return {"mate": "Lead1"}
+
+    def size(self): return math.degrees(self.dim.SystemValue) if self.turns else self.dim.SystemValue * 1000
+
+    def rebuild(self, doc):
+        if self.dim is None:
+            return
+        off = lambda a, b: (a - b + 180) % 360 - 180 if self.turns else a - b
+        size, (at, was) = self.size(), self.solved
+        if abs(off(self.at, at)) > 1e-6:  # it was put somewhere: there the value fits on one side or the other
+            self.way = 1 if abs(off(self.zero - size, self.at)) < 1e-6 else -1
+        elif by := off(was, size):
+            if self.turns and not round(was, 6) % 180:
+                self.way = -self.way
+            self.go(self.way * by)
+            x = ta._pose(self.fast)[0][0]
+            self.fast.Transform2 = rigid(math.degrees(math.atan2(x[1], x[0])) + self.ratio * self.way * by)
+        self.solved = self.at, size
+
+    # the drag operator
+    def AddComponent(self, comp, sub): return comp is self.slow
+    def BeginDrag(self): return True
+    def EndDrag(self): return True
+
+    def Drag(self, step):
+        rows, origin = [step.ArrayData[k:k + 3] for k in (0, 3, 6)], step.ArrayData[9:12]
+        self.go(math.degrees(math.atan2(rows[0][1], rows[0][0])) if self.turns else origin[0] * 1000)
+        return True
+
+
+PUSH = {"component": "slow-1", "along": "x", "to": 30, "steps": 6}
+
+
+@pytest.mark.parametrize("more", [{}, {"refuses": 1}, {"aside": 1}])
+@pytest.mark.parametrize("drive, ratio, ends", [(TURN, -12, [-4320, 0]), ({**TURN, "from": 100, "to": -200}, 0.5, [-100, 50]), (PUSH, 90, [0, 2700]), ({**PUSH, "from": -20}, 90, [-1800, 2700])])
+def test_dragged_component_takes_its_geared_partner_along(sw, monkeypatch, drive, ratio, ends, more):  # noqa: F811
+    asm = Geared(sw, monkeypatch, ratio, turns="about" in drive, **more)
+    out = tm.motion_range(drive=drive)
+    assert out["travel"]["fast-1"]["turned_deg"] == pytest.approx(ends, abs=0.01) and "warning" not in out and "blocked_at" not in out
+    per = "per_deg" if "about" in drive else "per_mm"
+    assert [s["components"]["fast-1"][per]["deg"] for s in out["steps"]] == pytest.approx([ratio] * len(out["steps"]))
+    assert out["drive"]["component"] == "slow-1" and out["steps"][-1]["value"] == drive["to"]
+    # nothing stays, and all stand where they did
+    assert [f.Name for f in asm.tree] == ["Mates", "Gear1"] and out["returned_to_start"]
+    assert all(tm._same(ta._pose(c), (turned(0), O)) for c in (asm.slow, asm.fast))
+
+
+@pytest.mark.parametrize("more, why", [({"lean": 20}, "do not lie along the axis"), ({"refuses": 3}, "was taken out again"), ({"aside": 3}, "Lead1 moved slow-1")])
+def test_geared_partner_that_is_left_behind_is_said(sw, monkeypatch, more, why):  # noqa: F811
+    asm = Geared(sw, monkeypatch, 4, **more)
+    out = tm.motion_range(drive=TURN)
+    assert "Gear1 did not act" in out["warning"] and why in out["warning"] and "add an angle mate on it" in out["warning"]
+    assert out["travel"]["slow-1"]["turned_deg"] == pytest.approx([0, 360]) and "fast-1" not in out["travel"] and [f.Name for f in asm.tree] == ["Mates", "Gear1"]
+    # a gear mate that is suppressed ties nothing
+    asm = Geared(sw, monkeypatch, 4, **more)
+    asm.tree[1].suppressed = True
+    assert "warning" not in tm.motion_range(drive=TURN)
+
+
+def tie(name, kind, *parts):
+    """A mate between components; None stands for the assembly itself."""
+    f = Feature(name, "MateDim")
+    f.GetSpecificFeature2 = lambda: SimpleNamespace(Type=kind, GetMateEntityCount=lambda: len(parts), MateEntity=lambda i: SimpleNamespace(ReferenceComponent=parts[i]))
+    return f
+
+
+class Carried(Located):
+    """Goes along with `lead`, whatever ties the two."""
+    lead = None
+    Transform2 = property(lambda self: self.lead.Transform2 if self.lead else rigid(), lambda self, to: None)
+
+
+@pytest.mark.parametrize("kind", [10, 18])  # a gear, and a linear coupler, which nobody has seen in a drag
+def test_only_mates_of_what_moves_are_said_not_to_act(sw, monkeypatch, kind):  # noqa: F811
+    def warning(one, other, comps=()):
+        asm = Geared(sw, monkeypatch, 4, lean=20)  # no plane lies along the axis, so slow-1 is dragged
+        asm.doc.comps = [asm.slow, *comps]
+        for c in comps:
+            c.lead = asm.slow
+        asm.grow([asm.tree[0], tie("Tie1", kind, one or asm.slow, other)])
+        return tm.motion_range(drive=TURN).get("warning", "")
+
+    wheels = [Located("wheel-1"), Located("wheel-2")]
+    assert warning(*wheels, comps=wheels) == ""  # a gearbox beside the mechanism
+    says = "Tie1 did not act: SolidWorks does not solve such a mate" if kind == 10 else "Tie1 may not have acted when the component was dragged"
+    for still, comps in ((wheels[0], wheels), (Located("Fake", root=True), ()), (None, ())):
+        text = warning(None, still, comps=comps)
+        assert text.startswith(says) and "add an angle mate on it" in text
+    pinion = Carried("pinion-1")
+    text = warning(None, pinion, comps=[pinion])
+    assert text.startswith("Both components of Tie1 moved") and "check that they moved in its ratio. No mate could lead slow-1 instead" in text
+
+
+class Inside(Geared):
+    """The partner is in the flexible sub-assembly Kit-1, which holds the gear mate, or the top assembly does. slow-1 goes no farther than `stop` deg."""
+
+    def __init__(self, sw, monkeypatch, ratio, own=True, stop=math.inf):  # noqa: F811
+        super().__init__(sw, monkeypatch, ratio)
+        self.stop, self.bad = stop, False
+        kit, inner = Located("Kit-1", "C:\\w\\kit.SLDASM"), Located("fast-1")  # as the sub-assembly names it
+        kit.Solving, kit.GetModelDoc2 = 1, lambda: Doc("assembly", [Feature("Mates", "MateGroup", subs=[tie("Gear2", 10, inner, None)] if own else [])])
+        self.fast.Name2 = "Kit-1/fast-1"
+        self.doc.comps = [self.slow, kit, self.fast]
+        if own:
+            self.grow(self.tree[:1])
+        monkeypatch.setattr(ta, "_broken_mates", lambda doc: {"LimitAngle1": "over-defined"} if self.bad else {})
+
+    def rebuild(self, doc):  # past the limit nothing moves
+        if self.dim is None:
+            return
+        stood = self.slow.Transform2, self.fast.Transform2, self.way
+        super().rebuild(doc)
+        self.bad = self.at > self.stop + 1e-6
+        if self.bad:
+            self.slow.Transform2, self.fast.Transform2, self.way = stood
+            self.solved = self.at, self.size()
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_partner_inside_a_sub_assembly_is_said_to_be_unsure(sw, monkeypatch, own):  # noqa: F811
+    Inside(sw, monkeypatch, 3.5, own)
+    out = tm.motion_range(drive={**TURN, "to": 60})
+    assert out["travel"]["Kit-1/fast-1"]["turned_deg"] == pytest.approx([0, 210], abs=1) and out["returned_to_start"] is False  # the first try, the wrong way round, is not taken back
+    assert f"{'Kit-1/Gear2' if own else 'Gear1'} ties Kit-1/fast-1 inside a flexible sub-assembly" in out["warning"] and "are not certain, so compare them with the ratio" in out["warning"]
+    assert "Kit-1/fast-1 did not go back to where the travel began. For Kit-1/fast-1 close the assembly without saving, which drops other unsaved work too: edit_component does not" in out["warning"]
+    # one of a rigid sub-assembly goes back with that
+    asm = Inside(sw, monkeypatch, 3.5, False)
+    asm.doc.comps[1].Solving = 0
+    assert "not certain" not in tm.motion_range(drive={**TURN, "to": 60})["warning"]
+
+
+def test_stop_beside_a_part_inside_a_sub_assembly(sw, monkeypatch):  # noqa: F811
+    """What was seen up to the stop is reported, though the part does not come back from there."""
+    asm = Inside(sw, monkeypatch, 3.5, stop=70)
+    out = tm.motion_range(drive={**TURN, "to": 170, "steps": 17})
+    assert out["blocked_at"] == [{"value": 70, "why": "at 80 deg: slow-1 went 0.000 deg instead of 10.000"}] and out["positions_left_out"] == 10
+    assert [s["value"] for s in out["steps"]] == [10 * k for k in range(8)] and out["travel"]["Kit-1/fast-1"]["turned_deg"] == pytest.approx([0, 245], abs=1)
+    assert "Kit-1/fast-1 did not come back to 70 deg" in out["warning"] and "to about" not in out["note"] and not out["returned_to_start"]
+    assert [f.Name for f in asm.tree] == ["Mates"]
+
+
+def test_travel_is_given_up_where_an_inner_part_stays_behind():
+    at = lambda arm, kit, rotor: {"arm-1": (turned(arm), O), "Kit-1": (turned(kit), O), "Kit-1/rotor-1": (turned(rotor), O)}
+    mv = tm.Drive.__new__(tm.Drive)
+    mv.trail, mv.restore = [(30.0, at(30, 0, 30), {}), (40.0, at(40, 0, 40), {})], lambda value: None
+    mv.put = lambda poses: [n for n, p in mv.poses().items() if not tm._same(p, poses[n])]
+    for now, names in ((at(40, 0, 30), "arm-1"), (at(30, 10, 40), "Kit-1, Kit-1/rotor-1")):  # the sub-assembly took its part along
+        mv.poses = lambda now=now: now
+        with pytest.raises(SwError, match=f"did not take {names} back to where .* stood at 30 deg"):
+            mv.back_to(1)
+    mv.poses = lambda: at(40, 0, 40)  # the arm is mated to the rotor, which holds it
+    assert mv.back_to(1) == mv.astray == ["arm-1", "Kit-1/rotor-1"] and mv.go(50) == "arm-1, Kit-1/rotor-1 did not come back" and mv.edge(90) == 30
+
+    class Stuck(CrankSlider):
+        def back_to(self, mark):
+            super().back_to(mark)
+            self.astray = ["Kit-1/rod-1"]
+            return self.astray
+
+    rows, stops, left_out = tm.sweep(Stuck(stop=40), [0, 30, 60, 90, 20], dict)
+    assert [r["value"] for r in rows] == [0, 30] and [(s["at"], s["why"]) for s in stops] == [(30, "at 60 deg: LimitAngle1 cannot be met there")] and left_out == 3
+    # also where a step was only to be made again in parts, as the slider went much farther in it than before
+    rows, stops, left_out = tm.sweep(Stuck(), [10 * k for k in range(10)], dict)
+    assert [r["value"] for r in rows] == [0, 10, 20, 30] and [(s["at"], s["why"]) for s in stops] == [(30, "Kit-1/rod-1 did not come back from 40 deg")] and left_out == 6
+    with pytest.raises(SwError, match="No position could be looked at: at 52.5 deg: LimitAngle1"):
+        tm.sweep(Stuck(at=30, stop=50), [60, 90], dict)
+    # where contact begins is not moved to a place that nobody looked at
+    mv = CrankSlider()
+    rows = [{"value": v, "gaps": [40 - v]} for v in (0, 30, 60)]
+
+    def go(value):
+        mv.astray = ["Kit-1/rod-1"] if value == 45 else []
+        return "lost" if mv.astray else ""
+
+    mv.go = go
+    assert tm._refined(mv, rows, 0, lambda: (1.0, {})) == {"mm": -20, "at": 60}
+
+
+def test_what_did_not_go_back_and_how_to_put_it_back():
+    mv = CrankSlider(at=30)
+    mv.name, mv.trail = "Lead", [(30.0, {"arm-1": (turned(30), [0.01, 0.0, -0.0025]), "Kit-1/pin-1": (turned(0), O)}, {})]
+    text = tm._not_back(["arm-1", "Kit-1/pin-1", "Lead1", "Plane1"], mv)
+    assert text.startswith("Lead1, Plane1, added to lead Lead, could not be taken out again: feature_action(action='delete') does that. arm-1, Kit-1/pin-1 did not go back")
+    assert "Move arm-1 to position=[10.0, 0.0, -2.5], rotation=[0.0, 0.0, 30.0] with edit_component(action='move'). For Kit-1/pin-1 close the assembly without saving" in text and "undo" not in text
+    assert "close" not in tm.by_hand(["Kit-1", "Kit-1/pin-1"], {"Kit-1": (turned(0), O)})  # it goes along
+    many = [f"pin-{k}" for k in range(12)]
+    assert tm.by_hand(many, dict.fromkeys(many, (turned(0), O))).endswith("For pin-10, pin-11 close the assembly without saving, which drops other unsaved work too.")
+    hinge = Hinge(math.radians(41.5))
+    hinge.dimension = "D1@Angle1"
+    assert tm._not_back(["D1@Angle1"], hinge) == "D1@Angle1 did not go back: set it to 41.5 deg with set_dimensions, in the active configuration only."
 
 
 def test_ratio_where_the_drive_turns_round():
@@ -533,7 +799,7 @@ def test_measured_stack_puts_everything_back(plate):
     refused("With T = 30.5: hole is gone")
     # a value that does not go back is named
     plate.sizes["L"].refuses = lambda v: v == 0.1 and plate.sizes["L"].set
-    with pytest.raises(SwError, match="could not be put back completely: L .was 100.: SolidWorks does not take it"):
+    with pytest.raises(SwError, match="could not be put back completely: L .was 100.: SolidWorks does not take it.*Set it right with set_dimensions, or undo.$"):
         ti.tolerance_stack(contributors=[{"dimension": "L"}], result=BETWEEN)
 
 
@@ -550,6 +816,11 @@ def test_measured_stack_checks_before_it_touches_anything(plate):
     with pytest.raises(SwError, match="No tolerance on H, D. Give plus"):
         ti.tolerance_stack(contributors=ALL, result=BETWEEN)
     plate.sizes["L"].DrivenState = 1
+    equations = ['"wall" = 25', '"L" = 2 * "D"']
+    plate.GetEquationMgr = lambda: SimpleNamespace(GetCount=lambda: len(equations), Equation=lambda i: equations[i])
+    with pytest.raises(SwError, match='an equation sets L .*"L" = 2 . "D".*Give the dimensions in it instead'):
+        ti.tolerance_stack(contributors=ALL, result=BETWEEN)
+    equations.pop()
     with pytest.raises(SwError, match="L is a driven dimension"):
         ti.tolerance_stack(contributors=ALL, result=BETWEEN)
     plate.SketchManager.ActiveSketch = object()
@@ -661,10 +932,16 @@ def test_measured_stack_puts_pushed_parts_back(sw, monkeypatch, exploded):  # no
     # one that does not go back is named, and the stack is not lost
     sticks.append(1)
     r = measured("plate")
-    assert r["restored"] is False and r["worst_case"] == [109.8, 110.2] and "slide-1 did not go back to where it stood: undo it" in r["warning"]
+    assert r["restored"] is False and r["worst_case"] == [109.8, 110.2] and "undo" not in r["warning"]
+    assert "slide-1 did not go back to where it stood. Move slide-1 to position=[10.0, 0.0, 0.0], rotation=[0.0, 0.0, 0.0] with edit_component(action='move')." in r["warning"]
     slide.x = 0.010
     monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [size.value * 1000, 0, 0], [1.0, 0, 0]) if size.value < 0.0101 or ref == "floor" else gone(ref)))
     with pytest.raises(SwError, match="= 10.2: plate is gone. Every dimension is back at its value. slide-1 did not go back"):
+        measured("plate")
+    # nor is a dimension of an assembly set right by an undo
+    size.set.clear()
+    size.refuses = lambda v: v == 0.010 and size.set
+    with pytest.raises(SwError, match=r"could not be put back completely: .*Set it right with set_dimensions\.( slide-1 .*)?$"):
         measured("plate")
 
 
@@ -789,12 +1066,18 @@ def test_path_of_a_line_and_an_arc():
     # 30 deg into the bend the tangent has turned by 30 deg; exact between the samples
     q, way = t.at([0.1 + 0.11 * math.sin(math.radians(30)), 0.1 - 0.11 * math.cos(math.radians(30)), 0.004])
     assert math.dist(q[:2], (0.1, 0.1)) == pytest.approx(0.1) and [side * c for c in way] == pytest.approx([math.cos(math.radians(30)), 0.5, 0])
+    # close to the joint as well, where the line would go on beyond its end and the circle before its start
+    for at, turn in ((0.09999, 0), (0.1001, 0.0573), (0.10025, 0.14324)):
+        q, way = t.at([at, 0.0001, 0])
+        assert fo.between([side * c for c in way], [1.0, 0, 0]) == pytest.approx(turn, abs=1e-3) and q[1] == pytest.approx(0.1 - 0.1 * math.cos(math.radians(turn)), abs=1e-9)
     # the second corner, 40 mm ahead: the line goes on, and round the bend it runs on a radius of sqrt(100^2 + 40^2)
     points = fo.ahead_curve(t, side, 0.04)
     far = [p for s, p in zip(t.samples, points) if s.at[0] > 0.1 + 1e-9]
     assert all(math.dist(p[:2], (0.1, 0.1)) == pytest.approx(0.1077033, abs=1e-7) for p in far)
     assert all(p == pytest.approx([s.at[0] + 0.04, 0, 0]) for s, p in zip(t.samples, points) if s.at[0] < 0.1 - 1e-9)
     assert fo.fitted(t, side, 0.04, lambda p: min(math.dist(p, q) for q in points)) < 0.0003  # half a step at most: it asks for places on that curve
+    exact = lambda p: min(abs(p[1]) if p[0] <= 0.14 + 1e-9 else 1, abs(math.dist(p[:2], (0.1, 0.1)) - math.hypot(0.1, 0.04)))
+    assert fo.fitted(t, side, 0.04, exact) < 1e-9
 
 
 def test_path_in_a_sketch_on_another_plane():

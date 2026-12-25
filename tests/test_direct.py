@@ -3,6 +3,7 @@
 import contextlib
 import itertools
 import math
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -10,11 +11,12 @@ import pywintypes
 from test_features import FakeSW, Tree, refuses
 from test_recognize import Block, polygon, rounded
 
-from solidworks_mcp import geometry
+from solidworks_mcp import followers, geometry
 from solidworks_mcp import tools_convert as tc
 from solidworks_mcp import tools_dfm as dfm
 from solidworks_mcp import tools_features as tf
 from solidworks_mcp import tools_surface as ts
+from solidworks_mcp import tools_tube as tt
 from solidworks_mcp.errors import SwError
 
 # ------------------------------------------------------------------------------------------ move_faces
@@ -263,6 +265,42 @@ def test_a_hole_is_measured_by_its_walls(monkeypatch):
     assert tf._own_hole_sizes(made, False, 7.0, 11.0, None) == "walls of Ø7, Ø12 instead of Ø11"
     assert tf._own_hole_sizes(made, True, None, None, 90.0) == "cones of 100 degrees instead of 90"
     assert tf._own_hole_sizes(made, True, 7.0, 12.0, None) == "a head of Ø13 instead of Ø12"
+
+
+class RoundEdge:
+    """An edge as SolidWorks hands it out: its curve answers only as long as somebody holds the edge."""
+
+    def __init__(self, radius):
+        self.radius = radius
+
+    def GetCurve(self):
+        mine = weakref.ref(self)
+
+        class Curve:
+            def __getattr__(self, name):
+                if mine() is None:
+                    raise pywintypes.com_error(-2147417848, "The object invoked has disconnected from its clients.", None, None)
+                return {"IsCircle": lambda: True, "CircleParams": [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, mine().radius], "GetClosestPointOn": lambda *p: (*p, 0.0),
+                        "Evaluate2": lambda u, n: (0.0, 0.0, 0.0, 1.0, 0.0, 0.0)}[name]
+
+        return Curve()
+
+    def GetCurveParams3(self):
+        return None
+
+
+def test_curves_are_read_while_their_edges_are_held(monkeypatch):
+    for module in (tf, tt, followers):
+        monkeypatch.setattr(module, "SW", FakeSW())
+    cone = SimpleNamespace(IsCylinder=lambda: False, IsCone=lambda: True, ConeParams=[0.0] * 7 + [math.radians(45)])
+    face = SimpleNamespace(GetSurface=lambda: cone, GetEdges=lambda: [RoundEdge(0.003), RoundEdge(0.006)])
+    assert tf._own_hole_sizes(SimpleNamespace(GetFaces=lambda: [face]), True, None, 12.0, 90.0) is None
+    assert [r for _, r in tt._circles(face)] == [3, 6]
+    monkeypatch.setattr(followers.g, "resolve", lambda doc, ref: SimpleNamespace(obj=RoundEdge(0.01)))
+    monkeypatch.setattr(followers.g, "edge_ends", lambda edge, prm: ([0.0] * 3, [0.0] * 3))
+    monkeypatch.setattr(followers, "_tessellated", lambda curve, a, b: [a, b])
+    (piece,), _, _ = followers.path_pieces(None, "edge@0,0,0")
+    assert piece.on([1.0, 2.0, 3.0]) == ([1.0, 2.0, 3.0], [1.0, 0.0, 0.0])
 
 
 # ------------------------------------------------------------------------------------------ convert_to_features

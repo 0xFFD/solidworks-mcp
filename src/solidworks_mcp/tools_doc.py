@@ -1257,6 +1257,7 @@ def document_settings(
     doc = SW.active()
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     C = SW.C
+    length = ext.GetUserPreferenceInteger(C.swUnitsLinear, 0)
     if units:
         ext.SetUserPreferenceInteger(C.swUnitSystem, 0, getattr(C, UNIT_SYSTEMS[units]))
     if drafting_standard:
@@ -1265,11 +1266,14 @@ def document_settings(
         ext.SetUserPreferenceInteger(C.swUnitsLinearDecimalPlaces, 0, decimals)
     std = ext.GetUserPreferenceInteger(C.swDetailingDimensionStandard, 0)
     std_name = next((k for k, n in STANDARDS.items() if getattr(C, n) == std and k != "ansi"), str(std))
-    return {
+    out = {
         "units": unit_system(doc),
         "drafting_standard": std_name,
         "decimals": ext.GetUserPreferenceInteger(C.swUnitsLinearDecimalPlaces, 0),
     }
+    if ext.GetUserPreferenceInteger(C.swUnitsLinear, 0) != length and (left := pmi.numbers_left(doc)):
+        out["warning"] = left
+    return out
 
 
 def write_property(cpm: Any, name: str, value: str) -> None:
@@ -1444,6 +1448,13 @@ def _material_named(name: str, database: str | None) -> dict:
     """The entry of the material databases with this name, in one of them when that is given. SolidWorks says nothing about a
     database it does not have."""
     global _MATERIALS
+    database = database or None
+    if database and Path(database).name != database:  # a path: SolidWorks reads the files in its own folders only
+        known = _material_dbs()
+        if (file := next((f for f in known if f.resolve() == Path(database).resolve()), None)) is None:
+            raise SwError(f"{database} is not one of the material databases SolidWorks reads: {', '.join(map(str, known))}. Add its folder in SolidWorks "
+                          "under Tools > Options > File Locations > Material Databases.")
+        database = file.stem
     for fresh in (False, True):
         if fresh:  # it may have been put into its folder since they were read
             _MATERIALS = None

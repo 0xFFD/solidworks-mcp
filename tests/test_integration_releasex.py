@@ -6,11 +6,12 @@ from __future__ import annotations
 import csv
 import math
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 from live import Session, needs_solidworks, run
-from test_integration_doc import block, close_all, raw
+from test_integration_doc import _revision_rows, block, close_all, raw
 from test_integration_gdt import DATUMS, HOLES, plate
 
 pytestmark = pytest.mark.integration
@@ -93,6 +94,118 @@ def test_an_assembly_is_released_with_its_parts(tmp_path: Path):
             close_all(tmp_path)
 
     run(tmp_path, body)
+
+
+def test_a_drawing_of_two_dash_numbers(tmp_path: Path):
+    """BRK-001 went out with the drawing at A and B. The new BRK-002 goes on from there: at A it would set the drawing back and write over a row
+    that was issued. BRK-003 followed at A, approved by somebody else: that row of the drawing stays as it was issued. The assembly's own drawing
+    has another name than the assembly: open, it is named and not left behind."""
+    alone = dict(drawing="brk.slddrw", exports=["step"], step_ap="214")
+    what = dict(approved_by="QA", exports=["step", "pdf"], step_ap="214", components="release")
+
+    async def body(c: Session):
+        try:
+            await block(c, 40, 30, 5)
+            await c.call("save_document", path="brk.sldprt")
+            await c.call("configuration_table", rows=[
+                {"config": f"-00{i}", "dimensions": {"D1@Boss-Extrude1": 5 * i}, "properties": {"PartNo": f"BRK-00{i}"}} for i in (1, 2, 3)])
+            await c.call("configurations", action="activate", name="-001")
+            await c.call("save_document")
+            await c.call("create_drawing", sheet="A3", isometric=False, annotations=False, configuration="-001", save_as="brk.slddrw")
+            await c.call("add_view", orientation="isometric", configuration="-002", position=[330, 200])
+            await c.call("add_view", orientation="isometric", configuration="-003", position=[330, 110])
+            await c.call("save_document")
+            rows = lambda: [r[1:3] + r[4:] for r in raw(_revision_rows)[2:]]  # without the zone and the date
+            await c.call("activate_document", name="brk.sldprt")
+            await c.call("release", revision="A", description="FIRST", approved_by="QA", **alone)
+            await c.call("activate_document", name="brk.slddrw")
+            issued = raw(_revision_rows)
+            assert rows() == [["A", "FIRST", "QA"]], issued
+            await c.call("activate_document", name="brk.sldprt")
+            await c.call("configurations", action="activate", name="-003")
+            for dry in (True, False):
+                out = await c.call("release", revision="A", description="FIRST", approved_by="M. KAYA", dry_run=dry, **alone)
+                assert [w for w in out["warnings"] if "Row A of the revision block of brk.SLDDRW keeps QA, of BRK-001 A." in w], out  # and not the date: it is the same
+            await c.call("activate_document", name="brk.slddrw")
+            assert raw(_revision_rows) == issued and (await c.call("custom_properties"))["properties"]["ApprovedBy"] == "M. KAYA"
+            await c.call("activate_document", name="brk.sldprt")
+            await c.call("configurations", action="activate", name="-001")
+            await c.call("set_dimensions", values={"D1@Boss-Extrude1": 6}, configurations=["-001"])
+            await c.call("release", revision="B", description="SECOND", approved_by="QA", **alone)
+            await c.call("activate_document", name="brk.slddrw")
+            assert rows() == [["A", "FIRST", "QA"], ["B", "SECOND", "QA"]]
+            await c.call("close_document")
+            await c.call("close_document", name="brk.sldprt")
+
+            await c.call("new_document", kind="assembly")
+            for i in (1, 2):
+                await c.call("insert_component", path="brk.sldprt", position=[60 * (i - 1), 0, 0], fix=True, configuration=f"-00{i}")
+            await c.call("custom_properties", set={"PartNo": "TOP-1"})
+            await c.call("save_document", path="top.sldasm")
+            await c.call("create_drawing", sheet="A3", isometric=False, annotations=False, save_as="GENERAL ARRANGEMENT.slddrw")
+            await c.call("activate_document", name="top.sldasm")
+            plan = await c.call("release", revision="A", description="THIRD", dry_run=True, **what)
+            assert plan["suggested_revisions"] == {"BRK-002": "C"}, plan
+            assert [p for p in plan["problems"] if "GENERAL ARRANGEMENT.SLDDRW is open and shows top.SLDASM" in p], plan["problems"]
+            assert [w for w in plan["warnings"] if "belongs to BRK-001 B, BRK-002 C" in w], plan["warnings"]
+            what["drawing"] = "GENERAL ARRANGEMENT.slddrw"
+            err = await c.fails("release", revision="A", description="THIRD", component_revisions={"BRK-002": "A"}, **what)
+            assert "brk.SLDDRW went out with BRK-001 B" in err and "it would go back. Release BRK-002 at a revision after B ('C')" in err, err
+            assert log(tmp_path) == ["BRK-001 A", "BRK-003 A", "BRK-001 B"]
+            done = await c.call("release", revision="A", description="THIRD", component_revisions=plan["suggested_revisions"], **what)
+            assert log(tmp_path)[3:] == ["BRK-002 C", "TOP-1 A"] and "TOP-1_A.pdf" in [f["file"] for f in done["files"]]
+            await c.call("open_document", path="brk.slddrw")
+            assert rows() == [["A", "FIRST", "QA"], ["B", "SECOND", "QA"], ["C", "THIRD", "QA"]]
+            assert (await c.call("custom_properties"))["properties"]["Revision"] == "C"
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def test_a_workspace_that_is_open_through_a_junction(tmp_path: Path):
+    """As a user has it on a mapped drive. SolidWorks knows a document only by the path it was opened with, so by the file's real path it neither
+    finds nor closes it. The plan leaves open what was open, with its unsaved changes, and nothing else."""
+    ws, z = tmp_path / "ws", tmp_path / "Z"
+    ws.mkdir()
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(z), str(ws)], check=True, capture_output=True)
+    what = dict(revision="A", description="FIRST", approved_by="QA", exports=["step", "pdf"], step_ap="214", components="release", component_revisions={"PIN-1": "A"})
+
+    def docs(sw):
+        return {Path(d.GetPathName()).name.lower(): (Path(d.GetPathName()).parent.name, bool(d.Visible)) for d in sw.cast_all(sw.app.GetDocuments() or [], "IModelDoc2")}
+
+    async def body(c: Session):
+        try:
+            await block(c, 10, 10, 5)
+            await c.call("custom_properties", set={"PartNo": "PIN-1"})
+            await c.call("save_document", path="pin.sldprt")
+            await c.call("create_drawing", sheet="A4", isometric=False, annotations=False, save_as="pin.slddrw")
+            await c.call("close_document")
+            await c.call("close_document", name="pin.sldprt")
+            await assembly(c, "top.sldasm", ("pin.sldprt", [0, 0, 0]), PartNo="TOP-1")
+            await c.call("close_document")
+            raw(lambda sw: sw.activate(sw.cast(sw.app.OpenDoc6(str(z / "top.sldasm"), 2, sw.C.swOpenDocOptions_Silent, "", 0, 0)[0], "IModelDoc2")))
+            before = raw(docs)
+            assert before["top.sldasm"] == ("Z", True) and "pin.slddrw" not in before
+            plan = await c.call("release", dry_run=True, **what)
+            assert plan["ready"] and plan["plan"][0]["exports"] == ["step", "pdf"], plan
+            assert raw(docs) == before
+            await c.call("open_document", path="pin.slddrw")
+            await c.call("add_note", text="NOT SAVED YET", position=[60, 60])
+            await c.call("activate_document", name="top.sldasm")
+            before = raw(docs)
+            assert (await c.call("release", dry_run=True, **what))["ready"] and raw(docs) == before
+            await c.call("activate_document", name="pin.slddrw")
+            assert (await c.call("sw_info"))["active"]["unsaved_changes"] is True
+            await c.call("save_document")
+            await c.call("activate_document", name="top.sldasm")
+            await c.call("release", **what)
+            assert log(ws) == ["PIN-1 A", "TOP-1 A"] and (ws / "releases" / "PIN-1" / "A" / "PIN-1_A.pdf").is_file()
+        finally:
+            close_all(ws)
+            close_all(z)
+
+    run(ws, body)
 
 
 def test_a_part_in_a_sub_assembly_without_a_file(tmp_path: Path):

@@ -354,7 +354,7 @@ def _advanced_mate(doc, asm, type: str, refs: list[str], distance: float | None,
         if slot_position == "distance":
             data.Distance = mm(distance)
         elif slot_position == "percent":
-            data.Percent = float(percent if percent is not None else 50.0) / 100.0
+            data.Percent = float(percent if percent is not None else 50.0)  # 0 to 100, as given
         if flip and slot_position in ("distance", "percent"):
             data.FlipDirection = True
     elif type == "rack_pinion":
@@ -553,6 +553,14 @@ def _check_cam(doc, ref: str) -> None:
     edges = SW.cast_all(face.GetEdges(), "IEdge")
     if edges and all(SW.cast(e.GetCurve(), "ICurve").IsCircle() and e.GetStartVertex() is None for e in edges):
         raise SwError("A cam needs a profile of several tangent faces (lines and arcs); for a round or eccentric disc use a tangent mate.")
+
+
+def equation_of(doc: Any, dimension: str) -> str | None:
+    """The equation that sets a dimension ('D1@Sketch1'), if there is one. SolidWorks calls it driven then, like one that shows a result."""
+    mgr = SW.cast(doc.GetEquationMgr(), "IEquationMgr")
+    rows = [mgr.Equation(i).strip() for i in range(mgr.GetCount())] if mgr is not None else []
+    short = lambda name: name.strip().strip('"').lower().split("@")[:2]  # noqa: E731
+    return next((r for r in rows if short(r.partition("=")[0]) == short(dimension)), None)
 
 
 def _broken_mates(doc: Any) -> dict[str, str]:
@@ -1318,6 +1326,10 @@ def _places(doc) -> list[list[float]]:
     return [list(SW.cast(c.GetSpecificTransform(True), "IMathTransform").ArrayData)[:12] for c in parts]
 
 
+_NO_UNDO = ("SolidWorks keeps no undo step for that: close the assembly without saving, which drops other unsaved work too, or put them back with edit_component "
+            "(those inside a sub-assembly with that open) and check their mates.")
+
+
 def _moved(before: list[list[float]], after: list[list[float]]) -> bool:
     """Whether the instances stand in other places than before; which is which is lost, as they get other names."""
     left = list(after)
@@ -1387,7 +1399,7 @@ def subassembly(
         if saved is None:
             raise SwError(f"{target.name} was written but the assembly does not reference it.")
         if _moved(before, _places(doc)):
-            raise SwError("Saving out moved components; undo it in SolidWorks.")
+            raise SwError(f"Saving out moved components. {_NO_UNDO} {target.name} was written and stays; overwrite=true saves to it again.")
         return {"action": action, "subassembly": saved.Name2, "file": str(target),
                 "components": [c.Name2 for c in g.components(doc)], "note": "Save the parent assembly to keep the new reference."}
     if action == "dissolve":
@@ -1399,7 +1411,7 @@ def subassembly(
         SW.rebuild(doc)
     doc.ClearSelection2(True)
     if _moved(before, _places(doc)):
-        raise SwError("The restructure moved components; undo it in SolidWorks and check the mates of the moved components.")
+        raise SwError(f"The restructure moved components. {_NO_UNDO}")
     return {"action": action, "subassembly": label, "components": [c.Name2 for c in g.components(doc)]}
 
 

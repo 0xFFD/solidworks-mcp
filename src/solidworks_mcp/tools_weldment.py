@@ -1423,7 +1423,8 @@ def member_check(
     bent the strong way can buckle sideways unless braced (load taken on the outer edge, the worst case); thin walls are also checked for the compression
     from bending. Bending of angles is unsymmetric. Stresses are elastic and sharp-cornered. Not covered:
     stress concentrations, joints (joint_check); for frames use frame_check. With section, wall, twist and sideways
-    buckling and the peak shear are not known: they are listed in not_checked and ok is null unless something fails, as it is for a twist above 10 degrees.
+    buckling and the peak shear are not known: they are listed in not_checked and ok is null unless something fails, as it is for a twist above
+    10 degrees at the factored loads (not of round and square profiles, which bend the same however far they turn).
     For sizing and cross-checking, not a substitute for a released stress analysis."""
     warnings: list[str] = []
     shown: dict[str, Any] = {}
@@ -1486,7 +1487,7 @@ def member_check(
         out["moment_amplification"] = rnd(r["amplification"])
     if "torque" in r:
         out["torsion"] = {"torque_Nmm": rnd(r["torque"]), "twist_deg": rnd(math.degrees(r["twist"])), "warping_stress_MPa": rnd(r["warping_stress"]),
-                          "shear_stress_MPa": rnd(r["torsion_shear"]), "growth_near_buckling": rnd(r["twist_growth"])}
+                          "shear_stress_MPa": rnd(r["torsion_shear"]), "growth_near_buckling": rnd(r["twist_growth"]), "twist_at_factored_loads_deg": rnd(math.degrees(r["twist_factored"]))}
     if "ms_wall" in r:
         out["wall_buckling"] = {"part": r["wall"], "width_over_thickness": rnd(r["wall_ratio"]), "critical_stress_MPa": rnd(r["wall_stress"]),
                                 "ms": ms(r["ms_wall"])}
@@ -1510,8 +1511,11 @@ def member_check(
         warnings.append(("The member buckles below the limit load, so it has no stresses or deflection there." if not math.isfinite(r["max_stress"])
                          else f"The member stands the limit load but buckles before {r['buckles_by']:g} times that.")
                         + " The margins then leave out how bending and twist grow towards buckling, so they are too high to scale the load by: change the member or the load and check again.")
-    if "torque" in r and r["twist"] * r["twist_growth"] > math.radians(10):
-        warnings.append("The member twists by more than 10 degrees, too much for these formulas: use a closed section or bring the load to the shear centre.")
+    if "torque" in r and r["buckles_by"] is None and r["twist_factored"] > math.radians(10) and shapes.turning_matters(sec):
+        ways = [f"a {'stiffer' if shape == 'rect_tube' else 'closed'} section or a shorter span", *(["bring the load to the shear centre"] if r["torque"] else []),
+                *(["hold it sideways (braced)"] if r["twist_of_bending"] else [])]
+        warnings.append(f"The member twists by more than 10 degrees at the factored loads ({math.degrees(r['twist_factored']):.0f}), too much for these formulas"
+                        + (", as bending about both of its axes twists it" if not r["torque"] else "") + f": use {', or '.join(ways)}.")
         out["ok"] = out["ok"] and None
     if section is not None:
         if load or axial:

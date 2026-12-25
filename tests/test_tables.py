@@ -409,8 +409,9 @@ class Part:
     def ClearSelection2(self, everything): pass
 
     def ShowConfiguration2(self, name):
-        self.active = self.configs[name]
-        return True
+        """As in SolidWorks, False for the one that is active already."""
+        was, self.active = self.active, self.configs[name]
+        return was is not self.active
 
     def AddConfiguration2(self, name, comment, alternate, options, parent, description, rebuild):
         new = self.configs[name] = Configuration(name, self.configs.get(parent))

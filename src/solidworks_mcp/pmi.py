@@ -90,6 +90,19 @@ def on_drawing(ddoc: Any) -> bool:
     return False
 
 
+def numbers_left(doc: Any) -> str | None:
+    """What to say after the length unit of a document changed: the numbers of a feature control frame are text and stay."""
+    if doc_kind(doc) == "drawing":
+        found = [a for views in SW.drawing(doc).GetViews() or [] for v in SW.cast_all(list(views), "IView") for a in SW.cast_all(v.GetAnnotations() or [], "IAnnotation")]
+    else:
+        found = annotations(doc)
+    n = sum(a.GetType() == SW.C.swGTol for a in found)
+    if not n:
+        return None
+    return (f"The numbers of {'the feature control frame' if n == 1 else f'the {n} feature control frames'} here did not change with the unit, so they now "
+            "mean something else (0.4 mm would read as 0.4 in). Change the unit back, or make the frames again.")
+
+
 def carried(doc: Any) -> dict[str, int]:
     """How many of them a model has, by file: an assembly's own and those of the parts in it."""
     models = {doc.GetPathName() or doc.GetTitle(): doc}
@@ -188,7 +201,7 @@ def _frame(annotation: Any) -> dict[str, str]:
         return out
     for kind in ("DistanceBetween", "CompositeDistanceBetween", "AngleBetween", "AngleBetweenCircular"):  # composite: that of a pattern
         if (d := SW.try_cast(annotation, f"IDimXpert{kind}DimTol")) is not None:
-            origin = d.OriginFeature if "Angle" in kind else d.GetOriginFeature()[1]
+            origin = d.OriginFeature if "Angle" in kind else d.GetOriginFeature(None, 0)[1]  # 'Type mismatch' when they are left out
             if origin is not None:
                 out["from"] = SW.cast(origin, "IDimXpertFeature").Name
                 break

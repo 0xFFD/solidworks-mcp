@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Callable
-from typing import Annotated, Any
+from typing import Annotated, Any, NamedTuple
 
 from pydantic import Field
 
@@ -86,6 +86,20 @@ def put_back(doc: Any, comps: dict[str, Any], poses: dict[str, Pose]) -> list[st
     return off
 
 
+def by_hand(names: list[str], poses: dict[str, Pose]) -> str:
+    """How to bring components back that `put_back` could not. An undo is no way: SolidWorks keeps no step for a move and takes back what came before."""
+    top = [n for n in names if "/" not in n][:10]
+    rest = [n for n in names if n.split("/")[0] not in top]  # what is inside one that is moved goes along
+    out = []
+    if top:
+        places = [f"{n} to position={[round(to_mm(c), 4) + 0.0 for c in poses[n][1]]}, rotation={g.angles(poses[n][0])}" for n in top]
+        out.append(f"Move {'; '.join(places)} with edit_component(action='move').")
+    if rest:
+        out.append(f"For {g.some(rest)} close the assembly without saving, which drops other unsaved work too"
+                   + (": edit_component does not move what is inside a sub-assembly." if any("/" in n for n in rest) else "."))
+    return " ".join(out)
+
+
 # ---------------------------------------------------------------------------------------------- leading a mechanism
 
 
@@ -99,6 +113,7 @@ class Drive:
     name = ""
     about: Vec | None = None  # the axis it is turned about
     longest = 30.0  # a longer step is made in parts, as the solver can change to another solution of the mates in it
+    astray: list[str] = []  # what did not come back with parts inside a sub-assembly, which cannot be put in a place: it is not led on after that
 
     def __init__(self, doc: Any, value: float):
         self.doc = doc
@@ -158,13 +173,16 @@ class Drive:
     def go(self, value: float) -> str:
         """Lead the mechanism to a position in steps that are not too long. Where it cannot go on it stays at the last one it
         reached; the answer says why."""
+        if self.astray:
+            return f"{g.some(self.astray)} did not come back"
         for v in self.way_to(value):
             mark = len(self.trail)
             if why := self.solve(v):
-                self.back_to(mark)
                 self.failed = v
-                return why
+                return f"at {v:g} {self.unit}: {why}" if self.back_to(mark) else why
             self.look_for_jump(mark)
+            if self.astray:
+                return f"{g.some(self.astray)} did not come back from {v:g} {self.unit}"
             if len(steps := self.steps()) == 2 and (names := self.sudden(steps[0], steps[1:])):
                 self.note_jumps(names, steps[0] - 1, self.trail[steps[0]:steps[0] + 1])  # the first step of all, seen only by the second
         return ""
@@ -195,10 +213,12 @@ class Drive:
         a, b = self.trail[mark - 1][0], self.trail[mark][0]
         if abs(b - a) < 1e-3:
             return
-        self.back_to(mark)
+        if self.back_to(mark):
+            return
         for k in range(1, 9):
             if self.solve(b if k == 8 else a + (b - a) * k / 8):  # the parts lead nowhere, so the one long step has to do
-                self.back_to(mark)
+                if self.back_to(mark):
+                    return
                 if why := self.solve(b):
                     raise SwError(f"SolidWorks reached {b:g} {self.unit} once and not again: {why}.")
                 break
@@ -218,12 +238,18 @@ class Drive:
     def put(self, poses: dict[str, Pose]) -> list[str]:
         return put_back(self.doc, self.comps, poses)
 
-    def back_to(self, mark: int) -> None:
-        """Forget the trail from an entry on, and go back to the one before it."""
+    def back_to(self, mark: int) -> list[str]:
+        """Forget the trail from an entry on, and go back to the one before it. Returns what is `astray` then."""
         del self.trail[mark:]
         self.restore(self.at)
-        if off := self.put(self.trail[-1][1]):
+        want = self.trail[-1][1]
+        if off := self.put(want):
+            now = self.poses()
+        if any("/" in n and not _same(_own(now, n), _own(want, n)) for n in off):  # what is mated to them may be off as well
+            self.astray = off
+        elif off:
             raise SwError(f"SolidWorks did not take {g.some(off)} back to where {'it' if len(off) == 1 else 'they'} stood at {self.at:g} {self.unit}.")
+        return self.astray
 
     def home(self) -> list[str]:
         """Back to the start; the names of the components that are not where they were."""
@@ -232,7 +258,7 @@ class Drive:
 
     def edge(self, beyond: float) -> float:
         """How far it can go towards a position out of its reach. It is left there."""
-        while abs(beyond - self.at) > _EDGE:
+        while abs(beyond - self.at) > _EDGE and not self.astray:
             if self.go((self.at + beyond) / 2):
                 beyond = self.failed
         return self.at
@@ -259,8 +285,10 @@ class MateDrive(Drive):
                           "Without one turn a component: drive={component, about, to}.")
         f, row = found
         self.mate = SW.cast(f.GetSpecificFeature2(), "IMate2")
-        self.dim = SW.cast(SW.cast(self.mate.DisplayDimension2(0), "IDisplayDimension").GetDimension2(0), "IDimension")
+        self.dim = _dimension(self.mate)
         if self.dim.DrivenState == C.swDimensionDriven:
+            if by := ta.equation_of(doc, row["dimension"]):
+                raise SwError(f"An equation sets {row['dimension']} ({by}), so it cannot lead the mechanism. Drive it by another mate, or take the equation out first (equations).")
             raise SwError(f"{row['dimension']} is a driven dimension: it follows the others and cannot lead the mechanism.")
         self.name, self.dimension, self.limited = text, row["dimension"], row["type"].startswith("limit_")
         self.unit = row["unit"]
@@ -399,8 +427,15 @@ class MateDrive(Drive):
         return off + ([self.dimension] if abs(self.dim.SystemValue - self.was) > 1e-9 else [])
 
 
+def _dimension(mate: Any) -> Any:
+    return SW.cast(SW.cast(mate.DisplayDimension2(0), "IDisplayDimension").GetDimension2(0), "IDimension")
+
+
 class DragDrive(Drive):
-    """Led by a component that is turned about a line or pushed along a direction, as with the mouse but exactly."""
+    """Led by a component that is turned about a line or pushed along a direction, as with the mouse but exactly.
+
+    A drag leaves what a gear, screw or rack mate ties to the component where it is, and only the value of a mate takes it
+    along. Where there are such mates one is added for the time and leads the component (see lead_by_mate)."""
 
     def __init__(self, doc: Any, name: str, line: tuple[Vec | None, Vec], unit: str):
         comp = g.find_component(doc, name.removeprefix("comp:").strip())
@@ -419,10 +454,98 @@ class DragDrive(Drive):
             raise SwError(f"{full} is held in every direction by its mates ({', '.join(ta._held_by(doc, full))}). "
                           + (f"Drive the mechanism by a mate instead: {', '.join(lead)}." if lead else "Suppress the mate that stops the motion you mean (feature_action)."))
         self.name = full
-        self.corrected: list[float] = []
+        self.dim: Any = None  # of the mate that leads it, where one does
+        self.added: list[str] = []
+        self.base, self.sign = 0.0, 0  # the value of that mate at the start, and whether it grows with that of the drive
         super().__init__(doc, 0.0)
 
+    def lead_by_mate(self, farthest: float) -> str:
+        """Lead the component by an angle or distance mate that home() takes out again, up to `farthest` (deg or mm) from where
+        it stands; '' or why that is not possible."""
+        doc, C, turn, start = self.doc, SW.C, self.unit == "deg", self.trail[0][1]
+        fits = (lambda n: abs(_dot(n, self.direction)) < 1e-6) if turn else (lambda n: math.hypot(*_cross(n, self.direction)) < 1e-6)
+        pairs = [(abs(_dot(u, v)), a, b, u, v) for a, u in _planes(doc, self.name) if fits(u) for b, v in _planes(doc) if fits(v)]
+        if not pairs:
+            return f"the default planes of {self.name} and of the assembly do not lie {'along the axis' if turn else 'square to the direction'}"
+        _, a, b, u, v = min(pairs)  # of an angle the one nearest to 90 deg, as one of 0 or 180 opens either way
+        if turn:
+            size = _between(u, v)
+            tries = [(False, size), (True, size), (False, 180 - size)]
+        else:  # a distance is never below 0: from a plane so far away that the component does not get there
+            def planes() -> dict[str, Any]:
+                return {f.Name: f for f in g.iter_features(doc) if f.GetTypeName2() == "RefPlane"}
+
+            before, at = planes(), to_mm(_dot(start[self.name][1], v))
+            doc.ClearSelection2(True)
+            g.select(doc, b, mark=0)
+            doc.FeatureManager.InsertRefPlane(C.swRefPlaneReferenceConstraint_Distance, mm(abs(at) + 2 * farthest + 10), 0, 0, 0, 0)
+            doc.ClearSelection2(True)
+            self.added += (new := [n for n in planes() if n not in before])
+            if len(new) != 1:
+                return "SolidWorks made no plane to measure from"
+            b = f"plane:{new[0]}"
+            far = list(SW.cast(SW.cast(planes()[new[0]].GetSpecificFeature2(), "IRefPlane").Transform, "IMathTransform").ArrayData)[9:12]
+            tries = [(flip, abs(at - to_mm(_dot(far, v)))) for flip in (False, True)]
+        why = ""
+        for flip, size in tries:
+            try:
+                name = ta.add_mate(type="angle" if turn else "distance", refs=[a, b], flip=flip, **{"angle" if turn else "distance": size})["mate"]
+            except SwError as e:
+                why = str(e)
+                continue
+            self.added.append(name)
+            if all(_same(p, start[n]) for n, p in self.poses().items()):
+                self.dim = _dimension(SW.cast(g.feature_by_name(doc, name).GetSpecificFeature2(), "IMate2"))
+                self.base = (to_deg if turn else to_mm)(self.dim.SystemValue)
+                self.errors[name] = ""  # whether it is met is measured on the component
+                return ""
+            why = f"the mate {name} moved {self.name}"
+            self._take_out([name])
+            self.put(start)
+        return why
+
+    def _take_out(self, names: list[str]) -> list[str]:
+        """Delete what was added to lead the component; the names of what SolidWorks keeps."""
+        for n in reversed(names):
+            if (f := g.feature_by_name(self.doc, n)) is not None:
+                f.Select2(False, 0)
+                self.doc.Extension.DeleteSelection2(SW.C.swDelete_Absorbed)
+        self.doc.ClearSelection2(True)
+        self.added = [n for n in self.added if n not in names]
+        return [n for n in names if g.feature_by_name(self.doc, n) is not None]
+
+    def _set(self, value: float, sign: int) -> None:
+        to = self.base + sign * value
+        self.dim.SetSystemValue3(rad(to % 360) if self.unit == "deg" else mm(to), SW.C.swSetValue_InThisConfiguration, None)
+
+    def restore(self, value: float) -> None:
+        if self.dim is not None:
+            self._set(value, self.sign)
+
+    def home(self) -> list[str]:
+        self.restore(0.0)
+        self.dim, kept = None, self._take_out(self.added)
+        return super().home() + kept
+
     def ask(self, value: float) -> str:
+        if self.dim is None:
+            return self._drag(value)
+        ways = [(s, self.trail[-1]) for s in ([self.sign] if self.sign else [1, -1])]
+        if self.unit == "deg" and self.sign:  # an angle of 0 or 180 deg opens either way: go past it from a position that knows its way
+            ways += [(self.sign, t) for t in reversed(self.trail) if 1 < _fold(self.base + self.sign * t[0]) < 179 and abs(t[0] - value) < 90][:1]
+        why = ""
+        for k, (sign, (at, poses, _)) in enumerate(ways):
+            if k:
+                self._set(at, sign)
+                self.put(poses)
+            self._set(value, sign)
+            SW.rebuild(self.doc)
+            if not (why := self.missed(value, self.poses())):
+                self.sign = sign if abs(value - self.at) > 1e-3 else self.sign  # to stay where it is tells nothing
+                break
+        return why
+
+    def _drag(self, value: float) -> str:
         by = value - self.at
         math_ = SW.math()
         still = ta._transform([1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
@@ -441,8 +564,6 @@ class DragDrive(Drive):
         try:
             op.Drag(still)  # without this the others do not follow the first real step
             done = op.Drag(step)
-            if op.DragCorrected:
-                self.corrected.append(value)
         finally:
             op.EndDrag()
         SW.rebuild(self.doc)  # the mates are solved, not only followed
@@ -460,6 +581,36 @@ class DragDrive(Drive):
             near = abs(got - by) < slack
         digits = 3 if abs(by) > 0.05 else 5
         return "" if near else f"{self.name} went {got:.{digits}f} {self.unit} instead of {by:.{digits}f}"
+
+
+def _planes(doc: Any, component: str = "") -> list[tuple[str, Vec]]:
+    """The three default planes of the assembly or of a component, with their normals in the assembly."""
+    refs = [f"plane:{component}/{w}" if component else f"plane:{w}" for w in ("Front", "Top", "Right")]
+    return [(r, _line_of(doc, r)[1]) for r in refs]
+
+
+class Tie(NamedTuple):
+    """A mate that ties the motion of one component to that of another without holding them against each other."""
+
+    name: str  # after the flexible sub-assembly it is in
+    left_out: bool  # whether SolidWorks is known not to solve its kind in a drag
+    parts: list[str]  # the components by their full names, '' for the assembly itself
+    inner: list[str]  # those of them that move by themselves inside a flexible sub-assembly
+
+
+def _tied(doc: Any) -> list[Tie]:
+    """The mates that a drag may not solve, those inside flexible sub-assemblies included."""
+    C, out = SW.C, []
+    kinds = {C.swMateGEAR: True, C.swMateSCREW: True, C.swMateRACKPINION: True, C.swMateLINEARCOUPLER: False, C.swMateUNIVERSALJOINT: False}
+    subs = [(f"{c.Name2}/", c.GetModelDoc2()) for c in g.components(doc) if not g.is_suppressed(c) and c.Solving == C.swComponentFlexibleSolving]
+    for prefix, model in [("", doc), *((p, SW.cast(m, "IModelDoc2")) for p, m in subs if m is not None)]:
+        for f in g.mates(model) if g.doc_kind(model) == "assembly" else []:
+            mate = SW.try_cast(f.GetSpecificFeature2(), "IMate2")
+            if mate is not None and mate.Type in kinds and not f.IsSuppressed():
+                comps = [SW.cast(SW.cast(mate.MateEntity(i), "IMateEntity2").ReferenceComponent, "IComponent2") for i in range(mate.GetMateEntityCount())]
+                parts = [prefix[:-1] if c is None or c.IsRoot() else prefix + c.Name2 for c in comps]  # a sub-assembly names its own without itself
+                out.append(Tie(prefix + f.Name, kinds[mate.Type], parts, [p for p in parts if p.startswith(tuple(s for s, _ in subs))]))
+    return out
 
 
 def _line_of(doc: Any, ref: str) -> tuple[Vec | None, Vec]:
@@ -579,10 +730,10 @@ def smallest(f: Callable[[float], float], lo: float, hi: float, looks: int = _LO
 
 def sweep(mv: Drive, values: list[float], look: Callable[[], dict]) -> tuple[list[dict], list[dict], int]:
     """Lead a mechanism through positions and look at each. Where it can go no farther the end of the travel is looked for
-    and looked at, and the positions beyond it are left out. Returns the looks (with the place on the trail), the ends of the
-    travel and how many positions were left out."""
+    and looked at, and the positions beyond it are left out; all that follow when something is `astray`. Returns the looks
+    (with the place on the trail), the ends of the travel and how many positions were left out."""
     rows, stops, left_out = [], [], 0
-    for v in values:
+    for k, v in enumerate(values):
         if any(s["side"] * (v - s["at"]) > 1e-9 for s in stops):
             left_out += 1
             continue
@@ -590,6 +741,10 @@ def sweep(mv: Drive, values: list[float], look: Callable[[], dict]) -> tuple[lis
         if why := mv.go(v):
             at = mv.edge(mv.failed)
             stops.append({"at": at, "side": side, "why": why})
+            if mv.astray:  # there is nothing to look at: it does not stand there any more
+                if not rows:
+                    raise SwError(f"No position could be looked at: {why}.")
+                return rows, stops, left_out + len(values) - k
             left_out += 1
         rows.append({"value": mv.at, "place": len(mv.trail) - 1, **look()})
     return rows, stops, left_out
@@ -608,7 +763,10 @@ def _refined(mv: Drive, rows: list[dict], i: int, gap: Callable[[], tuple[float,
         if mv.go(free):
             return met
         for _ in range(_LOOKS):
-            if mv.go(middle := (free + met) / 2) or gap()[0] <= 0:
+            why = mv.go(middle := (free + met) / 2)
+            if mv.astray:
+                break
+            if why or gap()[0] <= 0:
                 met = middle
             else:
                 free = middle
@@ -675,8 +833,18 @@ def _motion(mv: Drive, rows: list[dict], names: list[str]) -> tuple[list[dict], 
     return steps, travel, unsure
 
 
-def _not_back(names: list[str]) -> str:
-    return f"{g.some(names)} did not go back to where the travel began: undo it, or close the assembly without saving."
+def _not_back(names: list[str], mv: Drive) -> str:
+    """What is not as it was before the travel, and what to do about it. A mate goes first: it would hold the components where they are."""
+    start = mv.trail[0][1]
+    off, out = [n for n in names if n in start], []
+    if rest := [n for n in names if n not in start]:
+        if isinstance(mv, MateDrive):
+            out.append(f"{mv.dimension} did not go back: set it to {round((to_deg if mv.unit == 'deg' else to_mm)(mv.was), 6):g} {mv.unit} with set_dimensions, in the active configuration only.")
+        else:
+            out.append(f"{', '.join(rest)}, added to lead {mv.name}, could not be taken out again: feature_action(action='delete') does that.")
+    if off:
+        out.append(f"{g.some(off)} did not go back to where the travel began. {by_hand(off, start)}")
+    return " ".join(out)
 
 
 def _clashes(items: list[dict]) -> dict[tuple[str, ...], float]:
@@ -718,8 +886,9 @@ def motion_range(
     """Move a mechanism through its travel and report where everything is at each position: slides, linkages, hinges, landing
     gear. Exact kinematics with all mates active, limit mates included: positions, turns, ratio (per_deg, per_mm: the mean
     between the neighbouring positions), clearances, where the travel ends (blocked_at) and where a part jumps to another
-    solution (jumps). Geometry only, no time, speed or forces (motion_study shows a motion over time). Everything is put back and
-    nothing stays in the tree, but the assembly counts as changed. About 1 s per position, and 10 to 20 s more to begin with."""
+    solution (jumps). Geometry only, no time, speed or forces (motion_study shows a motion over time). Everything is put back
+    (returned_to_start; parts inside a flexible sub-assembly may not come back) and nothing stays in the tree, but the assembly
+    counts as changed. About 1 s per position, and 10 to 20 s more to begin with."""
     kind = _check_drive(drive)
     for what, pairs in (("clearances", clearances), ("measure", measure)):
         if bad := [p for p in pairs or [] if len(p) != 2]:
@@ -741,7 +910,7 @@ def motion_range(
     values = _positions(drive, mv.at)
     if isinstance(mv, MateDrive):
         if mv.unit == "mm" and not mv.limited and min(values) < 0:
-            raise SwError(f"{mv.name} is a distance mate, whose value is never below 0: SolidWorks would turn it to the other side. Drive by values from 0 up.")
+            raise SwError(f"{mv.name} is a distance mate, and SolidWorks takes no value below 0 for it. Drive by values from 0 up, or push a component (drive={{component, along, to}}).")
         mv.shift_start(values[0])
     if mv.unit == "mm":  # led in parts of the whole way
         mv.longest = max(abs(b - a) for a in (mv.at, *values) for b in values) / 12 or math.inf
@@ -764,7 +933,11 @@ def motion_range(
         return got
 
     start = look()  # what cannot be measured is said before anything moves
+    tied = _tied(doc) if isinstance(mv, DragDrive) else []
+    unled = ""
     try:
+        if tied:
+            unled = mv.lead_by_mate(max(map(abs, values)))
         rows, stops, left_out = sweep(mv, values, look)
         nearest = []
         for i, p in enumerate(pairs):
@@ -779,7 +952,7 @@ def motion_range(
         except Exception:
             left = [mv.name] if isinstance(e, SwError) else []  # SolidWorks is gone or stuck: the first error says it better
         if left:
-            raise SwError(f"{e} {_not_back(left)}") from e
+            raise SwError(f"{e} {_not_back(left, mv)}") from e
         raise
     left = mv.home()
 
@@ -824,7 +997,10 @@ def motion_range(
     if stops:
         out["blocked_at"] = [{"value": round(s["at"], 2) + 0.0, "why": s["why"]} for s in stops]
         out["positions_left_out"] = left_out
-        notes.append(f"blocked_at is where the travel ends, to about {_EDGE:g} {mv.unit}; the positions beyond it were left out.")
+        notes.append(f"blocked_at is where the travel ends{'' if mv.astray else f', to about {_EDGE:g} {mv.unit}'}; the positions beyond it were left out.")
+    if mv.astray:
+        warnings.append(f"{g.some(mv.astray)} did not come back to {mv.at:g} {mv.unit}, as a part inside a sub-assembly cannot be put in its place. So the travel was given up there: "
+                        "what was still to be looked at is left out, and where exactly the travel ends or a distance is smallest was not looked for.")
     if mv.jumps:
         out["jumps"] = mv.jumps
         warnings.append("In jumps a component went most of a step at once, even in small steps: the start of an intermittent motion, or the mates allow several positions "
@@ -838,11 +1014,24 @@ def motion_range(
         notes.append(f"{len(moving)} components move; name some in report for their place at every position.")
     if isinstance(mv, MateDrive) and not mv.checked:
         notes.append(f"What {mv.name} holds is not a pair of planes, lines or points that its value could be checked against, so only the mates' own errors were looked at.")
-    if isinstance(mv, DragDrive) and mv.corrected:
-        notes.append(f"SolidWorks says that it corrected the drag to {g.some([f'{v:g}' for v in mv.corrected])} {mv.unit}; {mv.name} was measured to be where it was asked for at every position given.")
+    moved = {n for n, p in mv.trail[0][1].items() if any(not _same(p, t[1][n]) for t in mv.trail)}  # in the assembly: a pinion that is carried along its rack has moved
+    acting = [t for t in tied if moved & set(t.parts)]
+    if inner := sorted({n for t in acting for n in t.inner}):
+        warnings.append(f"{g.some([t.name for t in acting if t.inner])} ties {g.some(inner)} inside a flexible sub-assembly, where a part cannot be put in its place: the turns of the parts in there "
+                        "are not certain, so compare them with the ratio of the mate, and they may not come back to where they stood (returned_to_start).")
+    if unled and acting:
+        half, whole = ([t for t in acting if moved.issuperset(t.parts) is both] for both in (False, True))
+        said = []
+        if names := [t.name for t in half if t.left_out]:
+            said.append(f"{g.some(names)} did not act: SolidWorks does not solve such a mate when a component is dragged, so what it ties to the parts that move stands still here.")
+        if names := [t.name for t in half if not t.left_out]:
+            said.append(f"{g.some(names)} may not have acted when the component was dragged: only one of the components it ties moved.")
+        if names := [t.name for t in whole]:
+            said.append(f"Both components of {g.some(names)} moved, which other mates can do as well: check that they moved in its ratio.")
+        warnings.append(f"{' '.join(said)} No mate could lead {mv.name} instead ({unled}): add {'an angle' if mv.unit == 'deg' else 'a distance'} mate on it, drive={{mate, to}}, and delete the mate afterwards.")
     out["returned_to_start"] = not left
     if left:
-        warnings.append(_not_back(left))
+        warnings.append(_not_back(left, mv))
     if notes:
         out["note"] = " ".join(notes)
     if warnings:

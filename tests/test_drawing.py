@@ -272,6 +272,11 @@ def test_a_fine_tolerance_gets_the_decimals_it_needs(sheet, two_dimensions):
     assert ask({"plus": 0.015}) == (3, (-2, 3), "Ø20.00 ±0.015", "")
     assert ask({"plus": 0.0125, "minus": 0}) == (4, (-2, 4), "Ø20.00 +0.0125\n-0.0000", "")
     assert ask({"type": "limit", "plus": 0.015, "minus": 0.02}) == (3, (-2, 3), "20.015\n19.980", "")
+    dim = two_dimensions[0][2]
+    for size, places, says in ((0.012345, 3, "12.445\n12.245"), (1 / 30, None, "33.43\n33.23")):  # the two sizes are written out; thirds cannot be
+        dim.SystemValue = size
+        assert ask({"type": "limit", "plus": 0.1, "minus": 0.1}) == (places, (-2, places or -3), says, "")
+    dim.SystemValue = 0.02
     assert ask({"type": "fit_with_tolerance", "hole": "H7"})[:2] == (3, (-2, 3))  # +0.021
     assert ask({"type": "fit", "hole": "H7"})[:2] == (None, (-2, -3))  # the class alone
     assert ask({"plus": 0.015}, decimals={"D1@S@p.Part": 2}) == (None, (2, 2), "Ø20.00 ±0.01", "On the sheet 0.015 reads 0.01 mm: set decimals to 3 to write it out.")
@@ -301,6 +306,7 @@ def test_a_tolerance_in_inches_has_the_decimals_of_its_size(sheet, two_dimension
     ("Ø 20,00 ±0,13", 20, (0.127, -0.127), False, "0.127 reads 0,13"), (".787 ±.004", 0.7874, (0.0035, -0.0035), False, "0.0035 reads .004"),
     ("40 ±0", 40, (0.1, -0.1), False, "0.1 reads 0"), ("9.99\n9.96", 10, (-0.015, -0.04), True, "9.985 reads 9.99"),
     ("20 H7 +0.021\n0", 20, (0.021, 0), False, None), ("20.00 ±.005", 20, (0.005, -0.005), False, None), ("4X Ø5.50 THRU", 5.5, (0.127, -0.127), False, None),
+    ("12.45\n12.25", 12.345, (0.1, -0.1), True, "12.445 reads 12.45 and 12.245 reads 12.25"), ("12.445\n12.245", 12.345, (0.1, -0.1), True, None),
     ("33.43\n33.23", 100 / 3, (0.1, -0.1), True, None)])  # the size is rounded there, not its tolerance
 def test_numbers_that_a_sheet_rounds(text, size, deviations, as_sizes, says):
     said = td._rounded(text, size, deviations, as_sizes, "mm")
@@ -348,20 +354,53 @@ def test_the_tolerances_of_a_hole_callout(sheet, two_dimensions, monkeypatch):
     assert (said["type"], said["plus"], said["minus"]) == ("symmetric", 0.0125, 0.0125) and "0.0125 reads 0.01 mm" in said["warning"]  # read on the sheet, not taken from the setting
     td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.0125, "of": "depth"}}, decimals={"D1@S": 3})
     assert depth.decimals == (2, 3)
+    r = td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_with_tolerance", "hole": "H7"}})["dimensions"][0]  # SolidWorks would write H7 +0/0
+    assert bore.held[1:] == (pytest.approx(0), pytest.approx(0.000015), "H7", "") and r["sizes"][0]["tolerance"]["plus"] == 0.015
+    bore.value = 0.0005
+    with pytest.raises(SwError, match="no limits for H14 at 0.5 mm, the counterbore diameter of D1@S"):
+        td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_tolerance_only", "hole": "H14"}})
+    bore.value, bore.held = 0.01, (0, 0.0, 0.0, "", "")
     monkeypatch.setattr(Size, "places", lambda self: SW.refuse())  # the tolerance is set all the same
     monkeypatch.setattr(SW, "refuse", lambda: (_ for _ in ()).throw(SwError("not in the way this server knows")), raising=False)
     assert "tolerance_decimals" not in td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.0375}}) and bore.held[1:3] == pytest.approx((-0.0000375, 0.0000375))
-    for unreadable in (lambda dd: [], lambda dd: SW.refuse()):
+    wrong_place = lambda dd: (_ for _ in ()).throw(OSError("access violation reading 0x0"))
+    for unreadable in (lambda dd: [], lambda dd: SW.refuse(), wrong_place):
         monkeypatch.setattr(td.callout, "sizes", unreadable)
         first, other = td.view_dimensions("V")["dimensions"]  # the rest of the view is listed all the same
         assert "cannot be read here" in first["warning"] and "tolerance" not in first and "warning" not in other
-        with pytest.raises(SwError, match="does not come onto the sheet|in the way this server knows"):
+        with pytest.raises(SwError, match="does not come onto the sheet"):
             td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.05}})
-    assert dim.Tolerance.limits == (-0.0001, 0.0001)
-    monkeypatch.setattr(td.callout, "sizes", lambda dd: [])
-    dd.ShowDimensionValue = True  # the callout of a plain hole shows the dimension itself
-    texts.append("Ø20.00 ±0.05")
-    assert td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.05}})["dimensions"][0]["tolerance"] == {"type": "symmetric", "plus": 0.05, "minus": 0.05}
+        assert dim.Tolerance.limits == (-0.0001, 0.0001)
+        dd.ShowDimensionValue = True  # the callout of a plain hole shows the dimension itself
+        texts.append("Ø20.00 ±0.05")
+        assert td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.05}})["dimensions"][0]["tolerance"] == {"type": "symmetric", "plus": 0.05, "minus": 0.05}
+        dd.ShowDimensionValue, dim.Tolerance.limits = False, (-0.0001, 0.0001)
+
+
+def test_a_fit_in_a_hole_callout_has_the_limits_of_its_size(sheet, two_dimensions, monkeypatch):
+    """They are numbers there, and stay when the hole is made larger. SolidWorks works out those of an ordinary dimension itself."""
+    _, dd, _ = two_dimensions[0]
+    dd.callout, dd.ShowDimensionValue = True, False
+    bore = Size("thru hole diameter", 0.0055)
+    monkeypatch.setattr(td.callout, "sizes", lambda dd: [bore])
+    monkeypatch.setattr(td, "_shown_text", lambda ann: "")
+    said = lambda: td.view_dimensions("V")["dimensions"][0]["sizes"][0]["tolerance"].get("warning")
+    td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_with_tolerance", "hole": "H7"}})
+    assert said() is None
+    bore.value = 0.011
+    assert said() == "The sheet gives the limits +0.012/0 for H7, which are +0.018/0 at 11 mm: set the fit again."
+    td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_tolerance_only", "shaft": "g6"}})
+    assert said() is None
+    bore.held = (*bore.held[:1], 0.0, 0.0, *bore.held[3:])  # what SolidWorks itself writes
+    assert said() == "The sheet gives the limits 0/0 for g6, which are -0.006/-0.017 at 11 mm: set the fit again."
+    for value, code in ((0.01, "T6"), (0.01, "Q9")):  # no such limits, no such class: the listing says so already
+        bore.value, bore.held = value, (bore.held[0], 0.0, 0.00001, code, "")
+        assert "set the fit again" not in said()
+    bore.held = (3, -0.00001, 0.00001, "H7", "")  # limits of one's own, with a class that an earlier tolerance left behind
+    assert said() is None
+    (_, _, dim) = two_dimensions[1]
+    dim.Tolerance.Type, dim.Tolerance.limits, dim.Tolerance.fits = SW.C.swTolFITWITHTOL, (0.0, 0.00002), ("H7", "")  # its table has other numbers here and there
+    assert "warning" not in td.view_dimensions("V")["dimensions"][1]["tolerance"]
 
 
 class AnnotationView:
@@ -370,7 +409,10 @@ class AnnotationView:
     UnassignedView = False
 
     def __init__(self, name, fit):
-        self.Name, self.fit, self.Annotations = name, fit, []
+        self.called, self.fit, self.Annotations = name, fit, []
+
+    @property
+    def Name(self): return len(self.Annotations)  # what IFeature.Name of one gives through IDispatch
 
     def MoveAnnotations(self, annotations):
         for a in annotations:
@@ -403,10 +445,40 @@ class Annotated:
         return self.AnnotationViews[-1]
 
     def SelectByID2(self, name, kind, *_):
-        self.picked += [v for v in self.AnnotationViews if v.Name == name and kind == "ANNVIEW"]
+        self.picked += [v for v in self.AnnotationViews if v.called == name and kind == "ANNVIEW"]
+
+    def MultiSelect2(self, objects, append, _):
+        self.picked = [*(self.picked if append else []), *objects]
 
     def DeleteSelection2(self, _):
         self.AnnotationViews = [v for v in self.AnnotationViews if not (self.deletes and v in self.picked)]
+
+
+def test_a_break_over_another_is_refused(monkeypatch):
+    """The view of a 400 mm bar at 1:2, broken from 40 to 140 and from 260 to 360 mm: SolidWorks holds these as offsets from the
+    middle of the view, and adds no break that meets one of them."""
+    lines = [SimpleNamespace(Orientation=1, GetPosition=lambda i, at=at: at[i]) for at in ((-0.08, -0.03), (0.08, 0.03))]
+    asked = []
+    view = SimpleNamespace(Position=(0.9, 0.6), GetBreakLines=lambda: lines, InsertBreak3=lambda *a: asked.append(a[:3]))
+    doc = SimpleNamespace(ClearSelection2=lambda all_: None, Extension=SimpleNamespace(SelectByID2=lambda *a: True))
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(swBreakLineVertical=1, swBreakLineHorizontal=0, swBreakLine_ZigZag=2, swBreakLine_SmallZigZag=3,
+                                                     swBreakLine_Straight=4, swBreakLine_Curve=5, swBreakLine_Jagged=6))
+    monkeypatch.setattr(td.SW, "active", lambda kind=None: doc)
+    monkeypatch.setattr(td.SW, "drawing", lambda d: d)
+    monkeypatch.setattr(td.SW, "cast_all", lambda objs, iface: list(objs))
+    monkeypatch.setattr(td, "_view", lambda drw, name: view)
+    monkeypatch.setattr(td, "_outline", lambda v: (0.8, 0.59, 1.0, 0.61))
+    monkeypatch.setattr(td, "_to_sheet", lambda v, p: (0.8 + p[0] / 2000, 0.6 + p[1] / 2000))
+    for start, end in ((60, 200), (200, 60), (20, 60), (60, 100), (20, 380), (300, 390)):
+        with pytest.raises(SwError, match="overlaps a break"):
+            td.broken_view("V", [start, 0, 0], [end, 0, 0])
+    assert not asked
+    for start, end in ((150, 250), (0, 30)):  # clear of both: SolidWorks is asked, which here adds none
+        with pytest.raises(SwError, match="added no break"):
+            td.broken_view("V", [start, 0, 0], [end, 0, 0])
+    with pytest.raises(SwError, match="added no break"):  # across the other direction
+        td.broken_view("V", [100, -5, 0], [100, 5, 0])
+    assert [round(p * 1000, 6) for a in asked for p in a[1:]] == [-25, 25, -100, -85, -2.5, 2.5]
 
 
 def test_annotations_that_do_not_fit_a_new_view_stay_in_theirs(monkeypatch):
@@ -416,14 +488,14 @@ def test_annotations_that_do_not_fit_a_new_view_stay_in_theirs(monkeypatch):
     monkeypatch.setattr(SW, "try_cast", lambda obj, iface: obj if type(obj).__name__ == iface[1:] else None)
     monkeypatch.setattr(td, "doc_kind", lambda doc: "part")
     monkeypatch.setattr(tools_features, "_dispatch_array", list)
-    monkeypatch.setattr(td.vtable, "names", lambda views, feature: [v.Name for v in views])
+    monkeypatch.setattr(td.vtable, "names", lambda views, feature: [v.called for v in views])
 
     def create(model, names):
         monkeypatch.setattr(SW, "active", lambda: model)
         return td.annotation_views(action="create", direction="top", annotations=names)
 
     def held(model):
-        return [(v.Name, sorted(a.name for a in v.Annotations)) for v in model.AnnotationViews]
+        return [(v.called, sorted(a.name for a in v.Annotations)) for v in model.AnnotationViews]
 
     model = Annotated(deletes=True)
     with pytest.raises(SwError, match="did not move B into the view from the top: they must face that direction.$"):

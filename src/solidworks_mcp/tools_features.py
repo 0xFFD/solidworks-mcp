@@ -1413,8 +1413,8 @@ def _own_hole_sizes(feat: Any, countersunk: bool, diameter: float | None, head_d
     if head_angle is not None and not any(abs(head_angle - a) < 0.01 for a in cones):
         return f"cones of {', '.join(f'{a:g}' for a in cones) or 'no'} degrees instead of {head_angle:g}"
     if countersunk and head_diameter is not None:  # its rim is a circle only in a flat face; in a round one it is not measured
-        curves = [SW.cast(e.GetCurve(), "ICurve") for f, s in faces if s.IsCone() for e in SW.cast_all(f.GetEdges() or [], "IEdge")]
-        rims = sorted({round(2 * to_mm(c.CircleParams[6]), 4) for c in curves if c.IsCircle()})
+        edges = [e for f, s in faces if s.IsCone() for e in SW.cast_all(f.GetEdges() or [], "IEdge")]  # a curve is gone as soon as its edge is
+        rims = sorted({round(2 * to_mm(c.CircleParams[6]), 4) for e in edges if (c := SW.cast(e.GetCurve(), "ICurve")).IsCircle()})
         if len(rims) > 1 and not any(abs(head_diameter - d) < 1e-3 for d in rims):
             return f"a head of Ø{rims[-1]:g} instead of Ø{head_diameter:g}"
     return None
@@ -3739,7 +3739,8 @@ def _knit(doc: Any, bodies: list[str] | None, form_solid: bool, tolerance: float
     after_s, after_solid = len(g.surface_bodies(doc)), len(g.bodies(doc))
     out.update(surface_bodies=after_s, solid_bodies=after_solid, solid=after_solid > before_solid)
     if not out["solid"] and len(picked) > 1 and after_s >= before_s:
-        raise SwError(f"The surfaces were not joined; they must share edges within the tolerance ({tolerance:g} mm)." + (" tolerance=0.1 closes the widest gaps that SolidWorks knits." if tolerance < 0.1 else ""))
+        raise SwError(f"The surfaces were not joined; {'each of them must share an edge with another' if len(picked) > 2 else 'they must share an edge'} within the tolerance ({tolerance:g} mm)"
+                      + (", as SolidWorks joins all of them or none" if len(picked) > 2 else "") + "." + (" tolerance=0.1 closes the widest gaps that SolidWorks knits." if tolerance < 0.1 else ""))
     return out
 
 

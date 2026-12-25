@@ -505,8 +505,15 @@ def test_undo_says_what_it_took_back(monkeypatch):
     doc.GetUpdateStamp = lambda: doc.stamp
     doc.GetActiveSketch2 = lambda: doc.drawn and SimpleNamespace(GetSketchSegments=lambda: doc.drawn, GetSketchPoints2=lambda: None)
     doc.FeatureByPositionReverse = lambda i: feature(doc.names[-1])
-    monkeypatch.setattr(ti, "SW", SimpleNamespace(active=lambda: doc, cast=lambda obj, name: obj))
-    monkeypatch.setattr(ti, "doc_kind", lambda d: "assembly" if doc.mates else "part")
+    doc.notes, doc.views = {"DetailItem1": ("A", 0.02)}, 4
+    shown = lambda name, text, x: SimpleNamespace(GetName=lambda: name, Visible=1, GetPosition=lambda: (x, 0.0, 0.0),
+                                                  GetDisplayData=lambda: SimpleNamespace(GetTextCount=lambda: 1, GetTextAtIndex=lambda i: text))
+    listed = lambda: [shown(name, *what) for name, what in doc.notes.items()]
+    doc.Extension = SimpleNamespace(GetAnnotations=listed, AnnotationViewCount=4)
+    sheet = SimpleNamespace(Name="Drawing View1", GetOutline=lambda: (0.0, 0.0, 0.1, 0.1), GetAnnotations=listed)
+    doc.GetViews = lambda: [[sheet]]
+    monkeypatch.setattr(ti, "SW", SimpleNamespace(active=lambda: doc, cast=lambda obj, name: obj, cast_all=lambda objs, name: list(objs)))
+    monkeypatch.setattr(ti, "doc_kind", lambda d: "assembly" if doc.mates else "drawing" if doc.views == 0 else "part")
     monkeypatch.setattr(ti.g, "iter_features", lambda d: map(feature, doc.names))
     monkeypatch.setattr(ti.g, "mates", lambda d: doc.mates)
     monkeypatch.setattr(ti.g, "components", lambda d: [SimpleNamespace(Name2="b-1", Transform2=SimpleNamespace(ArrayData=(doc.at,)))])
@@ -515,11 +522,19 @@ def test_undo_says_what_it_took_back(monkeypatch):
         doc.EditUndo2 = lambda n: vars(doc).update(new)
         return ti.undo(2)
 
-    assert taking(names=["Sketch1", "Boss1"], stamp=6) == {"undone_steps": 2, "last_feature": "Boss1", "removed": ["Fillet1"]}
+    assert taking(names=["Sketch1", "Boss1"], stamp=6) == {"steps_asked": 2, "last_feature": "Boss1", "removed": ["Fillet1"]}
     assert taking(names=["Sketch1", "Boss1", "Cut1"], stamp=7)["restored"] == ["Cut1"]
     assert "warning" not in taking(stamp=8)  # a dimension is back
+    for doc.views in (4, 0):  # the stamp of a part or drawing stays for these
+        here = "" if doc.views else " in Drawing View1"
+        doc.notes = {"DetailItem1": ("A", 0.02), "DetailItem2": ("0.1", 0.0)}
+        assert taking(notes={"DetailItem1": ("A", 0.02)})["removed"] == [f"DetailItem2 '0.1'{here}"]
+        out = taking(notes={"DetailItem1": ("OLD", 0.02)})
+        assert (out["removed"], out["restored"]) == ([f"DetailItem1 'A'{here}"], [f"DetailItem1 'OLD'{here}"])
+        assert "warning" not in taking(notes={"DetailItem1": ("OLD", 0.03)}) and "warning" in taking()
+    doc.views = 4
     doc.drawn = [1, 2]
     assert "modify_sketch" in taking()["warning"] and "warning" not in taking(drawn=[1])
     doc.mates = [feature("Distance1")]
     out = taking()
-    assert out["undone_steps"] == 0 and "no undo step" in out["warning"] and "warning" not in taking(at=0.01)
+    assert "removed" not in out and "no undo step" in out["warning"] and "warning" not in taking(at=0.01)

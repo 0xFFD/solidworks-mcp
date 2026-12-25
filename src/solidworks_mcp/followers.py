@@ -50,10 +50,10 @@ def ahead(p: Vec, way: Vec, length: float) -> Vec:
 
 class Piece:
     """One curve of the path. `out` takes points of its own coordinates (a sketch's, a component's) to the assembly, `back`
-    the other way."""
+    the other way. SolidWorks lets go of a curve together with its edge, so that is held on to."""
 
-    def __init__(self, curve: Any, points: list[Vec], out: Callable[[Vec], Vec], back: Callable[[Vec], Vec]):
-        self.curve, self.points, self.out, self.back = curve, points, out, back
+    def __init__(self, curve: Any, points: list[Vec], out: Callable[[Vec], Vec], back: Callable[[Vec], Vec], edge: Any = None):
+        self.curve, self.points, self.out, self.back, self.edge = curve, points, out, back, edge
 
     def way(self, d: Vec) -> Vec:
         o = self.out([0.0, 0.0, 0.0])
@@ -115,7 +115,12 @@ class Track:
 
     def at(self, p: Vec) -> tuple[Vec, Vec]:
         """The point of the path nearest to p and its tangent there, exactly."""
-        s = self.samples[self.nearest(p)]
+        i, n = self.nearest(p), len(self.samples)
+        s = self.samples[i]
+        for j, _ in self.joints:  # beside one the nearest sample may lie on the other curve, and that goes on beyond its end
+            if min(abs(i - j), n - 1 - abs(i - j) if self.closed else n) <= 1:
+                before, after = self.samples[j - 1], self.samples[j + 1]
+                s = after if dot([u - v for u, v in zip(p, self.samples[j].at)], [u + v for u, v in zip(before.way, after.way)]) >= 0 else before
         piece = self.pieces[s.piece]
         q, way = piece.on(piece.back(p))
         return q, way if dot(way, s.way) >= 0 else [-c for c in way]
@@ -168,7 +173,7 @@ def path_pieces(doc: Any, path: str) -> tuple[list[Piece], list[Any], str | None
         at = g.Placement(g.find_component(doc, owner)) if owner else None
         prm = SW.cast(ref.obj.GetCurveParams3(), "ICurveParamData")
         curve = SW.cast(ref.obj.GetCurve(), "ICurve")
-        return [Piece(curve, _tessellated(curve, *g.edge_ends(ref.obj, prm)), at.point if at else same, at.local if at else same)], [], owner
+        return [Piece(curve, _tessellated(curve, *g.edge_ends(ref.obj, prm)), at.point if at else same, at.local if at else same, ref.obj)], [], owner
     sketch, segs, owner = ta._path_segments(doc, path)
     at = g.Placement(g.find_component(doc, owner)) if owner else None
     frame = None if sketch.Is3D() else SketchFrame(sketch)

@@ -304,6 +304,39 @@ def test_arrange_dimensions_squeezes_into_room():
     assert tight["b"] == (116, 25)  # never closer than the spacing
 
 
+def test_arrange_dimensions_uses_the_opposite_side_of_a_full_one():
+    # four sizes from one origin need four rows of 8 mm above the view, where there are 20 mm
+    dims = [(f"d{n}", n, (n / 2, 60), False, 3.5) for n in (10, 20, 30, 40)]
+    pos = shapes.arrange_dimensions(dims, (0, 0, 100, 50), 8, room={"top": 20, "bottom": 60})
+    assert pos == {"d10": (5, 58), "d20": (10, 66), "d30": (15, -8), "d40": (20, -16)}
+    assert shapes.arrange_dimensions([(n, s, pos[n], v, d) for n, s, _, v, d in dims], (0, 0, 100, 50), 8, room={"top": 20, "bottom": 60}) == pos
+    full = shapes.arrange_dimensions(dims, (0, 0, 100, 50), 8, room={"top": 20, "bottom": 9})  # no room below for even one
+    assert full["d40"] == (20, 82)
+
+
+def test_arrange_dimensions_hands_over_into_spare_room_only():
+    dims = [(f"d{n}", n, (n / 2, 60), False, 3.5) for n in (10, 20, 30, 40)]
+    ask = lambda spare: shapes.arrange_dimensions(dims, (0, 0, 100, 50), 8, room={"top": 20, "bottom": 60}, spare={"top": 9, "bottom": spare})
+    assert ask(9) == {"d10": (5, 58), "d20": (10, 66), "d30": (15, 74), "d40": (20, 82)}  # rows of another view stand below: all stay
+    assert ask(60) == ask(20) == {"d10": (5, 58), "d20": (10, 66), "d30": (15, -8), "d40": (20, -16)}  # what is spare above does not matter
+    deep = [("a", 30, (-9, 25), True, 12.0), ("b", 40, (-9, 25), True, 12.0)]
+    pos = shapes.arrange_dimensions(deep, (0, 0, 100, 50), 8, clearance=2, room={"left": 15, "right": 60}, spare={"left": 15, "right": 22})
+    assert pos == {"a": (-8, 25), "b": (110, 25)}  # rows of 14 mm would take its text 20 mm out, nearly to what stands there
+
+
+def test_arrange_dimensions_leaves_a_deep_text_where_its_line_fits():
+    # a text 12 mm long that reads across its vertical line reaches 6 mm to either side of it: 8 + 6 mm of the 15
+    dims = [("height", 40, (-9, 20), True, 12.0)]
+    assert shapes.arrange_dimensions(dims, (0, 0, 100, 50), 8, room={"left": 15, "right": 60}) == {"height": (-8, 20)}
+    assert shapes.arrange_dimensions(dims, (0, 0, 100, 50), 8, room={"left": 13, "right": 60}) == {"height": (112, 20)}  # no room, so the other side
+
+
+def test_arrange_dimensions_takes_the_span_given():
+    dims = [("left", 45, (-22, 60), False, 0.0, (-45, 0)), ("right", 10, (18, 60), False, 0.0, (0, 23)), ("under", 20, (10, 60), False, 0.0, (0, 20))]
+    pos = shapes.arrange_dimensions(dims, (-60, 0, 60, 50), 8)  # the text of the short one stands beside it
+    assert pos == {"right": (18, 58), "under": (10, 66), "left": (-22, 58)}
+
+
 def test_tolerance_stack_worst_case_and_rss():
     # gap = housing 50 +0.1/-0 minus two parts 20 +-0.05 and 29.8 +0/-0.1
     r = shapes.tolerance_stack([(50, 0.1, 0.0, 1), (20, 0.05, 0.05, -1), (29.8, 0.0, 0.1, -1)])

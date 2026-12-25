@@ -11,7 +11,7 @@ import itertools
 import math
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 from .errors import SwError
 
@@ -1118,27 +1118,31 @@ def rounded_path_3d(pts: list[tuple[float, float, float]], radii: list[float], c
 
 def arrange_dimensions(dims: list[tuple], outline: tuple[float, float, float, float],
                        spacing: float, gap: float = 0.0, clearance: float = 0.0,
-                       room: dict[str, float] | None = None) -> dict[str, tuple[float, float]]:
+                       room: dict[str, float] | None = None, spare: dict[str, float] | None = None) -> dict[str, tuple[float, float]]:
     """New text positions for linear dimensions around a drawing view, packed in rows by side.
 
-    `dims` are (name, length on the sheet, (x, y) text position, vertical[, depth]) and `outline` is
+    `dims` are (name, length on the sheet, (x, y) text position, vertical[, depth[, span]]) and `outline` is
     (x0, y0, x1, y1); depth is how far the text reaches across the row (its width when horizontal text labels a
     vertical dimension), and a side's rows are at least the largest depth plus `clearance` apart. `room` caps
     how far each side may reach (the gap to a neighbouring view or the sheet edge): rows are squeezed to fit,
-    but never closer than `spacing`.
+    but never closer than `spacing`; the longest dimensions of a side that is still too full go to the opposite
+    one while that has room for them, or `spare` room where that is given: what the dimensions of other views leave.
     Horizontal dimensions go above or below the view (the side their text is on), vertical ones left or right.
     Each side is filled in rows `spacing` apart, shortest first, each dimension in the nearest row where it
-    does not overlap another along the row (its span is its length, centred on the text). Dimensions whose text
-    sits inside the outline across the row direction are left where they are. The text keeps its position
-    along the dimension line.
+    does not overlap another along the row; its span is (from, to), or its length, centred on the text. Dimensions
+    whose text sits inside the outline across the row direction are left where they are. The text keeps its
+    position along the dimension line.
     """
     x0, y0, x1, y1 = outline
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     sides: dict[str, list[tuple[float, str, tuple[float, float]]]] = {"top": [], "bottom": [], "left": [], "right": []}
     depth: dict[str, float] = {}
+    spans: dict[str, tuple[float, float]] = {}
     for item in dims:
         name, length, (x, y), vertical = item[:4]
         depth[name] = item[4] if len(item) > 4 else 0.0
+        c = y if vertical else x
+        spans[name] = item[5] if len(item) > 5 else (c - length / 2, c + length / 2)
         if vertical:
             if x0 <= x <= x1:
                 continue
@@ -1147,22 +1151,37 @@ def arrange_dimensions(dims: list[tuple], outline: tuple[float, float, float, fl
             if y0 <= y <= y1:
                 continue
             sides["top" if y > cy else "bottom"].append((length, name, (x, y)))
-    out: dict[str, tuple[float, float]] = {}
-    for side, items in sides.items():
+
+    def in_rows(items: list[tuple[float, str, tuple[float, float]]]) -> tuple[list[tuple[str, int, float, float]], int]:
+        """Each dimension with its row, and how many rows there are."""
         rows: list[list[tuple[float, float]]] = []
         placed: list[tuple[str, int, float, float]] = []
-        for length, name, (x, y) in sorted(items):
-            c = x if side in ("top", "bottom") else y
-            span = (c - length / 2 - gap, c + length / 2 + gap)
-            k = next((i for i, row in enumerate(rows) if all(span[1] <= a or span[0] >= b for a, b in row)), len(rows))
+        for _, name, (x, y) in sorted(items):
+            span = spans[name][0] - gap, spans[name][1] + gap
+            k = next((i for i, row in enumerate(rows) if all(span[1] <= a + 1e-9 or span[0] >= b - 1e-9 for a, b in row)), len(rows))
             if k == len(rows):
                 rows.append([])
             rows[k].append(span)
             placed.append((name, k, x, y))
+        return placed, len(rows)
+
+    def too_full(side: str, items: list[tuple], room: dict[str, float] | None) -> bool:
+        # a deep text, one that reads across its line, stands half on either side of the line
+        return bool(items) and room is not None and side in room and in_rows(items)[1] * spacing + max(depth[n] for _, n, _ in items) / 2 > room[side] + 1e-9
+
+    for side, other in (("top", "bottom"), ("bottom", "top"), ("left", "right"), ("right", "left")):
+        free = {**(room or {}), **(spare or {})}
+        while too_full(side, sides[side], room) and other in free and not too_full(other, [*sides[other], longest := max(sides[side])], free):
+            sides[side].remove(longest)
+            sides[other].append(longest)
+            room = {**room, other: free[other]}  # its rows are squeezed into that as well
+    out: dict[str, tuple[float, float]] = {}
+    for side, items in sides.items():
+        placed, count = in_rows(items)
         pitch = max([spacing] + [depth[n] + clearance for _, n, _ in items])
-        if room and side in room and rows:
+        if room and side in room and count:
             # the outermost row's text must stay inside the room
-            pitch = max(spacing, min(pitch, (room[side] - max(depth.get(n, 0.0) for _, n, _ in items)) / len(rows)))
+            pitch = max(spacing, min(pitch, (room[side] - max(depth.get(n, 0.0) for _, n, _ in items)) / count))
         for name, k, x, y in placed:
             d = pitch * (k + 1)
             out[name] = {"top": (x, y1 + d), "bottom": (x, y0 - d), "right": (x1 + d, y), "left": (x0 - d, y)}[side]
@@ -1207,7 +1226,7 @@ def lines_cross(p: tuple, q: tuple, r: tuple, s: tuple) -> bool:
 
 def place_labels(items: list[tuple[str, tuple[float, float], float, float]], outline: tuple[float, float, float, float],
                  area: tuple[float, float, float, float], taken: list[tuple], gap: float = 0.003, off: float = 0.01,
-                 lines: list[tuple[tuple, tuple]] | None = None) -> dict[str, tuple[float, float]]:
+                 lines: list[tuple[tuple, tuple]] | None = None, walls: list[tuple[tuple, tuple]] | None = None) -> dict[str, tuple[float, float]]:
     """Lower left corners for texts with leaders, in columns beside a drawing view in the order of their features, so that
     the leaders do not cross.
 
@@ -1216,9 +1235,10 @@ def place_labels(items: list[tuple[str, tuple[float, float], float, float]], out
     left ending in line. A full side hands the text whose feature is nearest the other side over to that one; what finds no
     place on either is left out of the result.
 
-    With `lines` (dimension lines, leaders and texts that stay) this is one way of several: the texts can also stand all on one
-    side, or one by one in the gaps between `taken`. Of these it is the one that leaves out the fewest texts and whose leaders
-    cross the fewest lines."""
+    With `lines` (dimension lines that stay) this is one way of several: the texts can also stand all on one side, or one by
+    one in the gaps between `taken`, somewhat higher or lower than their features where a leader can go round the end of a line.
+    Of these it is the one that leaves out the fewest texts, then the one whose leaders cross the fewest of each other and of
+    `walls` (leaders, texts and views that stay), and then the fewest lines."""
     x0, y0, x1, y1 = outline
     middle = (y0 + y1) / 2
 
@@ -1284,31 +1304,51 @@ def place_labels(items: list[tuple[str, tuple[float, float], float, float]], out
 
     def one_by_one() -> dict[str, tuple[float, float]]:
         out: dict[str, tuple[float, float]] = {}
-        boxes, drawn = list(taken), list(lines or [])
-        for name, feature, w, h in sorted(items, key=lambda t: t[1][1]):
-            ways = []
+        placed: dict[str, float] = {}  # the heights of those texts
+        boxes, drawn = list(taken), list(walls or [])
+
+        def way(item: tuple, x: float, y: float) -> tuple[int, int, float, float, float]:
+            to = end(x, y, *item[2:])
+            return sum(lines_cross(item[1], to, *s) for s in drawn), sum(lines_cross(item[1], to, *s) for s in lines or []), math.dist(item[1], to), x, y
+
+        def past_ends(item: tuple, x: float) -> Iterator[float]:
+            """Heights at which the leader passes the ends of the lines between its feature and a text at x, not far above or
+            below the view: a line that is crossed is better than a leader across the sheet."""
+            (fx, fy), w, h = item[1:]
+            run = end(x, 0, w, h)[0] - fx
+            for ex, ey in (e for s in [*drawn, *(lines or [])] for e in s):
+                if run and 0.01 < (part := (ex - fx) / run) <= 1:
+                    for beside in (max(gap, h), -max(gap, h)):  # the text can hang on its leader by any height of it
+                        if y0 - 2 * off <= (y := fy + (ey + beside - fy) / part - h / 2) <= y1 + 2 * off:
+                            yield y
+
+        for item in sorted(items, key=lambda t: t[1][1]):  # from the bottom up, each above those that are on its side already
+            name, feature, w, h = item
+            free: list[tuple[float, float, float]] = []  # x of a text, and between which heights its lower edge can be there
             for x in (x1 + off, x0 - off - w):
                 if x < area[0] - 1e-9 or x + w > area[2] + 1e-9:
                     continue
                 beside = sorted((t for t in boxes if t[0] < x + w + gap and x < t[2] + gap), key=lambda t: t[1])
-                low = area[1]
+                low = max([area[1], *(out[n][1] + placed[n] + gap for n in out if (out[n][0] > x1) == (x > x1))])
                 for top, above in [(t[1] - gap, t[3] + gap) for t in beside] + [(area[3], area[3])]:
                     if top - low >= h - 1e-12:
-                        y = min(max(feature[1] - h / 2, low), top - h)
-                        to = end(x, y, w, h)
-                        ways.append((sum(lines_cross(feature, to, *s) for s in drawn), math.dist(feature, to), x, y))
+                        free.append((x, low, top - h))
                     low = max(low, above)
+            ways = [way(item, x, min(max(feature[1] - h / 2, low), high)) for x, low, high in free]
+            if ways and any(min(ways)[:2]):  # nearest to the feature every leader crosses a line: one that slants can go round its end
+                ways += [way(item, x, y) for x in {f[0] for f in free} for y in past_ends(item, x) if any(f[0] == x and f[1] <= y <= f[2] for f in free)]
             if ways:
-                _, _, x, y = min(ways)
-                out[name] = x, y
+                *_, x, y = min(ways)
+                out[name], placed[name] = (x, y), h
                 boxes.append((x, y, x + w, y + h))
                 drawn.append((feature, end(x, y, w, h)))
         return out
 
-    def cost(spots: dict[str, tuple[float, float]]) -> tuple[int, int]:
-        """How many texts found no place, and how many lines the leaders of the others cross."""
+    def cost(spots: dict[str, tuple[float, float]]) -> tuple[int, int, int]:
+        """How many texts found no place, how often the leaders of the others cross each other or a wall, and how often a line."""
         leaders = [(feature, end(*spots[name], w, h)) for name, feature, w, h in items if name in spots]
-        return len(items) - len(spots), sum(lines_cross(*a, *b) for i, a in enumerate(leaders) for b in [*(lines or []), *leaders[:i]])
+        return (len(items) - len(spots), sum(lines_cross(*a, *b) for i, a in enumerate(leaders) for b in [*(walls or []), *leaders[:i]]),
+                sum(lines_cross(*a, *b) for a in leaders for b in lines or []))
 
     nearest = columns(None)
     return nearest if lines is None else min((nearest, one_by_one(), columns("right"), columns("left")), key=cost)
@@ -1838,6 +1878,11 @@ def may_buckle_sideways(sec: dict) -> bool:
     return sec.get("shape") in ("flat_bar", "rect_tube", "angle", "channel") and sec["imax"] > 1.001 * sec["imin"]
 
 
+def turning_matters(sec: dict) -> bool:
+    """Whether a profile bends differently once it is turned: round and square ones do not, however far they are twisted."""
+    return "torsion" in sec or may_buckle_sideways(sec)
+
+
 def yields_before_sideways(sec: dict, elastic: float, fty: float) -> bool:
     """Whether a beam with this elastic lateral buckling stress is so stocky that it does not buckle sideways: up to a slenderness
     sqrt(Fty / stress) of 0.4, or 0.6 for solid bars, whose section does not buckle locally (EN 1999-1-1, 6.3.2.2: 0.6 for
@@ -1871,7 +1916,8 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     shear centre twists the member (see `twisted`), and so does bending about both axes unless it is `braced`: warping stress joins
     the bending stress, the turned section is also bent about its other axis, and the shear stresses count by von Mises, as if the
     highest were at the most stressed point.
-    A flat bar, angle, channel or rectangular tube that is bent about its strong axis and not `braced` can buckle sideways."""
+    A flat bar, angle, channel or rectangular tube that is bent about its strong axis and not `braced` can buckle sideways.
+    `twist` is that of the limit load without its growth near buckling, `twist_factored` with it at the largest factor (infinite once buckled)."""
     cm, cd, cv, k = _BEAM_CASES[(support, load_type)]
     area, imax, imin = sec["area"], sec["imax"], sec["imin"]
     way = {"x": (1.0, 0.0), "y": (0.0, 1.0)}[direction] if isinstance(direction, str) else direction
@@ -1897,12 +1943,16 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     if sideways:
         both = _TURN[(support, load_type)] * abs(along * across) * (cm * length) ** 2 * (1 / imin - 1 / imax) / e * length ** 2 / (shear_modulus(e, poisson) * sec["twist"][0])
 
+    def room(f: float) -> float:
+        """What is left at f times the limit load until the member buckles by twisting: the twist grows as 1 / this."""
+        return 1 - (f * press / (torsional * area) if torsional else 0.0) - (f / sideways[0] if sideways else 0.0)
+
     def at(f: float, both: float = both) -> tuple[list[tuple[float, float, float]], float]:
         """Bending about the strong axis, the other direct stresses but the axial one, and what the turning of the section adds, for
         every fibre at f times the limit load, and the highest margin there can be: infinite, or when the member has buckled by then
         how much of the load it carries, with the stresses that it would have without growth."""
         grow_strong, grow_weak = (amplified(support, load_type, f * press, length, e * i)[0] for i in (imax, imin))
-        spare, most = 1 - (f * press / (torsional * area) if torsional else 0.0) - (f / sideways[0] if sideways else 0.0), math.inf
+        spare, most = room(f), math.inf
         if math.isinf(grow_strong) or math.isinf(grow_weak) or spare <= 0:
             used = f * press / (min(euler, torsional or euler) * area) + (f / sideways[0] if sideways else 0.0)
             grow_strong = grow_weak = spare = 1.0
@@ -1945,9 +1995,10 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     if press and load:
         out["amplification"] = max((g for g, part in zip((amplified(support, load_type, press, length, e * i)[0] for i in (imax, imin)), (along, across))
                                     if abs(part) > 1e-9 * abs(load)), default=1.0)
-    if torque:
-        spare = 1 - (press / (torsional * area) if torsional else 0.0) - (1 / sideways[0] if sideways else 0.0)
-        out.update({"torque": torque, "twist": abs(twist), "twist_growth": 1 / spare if stands else math.inf, "warping_stress": max(map(abs, warp)), "torsion_shear": torsion_shear})
+    if torque or both:
+        far = max(1.0, yield_factor, ultimate_factor)
+        out.update({"torque": torque, "twist": abs(twist) + both, "twist_growth": 1 / room(1.0) if stands else math.inf, "warping_stress": max(map(abs, warp)), "torsion_shear": torsion_shear,
+                    "twist_of_bending": both, "twist_factored": far * (abs(twist) + far * both) / room(far) if math.isinf(at(far)[1]) else math.inf})
 
     def margin(allowable: float, f: float) -> float:
         """Against yielding or breaking at f times the limit load."""

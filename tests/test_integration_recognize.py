@@ -427,3 +427,44 @@ def test_a_picture_cut_open(tmp_path: Path):
             await c.call("close_document", save=False)
 
     run(tmp_path, body)
+
+
+def test_the_cut_of_a_picture_lies_where_it_was_asked_for(tmp_path: Path):
+    """A pocket at one end only: a plane, a face and the plane of a turned component count along their own normals, and an
+    exploded assembly is cut where it is shown."""
+
+    async def body(c: Session):
+        await block(c, 100, 60, 20)
+        await c.call("start_sketch", on="face@40,20,0")
+        await c.call("sketch", entities=[{"type": "circle", "center": [0, 20, 15], "radius": 10}], coords="model")
+        await c.call("finish_sketch")
+        await c.call("extrude", cut=True, depth=10)
+        await c.call("save_document", path="p.sldprt")
+
+        async def pocket(view: str, up: float, ref: str, offset: float, flip: bool = False) -> bool:
+            """Whether the pocket shows on the row `up` mm above the middle of the picture."""
+            _, images = await c.call("screenshot", view=view, section=ref, section_offset=offset, section_flip=flip)
+            im = picture(images)
+            px = im.width * 0.88 / 100
+            row = [im.getpixel((i, round(im.height / 2 - up * px))) for i in range(round(im.width / 2 - 20 * px), round(im.width / 2 + 20 * px))]
+            return len(set(row)) > 1
+
+        for view, up, ref, there, gone, flip in (
+                ("front", 5, "plane:Front", 15, -15, False), ("back", 5, "plane:Front", 15, -15, True), ("top", -15, "face@40,20,0", -5, -15, False),
+                ("bottom", 15, "face@40,20,0", -5, -15, True), ("bottom", 15, "face@40,0,0", -15, -5, False)):
+            assert [await pocket(view, up, ref, at, flip) for at in (there, gone)] == [True, False], (view, ref, flip)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="p.sldprt", position=[0, 0, 0], rotation=[0, 180, 0])
+            assert [await pocket("back", 5, "plane:p-1/Front", at) for at in (15, -15)] == [True, False]
+            assert [await pocket("front", 5, "plane:Front", at) for at in (-15, 15)] == [True, False]
+            await c.call("insert_component", path="p.sldprt", position=[0, 20, 0])
+            assert "from 0 to 40 mm" in await c.fails("screenshot", section="plane:Top", section_offset=90)
+            await c.call("exploded_view", steps=[{"components": ["p-2"], "direction": "y", "distance": 60}])
+            assert "from 0 to 20 mm, 80 to 100 mm" in await c.fails("screenshot", section="plane:Top", section_offset=30)
+            assert [await pocket("top", -15, "plane:Top", at) for at in (95, 85)] == [True, False]
+        finally:
+            await c.call("close_document", save=False)
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)

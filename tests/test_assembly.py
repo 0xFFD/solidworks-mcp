@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,7 +13,7 @@ from solidworks_mcp import geometry as g
 from solidworks_mcp import registry, shapes
 from solidworks_mcp import tools_assembly as ta
 from solidworks_mcp import tools_inspect as ti
-from solidworks_mcp.com import SW
+from solidworks_mcp.com import SW, SolidWorks
 from solidworks_mcp.config import Settings
 from solidworks_mcp.errors import SwError
 from solidworks_mcp.tools_guide import GUIDES
@@ -30,7 +31,8 @@ CONSTANTS = {
     "swOverConstrained": 4, "swNoSolution": 5, "swInvalidSolution": 6,
     "swMateCOINCIDENT": 0, "swMateCONCENTRIC": 1, "swMatePERPENDICULAR": 2, "swMatePARALLEL": 3, "swMateTANGENT": 4, "swMateDISTANCE": 5,
     "swMateANGLE": 6, "swMateSYMMETRIC": 8, "swMateCAMFOLLOWER": 9, "swMateGEAR": 10, "swMateWIDTH": 11, "swMateRACKPINION": 13, "swMateLOCK": 16,
-    "swMateSCREW": 17, "swMateUNIVERSALJOINT": 19, "swMateSLOT": 21, "swMateHINGE": 22, "swMateAlignALIGNED": 0, "swMateAlignANTI_ALIGNED": 1,
+    "swMateSCREW": 17, "swMateLINEARCOUPLER": 18, "swMateUNIVERSALJOINT": 19, "swMateSLOT": 21, "swMateHINGE": 22, "swMateAlignALIGNED": 0, "swMateAlignANTI_ALIGNED": 1,
+    "swComponentRigidSolving": 0, "swComponentFlexibleSolving": 1, "swRefPlaneReferenceConstraint_Distance": 8,
     "swSelEDGES": 1, "swSelFACES": 2, "swSelVERTICES": 3, "swSelDATUMPLANES": 4, "swSelDATUMAXES": 5, "swSelDATUMPOINTS": 6, "swSelCOMPONENTS": 20,
     "swSelSKETCHSEGS": 10, "swSelSKETCHPOINTS": 11, "swSelEXTSKETCHSEGS": 24, "swSelEXTSKETCHPOINTS": 25,
     "swMateAlignCLOSEST": 2, "swHingeMateEntityType_Concentric": 0, "swHingeMateEntityType_Coincident": 1, "swDistancePerRevolution": 1, "swMateWidth_Centered": 0,
@@ -503,7 +505,8 @@ def test_mates_take_their_options_or_say_so(sw, monkeypatch):
             assert not hasattr(make(**args)[1], "MateAlignment")  # closest: left to SolidWorks
     out, data = make(type="slot", slot_position="distance", distance=5, flip=True)
     assert (data.Constraint, data.Distance, data.FlipDirection) == (2, 0.005, True) and "warning" not in out
-    assert not hasattr(make(type="slot", slot_position="percent")[1], "FlipDirection")
+    data = make(type="slot", slot_position="percent")[1]
+    assert data.Percent == 50 and not hasattr(data, "FlipDirection") and make(type="slot", slot_position="percent", percent=25)[1].Percent == 25  # of 100
     out, data = make(type="slot", distance=5)
     assert data.Constraint == 0 and "distance had no effect: slot_position='free' does not take it" in out["warning"]
     assert "alignment, minimum had no effect" in make(type="gear", ratio=[1, 2], alignment="aligned", minimum=0.5, distance=0)[0]["warning"]
@@ -523,7 +526,7 @@ class Component:
         manager = lambda cfg: SimpleNamespace(Get6=lambda field, cached: (0, "", props.get((cfg, field), ""), True, False))
         self.model = SimpleNamespace(GetMaterialPropertyName2=lambda cfg: (material, "db"), ConfigurationManager=SimpleNamespace(ActiveConfiguration=SimpleNamespace(Name="Default")), Extension=SimpleNamespace(CustomPropertyManager=manager))
 
-    IsVirtual = False
+    IsVirtual, Solving = False, 0
 
     def GetPathName(self): return self.path
     def GetSuppression2(self): return self.state
@@ -834,6 +837,31 @@ def test_restructure_check_covers_every_instance(sw):
     assert len(before) == 2 and not ta._moved(before, [[v + 1e-12 for v in p] for p in reversed(before)])
     comps[1] = Located("a-2", at=(50, 0, 0.1), state=1)
     assert ta._moved(before, ta._places(Doc("assembly", comps=comps))) and ta._moved(before, before[:1]) and ta._moved(before[:1], before)
+
+
+def test_restructure_that_moves_components_names_no_undo(sw, monkeypatch, tmp_path):
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
+    monkeypatch.setattr(SW, "assembly", lambda doc: doc)
+    monkeypatch.setattr(SolidWorks, "app", SimpleNamespace(GetOpenDocumentByName=lambda path: None))
+    kit, pin = Located("Kit^Top-1", str(tmp_path / "temp" / "Kit^Top.sldasm")), Located("pin-1", at=(5, 0, 0))
+    kit.IsVirtual, kit.Select4 = True, lambda *a: True
+
+    def save(path):
+        Path(path).write_bytes(b"")
+        kit.IsVirtual, kit.path, pin.Transform2 = False, path, Located("pin-1", at=(6, 0, 0)).Transform2
+        return True
+
+    def dissolve():
+        pin.Transform2 = Located("pin-1", at=(7, 0, 0)).Transform2
+        return True
+
+    kit.SaveVirtualComponent = save
+    doc = sw(Doc("assembly", comps=[kit, pin]))
+    doc.DissolveSubAssembly = dissolve
+    for action, says in (("save_out", "Saving out moved components. SolidWorks keeps no undo step for that.*Kit.sldasm was written and stays"), ("dissolve", "The restructure moved components. SolidWorks keeps no undo step")):
+        with pytest.raises(SwError, match=says) as e:
+            ta.subassembly(action=action, name="Kit")
+        assert "undo it" not in str(e.value) and "close the assembly without saving, which drops other unsaved work too, or put them back with edit_component" in str(e.value)
 
 
 def test_explode_steps_are_checked_before_any_is_added(sw):

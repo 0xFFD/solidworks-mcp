@@ -228,22 +228,29 @@ def test_undo_says_what_went(tmp_path: Path):
         await block(c, 40, 40, 10)
         made = (await c.call("fillet", radius=2, edges=["edge@20,10,0"]))["feature"]
         out = await c.call("undo")
-        assert out["removed"] == [made] and out["undone_steps"] == 1 and "warning" not in out
+        assert out["removed"] == [made] and "warning" not in out
         await c.call("set_dimensions", values={"D1@Boss-Extrude1": 15})
         assert "warning" not in await c.call("undo") and await volume(c) == pytest.approx(16000)
         await c.call("start_sketch", on="face@0,10,0")
         await c.call("sketch", entities=[{"type": "line", "from": [0, 0], "to": [5, 5]}])
         out = await c.call("undo")
-        assert out["undone_steps"] == 0 and "modify_sketch" in out["warning"] and (await c.call("list_sketch"))["segment_count"] == 1
+        assert "removed" not in out and "modify_sketch" in out["warning"] and (await c.call("list_sketch"))["segment_count"] == 1
         await c.call("finish_sketch")
+        await c.call("add_geometric_tolerance", face="face@0,10,0", characteristic="flatness", tolerance=0.1)
+        out = await c.call("undo")
+        assert len(out["removed"]) == 1 and "0.1" in out["removed"][0] and await volume(c) == pytest.approx(16000)
         await c.call("save_document", path="b.sldprt")
+        await c.call("create_drawing", model="b.sldprt")
+        await c.call("add_note", text="BREAK SHARP EDGES", position=[60, 60])
+        assert "BREAK SHARP EDGES" in (await c.call("undo"))["removed"][0]
+        await c.call("close_document", save=False)
         await c.call("close_document")
         await c.call("new_document", kind="assembly")
         try:
             await c.call("insert_component", path="b.sldprt", positions=[[0, 0, 0], [80, 3, 0]])
             await c.call("add_mate", type="distance", refs=["plane:b-1/Top", "plane:b-2/Top"], distance=25)
             out = await c.call("undo")
-            assert (out["undone_steps"] == 0) == ("warning" in out) and ("removed" in out) == ((await c.call("list_mates"))["count"] == 0)
+            assert ("removed" in out) != ("warning" in out) and ("removed" in out) == ((await c.call("list_mates"))["count"] == 0)
         finally:
             await c.call("close_document", save=False)
 
@@ -290,9 +297,17 @@ def test_what_a_hole_a_gusset_and_a_mirror_are_told(tmp_path: Path):
 
 
 def test_surfaces_knit_within_the_tolerance(tmp_path: Path):
-    """0.05 mm apart is not joined at 0.0025 and is at 0.1; the ones that are not named stay as they are."""
+    """0.05 mm apart is not joined at 0.0025 and is at 0.1; the ones that are not named stay as they are, and one that stands
+    apart keeps the others from being joined."""
 
     async def body(c: Session):
+        await part(c)
+        for x in (0, 40, 80.05):
+            sketch = await outline(c, {"type": "line", "from": [x, 0], "to": [x + 40, 0]}, on="plane:Front")
+            await c.call("surface", kind="extrude", sketch=sketch, depth=20)
+        assert "all of them or none" in await c.fails("knit_surfaces") and len((await c.call("list_bodies"))["surfaces"]) == 3
+        assert (await c.call("knit_surfaces", tolerance=0.1))["surface_bodies"] == 1
+        await c.call("close_document")
         await part(c)
         made = []
         for x in (0, 40.05, 100):
@@ -370,5 +385,127 @@ def test_a_replaced_part_can_still_move(tmp_path: Path):
         assert "No material database 'nonsense'" in await c.fails("set_material", name="6061-T6 (SS)", database="nonsense")
         assert (await c.call("set_material", name="6061-T6 (SS)", database="solidworks materials"))["database"].lower() == "solidworks materials"
         await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_drawing_views_take_their_options(tmp_path: Path):
+    """Tangent edges, break lines, the depth of a section and another sheet's scale are read back from the drawing."""
+
+    async def body(c: Session):
+        await part(c)
+        await block(c, 80, 40, 20)
+        await c.call("fillet", radius=5, edges=["edge@0,20,20"])
+        await c.call("add_surface_finish", face="face@0,20,0", roughness="Ra 1.6", machining="prohibited", lay="circular")
+        await c.call("add_datum", face="face@0,0,0", label="A")
+        target = await c.call("add_datum_target", face="face@0,0,0", at=[20, 0, 5], label="A1", shape="circle", size=[8], far_side=True)
+        assert target["far_side"] is True
+        await c.call("save_document", path="opt.sldprt")
+        drawing = await c.call("create_drawing", sheet="A3", scale="1:1", save_as="opt.slddrw")
+        try:
+            front = drawing["views"][0]["name"]
+            for edges in ("phantom", "hidden", "visible"):
+                assert (await c.call("edit_view", view=front, tangent_edges=edges))["tangent_edges"] == edges
+            cut = await c.call("section_view", view=front, depth=15)
+            assert cut["depth"] == pytest.approx(15) and cut["cut_faces"] == 1
+            for style in ("zigzag", "small_zigzag", "straight", "curve", "jagged"):
+                view = (await c.call("add_view", orientation="front", scale="1:2"))["view"]
+                out = await c.call("broken_view", view=view, start=[-20, 10, 20], end=[20, 10, 20], style=style)
+                wide = [box[2] - box[0] for box in (out["outline_before_mm"], out["outline_mm"])]
+                assert wide[0] - wide[1] == pytest.approx(40 / 2 - 10, abs=0.1), style  # 40 mm less at 1:2, and the gap of 10
+                await c.call("edit_view", view=view, delete=True)
+            await c.call("sheets", action="add", name="Two", size="A4", scale="1:2")
+            assert (await c.call("drawing_check", sheet="Two"))["sheets"] == ["Two"] and (await c.call("drawing_check", sheet="all"))["sheets"] == ["Sheet1", "Two"]
+            await c.call("save_document")
+        finally:
+            await c.call("close_document", save=False)
+        await c.call("open_document", path="opt.sldprt")
+        assert "overwrite=true" in await c.fails("create_drawing", sheet="A4", save_as="opt.slddrw")
+        assert (await c.call("create_drawing", sheet="A4", save_as="opt.slddrw", overwrite=True))["sheet_mm"] == [297, 210]
+        await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_gaps_and_saw_cuts_of_a_frame(tmp_path: Path):
+    """A post 2 mm short of its beam; bars of 600 with saw cuts of 3 and of 130 mm; a panel under pressure checked by hand."""
+
+    async def body(c: Session):
+        await part(c)
+        await outline(c, {"type": "line", "from": [0, 0], "to": [300, 0]}, on="plane:Front")
+        await c.call("structural_member", shape="square_tube", size=[40, 3])
+        post = await outline(c, {"type": "line", "from": [150, 200], "to": [150, 40]}, on="plane:Front")
+        await c.call("structural_member", shape="square_tube", size=[40, 3], sketch=post)
+        out = await c.call("trim_members", members=["body:square_tube_40x3 (2)"], to=["body:square_tube_40x3 (1)"], corner="end", gap=2)
+        assert sorted(i["length_mm"] for i in out["cut_list"]) == [178, 300]
+        for kerf, bars, left in ((3, 1, [600 - 478 - 2 * 3]), (130, 2, [300 - 130, 422 - 130])):
+            plan = (await c.call("cut_list", stock_length=600, kerf=kerf))["saw_plan"][0]
+            assert plan["bars"] == bars and sorted(row["offcut_mm"] for row in plan["cutting"]) == pytest.approx(left), kerf
+        await c.call("close_document")
+        # a square simply supported plate: 0.2874 p b2 / t2 in the middle (Timoshenko, table 8, Poisson 0.3)
+        panel = await c.call("plate_check", kind="pressure", thickness=3, size=[200, 200], pressure=0.01, yield_strength=250, e_modulus=200000, poisson=0.3)
+        assert panel["max_stress_MPa"] == pytest.approx(0.2874 * 0.01 * 200**2 / 3**2, rel=2e-3) and panel["ok"] is True
+
+    run(tmp_path, body)
+
+
+def test_meshes_equations_and_lists_by_choice(tmp_path: Path):
+    """A mesh as a solid, a surface or a picture only; an equation deleted; faces of one feature, edges of one face."""
+
+    async def body(c: Session):
+        await part(c)
+        await block(c, 40, 40, 10)
+        await outline(c, {"type": "circle", "center": [10, 0], "radius": 4}, on="face@0,10,0")
+        cut = (await c.call("extrude", cut=True, end="through_all"))["feature"]
+        assert [(f["type"], f["radius"]) for f in (await c.call("list_faces", feature=cut))["faces"]] == [("cylinder", 4)]
+        assert (await c.call("list_edges", face="face@-15,10,15"))["count"] == 5
+        assert len((await c.call("list_features"))["features"]) == len((await c.call("list_features", include_reference=False))["features"]) + 4  # planes and origin
+        await c.call("equations", add=['"A" = 20', '"B" = "A" * 2'])
+        assert [e["value"] for e in (await c.call("equations", delete=[1]))["equations"]] == [20]
+        await c.call("export", path="m.stl")
+        await c.call("close_document")
+        for how, solids, sheets in (("solid", 1, 0), ("surface", 0, 1), ("graphics", 0, 0)):
+            await c.call("import_file", path="m.stl", mesh_as=how)
+            bodies = await c.call("list_bodies")
+            assert (bodies["count"], len(bodies.get("surfaces", []))) == (solids, sheets), how
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_shapes_led_by_a_guide(tmp_path: Path):
+    """A loft drawn in by its guide, a cut turned inside out, and embossed walls that keep one direction."""
+
+    async def body(c: Session):
+        square = lambda s: {"type": "rectangle", "center": [0, 0], "width": s, "height": s}
+        plain = 50 / 3 * (1600 + 400 + 800)
+        for bent in (False, True):
+            await part(c)
+            low = await outline(c, square(40))
+            plane = (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=50))["feature"]
+            high = await outline(c, square(20), on=f"plane:{plane}")
+            more = {}
+            if bent:  # from the middle of one side to the middle of the other, hollow on the way
+                more["guides"] = [await outline(c, {"type": "spline", "points": [[20, 0], [14, 25], [10, 50]]}, on="plane:Front")]
+            made = (await c.call("loft", profiles=[low, high], **more))["volume_mm3"]
+            assert 0.95 * plain < made < 0.999 * plain if bent else made == pytest.approx(plain, rel=1e-6)
+            await c.call("close_document")
+        await part(c)
+        await block(c, 40, 40, 10)
+        await outline(c, {"type": "circle", "center": [0, 0], "radius": 10}, on="face@0,10,0")
+        cut = (await c.call("extrude", cut=True, end="through_all"))["feature"]
+        assert (await edited(c, cut, flip_side_to_cut=True))["volume_mm3"] == pytest.approx(math.pi * 100 * 10, rel=1e-6)
+        await c.call("close_document")
+        # 12 x 10 wrapped on a bar of radius 20, 2 high: 0.6 rad of ring when the walls stand square to the bar; straight up, the
+        # same width between two parallel walls
+        under = lambda r, x: x * math.sqrt(r * r - x * x) + r * r * math.asin(x / r)
+        half = 20 * math.sin(0.3)
+        for how, extra in (({}, 0.6 * (22**2 - 20**2) / 2 * 10), ({"direction": "plane:Front"}, (under(22, half) - under(20, half)) * 10)):
+            await part(c)
+            await outline(c, {"type": "circle", "center": [0, 0], "radius": 20})
+            bar = (await c.call("extrude", depth=40))["volume_mm3"]
+            await outline(c, {"type": "rectangle", "center": [0, 20], "width": 12, "height": 10}, on="plane:Front")
+            assert (await c.call("wrap", faces=["face@0,20,20"], kind="emboss", depth=2, **how))["volume_mm3"] - bar == pytest.approx(extra, rel=2e-3), how
+            await c.call("close_document")
 
     run(tmp_path, body)

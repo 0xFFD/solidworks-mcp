@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any
 
 from pydantic import Field
 
-from . import callout
+from . import callout, shapes
 from . import geometry as g
 from . import tools_drawing as td
 from .com import SW, doc_kind, to_mm
@@ -75,6 +76,20 @@ def inside(line: Segment, box: Box, skin: float = SKIN) -> float:
     return max(0.0, t1 - t0) * math.hypot(x1 - x0, y1 - y0)
 
 
+def shared(a: Segment, b: Segment) -> Point | None:
+    """The middle of the length over which two lines run on top of each other; not where they only touch, end to end."""
+    (px, py), (qx, qy) = a
+    length = math.hypot(qx - px, qy - py)
+    if not length:
+        return None
+    ux, uy = (qx - px) / length, (qy - py) / length
+    if any(abs((x - px) * uy - (y - py) * ux) > SKIN for x, y in b):
+        return None
+    low, high = sorted((x - px) * ux + (y - py) * uy for x, y in b)
+    low, high = max(low, 0.0), min(high, length)
+    return (px + ux * (low + high) / 2, py + uy * (low + high) / 2) if high - low > SKIN else None
+
+
 def crossing(a: Segment, b: Segment, end: float = SKIN) -> Point | None:
     """Where two lines cross; not where one only meets the other at its end, or runs over it by less than `end`."""
     (px, py), (qx, qy) = a
@@ -101,6 +116,7 @@ class Item:
     leaders: list[Segment] = field(default_factory=list)  # leaders and dimension lines, which no other one should cross
     thin: list[Segment] = field(default_factory=list)  # extension lines, centre lines and marks: they may cross lines, not texts
     kind: str = ""  # "dimension", "label" (a frame, datum symbol or balloon) or "note", which the tools can move; "" for what they cannot
+    row: Segment | None = None  # what a linear dimension takes up of its row
 
     @property
     def drawn(self) -> bool:
@@ -151,12 +167,19 @@ def clashes(items: list[Item], edges: dict[str, list[Segment]] | None = None, pr
                 out.append(("line_through_text", view, f"a line of {line.name} runs through {text.name}", at, [b, a]))
             elif (at := next((p for s in a.leaders for t in b.leaders if (p := crossing(s, t))), None)):
                 out.append(("leader_crossing", view, f"the leaders or dimension lines of {b.name} and {a.name} cross", at, [b, a]))
+            elif a.row and b.row and (at := shared(a.row, b.row)):
+                out.append(("leader_crossing", view, f"the dimension lines of {b.name} and {a.name} run on top of each other", at, [b, a]))
     for a in items:
         for view, lines in (edges or {}).items():
             if a.boxes and (at := through(lines, a)):
                 out.append(("line_through_text", view, f"an edge of the part runs through {a.name}", at, [a]))
                 break
     return out
+
+
+def meets(item: Item, other: Item) -> bool:
+    """Whether the leader of an item crosses that of another one, or runs through its text."""
+    return _near(item.reach, other.reach) and (through(item.leaders + item.thin, other) is not None or any(crossing(s, t) for s in item.leaders for t in other.leaders))
 
 
 def burden(item: Item, others: Iterable[Item]) -> int:
@@ -168,7 +191,7 @@ def burden(item: Item, others: Iterable[Item]) -> int:
             continue
         if any(depth(p, q) > SKIN for p in item.boxes for q in o.boxes) or through(o.leaders + o.thin, item):
             return 2
-        if through(item.leaders + item.thin, o) or any(crossing(s, t) for s in item.leaders for t in o.leaders):
+        if meets(item, o):
             worst = 1
     return worst
 
@@ -182,8 +205,8 @@ _PIECE = re.compile(r"<[^>]*>")
 
 @functools.lru_cache(maxsize=2048)
 def _text_width(font: str, text: str) -> float:
-    """Width of a line of text as a multiple of its height, from Windows' measures of the font; SolidWorks tells the place and the
-    height of a dimension's text, but not its width."""
+    """Width of a line of text as a multiple of the size of its font, from Windows' measures of it; SolidWorks tells the place and
+    the height of a dimension's text, but not its width."""
     import win32gui
 
     dc = win32gui.CreateCompatibleDC(0)
@@ -198,6 +221,9 @@ def _text_width(font: str, text: str) -> float:
         return width
     finally:
         win32gui.DeleteDC(dc)
+
+
+_FONT_SIZE = 4 / 3  # of the height SolidWorks gives a text: a font of 12 points, 4.23 mm, is 3.175 mm high there
 
 
 def text_box(text: str, at: Point, height: float, angle: float, position: int, width: float) -> Box:
@@ -215,12 +241,19 @@ def _lines(data: Any) -> list[Segment]:
     return [((r[4], r[5]), (r[7], r[8])) for r in rows]
 
 
+def _circles(data: Any) -> list[Segment]:
+    """Two opposite corners round every arc drawn, the frame of a round balloon. INote.GetBalloonInfo still tells its old place
+    after the balloon was moved."""
+    rows = (list(data.GetArcAtIndex2(i)) for i in range(data.GetArcCount()))  # from 4 on: its start, its end and its centre
+    return [((r[10] - size, r[11] - size), (r[10] + size, r[11] + size)) for r in rows for size in [math.hypot(r[4] - r[10], r[5] - r[11])]]
+
+
 def _texts(data: Any) -> list[Box]:
     out = []
     for i in range(data.GetTextCount()):
         text = _PIECE.sub("#", data.GetTextAtIndex(i) or "").strip()  # a <SYMBOL> tag draws one glyph
         if text:
-            height, at = data.GetTextHeightAtIndex(i), list(data.GetTextPositionAtIndex(i))
+            height, at = data.GetTextHeightAtIndex(i) * _FONT_SIZE, list(data.GetTextPositionAtIndex(i))
             out.append(text_box(text, (at[0], at[1]), height, data.GetTextAngleAtIndex(i), data.GetTextRefPositionAtIndex(i), height * _text_width(data.GetTextFontAtIndex(i) or "", text)))
     return out
 
@@ -236,6 +269,21 @@ def on_arrow(line: Segment, tip: Point, direction: Point) -> bool:
     return aside < 2e-4 and abs(ux * direction[1] - uy * direction[0]) < 0.05 * reach
 
 
+def row_of(tips: list[Point], texts: list[Box]) -> Segment | None:
+    """From one arrow of a linear dimension to the other, and on to the middle of a text beside them. The tail of an arrow that
+    stands outside is left out: it lies on the next dimension of a chain."""
+    if len(tips) != 2 or not (length := math.dist(*tips)):
+        return None
+    (x, y), (ex, ey) = tips
+    ux, uy = (ex - x) / length, (ey - y) / length
+    along = [0.0, length]
+    for box in texts:
+        cx, cy = centre(box)
+        if abs((cx - x) * uy - (cy - y) * ux) <= math.dist(box[0], box[3]):  # on the line or right above it, not moved away on a leader of its own
+            along.append((cx - x) * ux + (cy - y) * uy)
+    return (x + min(along) * ux, y + min(along) * uy), (x + max(along) * ux, y + max(along) * uy)
+
+
 def _dimension(view: str, name: str, dd: Any, data: Any) -> Item:
     C, lines = SW.C, _lines(data)
     if dd.GetType() in (C.swOrdinateDimension, C.swHorOrdinateDimension, C.swVertOrdinateDimension):
@@ -244,7 +292,9 @@ def _dimension(view: str, name: str, dd: Any, data: Any) -> Item:
         return Item(view, name, _texts(data), lines, kind="dimension")
     heads = [list(data.GetArrowHeadAtIndex2(i)) for i in range(data.GetArrowHeadCount())]
     leaders = [s for s in lines if any(on_arrow(s, (h[0], h[1]), (h[3], h[4])) for h in heads)]
-    return Item(view, name, _texts(data), leaders, [s for s in lines if s not in leaders], "dimension")
+    linear = dd.GetType() in (C.swLinearDimension, C.swHorLinearDimension, C.swVertLinearDimension, C.swDiametricLinearDimension)
+    row = row_of([(h[0], h[1]) for h in heads], texts := _texts(data)) if linear else None
+    return Item(view, name, texts, leaders, [s for s in lines if s not in leaders], "dimension", row)
 
 
 def _short(text: str) -> str:
@@ -261,7 +311,7 @@ def _item(view: str, a: Any, dimensions: dict[str, str]) -> Item | None:
         dd = SW.cast(a.GetSpecificAnnotation(), "IDisplayDimension")
         return _dimension(view, f"{dimensions.get(a.GetName(), a.GetName())} '{_short(td._shown_text(a))}'", dd, data)
     if kind == C.swNote:
-        return _note(view, SW.cast(a.GetSpecificAnnotation(), "INote"), a, data)
+        return _note(view, SW.cast(a.GetSpecificAnnotation(), "INote"), a)
     if word is None or data is None:
         return None
     box = td._annotation_box(a)
@@ -269,15 +319,25 @@ def _item(view: str, a: Any, dimensions: dict[str, str]) -> Item | None:
         return Item(view, f"a {word}", [], thin=_lines(data))
     frame = upright(*box)
     out = [s for s in _lines(data) if not all(box[0] - SKIN <= x <= box[2] + SKIN and box[1] - SKIN <= y <= box[3] + SKIN for x, y in s)]
-    return Item(view, f"{word} '{_short(td._shown_text(a))}'", [frame], out, kind="label" if kind in (C.swGTol, C.swDatumTag) else "")
+    return Item(view, f"{word} '{_short(td._shown_text(a)) or a.GetName()}'", [frame], out, kind="label" if kind in (C.swGTol, C.swDatumTag) else "")
 
 
-def _note(view: str, note: Any, a: Any, data: Any = None) -> Item | None:
+def note_box(note: Any, a: Any) -> tuple[float, float, float, float] | None:
+    """The box round the texts of a note, and round its balloon or flag. SolidWorks' own measure of one with a leader reaches
+    down to what the leader points at."""
+    legs = td._leader_lines(a)
+    data = SW.cast(a.GetDisplayData(), "IDisplayData") if legs else None
+    if data is not None and (points := [p for box in _texts(data) for p in box]):
+        frame = [p for line in _lines(data) if not any(all(shapes.dist_to_line(p, *leg) < 6e-4 for p in line) for leg in legs) for p in line]
+        return bounds(points + frame + [p for ball in _circles(data) for p in ball])
     e = list(note.GetExtent() or [])
+    return (min(e[0], e[3]), min(e[1], e[4]), max(e[0], e[3]), max(e[1], e[4])) if len(e) > 5 else None
+
+
+def _note(view: str, note: Any, a: Any) -> Item | None:
     text = note.GetText() or ""
-    if len(e) < 6 or not text.strip():
+    if not text.strip() or (box := note_box(note, a)) is None:
         return None
-    box = min(e[0], e[3]), min(e[1], e[4]), max(e[0], e[3]), max(e[1], e[4])
     return Item(view, f"note '{_short(text)}'", [upright(*box)], td._leader_lines(a), kind="label" if note.GetBalloonStyle() != SW.C.swBS_None else "note")
 
 
@@ -295,10 +355,23 @@ def _edges(view: Any) -> list[Segment]:
     return out
 
 
+def _drawn(view: Any) -> tuple[tuple[float, float, float, float], list[Segment] | None]:
+    """The box round the model as drawn in a view, and its visible edges there. Edges that reach out of the view's outline, as
+    those of a whole part in a broken view would, are not where they are drawn: None, and the box is the outline without the
+    air SolidWorks leaves round the model. That is the same on all sides, and seen in the direction in which nothing is cut out."""
+    lines, o = _edges(view), td._outline(view)
+    if not lines:
+        return o, lines
+    b = bounds([p for line in lines for p in line])
+    if b[0] >= o[0] - SKIN and b[1] >= o[1] - SKIN and b[2] <= o[2] + SKIN and b[3] <= o[3] + SKIN:
+        return b, lines
+    air = max(0.0, *((o[i + 2] - o[i] - b[i + 2] + b[i]) / 2 for i in (0, 1)))
+    return (o[0] + air, o[1] + air, o[2] - air, o[3] - air), None
+
+
 def drawn_box(view: Any) -> tuple[float, float, float, float]:
     """The box round the model as drawn in a view; IView.GetOutline leaves some air round it."""
-    lines = _edges(view)
-    return bounds([p for line in lines for p in line]) if lines else td._outline(view)
+    return _drawn(view)[0]
 
 
 # ------------------------------------------------------------------------------------------ the checks
@@ -377,13 +450,18 @@ class _Sheet:
         self.items += own
 
     @functools.cached_property
+    def drawn(self) -> dict[str, tuple[tuple[float, float, float, float], list[Segment] | None]]:
+        return {v.Name: _drawn(v) for v in self.views}
+
+    @functools.cached_property
     def edges(self) -> dict[str, list[Segment]]:
-        return {v.Name: _edges(v) for v in self.views}
+        """The edges of the model in each view, without the views whose edges are not told as they are drawn."""
+        return {name: lines for name, (_, lines) in self.drawn.items() if lines is not None}
 
     @functools.cached_property
     def boxes(self) -> dict[str, tuple[float, float, float, float]]:
         """The box round the model in each view, or the view's outline when it draws none."""
-        return {v.Name: bounds([p for line in lines for p in line]) if (lines := self.edges[v.Name]) else td._outline(v) for v in self.views}
+        return {name: box for name, (box, _) in self.drawn.items()}
 
     def problem(self, kind: str, view: str, what: str, at: Point | None, fix: str) -> dict:
         out: dict[str, Any] = {"kind": kind, "sheet": self.name}
@@ -486,38 +564,81 @@ def _title_fields(s: _Sheet) -> list[dict]:
                       f"custom_properties(set={{'{next(iter(empty))}': ...}}) on the model, or on the drawing for a field linked to its own properties")]
 
 
+def _fits(s: _Sheet) -> list[dict]:
+    """Fits in hole callouts that are written with other limits than their class has at the size of the hole."""
+    out = []
+    for v in s.views:
+        for name, dd, _ in td._view_dims(v):
+            ann = SW.cast(dd.GetAnnotation(), "IAnnotation")
+            for size in td._sizes_of(dd) if ann.Visible != SW.C.swAnnotationHidden else ():
+                held = size.tolerance()
+                if said := td._outdated_fit(size, held):
+                    kind = next(k for k, c in td._TOLERANCES.items() if getattr(SW.C, c) == held[0])
+                    classes = "".join(f", {what}: '{code}'" for what, code in zip(("hole", "shaft"), held[3:]) if code)
+                    out.append(s.problem("tolerance_outdated", v.Name, f"the {size.name} in the hole callout {name} has {said}", tuple(list(ann.GetPosition())[:2]),
+                                         f"view_dimensions(view='{v.Name}', tolerance={{'{name}': {{type: '{kind}'{classes}, of: '{size.name}'}}}}), which writes the limits again"))
+    return out
+
+
 _CHECKS: list[tuple[str, Callable[[_Sheet], list[dict]]]] = [
     ("dangling annotations", _dangling), ("texts and leaders on each other", _clashes), ("what runs past the border", _outside), ("views, their labels and scales", _views),
-    ("title block fields", _title_fields)]
+    ("title block fields", _title_fields), ("fits in hole callouts", _fits)]
 
 
-def _marked_dimensions(model: Any, configurations: Iterable[str]) -> tuple[dict[str, tuple[Any, Any, list[str]]], list[str]]:
-    """The dimensions of a part that are marked for the drawing, by full name: (IDisplayDimension, IDimension, the configurations
-    that have its feature). A feature counts when one of the configurations drawn has it, whichever is active now ('' stands for
-    that one). Then the features that are suppressed in the active configuration, when SolidWorks tells the dimensions of none
-    of those."""
+@dataclass
+class _Marked:
+    """A dimension of a part that is marked for the drawing."""
+
+    display: Any  # IDisplayDimension
+    dimension: Any  # IDimension
+    shown_in: list[str]  # the configurations drawn that have its feature
+    hole: str = ""  # the Hole Wizard hole whose profile it is a size of
+
+
+def _dimensions_of(f: Any) -> list[tuple[Any, Any]]:
+    """(IDisplayDimension, IDimension) of a feature and of the sketches in it, also of one that is suppressed."""
+    out, dd = [], f.GetFirstDisplayDimension()
+    while dd is not None:
+        d = SW.cast(dd, "IDisplayDimension")
+        if (dim := SW.cast(d.GetDimension2(0), "IDimension")) is not None:
+            out.append((d, dim))
+        dd = f.GetNextDisplayDimension(dd)
+    return out
+
+
+def _sketch_of_places(hole: Any) -> Any:
+    """The sketch in a Hole Wizard hole that says where its holes are, None without one. The other sketch, of its profile,
+    holds the sizes that the wizard gave it."""
+    sub = SW.cast(hole.GetFirstSubFeature(), "IFeature")
+    while sub is not None and sub.GetTypeName2() not in ("ProfileFeature", "3DProfileFeature"):
+        sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
+    return sub
+
+
+def _marked_dimensions(model: Any, configurations: Iterable[str]) -> dict[str, _Marked]:
+    """The dimensions of a part that are marked for the drawing, by full name. A feature counts when one of the configurations
+    drawn has it, whichever is active now ('' stands for that one). The sketch in a suppressed feature is not suppressed itself:
+    it counts where the feature does."""
     from .tools_inspect import _name_array
 
-    out: dict[str, tuple[Any, Any, list[str]]] = {}
-    unread: list[str] = []
-    told = False
+    out: dict[str, _Marked] = {}
     named = [c for c in configurations if c]
     for f in g.iter_features(model):
-        suppressed = dict(zip(named, f.IsSuppressed2(SW.C.swSpecifyConfiguration, _name_array(named)) or [])) if named else {}
-        here = bool(f.IsSuppressed())
-        shown_in = [c for c in configurations if not suppressed.get(c, here)]
+        shown_in, owner = list(configurations), f
+        while owner is not None and shown_in:
+            suppressed = dict(zip(named, owner.IsSuppressed2(SW.C.swSpecifyConfiguration, _name_array(named)) or [])) if named else {}
+            here = bool(owner.IsSuppressed())
+            shown_in = [c for c in shown_in if not suppressed.get(c, here)]
+            owner = SW.cast(owner.GetOwnerFeature(), "IFeature")
         if not shown_in:
             continue
-        dd = f.GetFirstDisplayDimension()
-        if here:
-            told = told or dd is not None
-            unread.append(f.Name)
-        while dd is not None:
-            d = SW.cast(dd, "IDisplayDimension")
-            if d.MarkedForDrawing and (dim := SW.cast(d.GetDimension2(0), "IDimension")) is not None:
-                out.setdefault(dim.FullName, (d, dim, shown_in))
-            dd = f.GetNextDisplayDimension(dd)
-    return out, [] if told else unread
+        hole = f.Name if f.GetTypeName2() == "HoleWzd" else ""
+        places = {dim.FullName for _, dim in _dimensions_of(sketch)} if hole and (sketch := _sketch_of_places(f)) is not None else ()
+        for d, dim in _dimensions_of(f):
+            if d.MarkedForDrawing and dim.GetType() != SW.C.swDimensionParamTypeInteger:  # how many a pattern has stands in a text ('4X')
+                m = out.setdefault(dim.FullName, _Marked(d, dim, [], hole if dim.FullName not in places else ""))
+                m.shown_in += [c for c in shown_in if c not in m.shown_in]  # features can share a sketch
+    return out
 
 
 @dataclass
@@ -531,6 +652,7 @@ class _Given:
     value: float
     toleranced: bool
     of: str = ""  # which size of a hole callout
+    holes: frozenset[str] = frozenset()  # the features whose hole that callout is on
 
 
 def _size(dd: Any, value: float) -> tuple[str, float]:
@@ -549,6 +671,21 @@ def _toleranced(dim: Any) -> bool:
     return tolerance is not None and tolerance.Type != SW.C.swTolNONE
 
 
+def _called_out(dd: Any) -> frozenset[str]:
+    """Names of the features whose hole a callout is attached to; for one that a pattern repeats, of the feature it repeats too,
+    also through a pattern of a pattern."""
+    out: set[str] = set()
+    for e in SW.cast(dd.GetAnnotation(), "IAnnotation").GetAttachedEntities3() or []:
+        with contextlib.suppress(Exception):  # it can hang on something else than an edge, or on nothing any more
+            for face in td._beside(SW.cast(e, "IEdge")):
+                ahead = [SW.cast(face.GetFeature(), "IFeature")]
+                while ahead:
+                    if (f := ahead.pop()).Name not in out:
+                        out.add(f.Name)
+                        ahead += SW.cast_all((f.GetParents() or []) if "Pattern" in f.GetTypeName2() else [], "IFeature")  # the direct ones only
+    return frozenset(out)
+
+
 def _given_sizes(views: list[Any], not_checked: list[str]) -> list[_Given]:
     """The sizes in views of a model that are not dimensions of that model."""
     out = []
@@ -559,9 +696,10 @@ def _given_sizes(views: list[Any], not_checked: list[str]) -> list[_Given]:
                 continue
             if dd.IsHoleCallout():
                 try:
+                    holes = _called_out(dd)
                     for s in callout.sizes(dd):
                         kind = "angle" if s.angle else "diameter" if s.name.endswith("diameter") else "length"
-                        out.append(_Given(name, v.Name, configuration, kind, abs(s.value), s.tolerance()[0] != SW.C.swTolNONE, s.name))
+                        out.append(_Given(name, v.Name, configuration, kind, abs(s.value), s.tolerance()[0] != SW.C.swTolNONE, s.name, holes))
                 except Exception as e:
                     not_checked.append(f"the sizes in the hole callout {name} of {v.Name}: {e}")
             elif not dim.FullName.lower().endswith((".part", ".assembly")):  # 'RD1@Drawing View1@Draw1.Drawing'
@@ -569,20 +707,34 @@ def _given_sizes(views: list[Any], not_checked: list[str]) -> list[_Given]:
     return out
 
 
-def _given_instead(missing: dict[str, tuple[Any, Any, list[str]]], given: list[_Given]) -> dict[str, tuple[_Given, bool]]:
+def _is_same(size: tuple[str, float] | None, given: _Given, of_profile: bool) -> bool:
+    """Whether a size there is the one of the model (see _size); in the profile of a hole, half a section, a diameter is a length."""
+    if size is None or size[0] != given.kind and not (of_profile and "angle" not in (size[0], given.kind)):
+        return False
+    return abs(size[1] - given.value) < (1e-5 if given.kind == "angle" else 1e-6)
+
+
+def _given_instead(missing: dict[str, _Marked], given: list[_Given]) -> dict[str, tuple[_Given, bool]]:
     """For dimensions of a model that are not on the drawing the size there that stands for them, and whether the model's
-    dimension has a tolerance. Equal sizes are common, so each one there stands for one dimension only."""
+    dimension has a tolerance. Equal sizes are common, so each one there stands for one dimension only; the callout of a Hole
+    Wizard hole stands for all sizes of its profile, and for those alone. A tolerance on one that it does not write out can only
+    stand on a dimension."""
     from .tools_inspect import _value_in
 
     out: dict[str, tuple[_Given, bool]] = {}
-    left = list(given)
-    for name, (dd, dim, configurations) in missing.items():
-        sizes = {c: _size(dd, value) for c in configurations if (value := _value_in(dim, c or None)) is not None}
-        toleranced = _toleranced(dim)
-        same = [x for x in left if (size := sizes.get(x.configuration)) is not None and size[0] == x.kind and abs(size[1] - x.value) < (1e-5 if x.kind == "angle" else 1e-6)]
+    holes = {m.hole for m in missing.values()} - {""}
+    left = [x for x in given if not x.holes & holes]
+    for name, m in missing.items():
+        sizes = {c: _size(m.display, value) for c in m.shown_in if (value := _value_in(m.dimension, c or None)) is not None}
+        toleranced = _toleranced(m.dimension)
+        by_callout = [x for x in given if m.hole in x.holes and x.configuration in m.shown_in]
+        same = [x for x in by_callout or left if _is_same(sizes.get(x.configuration), x, bool(m.hole))]
+        if by_callout and not same:  # what it does not write out: the depth of a hole that goes through, the angle of the drill
+            same = [x for x in left if toleranced and x.toleranced and not x.holes and _is_same(sizes.get(x.configuration), x, True)] or [replace(by_callout[0], of="", toleranced=False)]
         if same:
             best = min(same, key=lambda x: x.toleranced != toleranced)
-            left.remove(best)
+            if best in left:
+                left.remove(best)
             out[name] = best, toleranced
     return out
 
@@ -619,21 +771,30 @@ def _model_dimensions(drw: Any, wanted: list[str]) -> tuple[list[dict], list[dic
         if doc_kind(model) != "part":
             never.append(file)
             continue
-        marked, unread = _marked_dimensions(model, configurations)
-        if unread:
-            not_checked.append(f"dimensions of {file}: those of {', '.join(unread[:12])} cannot be read while suppressed in the active configuration; activate one that is drawn and has them")
-        missing = {n: d for n, d in marked.items() if n not in names}
+        missing = {n: m for n, m in _marked_dimensions(model, configurations).items() if n not in names}
         instead = _given_instead(missing, _given_sizes(views_of[path], not_checked)) if missing else {}
         for name, (size, toleranced) in instead.items():
-            what = f"the {size.of} in the hole callout {size.name}" if size.of else size.name
+            what = f"the {size.of} in the hole callout {size.name}" if size.of else f"the hole callout {size.name}" if size.holes else size.name
             by_reference.append({"dimension": name, "given_by": what, "view": size.view})
-            if toleranced and not size.toleranced:
+            if toleranced and not size.toleranced and size.holes and not size.of:
+                out.append({"kind": "tolerance_missing", "sheet": wanted[0], "view": size.view, "what": f"{name} has a tolerance in the model, and {what} does not write this size",
+                            "fix": "section_view through the hole, drawing_dimension(view=..., refs=[...]) for this size there, and view_dimensions(view=..., tolerance={...}) on it with the tolerance of the model"})
+            elif toleranced and not size.toleranced:
                 of = f", of: '{size.of}'" if size.of else ""
                 out.append({"kind": "tolerance_missing", "sheet": wanted[0], "view": size.view, "what": f"{name} has a tolerance in the model, and {what}, which gives that size on the drawing, has none",
                             "fix": f"view_dimensions(view='{size.view}', tolerance={{'{size.name}': {{type, plus, minus{of}}}}}) with the tolerance of the model"})
-        if left := [n for n in missing if n not in instead]:
-            out.append({"kind": "missing_dimension", "sheet": wanted[0], "what": f"{len(left)} dimensions of {file} that are marked for the drawing are on none of its sheets: {', '.join(left[:12])}"
-                        + (", ..." if len(left) > 12 else ""), "fix": "drawing_dimension(view=..., refs=[...]) between the same edges, which gives the size in its place, or in SolidWorks Insert > Model Items"})
+        lost: dict[str, list[str]] = {}
+        for n, m in missing.items():
+            if n not in instead:
+                lost.setdefault(m.hole, []).append(n)
+        for hole, left in lost.items():
+            some = ", ".join(left[:12]) + (", ..." if len(left) > 12 else "")
+            if hole:
+                what, fix = f"no callout gives the sizes of the hole {hole} of {file}: {some}", "drawing_dimension(view=..., refs=['edge@x,y,z' on the rim of the hole], kind='hole_callout')"
+            else:
+                what = f"{len(left)} dimensions of {file} that are marked for the drawing are on none of its sheets: {some}"
+                fix = "drawing_dimension(view=..., refs=[...]) between the same edges, which gives the size in its place, or in SolidWorks Insert > Model Items"
+            out.append({"kind": "missing_dimension", "sheet": wanted[0], "what": what, "fix": fix})
     return out, by_reference, list(dict.fromkeys(not_checked)), never
 
 
@@ -643,7 +804,7 @@ def drawing_check(
 ) -> dict:
     """What a checker would mark on the drawing: annotations that lost their feature, texts on each other or run through by a
     line, leaders that cross, anything past the border, views on each other or without label or scale, model dimensions
-    missing or shown twice, empty title block fields. Each problem says where it is and what mends it. ok is false with a
+    missing or shown twice, fits in hole callouts with the limits of another size, empty title block fields. Each problem says where it is and what mends it. ok is false with a
     problem, and null when there is none but something could not be checked (not_checked). by_reference lists the model
     dimensions that a size made on the drawing stands for. Run it before a drawing is issued; it changes nothing."""
     doc = SW.active("drawing")
@@ -656,6 +817,7 @@ def drawing_check(
         raise SwError(f"No sheet named '{sheet}'. Sheets: {', '.join(names)}.")
     problems: list[dict] = []
     not_checked: list[str] = []
+    elsewhere: list[str] = []
     counts = {"views": 0, "dimensions": 0, "annotations": 0}
     try:
         for name in wanted:
@@ -671,10 +833,14 @@ def drawing_check(
                     problems += check(s)
                 except Exception as e:  # said, and never taken for a sheet without problems
                     not_checked.append(f"{what} on {name}: {e}")
+            with contextlib.suppress(Exception):  # which is among those said
+                elsewhere += [v.Name for v in s.views if v.Name not in s.edges]
     finally:
         if SW.cast(drw.GetCurrentSheet(), "ISheet").GetName() != now:
             drw.ActivateSheet(now)
     note, by_reference = _LIMITS, []
+    if elsewhere:
+        note += f" Texts on edges of the part are not found in {', '.join(elsewhere)}: SolidWorks does not tell where the edges are drawn there."
     try:
         more, by_reference, left_out, never = _model_dimensions(drw, wanted)
         problems += more

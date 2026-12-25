@@ -95,7 +95,7 @@ def test_annotation_views_have_names(tmp_path: Path):
             for i in range(20):  # nothing is lost or left behind by many calls
                 await c.call("annotation_views", action="rename", view=len(before) - 1, name=f"OP{i}")
             assert await names() == [*before[:-1], "OP19"]
-            path = (await c.call("save_document", path="named.sldprt"))["path"]
+            path = (await c.call("save_document", path="named.sldprt"))["saved"]
             await c.call("close_document")
             await c.call("open_document", path=path)
             after = (await c.call("annotation_views"))["views"]
@@ -131,7 +131,7 @@ def test_an_unequal_zone_is_data_of_the_frame(tmp_path: Path):
             assert sorted(kept) == [(["0.4"], ["0.1"]), (["0.4"], ["0.1"]), (["0.4", "0.2"], ["0.1"])]
             listed = [a["text"] for v in (await c.call("annotation_views"))["views"] for a in v["annotations"] if a["kind"] == "feature_control_frame"]
             assert listed == ["0.4(U)0.1|A"] * 3
-            path = (await c.call("save_document"))["path"]
+            path = (await c.call("save_document"))["saved"]
             await c.call("close_document")
             await c.call("open_document", path=path)
             assert solidworks(zones) == kept
@@ -194,7 +194,7 @@ def test_dimxpert_values_and_single_changes(tmp_path: Path):
             assert tolerances(new) == {**was, pos: 0.12}
             size = next(a for a in new["annotations"] if a["name"] == hole)
             assert (size["plus"], size["minus"]) == (0.05, 0)
-            path = (await c.call("save_document", path="scheme.sldprt"))["path"]
+            path = (await c.call("save_document", path="scheme.sldprt"))["saved"]
             await c.call("close_document")
             await c.call("open_document", path=path)
             assert tolerances(await c.call("dimxpert", action="list")) == {**was, pos: 0.12}
@@ -307,7 +307,13 @@ def test_what_a_frame_covers(tmp_path: Path):
             else:
                 assert "2026 SP2" in await c.fails("add_geometric_tolerance", **profile, applies_to="all_over")
                 assert len(solidworks(covers)) == 4  # taken off again
-            await c.call("document_settings", units="ips")
+            def values(SW):
+                return [SW.cast(a.GetSpecificAnnotation(), "IGtol").GetFrameValues(1)[0] for a in SW.cast_all(SW.active().Extension.GetAnnotations(), "IAnnotation") if a.GetType() == SW.C.swGTol]
+
+            there = solidworks(values)
+            assert there == ["0.2"] * len(there) and "warning" not in await c.call("document_settings", decimals=3)
+            changed = await c.call("document_settings", units="ips")
+            assert f"The numbers of the {len(there)} feature control frames" in changed["warning"] and solidworks(values) == there  # 0.2 mm reads as 0.2 in now
             await c.call("add_geometric_tolerance", **hole, projected_zone=12.7)
             assert solidworks(covers)[-1]["zone"] == (True, True, ".5")
         finally:

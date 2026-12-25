@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import difflib
 import io
-import itertools
 import math
 import re
 import time
@@ -508,10 +507,13 @@ def configurations(
 
 
 def _undo_marks(doc: Any) -> dict[str, Any]:
-    """What tells that a step was taken back: names in the tree, the stamp that every change of the geometry moves, and what a
-    sketch being drawn, an assembly or a drawing has besides."""
+    """What tells that a step was taken back: names in the tree, the stamp that every change of the geometry moves (one of an
+    annotation does not), the annotations as they are shown, and what a sketch being drawn, an assembly or a drawing has besides."""
     kind = doc_kind(doc)
     out: dict[str, Any] = {"names": [f.Name for f in g.iter_features(doc)], "stamp": doc.GetUpdateStamp()}
+    if kind != "drawing":
+        extension = SW.cast(doc.Extension, "IModelDocExtension")
+        out["annotations"], out["annotation_views"] = _annotation_marks(extension.GetAnnotations()), extension.AnnotationViewCount
     if (sketch := SW.cast(doc.GetActiveSketch2(), "ISketch")) is not None:
         out["sketch"] = [len(sketch.GetSketchSegments() or ()), len(sketch.GetSketchPoints2() or ())]
     if kind == "assembly":
@@ -520,14 +522,26 @@ def _undo_marks(doc: Any) -> dict[str, Any]:
     elif kind == "drawing":
         drawing = SW.cast(doc, "IDrawingDoc")
         rows = [SW.cast(v, "IView") for sheet in drawing.GetViews() or () for v in sheet]
-        out["views"] = [(v.Name, v.GetAnnotationCount(), [round(x, 7) for x in v.GetOutline()]) for v in rows]
+        out["views"] = [(v.Name, [round(x, 7) for x in v.GetOutline()]) for v in rows]
+        out["annotations"] = {f"{name} in {v.Name}": place for v in rows for name, place in _annotation_marks(v.GetAnnotations()).items()}
         out["names"] += [v.Name for v in rows]
+    out["names"] += out["annotations"]
+    return out
+
+
+def _annotation_marks(found: Any) -> dict[str, tuple]:
+    """Where annotations are and whether they are shown, by their name and text: DetailItem1 'BREAK SHARP EDGES'."""
+    out = {}
+    for a in SW.cast_all(found or [], "IAnnotation"):
+        data = SW.cast(a.GetDisplayData(), "IDisplayData")
+        text = " ".join(data.GetTextAtIndex(i) or "" for i in range(data.GetTextCount() if data is not None else 0))
+        out[f"{a.GetName()} '{text}'" if text else a.GetName()] = (a.Visible, [round(v, 7) for v in a.GetPosition() or ()])
     return out
 
 
 @tool(DESTRUCTIVE)
 def undo(steps: Annotated[int, Field(ge=1, le=50, description="How many steps to take back. A tool call can be several of them, or none: the result says what went.")] = 1) -> dict:
-    """Undo the last operations in a part, or the last annotations in a drawing. SolidWorks keeps no step for a custom
+    """Undo the last operations in a part, or the last annotations in a drawing. SolidWorks keeps no step for a datum, a custom
     property, a new view, what is drawn in a sketch that is still open, nor for components, mates and moves in an assembly:
     undo then takes back what came before that, or nothing. Take those back with feature_action(action='delete'), modify_sketch
     or edit_component."""
@@ -536,15 +550,14 @@ def undo(steps: Annotated[int, Field(ge=1, le=50, description="How many steps to
     doc.EditUndo2(steps)
     now = _undo_marks(doc)
     last = SW.cast(doc.FeatureByPositionReverse(0), "IFeature")
-    out: dict[str, Any] = {"undone_steps": steps, "last_feature": last.Name if last else None}
+    out: dict[str, Any] = {"steps_asked": steps, "last_feature": last.Name if last else None}
     if gone := [n for n in before["names"] if n not in now["names"]]:
         out["removed"] = gone
     if back := [n for n in now["names"] if n not in before["names"]]:
         out["restored"] = back
     if now == before:
-        out["undone_steps"] = 0
-        out["warning"] = ("Nothing was taken back that shows in the tree, the geometry, the places of components, the views or their annotations: SolidWorks keeps no undo step "
-                          "for what was done last. Delete it with feature_action(action='delete') or modify_sketch, or set it back.")
+        out["warning"] = ("Nothing changed in the tree, the geometry, the places of components, the views or the annotations. SolidWorks probably keeps no undo step for what was done "
+                          "last: look before you undo again, as that can take back something older. Delete it with feature_action(action='delete') or modify_sketch, or set it back.")
     return out
 
 
@@ -736,10 +749,29 @@ def bounding_box() -> dict:
     """Exact axis-aligned bounding box of the visible bodies of the part or assembly (stock size), mm. An exploded
     assembly is measured as assembled, and without its envelopes (reference shapes, named in envelopes_left_out)."""
     doc = SW.active()
+    out: dict[str, Any] = {}
+    found, hidden, envelopes, warnings = _visible_bodies(doc, out)
+    box = _extent(found)
+    if box is None:
+        raise SwError(f"{doc.GetTitle()} has no visible bodies to measure" + (f" besides its envelopes ({g.some(envelopes)})." if envelopes else ".")
+                      + "".join(f" {w}" for w in warnings))
+    lo, hi = [[round(to_mm(c), 4) + 0.0 for c in side] for side in box]
+    out = {"min": lo, "max": hi, "size": [round(b - a, 4) for a, b in zip(lo, hi)], **out}
+    if hidden:
+        out["hidden_left_out"] = hidden
+    if envelopes:
+        out["envelopes_left_out"] = envelopes
+    if warnings:
+        out["warning"] = " ".join(warnings)
+    return out
+
+
+def _visible_bodies(doc: Any, out: dict[str, Any], assembled: bool = True) -> tuple[list[tuple[Any, g.Placement | None]], list[str], list[str], list[str]]:
+    """The bodies that are shown, each with the place of its component (where the mates hold it, or else where an exploded view
+    shows it); what is hidden, the envelopes, and warnings about components that are missing, which `out` names."""
     kind = doc_kind(doc)
     hidden: list[str] = []
     envelopes: list[str] = []
-    out: dict[str, Any] = {}
     warnings: list[str] = []
     if kind == "part":
         found = [(b, None) for b in g.bodies(doc) + g.surface_bodies(doc)]
@@ -756,23 +788,32 @@ def bounding_box() -> dict:
                 continue
             solid_and_sheet = [b for t in (0, 1) for b in SW.cast_all(c.GetBodies2(t), "IBody2") if b.Visible]
             if solid_and_sheet:
-                xf = g.Placement(c, assembled=True)
+                xf = g.Placement(c, assembled=assembled)
                 found += [(b, xf) for b in solid_and_sheet]
     else:
         raise SwError("Bounding box needs a part or assembly.")
-    box = _extent(found)
-    if box is None:
-        raise SwError(f"{doc.GetTitle()} has no visible bodies to measure" + (f" besides its envelopes ({g.some(envelopes)})." if envelopes else ".")
-                      + "".join(f" {w}" for w in warnings))
-    lo, hi = [[round(to_mm(c), 4) + 0.0 for c in side] for side in box]
-    out = {"min": lo, "max": hi, "size": [round(b - a, 4) for a, b in zip(lo, hi)], **out}
-    if hidden:
-        out["hidden_left_out"] = hidden
-    if envelopes:
-        out["envelopes_left_out"] = envelopes
-    if warnings:
-        out["warning"] = " ".join(warnings)
-    return out
+    return found, hidden, envelopes, warnings
+
+
+def _spans(bodies: list[tuple[Any, g.Placement | None]], way: list[float]) -> list[tuple[float, float]]:
+    """From where to where (m) the bodies reach along a direction, those that touch or overlap as one."""
+    out: list[tuple[float, float]] = []
+    for b, xf in bodies:
+        along = [sum(r * v for r, v in zip(xf.R[j], way)) for j in range(3)] if xf else way  # the direction in the body's coordinates
+        ends = []
+        for sign in (-1.0, 1.0):
+            found, *p = b.GetExtremePoint(*(sign * v for v in along))
+            if found:
+                ends.append(sum(a * v for a, v in zip(xf.point(p) if xf else p, way)))
+        if len(ends) == 2:
+            out.append((ends[0], ends[1]))
+    merged: list[tuple[float, float]] = []
+    for lo, hi in sorted(out):
+        if merged and lo <= merged[-1][1] + 1e-7:
+            merged[-1] = merged[-1][0], max(merged[-1][1], hi)
+        else:
+            merged.append((lo, hi))
+    return merged
 
 
 @tool(READ_ONLY)
@@ -888,13 +929,12 @@ def _section_data(doc: Any, plane: str, offset: float, flip: bool) -> Any:
     if comp := r.component or g.component_of(plane):
         put = g.Placement(g.find_component(doc, comp))
         at, way = put.point(at), put.direction(way)
-    # SolidWorks answers that it cut the model when it did not: the plane has to pass between the corners of its box
-    box = bounding_box()
-    corners = [sum(c * n for c, n in zip(corner, way)) for corner in itertools.product(*zip(box["min"], box["max"]))]
-    here = to_mm(sum(a * n for a, n in zip(at, way))) + offset
-    if not min(corners) < here < max(corners):
-        raise SwError(f"{plane}{f' moved by {offset:g} mm' if offset else ''} does not cut the model, which lies from {min(corners) - here + offset:.4g} to "
-                      f"{max(corners) - here + offset:.4g} mm along its normal: give section_offset a value between them.")
+    # SolidWorks answers that it cut the model when it did not: the plane has to pass through a body as it is shown
+    start = sum(a * n for a, n in zip(at, way))
+    spans = [(to_mm(lo - start), to_mm(hi - start)) for lo, hi in _spans(_visible_bodies(doc, {}, assembled=False)[0], way)]
+    if not any(lo + 1e-4 < offset < hi - 1e-4 for lo, hi in spans):
+        raise SwError(f"{plane}{f' moved by {offset:g} mm' if offset else ''} does not cut the model, " + ("which has no visible bodies." if not spans else
+                      f"which lies from {', '.join(f'{lo:.4g} to {hi:.4g} mm' for lo, hi in spans[:6])} along its normal: give section_offset a value between them."))
     d = SW.cast(views.CreateSectionViewData(), "ISectionViewData")
     d.FirstPlane = r.obj
     d.FirstOffset = mm(offset)
