@@ -6,7 +6,10 @@ uses consistently (the sketch tool passes metres).
 
 from __future__ import annotations
 
+import itertools
 import math
+import random
+from collections.abc import Callable
 
 from .errors import SwError
 
@@ -368,6 +371,11 @@ def tolerance_stack(contributors: list[tuple[float, float, float, float]]) -> di
     return {"nominal": nominal, "mean": mean, "worst_case": (mean - wc, mean + wc), "rss": (mean - rss, mean + rss)}
 
 
+def within(band: tuple[float, float], limits: tuple[float, float]) -> bool:
+    """Whether a result band lies inside its limits; one that meets a limit exactly does, whatever its last digit."""
+    return limits[0] - 1e-9 <= band[0] and band[1] <= limits[1] + 1e-9
+
+
 def order_chain(ends: list[tuple[tuple[float, ...], tuple[float, ...]]], tol: float = 1e-6) -> list[tuple[int, bool]]:
     """Order segments given by (start, end) points into one open chain: [(index, reversed), ...] from one free end
     to the other. Raises SwError if they do not form a single chain without branches."""
@@ -533,14 +541,21 @@ def formula(expression: str, names: list[str]):
         raise SwError(f"The expression is not valid: {err.msg}.") from None
     allowed_ops = (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.USub, ast.UAdd, ast.Mod)
     known = set(names) | {"pi", "e"}
+    called = {id(node.func) for node in ast.walk(tree) if isinstance(node, ast.Call)}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Expression, ast.Load, ast.BinOp, ast.UnaryOp, *allowed_ops)):
             continue
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            try:
+                node.value = float(node.value)  # 9**9**9 overflows at once instead of being worked out to its last digit
+            except OverflowError:
+                raise SwError("The expression has a number that is too large.") from None
             continue
         if isinstance(node, ast.Name):
             if node.id not in known and node.id not in _FORMULA_FUNCS:
                 raise SwError(f"Unknown name '{node.id}' in the expression; contributors are {', '.join(names)}.")
+            if node.id not in known and id(node) not in called:
+                raise SwError(f"{node.id} is a function; write it with its argument, as in {node.id}(...).")
             continue
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _FORMULA_FUNCS and not node.keywords:
             continue
@@ -549,9 +564,69 @@ def formula(expression: str, names: list[str]):
     env = {"__builtins__": {}, "pi": math.pi, "e": math.e, **_FORMULA_FUNCS}
 
     def f(values: dict[str, float]) -> float:
-        return float(eval(code, env, values))  # noqa: S307 - the tree was checked above
+        """Raises ValueError or ArithmeticError where the expression has no value."""
+        try:
+            v = eval(code, env, values)  # noqa: S307 - the tree was checked above
+        except TypeError as err:  # sin(a, b), min(a)
+            raise SwError(f"The expression is not valid: {err}.") from None
+        if isinstance(v, complex) or not math.isfinite(v):
+            raise ValueError("a root of a negative number" if isinstance(v, complex) else "not a finite number")
+        return float(v)
 
     return f
+
+
+def extremes(f: Callable[[dict[str, float]], float], limits: dict[str, tuple[float, float]], nominal: dict[str, float],
+             rng: random.Random) -> tuple[float, float]:
+    """Smallest and largest value of f with every variable anywhere within its limits. The extremes of a function that
+    is not linear can lie at any corner of the tolerances or inside them (hypot, or cos about zero), so f is evaluated
+    at the corners, at the mid-limits and nominals and at random points, and the best points are improved one variable
+    at a time. Numerical: exact for corners, and to about 1e-9 of the range for a smooth extreme in between."""
+    names = [n for n, (a, b) in limits.items() if b > a]
+    fixed = dict(nominal)
+    steps = [sorted({*limits[n], (limits[n][0] + limits[n][1]) / 2, nominal[n]}) if len(names) <= 6 else limits[n] for n in names]
+    points = [dict(zip(names, p)) for p in itertools.product(*steps)] if len(names) <= 12 else []
+    points += [{n: rng.uniform(*limits[n]) for n in names} for _ in range(2000)] if names else []
+
+    def at(p: dict[str, float]) -> float:
+        try:
+            return f({**fixed, **p})
+        except (ArithmeticError, ValueError) as err:
+            where = ", ".join(f"{n} = {v:.6g}" for n, v in {**fixed, **p}.items())
+            raise SwError(f"The expression has no value everywhere within the tolerances: {err} at {where}. "
+                          "Correct the expression or the limits.") from None
+
+    def best(sign: float) -> float:
+        def g(p: dict[str, float]) -> float:
+            return sign * at(p)
+
+        top = math.inf
+        for p in sorted(points, key=g)[:4]:
+            p, now = dict(p), g(p)
+            for _ in range(30):
+                before = now
+                for n in names:
+                    a, b = limits[n]
+                    cells = [a + (b - a) * k / 8 for k in range(9)]  # f may rise and fall more than once
+                    k = min(range(9), key=lambda i: g({**p, n: cells[i]}))
+                    lo, hi = cells[max(0, k - 1)], cells[min(8, k + 1)]
+                    for _ in range(40):  # golden section
+                        x1, x2 = hi - (hi - lo) * 0.6180339887498949, lo + (hi - lo) * 0.6180339887498949
+                        if g({**p, n: x1}) <= g({**p, n: x2}):
+                            hi = x2
+                        else:
+                            lo = x1
+                    for v in (cells[k], (lo + hi) / 2):
+                        if (new := g({**p, n: v})) < now:
+                            p[n], now = v, new
+                if before - now <= 1e-12 * max(1.0, abs(now)):
+                    break
+            top = min(top, now)
+        return sign * top
+
+    if not names:
+        return at({}), at({})
+    return best(1.0), best(-1.0)
 
 
 def formula_stack(expression: str, contributors: dict[str, tuple[float, float, float, str]], samples: int = 20000,
@@ -559,29 +634,40 @@ def formula_stack(expression: str, contributors: dict[str, tuple[float, float, f
     """Tolerance stack of a non-linear result: contributors {name: (nominal, plus, minus, distribution)} with minus as
     a positive magnitude and distribution 'normal' (the tolerance band is +/-3 sigma about the mid-limit) or
     'uniform'. Gives the result at nominal, the sensitivity of each contributor (central difference at the
-    mid-limits), the linearised worst case and RSS, and a Monte Carlo simulation (mean, standard deviation,
-    extremes, 0.135 % and 99.865 % points, and the fraction inside the requirement)."""
-    import random
+    mid-limits), the worst case (the numerical extremes within the tolerances) beside the linearised one, the
+    linearised RSS, whether the result is far enough from linear to make those differ, and a Monte Carlo simulation
+    (mean, standard deviation, extremes, 0.135 % and 99.865 % points, and the fraction inside the requirement)."""
     import statistics
 
     names = list(contributors)
     f = formula(expression, names)
     mids = {n: c[0] + (c[1] - c[2]) / 2 for n, c in contributors.items()}
     halves = {n: (c[1] + c[2]) / 2 for n, c in contributors.items()}
+    limits = {n: (c[0] - c[2], c[0] + c[1]) for n, c in contributors.items()}
+    nominals = {n: c[0] for n, c in contributors.items()}
     try:
-        nominal = f({n: c[0] for n, c in contributors.items()})
+        nominal = f(nominals)
         mean_lin = f(mids)
     except (ArithmeticError, ValueError) as err:
         raise SwError(f"The expression cannot be evaluated at nominal: {err}.") from None
+    worst = extremes(f, limits, nominals, random.Random(seed))
     sens = {}
     for n in names:
-        step = halves[n] or max(abs(mids[n]) * 1e-6, 1e-9)
-        hi, lo = dict(mids), dict(mids)
-        hi[n] += step
-        lo[n] -= step
-        sens[n] = (f(hi) - f(lo)) / (2 * step)
+        # across the tolerance; an exact contributor is moved a little instead, to one side where the other has no value
+        lo, hi = limits[n] if halves[n] else (mids[n] - max(abs(mids[n]) * 1e-6, 1e-9), mids[n] + max(abs(mids[n]) * 1e-6, 1e-9))
+        ends = []
+        for v in (lo, hi):
+            try:
+                ends.append((v, f({**mids, n: v})))
+            except (ArithmeticError, ValueError):
+                ends.append((mids[n], mean_lin))
+        (lo, f_lo), (hi, f_hi) = ends
+        if hi == lo:
+            raise SwError(f"The expression has no value on either side of {n} = {mids[n]:g}, so its sensitivity is unknown.")
+        sens[n] = (f_hi - f_lo) / (hi - lo)
     wc = sum(abs(sens[n]) * halves[n] for n in names)
     rss = math.sqrt(sum((sens[n] * halves[n]) ** 2 for n in names))
+    off = max(abs(worst[0] - (mean_lin - wc)), abs(worst[1] - (mean_lin + wc)))
     rng = random.Random(seed)
     results = []
     for _ in range(samples):
@@ -602,7 +688,6 @@ def formula_stack(expression: str, contributors: dict[str, tuple[float, float, f
     mc = {"samples": len(results), "mean": statistics.fmean(results), "std": statistics.pstdev(results),
           "min": results[0], "max": results[-1], "p00135": q(0.00135), "p99865": q(0.99865)}
     if requirement is not None:
-        lo_r, hi_r = requirement
-        mc["inside_fraction"] = sum(1 for v in results if lo_r <= v <= hi_r) / len(results)
-    return {"nominal": nominal, "mean": mean_lin, "sensitivity": sens, "worst_case": (mean_lin - wc, mean_lin + wc),
-            "rss": (mean_lin - rss, mean_lin + rss), "monte_carlo": mc}
+        mc["inside_fraction"] = sum(1 for v in results if within((v, v), requirement)) / len(results)
+    return {"nominal": nominal, "mean": mean_lin, "sensitivity": sens, "worst_case": worst, "worst_case_linear": (mean_lin - wc, mean_lin + wc),
+            "nonlinear": off > 0.05 * (worst[1] - worst[0]) + 1e-9, "rss": (mean_lin - rss, mean_lin + rss), "monte_carlo": mc}

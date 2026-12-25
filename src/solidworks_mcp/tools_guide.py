@@ -104,40 +104,44 @@ STRUCTURE
   requirement explicitly specifies an approved interface.
 
 RECIPE: STRETCHED-X QUAD FRAME, 5 IN PROPS (verified end to end with this server; adapt the numbers)
-Layout on the Top plane: sketch +Y is forward (model -Z). Motors at (+-100, +-75): side spacing 200 mm,
-fore-aft 150 mm, both above 127 + 10. Body 60 x 124 mm (corners at (+-30, +-62)): nearest body corner is
-71 mm from each motor, clear of the 63.5 mm prop radius by 7.7 mm. Standoffs at (+-21, +-52).
+Layout on the Top plane: sketch +Y is forward (model -Z). Motors at (+-75, +-100): side spacing 150 mm,
+fore-aft 200 mm, both above 127 + 10. Body 60 x 96 mm (corners at (+-30, +-48)): nearest body corner is
+69 mm from each motor, clear of the 63.5 mm prop radius by 5.3 mm. The arms leave the body over its corners.
+Standoffs on the centrelines, away from the arm roots and the stack: (+-21, 0) and (0, +-39).
 BOTTOM PLATE (5 mm CFRP)
   new_document(kind='part'); document_settings(drafting_standard='iso')
-  start_sketch('plane:Top'); sketch([{type:'rounded_rectangle', corner1:[-30,-62], corner2:[30,62], radius:8}])
+  start_sketch('plane:Top'); sketch([{type:'rounded_rectangle', corner1:[-30,-48], corner2:[30,48], radius:8}])
   finish_sketch(fully_define=true); extrude(depth=5)                                    # body
-  start_sketch('plane:Top'); sketch([{type:'slot', start:[18,15], end:[100,75], width:14, mirror:'both'}])
+  start_sketch('plane:Top'); sketch([{type:'slot', start:[12,27.2], end:[75,100], width:14, mirror:'both'}])
   finish_sketch(); extrude(depth=5)                                                    # four arms, merged
-  start_sketch('plane:Top'); sketch([{type:'circle', center:[100,75], diameter:30, mirror:'both'}])
+  start_sketch('plane:Top'); sketch([{type:'circle', center:[75,100], diameter:30, mirror:'both'}])
   finish_sketch(); extrude(depth=5)                                                    # motor pads
-  list_edges(type='line'); fillet(radius=5, edges=[the 5 mm tall edges at x = +-30 where arms meet the body])
+  list_edges(type='line'); fillet(radius=5, edges=[the eight 5 mm tall edges where arms meet the body: near
+     (+-20.7, +-48) and (+-30, +-37.3) in the sketch])
   start_sketch('plane:Top'); sketch([
-     {type:'bolt_circle', center:[100,75], pcd:22.63, count:4, hole_diameter:3.4, start_angle:45, mirror:'both'},
-     {type:'circle', center:[100,75], diameter:7, mirror:'both'},                      # motor shaft
+     {type:'bolt_circle', center:[75,100], pcd:22.63, count:4, hole_diameter:3.4, start_angle:45, mirror:'both'},
+     {type:'circle', center:[75,100], diameter:7, mirror:'both'},                      # motor shaft
      {type:'bolt_circle', center:[0,0], pcd:43.13, count:4, hole_diameter:3.4, start_angle:45},  # 30.5 stack
-     {type:'circle', center:[21,52], diameter:3.4, mirror:'both'},                     # standoffs
-     {type:'slot', start:[0,25], end:[0,42], width:10, mirror:'up_down'},              # body lightening
-     {type:'slot', start:[42.6,33], end:[72.1,54.6], width:5, mirror:'both'}])       # arm lightening
+     {type:'circle', center:[21,0], diameter:3.4, mirror:'left_right'},                # standoffs
+     {type:'circle', center:[0,39], diameter:3.4, mirror:'up_down'},
+     {type:'slot', start:[-5,27], end:[5,27], width:8, mirror:'up_down'},              # body lightening
+     {type:'slot', start:[40.2,59.8], end:[52.4,73.9], width:5, mirror:'both'}])      # arm lightening
   finish_sketch(); extrude(cut=true, end='through_all_both')
-  start_sketch('face@0,5,55'); sketch([{type:'text', at:[-14,-58], text:'INT-FRM-001', height:3.5}])
+  start_sketch('face@10,5,0'); sketch([{type:'text', at:[-14,-10], text:'INT-FRM-001', height:3.5}])
   finish_sketch(); extrude(cut=true, depth=0.3)                                        # part marking
   set_material('CFRP plate quasi-isotropic (generic)'); custom_properties({PartNo, Description, Revision})
   check_geometry(); mass_properties(); screenshot(view='top'); save_document('drone/frame_bottom.sldprt')
 TOP PLATE (2 mm CFRP): same body outline extruded 2 mm; the same stack holes, standoff holes and
-  body slots cut through_all_both. STANDOFF: polygon sides 6 radius 2.75 (5.5 mm hex) extruded 25,
+  body slots cut through_all_both. STANDOFF: polygon sides 6 radius 3.175 (to the
+  corners; 5.5 mm across flats = radius x 1.732) extruded 25,
   hole(size='M3', kind='tapped', depth=7, thread_depth=6) at [0,25,0] and at [0,0,0], material 6061-T6.
-FAIRING (PA12): ref_plane offset from 'plane:Front' 45 and 95 with flip=true (forward), ellipses
-  27x20, 25x19 (center [0,2]) and 9x7 (center [0,4]) on Front, Plane1, Plane2, loft(profiles=[all three]),
+FAIRING (PA12): ref_plane offset from 'plane:Front' 45 and 95 with flip=true (forward), ellipses with
+  radius_x x radius_y 27x20, 25x19 (center [0,2]) and 9x7 (center [0,4]) on Front, Plane1, Plane2, loft(profiles=[all three]),
   shell(thickness=1.5, remove_faces=['face@0,0,0']).
 ASSEMBLY
   new_document(kind='assembly'); insert_component('drone/frame_bottom.sldprt', fix=true)
   insert_component positions put the component ORIGIN at the point, in assembly mm.
-  For each standoff at (x, z) = (+-21, -+52) in model coordinates (sketch y 52 is model z -52):
+  For each standoff at (x, z) = (+-21, 0) and (0, +-39) in model coordinates (sketch y 39 is model z -39):
     insert_component('drone/standoff_25.sldprt', position=[x, 5, z]); list_faces(component='standoff_25-N', type='cylinder')
     add_mate('concentric', [standoff hole face 'face:standoff_25-N/<i>', 'face@frame_bottom-1/<x+1.7>,2.5,<z>'])
     add_mate('coincident', ['face@standoff_25-N/<x>,5,<z+2>', 'face@frame_bottom-1/<x>,5,<z+3.5>'], alignment='anti_aligned')
@@ -147,7 +151,7 @@ ASSEMBLY
   interference_check() must report 0; mass_properties() gives the frame mass and centre of mass;
   bom() lists every part with quantity, part number, material and mass.
   Points given as 'face@Component-1/x,y,z' are in assembly coordinates.
-Result of this recipe: about 140 g frame (without electronics), centre of mass on the centreline.
+Result of this recipe: about 125 g frame (without electronics), centre of mass on the centreline.
 """
 
 GUIDES["fixed_wing"] = """\
@@ -192,8 +196,9 @@ SPACING
 - Composite laminates: edge distance at least 3 x D, side distance and pitch at least 4-5 x D;
   avoid countersinks in thin laminates (keep the cylindrical part at least 1/3 of the thickness).
 - Thread engagement: at least 1.5 x D in aluminium, 1 x D in steel or titanium; for threads that are
-  reassembled often in aluminium or polymer, use helical inserts (hole wizard Helicoil tables) or
-  heat-set inserts in polymer.
+  reassembled often in aluminium or polymer, use helical inserts or, in polymer, heat-set
+  inserts. The hole tool has no insert tables: drill the size the insert maker gives with
+  hole(kind='simple', fastener='drill', size='Ø...') and call out the STI tap and the insert with add_note.
 
 AEROSPACE PRACTICE
 - Countersunk fasteners in aerospace are commonly 100 degrees (hole fastener='flat_head_100',
@@ -273,7 +278,8 @@ GEOMETRY RULES
 
 RECIPE: AVIONICS TRAY
 1. start_sketch('plane:Top'); sketch rectangle of the outer footprint; finish_sketch.
-2. sheet_metal_base(thickness=1.6, bend_radius=1.6) (5052-H32 or 6061-T6).
+2. sheet_metal_base(thickness=1.6, bend_radius=1.6) for 5052-H32. 6061-T6 cracks at that radius: give it
+   bend_radius=3.2 to 4.8, or bend it in the T4 or O temper and age it afterwards.
 3. edge_flange(edges=['edge@0,0,W/2', 'edge@0,0,-W/2'], length=H) then the two short sides; the
    flange rises on the side of the face the edge belongs to. Or one miter_flange along the chain of
    edges in order (mitred corners with a small rip gap), which keeps the corners tidy for welding.

@@ -26,14 +26,31 @@ _HIDDEN_TYPES = {
 }
 
 
+def rebuild_errors(doc: Any) -> list[dict]:
+    """Features with rebuild errors or warnings, including the mates of an assembly: they are not in the tree itself, and
+    their group only says that something in it is wrong."""
+    feats = []
+    for f in g.iter_features(doc):
+        if f.GetTypeName2() != "MateGroup":
+            feats.append(f)
+        elif feature_error(f):
+            feats += [m for m in g.mates(doc) if feature_error(m)] or [f]
+    return [{"feature": f.Name, "rebuild": e} for f in feats if (e := feature_error(f))]
+
+
 @tool(READ_ONLY)
 def list_features(include_reference: Annotated[bool, Field(description="Include planes, axes and origin.")] = True) -> dict:
-    """Feature tree of the active document with type, suppression state and rebuild errors."""
+    """Feature tree of the active document with type, suppression state and rebuild errors. An assembly's mates are
+    listed when they are broken or over-define it."""
     doc = SW.active()
     rows = []
     errors = 0
     for f in g.iter_features(doc):
         t = f.GetTypeName2()
+        if t == "MateGroup" and feature_error(f):
+            bad = [{"name": m.Name, "type": m.GetTypeName2(), "rebuild": e} for m in g.mates(doc) if (e := feature_error(m))]
+            rows += bad or [{"name": f.Name, "type": t, "rebuild": feature_error(f)}]
+            errors += len(bad) or 1
         if t in _HIDDEN_TYPES:
             continue
         if not include_reference and t in ("RefPlane", "RefAxis", "OriginProfileFeature", "CoordSys"):
@@ -63,12 +80,27 @@ def list_features(include_reference: Annotated[bool, Field(description="Include 
     return out
 
 
+def _distance_from(near: list[float], xf: g.Placement | None):
+    """A function giving how far (mm) a face or edge is from a point in assembly or part coordinates: to the entity
+    itself, since the point describing a large face can be far from where it was asked for."""
+    if len(near) != 3:
+        raise SwError("near must be [x, y, z] in mm.")
+    p = [mm(v) for v in near]
+    p = xf.local(p) if xf else p
+
+    def distance(entity: Any) -> float:
+        q = entity.GetClosestPointOn(*p)
+        return math.inf if q is None else round(to_mm(math.dist(p, list(q)[:3])), 4)
+
+    return distance
+
+
 @tool(READ_ONLY)
 def list_faces(
     component: Annotated[str | None, Field(description="Assembly component name (e.g. 'Bracket-1'); default is the active part.")] = None,
     feature: Annotated[str | None, Field(description="Only faces created by this feature.")] = None,
     type: Annotated[Literal["plane", "cylinder", "cone", "sphere", "torus", "freeform"] | None, Field(description="Only faces of this surface type.")] = None,
-    near: Annotated[list[float] | None, Field(description="Sort by distance to this [x, y, z] point (mm).")] = None,
+    near: Annotated[list[float] | None, Field(description="Sort by distance to this [x, y, z] point (mm); distance_mm says how far each is.")] = None,
     limit: Annotated[int, Field(ge=1, le=2000)] = 200,
 ) -> dict:
     """Faces of the solid bodies with index, surface type, outward normal (planes), radius and axis
@@ -76,70 +108,101 @@ def list_faces(
     doc = SW.active()
     rows = []
     xf = g.placement(doc, component)
+    distance = _distance_from(near, xf) if near else None
     for i, f in enumerate(g.faces(doc, component)):
         info = g.face_info(f, i, xf)
         if feature and info.get("feature") != feature:
             continue
         if type and info["type"] != type:
             continue
+        if distance:
+            info["distance_mm"] = distance(f)
         rows.append(info)
     if near:
-        rows.sort(key=lambda r: math.dist(r["point"], near))
+        rows.sort(key=lambda r: r["distance_mm"])
     prefix = f"face:{component}/" if component else "face:"
     return {"reference": prefix + "<i>", "count": len(rows), "faces": rows[:limit]}
+
+
+def _face_of_component(face: str, component: str | None) -> tuple[str, str | None]:
+    """A face reference and a component that belong together: 'face:3' with component='Bracket-1' means
+    'face:Bracket-1/3', and a face that names its component stands for it."""
+    face = face.strip()
+    named = g.component_of(face)
+    if component and named is None and face[:5].lower() in ("face:", "face@"):
+        return f"{face[:5]}{component}/{face[5:].strip()}", component
+    return face, component or named
 
 
 @tool(READ_ONLY)
 def list_edges(
     component: Annotated[str | None, Field(description="Assembly component name; default is the active part.")] = None,
-    face: Annotated[str | None, Field(description="Only edges bounding this face ('face:N' or 'face@x,y,z').")] = None,
+    face: Annotated[str | None, Field(description="Only edges bounding this face ('face:N' or 'face@x,y,z', of the component when one is given).")] = None,
     type: Annotated[Literal["line", "circle", "arc", "ellipse", "spline"] | None, Field(description="Only edges of this curve type.")] = None,
-    near: Annotated[list[float] | None, Field(description="Sort by distance to this [x, y, z] point (mm).")] = None,
+    near: Annotated[list[float] | None, Field(description="Sort by distance to this [x, y, z] point (mm); distance_mm says how far each is.")] = None,
     limit: Annotated[int, Field(ge=1, le=2000)] = 200,
 ) -> dict:
     """Edges with index, curve type, length, mid point, end points (open edges) and centre/radius
     (circles and arcs). Use 'edge:<i>' to reference them."""
     doc = SW.active()
+    if face:
+        face, component = _face_of_component(face, component)
     all_edges = g.edges(doc, component)
-    xf0 = g.placement(doc, component)
-    keep = None
+    xf = g.placement(doc, component)
+    mids = None
     if face:
         ref = g.resolve(doc, face)
         if ref.kind != "face":
             raise SwError(f"{face} is not a face.")
-        keep = []
-        mids = [g.edge_info(e, 0, xf0)["mid"] for e in SW.cast_all(ref.obj.GetEdges(), "IEdge")]
+        mids = [g.edge_info(e, 0, xf)["mid"] for e in SW.cast_all(ref.obj.GetEdges(), "IEdge")]
+    distance = _distance_from(near, xf) if near else None
     rows = []
-    xf = g.placement(doc, component)
     for i, e in enumerate(all_edges):
         info = g.edge_info(e, i, xf)
-        if keep is not None and not any(math.dist(info["mid"], m) < 1e-6 for m in mids):
+        if mids is not None and not any(math.dist(info["mid"], m) < 1e-6 for m in mids):
             continue
         if type and info["type"] != type:
             continue
+        if distance:
+            info["distance_mm"] = distance(e)
         rows.append(info)
     if near:
-        rows.sort(key=lambda r: math.dist(r["mid"], near))
+        rows.sort(key=lambda r: r["distance_mm"])
     prefix = f"edge:{component}/" if component else "edge:"
     return {"reference": prefix + "<i>", "count": len(rows), "edges": rows[:limit]}
+
+
+def _extent(bodies: list[tuple[Any, g.Placement | None]]) -> tuple[list[float], list[float]] | None:
+    """Exact extent (m) of bodies along the model axes, each with its component's placement, or None without bodies.
+    The boxes SolidWorks keeps itself are approximate: they enclose the control points of a curved face, not the face,
+    and were a third too large on a turned part with a spline profile."""
+    lo, hi = [math.inf] * 3, [-math.inf] * 3
+    for b, xf in bodies:
+        for i in range(3):
+            along = [xf.R[j][i] if xf else float(i == j) for j in range(3)]  # this model axis in the body's coordinates
+            for sign in (-1.0, 1.0):
+                found, *p = b.GetExtremePoint(*(sign * v for v in along))
+                if found:
+                    v = (xf.point(p) if xf else p)[i]
+                    lo[i], hi[i] = min(lo[i], v), max(hi[i], v)
+    return (lo, hi) if all(map(math.isfinite, lo + hi)) else None
 
 
 @tool(READ_ONLY)
 def list_bodies() -> dict:
     """Solid and surface bodies of the active part with volume (or area) and bounding box, named for
-    'body:Name' references (combine, move_body, split_body, delete_body, patterns, mirror)."""
+    'body:Name' references (combine, move_body, split_body, delete_body, patterns, mirror). Hidden bodies are
+    marked: they count for mass, but have no face or edge indices."""
     doc = SW.active("part")
-    rows, surfaces = [], []
-    for b in g.bodies(doc):
-        mp = b.GetMassProperties(1.0)
-        box = list(b.GetBodyBox())
-        rows.append({"name": b.Name, "volume_mm3": round(mp[3] * 1e9, 3), "faces": b.GetFaceCount(),
-                     "box_min": [round(to_mm(v), 3) + 0.0 for v in box[:3]], "box_max": [round(to_mm(v), 3) + 0.0 for v in box[3:6]]})
-    for b in g.surface_bodies(doc):
-        box = list(b.GetBodyBox())
-        area = sum(f.GetArea() for f in SW.cast_all(b.GetFaces(), "IFace2"))
-        surfaces.append({"name": b.Name, "area_mm2": round(area * 1e6, 3), "faces": b.GetFaceCount(),
-                         "box_min": [round(to_mm(v), 3) + 0.0 for v in box[:3]], "box_max": [round(to_mm(v), 3) + 0.0 for v in box[3:6]]})
+
+    def row(b: Any, **size: float) -> dict:
+        lo, hi = _extent([(b, None)]) or ([0.0] * 3, [0.0] * 3)
+        return {"name": b.Name, **size, "faces": b.GetFaceCount(), "box_min": [round(to_mm(v), 3) + 0.0 for v in lo],
+                "box_max": [round(to_mm(v), 3) + 0.0 for v in hi], **({} if b.Visible else {"hidden": True})}
+
+    rows = [row(b, volume_mm3=round(b.GetMassProperties(1.0)[3] * 1e9, 3)) for b in g.bodies(doc, hidden=True)]
+    surfaces = [row(b, area_mm2=round(sum(f.GetArea() for f in SW.cast_all(b.GetFaces(), "IFace2")) * 1e6, 3))
+                for b in g.surface_bodies(doc, hidden=True)]
     out: dict[str, Any] = {"reference": "body:<name>", "count": len(rows), "bodies": rows}
     if surfaces:
         out["surfaces"] = surfaces
@@ -199,32 +262,43 @@ def set_dimensions(
     doc = SW.active()
     C = SW.C
     where, names = _config_scope(doc, configurations, C.swSetValue_InAllConfigurations, C.swSetValue_InSpecificConfigurations)
+    dims = {n: SW.cast(doc.Parameter(n), "IDimension") for n in values}
+    if missing := [n for n, d in dims.items() if d is None]:
+        raise SwError(f"No dimension named {', '.join(repr(n) for n in missing)}. Use dimensions() to list them. Nothing was changed.")
     changed = {}
+    before: list[tuple[Any, str | None, float]] = []  # what was set, to put it back when a later one is refused
     for name, val in values.items():
-        d = doc.Parameter(name)
-        if d is None:
-            raise SwError(f"No dimension named '{name}'. Use dimensions() to list them.")
-        d = SW.cast(d, "IDimension")
+        d = dims[name]
         kind = d.GetType()
         sysval = val * math.pi / 180 if kind == C.swDimensionParamTypeDoubleAngular else (mm(val) if kind == C.swDimensionParamTypeDoubleLinear else val)
+        was = [(d, cfg, _value_in(d, cfg)) for cfg in configurations or _config_names(doc) or [None]]
         r = d.SetSystemValue3(sysval, where, names)
         if r not in (0, None):
             why = {1: "it failed", 2: "the value is invalid, for example outside a limit mate's range", 3: "it is a driven dimension",
                    5: "the feature is frozen"}.get(r, f"code {r}")
-            raise SwError(f"SolidWorks rejected {name} = {val}: {why}.")
+            for dim, cfg, old in reversed(before):
+                if cfg is None:
+                    dim.SetSystemValue3(old, C.swSetValue_InThisConfiguration, None)
+                else:
+                    dim.SetSystemValue3(old, C.swSetValue_InSpecificConfigurations, _name_array([cfg]))
+            if before:
+                SW.rebuild(doc)
+            raise SwError(f"SolidWorks rejected {name} = {val}: {why}. Nothing was changed.")
+        before += was
         changed[name] = val
     if doc.SketchManager.ActiveSketch is not None:
         doc.GraphicsRedraw2()  # a rebuild would close the open sketch; it solves on its own
         return {"changed": changed, "note": "The open sketch was updated; features update when it is closed."}
     SW.rebuild(doc)
-    errs = [{"feature": f.Name, "rebuild": e} for f in g.iter_features(doc) if (e := feature_error(f))]
-    return {"changed": changed, "rebuild_errors": errs}
+    return {"changed": changed, "rebuild_errors": rebuild_errors(doc)}
 
 
 @tool(DESTRUCTIVE)
 def feature_action(
     features: Annotated[list[str], Field(description="Feature names.")],
-    action: Annotated[Literal["suppress", "unsuppress", "delete"], Field(description="delete also removes the feature's absorbed sketches.")],
+    action: Annotated[Literal["suppress", "unsuppress", "delete"], Field(description=(
+        "suppress also suppresses what depends on the feature; unsuppress brings back the named features (and what they depend "
+        "on) only, and still_suppressed lists what is left; delete also removes the feature's absorbed sketches."))],
     configurations: Annotated[list[str] | None, Field(description="Suppress/unsuppress only in these configurations; default is all.")] = None,
 ) -> dict:
     """Suppress, unsuppress or delete features, or assembly components (suppression per configuration makes
@@ -232,30 +306,47 @@ def feature_action(
     doc = SW.active()
     C = SW.C
     where, names = _config_scope(doc, configurations, C.swAllConfiguration, C.swSpecifyConfiguration)
-    done = []
+    done, comp_names = [], []
     if doc_kind(doc) == "assembly" and action != "delete":
-        comps = {c.Name2: c for c in g.components(doc)}
-        if comp_names := [n for n in features if n in comps]:
-            _suppress_components(doc, comp_names, action == "suppress", configurations)
-            done += comp_names
-            features = [n for n in features if n not in comps]
+        comps = {c.Name2 for c in g.components(doc)}
+        comp_names = [n for n in features if n in comps]
+        features = [n for n in features if n not in comps]
+    if missing := [n for n in features if g.feature_by_name(doc, n) is None]:
+        raise SwError(f"No feature named {', '.join(repr(n) for n in missing)}. Use list_features to see names. Nothing was changed.")
+    if comp_names:
+        _suppress_components(doc, comp_names, action == "suppress", configurations)
+        done += comp_names
+
+    def failed(why: str) -> SwError:
+        return SwError(why + (f" Already done: {action} {', '.join(done)}." if done else ""))
+
+    held: dict[str, None] = {}
     for n in features:
         f = g.feature_by_name(doc, n)
-        if f is None:
-            raise SwError(f"No feature named '{n}'.")
         if action == "delete":
+            if f is None:  # it went with a feature deleted before it
+                done.append(n)
+                continue
             doc.ClearSelection2(True)
             f.Select2(False, 0)
             if not doc.Extension.DeleteSelection2(C.swDelete_Absorbed):
-                raise SwError(f"Could not delete {n}.")
+                raise failed(f"Could not delete {n}.")
         else:
-            state = 0 if action == "suppress" else 2  # swSuppressFeature / swUnSuppressFeature
-            if not f.SetSuppression2(state, where, names):
-                raise SwError(f"Could not {action} {n}.")
+            suppress = action == "suppress"
+            if not f.SetSuppression2(C.swSuppressFeature if suppress else C.swUnSuppressFeature, where, names):
+                raise failed(f"Could not {action} {n}.")
+            if any(bool(v) != suppress for v in f.IsSuppressed2(where, names) or []):
+                raise failed(f"SolidWorks did not {action} {n}.")
+            if not suppress:
+                held.update((k.Name, None) for k in SW.cast_all(f.GetChildren(), "IFeature") if any(k.IsSuppressed2(where, names) or []))
         done.append(n)
     doc.ClearSelection2(True)
     SW.rebuild(doc)
-    return {action: done}
+    out: dict[str, Any] = {action: done}
+    if held := [n for n in held if n not in done]:
+        out["still_suppressed"] = held
+        out["note"] = "The features in still_suppressed depend on the ones brought back; unsuppress them by name if they belong in this variant."
+    return out
 
 
 def _suppress_components(doc: Any, names: list[str], suppress: bool, configurations: list[str] | None) -> None:
@@ -271,7 +362,7 @@ def _suppress_components(doc: Any, names: list[str], suppress: bool, configurati
             for n in names:
                 comp = g.find_component(doc, n)
                 comp.SetSuppression2(state)
-                if bool(comp.IsSuppressed()) != suppress:
+                if g.is_suppressed(comp) != suppress:
                     raise SwError(f"SolidWorks did not {'suppress' if suppress else 'unsuppress'} {n} in {cfg}.")
             SW.rebuild(doc)
     finally:
@@ -289,10 +380,34 @@ def _config_scope(doc: Any, configurations: list[str] | None, all_value: int, sp
     known = _config_names(doc)
     if missing := [c for c in configurations if c not in known]:
         raise SwError(f"No configuration named {missing}. Configurations: {known}")
+    return specific_value, _name_array(configurations)
+
+
+def _name_array(names: list[str]) -> Any:
+    """Configuration names for SolidWorks: they must go as a BSTR array, a plain list quietly does nothing."""
     import pythoncom
     from win32com.client import VARIANT
 
-    return specific_value, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, list(configurations))
+    return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, list(names))
+
+
+def _value_in(d: Any, configuration: str | None) -> float | None:
+    """A dimension's value (m, rad or a count) in a configuration, or in the active one."""
+    C = SW.C
+
+    def first(v: Any) -> float | None:
+        return (list(v) or [None])[0] if isinstance(v, (tuple, list)) else v
+
+    here = first(d.GetSystemValue3(C.swThisConfiguration, None))
+    if configuration is None:
+        return here
+    which = (C.swSpecifyConfiguration, _name_array([configuration]))
+    if v := first(d.GetSystemValue3(*which)):
+        return v
+    # for a configuration that is not active it also gives 0 when the value is the same in all of them; GetValue3 knows
+    # it, in the units of the document
+    shown, shown_here = first(d.GetValue3(*which)), first(d.GetValue3(C.swThisConfiguration, None))
+    return shown * here / shown_here if shown and here and shown_here else v
 
 
 @tool(DESTRUCTIVE, changes=lambda a: a["action"] != "list")
@@ -360,17 +475,19 @@ def rebuild(force: Annotated[bool, Field(description="Rebuild every feature, not
     """Rebuild the model and report features with errors."""
     doc = SW.active()
     ok = doc.ForceRebuild3(False) if force else SW.rebuild(doc)
-    errs = [{"feature": f.Name, "rebuild": e} for f in g.iter_features(doc) if (e := feature_error(f))]
+    errs = rebuild_errors(doc)
     return {"ok": bool(ok) and not errs, "rebuild_errors": errs}
 
 
 @tool(READ_ONLY)
 def mass_properties() -> dict:
     """Mass, volume, surface area, centre of mass and inertia (about the centre of mass, aligned with
-    the model axes) using the assigned material. Units: kg, mm, kg*mm^2."""
+    the model axes) of the whole part or assembly, hidden bodies and components included, using the assigned material.
+    Units: kg, mm, kg*mm^2. Ixy, Ixz and Iyz are the elements of the inertia tensor: Ixy = -sum(x*y*dm)."""
     doc = SW.active()
     if doc_kind(doc) == "drawing":
         raise SwError("Open the part or assembly, not the drawing.")
+    doc.ClearSelection2(True)  # the result covers only what is selected, if anything is
     mp = SW.cast(doc.Extension.CreateMassProperty2(), "IMassProperty2")
     if mp is None:
         raise SwError("SolidWorks could not compute mass properties (no solid bodies?).")
@@ -378,6 +495,9 @@ def mass_properties() -> dict:
     C = SW.C
     moi = list(mp.GetMomentOfInertia(C.swMassPropertyMomentAboutCenterOfMass) or [])
     k = 1e6  # kg*m^2 -> kg*mm^2
+    # a document option decides whether SolidWorks gives the products as sum(x*y*dm) or with the tensor's minus sign
+    positive = doc.Extension.GetUserPreferenceToggle(C.swUsePositiveInertiaTensorNotation, C.swDetailingNoOptionSpecified)
+    p = -k if positive else k
     out = {
         "mass_kg": round(mp.Mass, 6),
         "volume_mm3": round(mp.Volume * 1e9, 3),
@@ -385,9 +505,10 @@ def mass_properties() -> dict:
         "density_kg_m3": round(mp.Density, 3),
         "center_of_mass_mm": [round(to_mm(c), 4) for c in mp.CenterOfMass],
         "inertia_at_com_kg_mm2": {
-            "Ixx": round(moi[0] * k, 4), "Ixy": round(moi[1] * k, 4), "Ixz": round(moi[2] * k, 4),
-            "Iyy": round(moi[4] * k, 4), "Iyz": round(moi[5] * k, 4), "Izz": round(moi[8] * k, 4),
+            "Ixx": round(moi[0] * k, 4), "Ixy": round(moi[1] * p, 4) + 0.0, "Ixz": round(moi[2] * p, 4) + 0.0,
+            "Iyy": round(moi[4] * k, 4), "Iyz": round(moi[5] * p, 4) + 0.0, "Izz": round(moi[8] * k, 4),
         } if len(moi) == 9 else None,
+        "products_convention": "tensor elements: Ixy = -sum(x*y*dm)",
         "principal_moments_kg_mm2": [round(v * k, 4) for v in (mp.PrincipalMomentsOfInertia or [])],
     }
     if doc_kind(doc) == "part":
@@ -401,34 +522,53 @@ def mass_properties() -> dict:
 
 @tool(READ_ONLY)
 def bounding_box() -> dict:
-    """Axis-aligned bounding box of the part or assembly (stock size), mm."""
+    """Exact axis-aligned bounding box of the visible bodies of the part or assembly (stock size), mm. An exploded
+    assembly is measured as assembled."""
     doc = SW.active()
     kind = doc_kind(doc)
+    hidden: list[str] = []
     if kind == "part":
-        box = SW.part(doc).GetPartBox(True)
+        found = [(b, None) for b in g.bodies(doc) + g.surface_bodies(doc)]
+        hidden = [b.Name for b in g.bodies(doc, hidden=True) if not b.Visible]
     elif kind == "assembly":
-        box = SW.assembly(doc).GetBox(0)
+        found = []
+        for c in sorted(g.components(doc), key=lambda c: c.Name2.count("/")):  # parents first: their parts are hidden with them
+            if g.is_suppressed(c):
+                continue
+            if c.IsHidden(False) or any(c.Name2.startswith(h + "/") for h in hidden):
+                hidden.append(c.Name2)
+                continue
+            solid_and_sheet = [b for t in (0, 1) for b in SW.cast_all(c.GetBodies2(t), "IBody2") if b.Visible]
+            if solid_and_sheet:
+                xf = g.Placement(c, assembled=True)
+                found += [(b, xf) for b in solid_and_sheet]
     else:
         raise SwError("Bounding box needs a part or assembly.")
-    lo, hi = [to_mm(c) for c in box[0:3]], [to_mm(c) for c in box[3:6]]
-    return {"min": lo, "max": hi, "size": [round(b - a, 4) for a, b in zip(lo, hi)]}
+    box = _extent(found)
+    if box is None:
+        raise SwError(f"{doc.GetTitle()} has no visible bodies to measure.")
+    lo, hi = [[round(to_mm(c), 4) + 0.0 for c in side] for side in box]
+    out: dict[str, Any] = {"min": lo, "max": hi, "size": [round(b - a, 4) for a, b in zip(lo, hi)]}
+    if hidden:
+        out["hidden_left_out"] = hidden
+    return out
 
 
 @tool(READ_ONLY)
 def check_geometry() -> dict:
-    """Validate the solid bodies (faults such as bad faces, gaps or self-intersections) and the
-    rebuild state. Run before release or export."""
+    """Validate the solid bodies, hidden ones included (faults such as bad faces, gaps or self-intersections), and
+    the rebuild state. Run before release or export."""
     doc = SW.active("part")
-    bodies = g.bodies(doc)
+    bodies = g.bodies(doc, hidden=True)
     report = []
     for b in bodies:
         fe = SW.cast(b.Check3, "IFaultEntity")
         n = fe.Count if fe is not None else 0
-        row = {"body": b.Name, "faults": n}
+        row = {"body": b.Name, "faults": n, **({} if b.Visible else {"hidden": True})}
         if n:
             row["codes"] = [fe.ErrorCode(i) for i in range(min(n, 20))]
         report.append(row)
-    errs = [{"feature": f.Name, "rebuild": e} for f in g.iter_features(doc) if (e := feature_error(f))]
+    errs = rebuild_errors(doc)
     ok = all(r["faults"] == 0 for r in report) and not errs
     return {"ok": ok, "solid_bodies": len(bodies), "bodies": report, "rebuild_errors": errs}
 
@@ -437,14 +577,17 @@ def check_geometry() -> dict:
 def measure(
     refs: Annotated[list[str], Field(description="One or two entity references (faces, edges, planes, axes).")],
 ) -> dict:
-    """Measure entities: distance (minimum and centre-to-centre), normal distance, angle, length,
-    radius and area, whatever applies to the selection. Values in mm, mm^2 and degrees."""
+    """Measure entities: distance (distance_mm is the minimum, the clearance between two holes or shafts;
+    center_distance_mm goes from centre to centre), normal distance, angle, length, radius and area, whatever applies to
+    the selection. Values in mm, mm^2 and degrees."""
+    if len(refs) not in (1, 2):
+        raise SwError("measure takes one or two references.")
     doc = SW.active()
     doc.ClearSelection2(True)
     for r in refs:
         g.resolve(doc, r).select(doc, append=True)
     m = SW.cast(doc.Extension.CreateMeasure(), "IMeasure")
-    m.ArcOption = 0
+    m.ArcOption = SW.C.swMeasureArcCircle_MinimumDistance  # or circles and cylinders are measured from their centres
     if not m.Calculate(None):
         doc.ClearSelection2(True)
         raise SwError("SolidWorks could not measure that selection.")
@@ -460,6 +603,8 @@ def measure(
         if v is not None and v != -1:
             out[key] = round(conv(v), 4)
     doc.ClearSelection2(True)
+    if doc_kind(doc) == "assembly" and doc.IsExploded():
+        out["warning"] = "The assembly is exploded and was measured that way; collapse it with exploded_view(show=False) for real clearances."
     return out
 
 
@@ -472,7 +617,7 @@ def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
 
     SolidWorks' zoom to fit also frames hidden reference geometry, so a model away from the origin ends up
     small and off-centre. The background is a vertical gradient, so a pixel unlike both edge pixels of its
-    row belongs to the model.
+    row belongs to the model; a carbon part is hardly lighter than the dark end of the gradient, so little counts.
     """
     from PIL import Image as PILImage
     from PIL import ImageChops
@@ -481,7 +626,7 @@ def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
     left = im.crop((0, 0, 1, h)).resize((w, h))
     right = im.crop((w - 1, 0, w, h)).resize((w, h))
     diff = ImageChops.darker(ImageChops.difference(im, left), ImageChops.difference(im, right)).convert("L")
-    box = diff.point(lambda v: 255 if v > 24 else 0).getbbox()
+    box = diff.point(lambda v: 255 if v > 4 else 0).getbbox()
     if box is None:
         return im.resize((width, height), PILImage.LANCZOS)
     x0, y0, x1, y1 = box
@@ -581,16 +726,72 @@ def _stack_model(doc_holder: list) -> Any:
     return doc_holder[0]
 
 
+# what each kind of contributor may say, besides what all of them may
+_STACK_KEYS = {"gdt": {"gdt", "tolerance", "bonus"}, "dimension": {"dimension", "plus", "minus"}, "nominal": {"nominal", "plus", "minus"}}
+_STACK_COMMON = {"name", "direction", "angle", "sensitivity", "distribution", "unit"}
+
+
+def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, float] | None) -> tuple[float, float] | None:
+    """Refuse keys the stack would not read (a misspelt limit would make every check pass), and give the limits."""
+    for i, ct in enumerate(contributors):
+        kind = next((k for k in _STACK_KEYS if k in ct), None)
+        if kind is None:
+            raise SwError(f"contributors[{i}] needs dimension, nominal or gdt.")
+        if extra := sorted(set(ct) - _STACK_COMMON - _STACK_KEYS[kind]):
+            raise SwError(f"contributors[{i}]: a {kind} contributor has no {', '.join(extra)}; it takes "
+                          f"{', '.join(sorted(_STACK_KEYS[kind]))} and {', '.join(sorted(_STACK_COMMON))}.")
+    if not requirement:
+        return None
+    if extra := sorted(set(requirement) - {"min", "max"}):
+        raise SwError(f"requirement has no {', '.join(extra)}; give min and/or max.")
+    limits = (requirement.get("min", -math.inf), requirement.get("max", math.inf))
+    if limits[0] > limits[1]:
+        raise SwError(f"requirement: min {limits[0]:g} is above max {limits[1]:g}.")
+    return limits
+
+
+def _given_limits(ct: dict[str, Any]) -> tuple[float, float]:
+    return float(ct.get("plus", 0)), abs(float(ct.get("minus", ct.get("plus", 0))))
+
+
+def _toleranced(dim: Any, where: str, read_tolerance: bool = True) -> tuple[float, float, float, str]:
+    """Nominal, plus and minus of a model dimension, and their unit: mm, deg or count."""
+    C = SW.C
+    kind = dim.GetType()
+    conv, unit = {C.swDimensionParamTypeDoubleAngular: (to_deg, "deg"), C.swDimensionParamTypeDoubleLinear: (to_mm, "mm")}.get(kind, (float, "count"))
+    nominal = conv(dim.SystemValue)
+    tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
+    t = tol.Type if tol is not None else C.swTolNONE
+    if not read_tolerance or t in (C.swTolNONE, C.swTolBASIC):
+        return nominal, 0.0, 0.0, unit
+    ask = "Give its limits here with plus and minus."
+    if t in (C.swTolMIN, C.swTolMAX):
+        raise SwError(f"{where} is toleranced {'MIN' if t == C.swTolMIN else 'MAX'}, which limits it on one side only. {ask}")
+    if t in (C.swTolBLOCK, getattr(C, "swTolGeneral", -1)):  # GetMaxValue would give what an earlier tolerance left behind
+        plus, minus = conv(tol.GetMaxValue2()[1]), -conv(tol.GetMinValue2()[1])
+        if not (plus or minus):
+            raise SwError(f"{where} takes a general tolerance that SolidWorks does not give as numbers. {ask}")
+        return nominal, plus, minus, unit
+    # a fit (H7, g6) gives its deviations for the size here too; only the plus side of a symmetric tolerance counts
+    plus = conv(tol.GetMaxValue())
+    minus = plus if t == C.swTolSYMMETRIC else -conv(tol.GetMinValue())
+    fit = tol.GetHoleFitValue() or tol.GetShaftFitValue() if t in (C.swTolFIT, C.swTolFITWITHTOL, C.swTolFITTOLONLY) else ""
+    if fit and not (plus or minus):
+        raise SwError(f"SolidWorks gives no limits for the fit {fit} of {where}. {ask}")
+    return nominal, plus, minus, unit
+
+
 @tool(READ_ONLY)
 def tolerance_stack(
     contributors: Annotated[list[dict[str, Any]], Field(min_length=1, description=(
-        "The chain, each {dimension: 'D1@Sketch1', direction: 1 | -1} (nominal and tolerance read from the model; set "
-        "tolerances with view_dimensions), {nominal, plus, minus, direction} in mm (minus as a positive number), or a "
+        "The chain, each {dimension: 'D1@Sketch1', direction: 1 | -1} (nominal and tolerance read from the model, fits such as "
+        "H7 included; set tolerances with view_dimensions, or give plus and minus here), {nominal, plus, minus, direction} in mm (minus as a positive number), or a "
         "geometric tolerance {gdt: 'position' | 'profile' | 'runout' | 'concentricity' | 'symmetry' | 'flatness' | ..., "
         "tolerance: zone mm, bonus: extra zone at MMC mm, direction} (counted as +/- half the zone about nominal). "
         "direction is +1 where the contributor adds to the result and -1 where it takes away. For 2D and 3D stacks give "
         "angle: degrees between the contributor and the result's direction (it counts cos(angle)), or sensitivity: the "
-        "partial derivative of the result with respect to the contributor (it replaces direction)."))],
+        "partial derivative of the result with respect to the contributor (it replaces direction). An angular dimension is "
+        "in degrees and needs sensitivity (mm per degree) or an expression."))],
     requirement: Annotated[dict[str, float] | None, Field(description="Allowed result {min, max} in mm (e.g. a clearance), to check against.")] = None,
     expression: Annotated[str | None, Field(description=(
         "Non-linear result as a formula of the contributors' names, e.g. 'L * cos(radians(theta)) - gap' (numbers, + - * / **, "
@@ -604,7 +805,9 @@ def tolerance_stack(
     2D and 3D stacks are linearised with each contributor's angle or sensitivity, and position, profile and other
     geometric tolerances (with MMC bonus) count as their zones. With an expression the result can be any formula of
     the contributors (linkages, angles, radii): sensitivities are derived from it and a Monte Carlo run gives the
-    spread and the fraction inside the requirement."""
+    spread and the fraction inside the requirement; worst_case is then the range found by a numerical search over all
+    contributors within their limits."""
+    limits = _check_stack(contributors, requirement)
     holder: list = []
     rows, chain = [], []
     for i, ct in enumerate(contributors):
@@ -624,30 +827,40 @@ def tolerance_stack(
             zone = float(ct.get("tolerance", 0)) + float(ct.get("bonus", 0))
             if zone <= 0:
                 raise SwError(f"contributors[{i}]: give the {kind} tolerance zone (mm).")
-            nominal, plus, minus = 0.0, zone / 2, zone / 2
+            nominal, plus, minus, unit = 0.0, zone / 2, zone / 2, "mm"
             label = ct.get("name") or f"{kind} {zone:g}"
         elif "dimension" in ct:
             doc = _stack_model(holder)
             dim = doc.Parameter(str(ct["dimension"]))
             if dim is None:
                 raise SwError(f"contributors[{i}]: no dimension '{ct['dimension']}' in {doc.GetTitle()} (names as in the dimensions tool).")
-            dim = SW.cast(dim, "IDimension")
-            nominal = to_mm(dim.SystemValue)
-            tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
-            plus = minus = 0.0
-            if tol is not None and tol.Type not in (SW.C.swTolNONE, SW.C.swTolBASIC):
-                plus, minus = to_mm(tol.GetMaxValue()), -to_mm(tol.GetMinValue())
             label = str(ct["dimension"])
+            given = "plus" in ct or "minus" in ct
+            nominal, plus, minus, unit = _toleranced(SW.cast(dim, "IDimension"), label, not given)
+            if given:
+                plus, minus = _given_limits(ct)
         else:
-            if "nominal" not in ct:
-                raise SwError(f"contributors[{i}] needs dimension, nominal or gdt.")
-            nominal, plus, minus = float(ct["nominal"]), float(ct.get("plus", 0)), abs(float(ct.get("minus", ct.get("plus", 0))))
+            nominal, (plus, minus), unit = float(ct["nominal"]), _given_limits(ct), str(ct.get("unit", "mm"))
             label = ct.get("name") or f"#{i + 1}"
+        if plus < -minus:
+            raise SwError(f"contributors[{i}]: the upper limit (plus {plus:g}) is below the lower one (minus {minus:g}).")
+        if unit != "mm" and not expression and "sensitivity" not in ct:
+            raise SwError(f"contributors[{i}]: {label} is {'an angle' if unit == 'deg' else 'a ' + unit}, not a length: give its sensitivity "
+                          f"(mm of result per {unit}), or an expression that uses it.")
         chain.append((nominal, plus, minus, sens))
         row = {"name": label, "direction": d, "nominal": round(nominal, 4), "plus": round(plus, 4), "minus": round(minus, 4)}
+        if unit != "mm":
+            row["unit"] = unit
         if sens != d:
             row["sensitivity"] = round(sens, 6)
         rows.append(row)
+
+    def band(v: tuple[float, float]) -> list[float]:
+        return [round(x, 4) + 0.0 for x in v]
+
+    warnings = []
+    if untoleranced := [str(ct.get("name") or r["name"]) for ct, r in zip(contributors, rows) if r["plus"] == 0 and r["minus"] == 0]:
+        warnings.append(f"No tolerance on {', '.join(untoleranced)}; they count as exact.")
     if expression:
         names = [str(ct.get("name") or "") for ct in contributors]
         if not all(n.isidentifier() for n in names) or len(set(names)) != len(names):
@@ -655,29 +868,30 @@ def tolerance_stack(
         dists = [str(ct.get("distribution", "normal")).lower() for ct in contributors]
         if any(d not in ("normal", "uniform") for d in dists):
             raise SwError("distribution must be normal or uniform.")
-        req = (requirement.get("min", -math.inf), requirement.get("max", math.inf)) if requirement else None
-        fs = shapes.formula_stack(expression, {n: (c[0], c[1], c[2], d) for n, c, d in zip(names, chain, dists)}, samples, 1, req)
+        fs = shapes.formula_stack(expression, {n: (c[0], c[1], c[2], d) for n, c, d in zip(names, chain, dists)}, samples, 1, limits)
         for row, n in zip(rows, names):
             row["name"] = n
             row["sensitivity"] = round(fs["sensitivity"][n], 6)
             row.pop("direction", None)
         mc = {k: (round(v, 6) if isinstance(v, float) else v) for k, v in fs["monte_carlo"].items()}
-        out_f: dict[str, Any] = {"expression": expression, "contributors": rows, "nominal": round(fs["nominal"], 4), "mean": round(fs["mean"], 4),
-                                 "worst_case": [round(v, 4) for v in fs["worst_case"]], "rss": [round(v, 4) for v in fs["rss"]], "monte_carlo": mc}
-        if req:
-            out_f["worst_case_ok"] = req[0] <= fs["worst_case"][0] and fs["worst_case"][1] <= req[1]
-            out_f["rss_ok"] = req[0] <= fs["rss"][0] and fs["rss"][1] <= req[1]
-        return out_f
-    r = shapes.tolerance_stack(chain)
-    out: dict[str, Any] = {"contributors": rows, "nominal": round(r["nominal"], 4), "mean": round(r["mean"], 4),
-                           "worst_case": [round(v, 4) for v in r["worst_case"]], "rss": [round(v, 4) for v in r["rss"]]}
-    untoleranced = [x["name"] for x in rows if x["plus"] == 0 and x["minus"] == 0]
-    if untoleranced:
-        out["warning"] = f"No tolerance on {', '.join(untoleranced)}; they count as exact."
-    if requirement:
-        lo, hi = requirement.get("min", -math.inf), requirement.get("max", math.inf)
-        out["worst_case_ok"] = lo <= r["worst_case"][0] and r["worst_case"][1] <= hi
-        out["rss_ok"] = lo <= r["rss"][0] and r["rss"][1] <= hi
+        out: dict[str, Any] = {"expression": expression, "contributors": rows, "nominal": round(fs["nominal"], 4) + 0.0,
+                               "mean": round(fs["mean"], 4) + 0.0, "worst_case": band(fs["worst_case"]), "rss": band(fs["rss"]), "monte_carlo": mc}
+        rss_ok = limits is not None and shapes.within(fs["rss"], limits)
+        if fs["nonlinear"]:
+            out["worst_case_linear"] = band(fs["worst_case_linear"])
+            warnings.append("The result is not linear within the tolerances, so sensitivity, rss and worst_case_linear are rough "
+                            "estimates: rely on worst_case and monte_carlo (p00135 to p99865 is its 99.73 % range).")
+            rss_ok = rss_ok and shapes.within((fs["monte_carlo"]["p00135"], fs["monte_carlo"]["p99865"]), limits)
+        worst = fs["worst_case"]
+    else:
+        r = shapes.tolerance_stack(chain)
+        out = {"contributors": rows, "nominal": round(r["nominal"], 4) + 0.0, "mean": round(r["mean"], 4) + 0.0,
+               "worst_case": band(r["worst_case"]), "rss": band(r["rss"])}
+        worst, rss_ok = r["worst_case"], limits is not None and shapes.within(r["rss"], limits)
+    if warnings:
+        out["warning"] = " ".join(warnings)
+    if limits:
+        out["worst_case_ok"], out["rss_ok"] = shapes.within(worst, limits), rss_ok
     return out
 
 
@@ -686,71 +900,90 @@ def configuration_table(
     rows: Annotated[list[dict[str, Any]] | None, Field(description=(
         "One row per configuration: {config: '-001', description, dimensions: {'D1@Sketch1': 50}, suppress: ['Cut-Extrude2'], "
         "unsuppress: [...], properties: {'PartNo': 'BRK-1001-001'}}. Missing configurations are created. Omit rows to read the table."))] = None,
-    columns: Annotated[list[str] | None, Field(description="Dimensions to report for every configuration (default: those named in rows).")] = None,
+    columns: Annotated[list[str] | None, Field(description="More dimensions to report for every configuration, besides those named in rows.")] = None,
     export_csv: Annotated[str | None, Field(description="Also write the table to this .csv file (configuration, then one column per dimension).")] = None,
 ) -> dict:
     """Tabulated configurations, the working part of a design table without Excel: build or update dash-numbered
     variants from rows of dimension values, suppressed features and properties, then read every configuration's
-    values back. Use it for part families (lengths, hole counts, thicknesses) and tabulated drawings."""
-    import pythoncom
-    from win32com.client import VARIANT
-
+    values back. Use it for part families (lengths, hole counts, thicknesses) and tabulated drawings. The configuration
+    that was active stays active."""
     from .tools_doc import custom_properties
 
     doc = SW.active()
     if doc_kind(doc) == "drawing":
         raise SwError("Configurations belong to parts and assemblies.")
     C = SW.C
-    existing = set(doc.GetConfigurationNames() or [])
+    rows = rows or []
+    csv_file = app().path(export_csv, suffixes=(".csv",)) if export_csv else None
+    cols = list(dict.fromkeys([*(columns or []), *(k for row in rows for k in (row.get("dimensions") or {}))]))
+    if missing := [n for n in cols if doc.Parameter(n) is None]:  # everything the rows name is looked up before any is applied
+        raise SwError(f"No dimension named {', '.join(repr(n) for n in missing)}. Use dimensions() to list them.")
+    comps = {c.Name2 for c in g.components(doc)} if doc_kind(doc) == "assembly" else set()
+    for i, row in enumerate(rows):
+        if not str(row.get("config") or "").strip():
+            raise SwError(f"rows[{i}] needs config (the configuration name).")
+        for k, v in (row.get("dimensions") or {}).items():
+            try:
+                float(v)
+            except (TypeError, ValueError):
+                raise SwError(f"rows[{i}]: {k} must be a number, not {v!r}.") from None
+        if missing := [n for k in ("suppress", "unsuppress") for n in row.get(k) or [] if n not in comps and g.feature_by_name(doc, n) is None]:
+            raise SwError(f"rows[{i}]: no feature named {', '.join(repr(n) for n in missing)}.")
+    existing = set(_config_names(doc))
+    cm = SW.cast(doc.ConfigurationManager, "IConfigurationManager")
+    active = lambda: SW.cast(cm.ActiveConfiguration, "IConfiguration").Name
     # SolidWorks copies the active configuration into a new one; start every new row from the configuration
     # that was active when the table was applied, not from the previous row's
-    base = SW.cast(doc.ConfigurationManager.ActiveConfiguration, "IConfiguration").Name
-    for i, row in enumerate(rows or []):
-        name = str(row.get("config") or "").strip()
-        if not name:
-            raise SwError(f"rows[{i}] needs config (the configuration name).")
-        if name not in existing:
-            if SW.cast(doc.ConfigurationManager.ActiveConfiguration, "IConfiguration").Name != base:
-                configurations(action="activate", name=base)
-            configurations(action="add", name=name, description=row.get("description"))
-            existing.add(name)
-        if row.get("dimensions"):
-            set_dimensions(values={k: float(v) for k, v in row["dimensions"].items()}, configurations=[name])
-        for key, act in (("suppress", "suppress"), ("unsuppress", "unsuppress")):
-            if row.get(key):
-                feature_action(features=list(row[key]), action=act, configurations=[name])
-        if row.get("properties"):
-            custom_properties(set={k: str(v) for k, v in row["properties"].items()}, configuration=name)
-    cols = list(columns or dict.fromkeys(k for row in rows or [] for k in (row.get("dimensions") or {})))
+    base = active()
+    applied: list[str] = []
+    try:
+        for row in rows:
+            name = str(row["config"]).strip()
+            if name not in existing:
+                if active() != base:
+                    configurations(action="activate", name=base)
+                configurations(action="add", name=name, description=row.get("description"))
+                existing.add(name)
+            elif row.get("description") is not None:
+                SW.cast(doc.GetConfigurationByName(name), "IConfiguration").Description = str(row["description"])
+            if row.get("dimensions"):
+                set_dimensions(values={k: float(v) for k, v in row["dimensions"].items()}, configurations=[name])
+            for act in ("suppress", "unsuppress"):
+                if row.get(act):
+                    feature_action(features=list(row[act]), action=act, configurations=[name])
+            if row.get("properties"):
+                custom_properties(set={k: str(v) for k, v in row["properties"].items()}, configuration=name)
+            applied.append(name)
+    except SwError as e:
+        raise SwError(f"Row {name}: {e} " + (f"Rows applied before it: {', '.join(applied)}. " if applied else "")
+                      + f"Correct the row and send it again{'; ' + name + ' exists by now and is updated then' if name in existing else ''}.") from None
+    finally:
+        if active() != base:
+            configurations(action="activate", name=base)
     names = list(doc.GetConfigurationNames() or [])
     table = []
     for cfg in names:
         line: dict[str, Any] = {"config": cfg}
         for col in cols:
-            d = doc.Parameter(col)
-            if d is None:
-                raise SwError(f"No dimension named '{col}'.")
-            d = SW.cast(d, "IDimension")
-            # the configuration names must go as a BSTR array; a plain list quietly returns nothing
-            v = list(d.GetSystemValue3(C.swSpecifyConfiguration, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, [cfg])) or [None])[0]
+            d = SW.cast(doc.Parameter(col), "IDimension")
+            v = _value_in(d, cfg)
             kind = d.GetType()
             line[col] = None if v is None else round(to_deg(v) if kind == C.swDimensionParamTypeDoubleAngular else (to_mm(v) if kind == C.swDimensionParamTypeDoubleLinear else v), 6)
         table.append(line)
     mismatch = []
-    for row in rows or []:
+    for row in rows:
         got = next(t for t in table if t["config"] == str(row["config"]).strip())
         mismatch += [f"{got['config']} {k}: {got[k]} instead of {v}" for k, v in (row.get("dimensions") or {}).items() if got.get(k) is None or abs(got[k] - float(v)) > 1e-6]
     if mismatch:
         raise SwError("The configurations did not take these values: " + "; ".join(mismatch))
-    out: dict[str, Any] = {"configurations": table}
-    if export_csv:
+    out: dict[str, Any] = {"active": base, "configurations": table}
+    if csv_file:
         import csv
 
-        p = app().path(export_csv, suffixes=(".csv",))
-        with p.open("w", newline="", encoding="utf-8") as fh:
+        with csv_file.open("w", newline="", encoding="utf-8") as fh:
             w = csv.writer(fh)
             w.writerow(["config", *cols])
             for t in table:
                 w.writerow([t["config"], *[t[c] for c in cols]])
-        out["exported"] = str(p)
+        out["exported"] = str(csv_file)
     return out

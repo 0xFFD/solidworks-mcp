@@ -52,6 +52,11 @@ def components(doc: Any) -> list[Any]:
     return SW.cast_all(asm.GetComponents(False), "IComponent2")
 
 
+def is_suppressed(comp: Any) -> bool:
+    """IComponent2.IsSuppressed also answers True for a lightweight component, which is there and has mass."""
+    return comp.GetSuppression2() == SW.C.swComponentSuppressed
+
+
 def find_component(doc: Any, name: str) -> Any:
     if doc_kind(doc) != "assembly":
         raise SwError(f"Component references like '{name}/...' only work in an assembly.")
@@ -83,11 +88,12 @@ class Placement:
     """Component placement in its assembly (IComponent2.Transform2): local -> assembly coordinates.
 
     Bodies returned by IComponent2.GetBodies2 are in the component's own coordinates, so points and
-    directions are mapped through this transform for output and back for point look-ups.
+    directions are mapped through this transform for output and back for point look-ups. While an exploded view is
+    shown this is the exploded position, as on the screen; `assembled` gives the position the mates hold instead.
     """
 
-    def __init__(self, comp: Any):
-        arr = list(SW.cast(comp.Transform2, "IMathTransform").ArrayData)
+    def __init__(self, comp: Any, assembled: bool = False):
+        arr = list(SW.cast(comp.GetSpecificTransform(True) if assembled else comp.Transform2, "IMathTransform").ArrayData)
         self.R = [arr[0:3], arr[3:6], arr[6:9]]
         self.T = arr[9:12]
         self.s = arr[12] or 1.0
@@ -288,6 +294,18 @@ def iter_features(doc: Any):
     while f is not None:
         yield f
         f = SW.cast(f.GetNextFeature(), "IFeature")
+
+
+def mates(doc: Any) -> list[Any]:
+    """The mates of an assembly, as features: iter_features gives only the group that holds them."""
+    out = []
+    for f in iter_features(doc):
+        if f.GetTypeName2() == "MateGroup":
+            sub = SW.cast(f.GetFirstSubFeature(), "IFeature")
+            while sub is not None:
+                out.append(sub)
+                sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
+    return out
 
 
 def default_plane(doc: Any, which: str) -> Any:
