@@ -6,6 +6,7 @@ import contextlib
 import math
 import re
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -63,9 +64,9 @@ def _length_text(value: float, unit: tuple[float, str]) -> str:
 
 
 def _delete(doc: Any, *things: Any) -> bool:
-    """Take annotations (symbols, frames, tables), sketch segments, views or features off the document again, with what
-    they absorbed: a section view's cutting line, the circle of a detail or a break-out. A thing that is gone already is
-    passed over."""
+    """Take annotations (symbols, frames, tables), sketch segments, drawing or annotation views or features off the document
+    again, with what they absorbed: a section view's cutting line, the circle of a detail or a break-out. A thing that is
+    gone already is passed over."""
     import pythoncom
 
     data = SW.cast(SW.cast(doc.SelectionManager, "ISelectionMgr").CreateSelectData(), "ISelectData")
@@ -76,6 +77,8 @@ def _delete(doc: Any, *things: Any) -> bool:
                 seg.Select4(True, None)
             elif (view := SW.try_cast(t, "IView")) is not None:
                 doc.Extension.SelectByID2(view.Name, "DRAWINGVIEW", 0, 0, 0, True, 0, None, 0)
+            elif SW.try_cast(t, "IAnnotationView") is not None:  # little of IFeature works on one but its name
+                doc.Extension.SelectByID2(SW.cast(t, "IFeature").Name, "ANNVIEW", 0, 0, 0, True, 0, None, 0)
             elif (feature := SW.try_cast(t, "IFeature")) is not None:
                 feature.Select2(True, 0)
             else:
@@ -548,16 +551,30 @@ def annotation_views(
         raise SwError(f"No annotation named {', '.join(missing)}. Annotations: {sorted(by_name)}")
     from .tools_features import _dispatch_array
 
+    def names(view: Any) -> list[str]:
+        return sorted(SW.cast(x, "IAnnotation").GetName() for x in view.Annotations or [])
+
+    wanted = sorted(set(annotations or []))
+    were = [(w, names(w)) for w in SW.cast_all(ext.AnnotationViews or [], "IAnnotationView")]
     v = ext.InsertAnnotationView(getattr(SW.C, _VIEW_DIRS[direction]), None, False, None, 0)
     if v is None:
         raise SwError("SolidWorks could not create the annotation view.")
     v = SW.cast(v, "IAnnotationView")
-    if annotations and not v.MoveAnnotations(_dispatch_array([by_name[n] for n in annotations])):
-        raise SwError("SolidWorks could not move the annotations into the new view (they must face that direction's plane).")
-    doc.GraphicsRedraw2()
-    held = sorted(SW.cast(x, "IAnnotation").GetName() for x in (v.Annotations or []))
-    if sorted(annotations or []) != held:
-        raise SwError(f"The new view holds {held} instead of {sorted(annotations or [])}.")
+    try:
+        moved = not wanted or v.MoveAnnotations(_dispatch_array([by_name[n] for n in wanted]))
+        doc.GraphicsRedraw2()
+        held = names(v)
+        if not moved or held != wanted:
+            stayed = ", ".join(n for n in wanted if n not in held) or "the annotations"
+            raise SwError(f"SolidWorks did not move {stayed} into the view from the {direction}: they must face that direction.")
+    except Exception as e:
+        for w, held in were:  # first the annotations, which would go with the view
+            if back := [by_name[n] for n in held if n in wanted]:
+                w.MoveAnnotations(_dispatch_array(back))
+        _delete(doc, v)
+        if len(ext.AnnotationViews or []) > len(were):
+            raise SwError(f"{e} The new annotation view could not be deleted and is still on the model.") from e
+        raise
     return {"direction": direction, "annotations": held, "views": views()}
 
 
@@ -1728,8 +1745,7 @@ def edit_view(
         configuration = _configuration(_view_model(v), configuration)
     before = {row["name"]: {**row, **_view_facts(_view(drw, row["name"]))} for row in _views(drw)}
     was_configuration, was_exploded, was_tangent = v.ReferencedConfiguration, bool(v.IsExploded()), v.GetDisplayTangentEdges2()
-    undo: list[Any] = []
-    try:
+    with _undone(doc) as undo:
         if configuration:
             undo.append(lambda: _show_configuration(v, was_configuration))
             _show_configuration(v, configuration)
@@ -1757,13 +1773,7 @@ def edit_view(
             doc.ForceRebuild3(True)
         marks = _add_center_marks(doc, v, center_marks) if center_marks else []
         undo.append(lambda: _delete(doc, *marks) if marks else None)
-        lines = _add_centerlines(doc, drw, v, centerlines) if centerlines else []
-    except Exception:
-        for step in reversed(undo):
-            with contextlib.suppress(Exception):
-                step()
-        doc.ForceRebuild3(True)
-        raise
+        lines, without = _add_centerlines(doc, drw, v, centerlines) if centerlines else ([], [])
     after = {row["name"]: {**row, **_view_facts(_view(drw, row["name"]))} for row in _views(drw)}
     mine = after.pop(v.Name)  # a detail view has its scale in its name
     out: dict[str, Any] = {"view": mine.pop("name"), **mine}
@@ -1772,16 +1782,22 @@ def edit_view(
     if hit := _in_the_way(v, drw):
         out["overlaps"] = hit
         out["warning"] = f"The view overlaps {', '.join(hit)}; move it with position, or give it a smaller scale."
+    notes = []
     if center_marks:
         out["center_marks"] = {"added": len(marks), "total": len(_center_marks(v))}
     if centerlines:
         out["centerlines"] = {"added": len(lines), "total": v.GetCenterLineCount()}
         if not out["centerlines"]["total"]:
-            out["note"] = "No hole or cylinder is visible from the side in this view; name the face of a hidden one, or show hidden lines first."
+            notes.append("No hole or cylinder is visible from the side in this view; name the face of a hidden one, or show hidden lines first.")
+        elif without:
+            out["centerlines"]["without"] = without
+            notes.append(f"No centreline was made for {', '.join(without)}, not seen from the side in this view.")
         elif not lines:
-            out["note"] = "No centreline was added: these have one already, or are not seen from the side in this view."
+            notes.append("No centreline was added: these have one already, or are not seen from the side in this view.")
     if mine["scale"] != before[view]["scale"] and _view_dims(v):
-        out["note"] = "The dimensions kept their text size at the new scale; view_dimensions(arrange=true) puts them in order again."
+        notes.append("The dimensions kept their text size at the new scale; view_dimensions(arrange=true) puts them in order again.")
+    if notes:
+        out["note"] = " ".join(notes)
     return out
 
 
@@ -1825,14 +1841,16 @@ def _add_center_marks(doc: Any, view: Any, kinds: list[str]) -> list[Any]:
     return added
 
 
-def _add_centerlines(doc: Any, drw: Any, view: Any, refs: list[str]) -> list[Any]:
+def _add_centerlines(doc: Any, drw: Any, view: Any, refs: list[str]) -> tuple[list[Any], list[str]]:
     """Centrelines of cylindrical and conical faces seen from the side in a view, or ('all') of every one that is visible;
-    returns the annotations added. SolidWorks adds one for each hole of the feature a face belongs to, and none twice."""
+    returns the annotations added, and the faces named that cannot have one in this view. SolidWorks adds one for each hole of
+    the feature a face belongs to, and none twice."""
     def lines() -> dict[str, Any]:
         found = [SW.cast(c.GetAnnotation(), "IAnnotation") for c in SW.cast_all(view.GetCenterLines() or [], "ICenterLine")]
         return {a.GetName(): a for a in found}
 
     before = lines()
+    without = []
     try:
         with _as_shown(view) as model:
             for ref in refs:
@@ -1847,15 +1865,28 @@ def _add_centerlines(doc: Any, drw: Any, view: Any, refs: list[str]) -> list[Any
                     raise SwError(f"{ref} is not a cylindrical or conical face, which a centreline needs.")
                 if not view.SelectEntity(ent.obj, False):
                     raise SwError(f"{ref} is not in {view.Name}.")
-                if drw.InsertCenterLine2() is None and not lines():
-                    raise SwError(f"SolidWorks made no centreline for {ref} in {view.Name}: it must be seen from the side there, not end-on.")
+                had = lines()
+                if drw.InsertCenterLine2() is not None or len(lines()) > len(had):
+                    continue
+                axis = list(surface.CylinderParams if surface.IsCylinder() else surface.ConeParams)[3:6]
+                xf = g.placement(model, g.component_of(ref))
+                if not had or not _from_the_side(view, xf.direction(axis) if xf else axis):  # else it has one, perhaps from another face named here
+                    without.append(ref)
+        if without and not lines():
+            raise SwError(f"SolidWorks made no centreline for {', '.join(without)} in {view.Name}: it must be seen from the side there, not end-on.")
     except Exception:
         if new := [a for n, a in lines().items() if n not in before]:
             _delete(doc, *new)
         raise
     finally:
         doc.ClearSelection2(True)
-    return [a for n, a in lines().items() if n not in before]
+    return [a for n, a in lines().items() if n not in before], without
+
+
+def _from_the_side(view: Any, axis: list[float]) -> bool:
+    """Whether a direction of the model lies in the plane of a view."""
+    turn = list(SW.cast(view.ModelToViewTransform, "IMathTransform").ArrayData)
+    return abs(sum(a * turn[3 * i + 2] for i, a in enumerate(axis))) < 1e-3
 
 
 def _set_display(view: Any, display: str, undo: list[Any]) -> None:
@@ -1895,6 +1926,20 @@ def _set_view_scale(view: Any, follow: str, ratio: tuple[float, float] | None, p
         raise SwError(f"SolidWorks left {view.Name} at scale {view.ScaleDecimal:g} instead of {want:g}.")
 
 
+@contextlib.contextmanager
+def _undone(doc: Any) -> Iterator[list[Any]]:
+    """For changes that belong together: what is put in the list yielded is called, the last one first, when one of them fails."""
+    undo: list[Any] = []
+    try:
+        yield undo
+    except Exception:
+        for step in reversed(undo):
+            with contextlib.suppress(Exception):
+                step()
+        doc.ForceRebuild3(True)
+        raise
+
+
 def _move_centre(view: Any, x: float, y: float, parent: Any) -> None:
     """Put the centre of a view's outline at a point on the sheet (metres)."""
     px, py = list(view.Position)[:2]
@@ -1928,14 +1973,22 @@ def _delete_view(doc: Any, drw: Any, v: Any) -> dict:
     return out
 
 
-def _sheet_model(drw: Any) -> Path:
-    """File of the model in the first view of the active sheet, or of another sheet when that shows none."""
+def _first_model(drw: Any) -> Any:
+    """The model in the first view of the active sheet, or of another sheet when that shows none; None without any."""
     current = SW.cast(drw.GetCurrentSheet(), "ISheet").GetName()
     for name in [current] + [n for n in drw.GetSheetNames() or [] if n != current]:
         for v in SW.cast_all(SW.cast(drw.Sheet(name), "ISheet").GetViews() or [], "IView"):
             if v.ReferencedDocument is not None:
-                return Path(_view_model(v).GetPathName())
-    raise SwError("The drawing shows no model yet; pass model=<part or assembly path>.")
+                return _view_model(v)
+    return None
+
+
+def _sheet_model(drw: Any) -> Path:
+    """File of the first model the drawing shows, looking on the active sheet first."""
+    model = _first_model(drw)
+    if model is None:
+        raise SwError("The drawing shows no model yet; pass model=<part or assembly path>.")
+    return Path(model.GetPathName())
 
 
 @tool(WRITES)
@@ -2002,7 +2055,7 @@ def detail_view(
     parent = _view(drw, view)
     n, d = _scale(scale) or (2.0, 1.0)
     label = _new_label(drw, label, "B")
-    sx, sy = _view_sketch_xy(parent, *_to_sheet(parent, center))
+    sx, sy = _view_sketch_xy(parent, *_region(parent, center, radius))
     x, y = (mm(position[0]), mm(position[1])) if position else _free_spot(drw)
     with _sketching(doc, drw, parent) as made:
         _sketched(doc, made, lambda sm: [sm.CreateCircleByRadius(sx, sy, 0, mm(radius))], "detail circle")  # view-sketch space is model-sized
@@ -2013,6 +2066,9 @@ def detail_view(
     v = SW.cast(v, "IView")
     doc.ForceRebuild3(True)
     note = _settle(drw, v, position)
+    if not v.GetPolylines7(0, None)[0]:
+        blank = f"The detail shows no edge of the part around {center}; delete it with edit_view(delete=true) unless that is what you want."
+        note["warning"] = f"{blank} {note.get('warning', '')}".strip()
     return {**_view_result(v), "label": _label(v) or label, **note}
 
 
@@ -2458,7 +2514,7 @@ def _revision_rows(revisions: list[dict[str, Any]] | None) -> list[dict[str, Any
         symbols = row.pop("symbols", None) or []
         if unknown := [k for k in row if k not in _REVISION_FIELDS]:
             raise SwError(f"A revision row has the fields {', '.join(_REVISION_FIELDS)}, not {', '.join(unknown)}.")
-        row = {k: str(v) for k, v in row.items()}
+        row = {k: str(v) for k, v in row.items() if v not in (None, "")}  # an empty date would take away the one SolidWorks fills in
         row["rev"] = row.get("rev", "").strip()
         if not row["rev"]:
             raise SwError("Each revision row needs a 'rev'.")
@@ -2513,7 +2569,9 @@ def drawing_table(
         "bom: parts list of an assembly view (with balloons); revision: revision block; hole: hole table of a face seen in a view; "
         "cut_list: weldment cut list (item, quantity, description, length) of a weldment part's view; "
         "general: a table of given cells, or a tabulated (dash-number) table of the model's configurations."))],
-    view: Annotated[str | None, Field(description="bom and hole: the view the table belongs to.")] = None,
+    view: Annotated[str | None, Field(description=(
+        "bom, hole and cut_list: the view the table belongs to. general with dimensions: a view of the model to tabulate; default is the "
+        "model of the first view on the sheet."))] = None,
     position: Annotated[list[float] | None, Field(description="Table corner [x, y] in sheet mm (the corner given by anchor); default is free space clear of views, other tables and the title block.")] = None,
     anchor: Annotated[Literal["top_left", "top_right", "bottom_left", "bottom_right"], Field(description="Which table corner position refers to.")] = "top_right",
     balloons: Annotated[bool, Field(description="bom: add item balloons to the view.")] = True,
@@ -2554,7 +2612,7 @@ def drawing_table(
     made: list[Any] = []  # what is on the sheet already when a later step fails
     try:
         if kind == "general":
-            ta = _general_table(doc, drw, at, template, cells, dimensions, configurations, out, made)
+            ta = _general_table(doc, drw, at, view, template, cells, dimensions, configurations, out, made)
         elif kind == "bom":
             ta = _bom_table(doc, drw, at, _view(drw, view), template, bom_type, balloons, out, made)
         elif kind == "cut_list":
@@ -2583,15 +2641,14 @@ def drawing_table(
     return out
 
 
-def _general_table(doc: Any, drw: Any, at: tuple, template: str | None, cells: list[list[str]] | None, dimensions: dict[str, str] | None,
-                   configurations: list[str] | None, out: dict, made: list) -> Any:
+def _general_table(doc: Any, drw: Any, at: tuple, view: str | None, template: str | None, cells: list[list[str]] | None,
+                   dimensions: dict[str, str] | None, configurations: list[str] | None, out: dict, made: list) -> Any:
     if dimensions:
-        first = SW.cast(SW.cast(drw.GetFirstView(), "IView").GetNextView(), "IView")
-        model = SW.app.GetOpenDocumentByName(first.GetReferencedModelName()) if first is not None else None
+        model = _view_model(_view(drw, view)) if view else _first_model(drw)
         if model is None:
-            raise SwError("The drawing has no model view to tabulate.")
-        cells = _tabulated_cells(doc, SW.cast(model, "IModelDoc2"), dimensions, configurations)
-        out["unit"] = _length_unit(doc)[1]
+            raise SwError("The drawing shows no model to tabulate; add a view of it with add_view.")
+        cells = _tabulated_cells(doc, model, dimensions, configurations)
+        out.update(model=Path(model.GetPathName()).name or model.GetTitle(), unit=_length_unit(doc)[1])
     if not cells or not cells[0]:
         raise SwError("A general table needs cells (rows of text) or dimensions (to tabulate configurations).")
     ncol = max(len(r) for r in cells)
@@ -2814,18 +2871,14 @@ def drawing_dimension(
 
 def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | None) -> dict:
     with _as_shown(v) as model:
-        ent = g.resolve(model, ref)
-        edges = [ent.obj] if ent.kind == "edge" else SW.cast_all(ent.obj.GetEdges() or [], "IEdge") if ent.kind == "face" else []
-        edges = [e for e in edges if SW.cast(SW.cast(e, "IEdge").GetCurve(), "ICurve").IsCircle()]
-        if not edges:
-            raise SwError(f"{ref} is not a hole; give its round edge or the wall inside it.")
+        edges = _open_ends(g.resolve(model, ref), ref)
         xf = g.placement(model, g.component_of(ref))  # the edges of a component are in its own coordinates
         dd = None
-        for edge in edges:  # of the wall's two edges, the one that can be seen
+        for edge in edges:  # of the two ends of a hole that goes through, the one that can be seen
             doc.ClearSelection2(True)
             if not v.SelectEntity(edge, False):
                 continue
-            centre = list(SW.cast(SW.cast(edge, "IEdge").GetCurve(), "ICurve").CircleParams)[:3]
+            centre = _circle(edge)[:3]
             x, y = (mm(position[0]), mm(position[1])) if position else _to_sheet(v, [to_mm(c) for c in (xf.point(centre) if xf else centre)])
             if (dd := drw.AddHoleCallout2(x, y, 0)) is not None:
                 break
@@ -2843,6 +2896,68 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
         _move_clear(drw, v, name, ann)
     return {"dimension": name, "hole_callout": True, "text": _shown_text(ann),
             "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
+
+
+def _circle(edge: Any) -> list[float] | None:
+    """Centre, axis and radius of a round edge (metres), None for others."""
+    curve = SW.cast(edge.GetCurve(), "ICurve")
+    return list(curve.CircleParams)[:7] if curve.IsCircle() else None
+
+
+def _beside(edge: Any) -> list[Any]:
+    return SW.cast_all([f for f in edge.GetTwoAdjacentFaces2() or [] if f is not None], "IFace2")
+
+
+def _is_wall(face: Any) -> bool | None:
+    """Whether a face is the wall of a hole; False for that of a boss, None for one that is neither a cylinder nor a cone."""
+    surface = SW.cast(face.GetSurface(), "ISurface")
+    return bool(face.FaceInSurfaceSense()) if surface.IsCylinder() or surface.IsCone() else None
+
+
+def _is_open(edge: Any) -> bool:
+    """Whether a hole is open at a round edge of its wall. Where it ends, its bottom, a drill point or the floor of a
+    counterbore comes nearer to the centre than the edge is."""
+    x, y, z, _, _, _, radius = _circle(edge)
+    faces = [(_is_wall(f), math.dist((x, y, z), list(f.GetClosestPointOn(x, y, z))[:3]) < radius - 1e-6) for f in _beside(edge)]
+    return not any(near and wall for i, (_, near) in enumerate(faces) for j, (wall, _) in enumerate(faces) if i != j)
+
+
+def _open_ends(ent: Any, ref: str) -> list[Any]:
+    """The round edges at the open ends of a hole, whichever edge or face of it is given. SolidWorks calls a hole out from any
+    round edge: a blind one as THRU from the edge around its bottom, and a boss or a rounded corner as if it were a hole."""
+    def rims(face: Any) -> list[Any]:
+        return [e for e in SW.cast_all(face.GetEdges() or [], "IEdge") if _circle(e)]
+
+    def walls(edge: Any) -> list[Any]:
+        return [f for f in _beside(edge) if _is_wall(f)]
+
+    no_hole = SwError(f"{ref} is not a hole; give its round edge or the wall inside it.")
+    if ent.kind == "edge":
+        edge = SW.cast(ent.obj, "IEdge")
+        if _circle(edge) is None or not walls(edge) and any(_is_wall(f) is False for f in _beside(edge)):
+            raise no_hole
+        if not walls(edge) or _is_open(edge):  # without a round wall beside it, SolidWorks has to know
+            return [edge]
+        found = walls(edge)
+    elif ent.kind == "face" and _is_wall(ent.obj):
+        found = [ent.obj]
+        if not any(_is_open(e) for e in rims(ent.obj)):  # a drill point: its hole
+            found = [f for e in rims(ent.obj) for f in walls(e)]
+    elif ent.kind == "face" and SW.cast(ent.obj.GetSurface(), "ISurface").IsPlane():
+        holes = [e for e in rims(ent.obj) if walls(e)]
+        holes = [e for e in holes if not _is_open(e)] or holes  # the one it is the bottom of, or the floor of its counterbore
+        if not holes:
+            raise no_hole
+        if len({tuple(round(c, 6) for c in _circle(e)[:3]) for e in holes}) > 1:
+            raise SwError(f"{ref} is a flat face with several holes in it; give the round edge or the wall of the one you mean.")
+        found = [f for e in holes for f in walls(e)]
+    else:
+        raise no_hole
+    edges = [e for f in found for e in rims(f) if _is_open(e)]
+    if not edges:
+        raise SwError(f"The hole of {ref} has no round edge at an open end, which a hole callout needs; dimension it with kind='auto' and add "
+                      "the depth with view_dimensions(text=...).")
+    return edges
 
 
 def _ordinate_place(v: Any, ent: Any, ref: str, xf: Any, axis: int) -> float:
@@ -3016,12 +3131,17 @@ def broken_view(
     orient = C.swBreakLineVertical if horizontal_gap else C.swBreakLineHorizontal
     styles = {"zigzag": C.swBreakLine_ZigZag, "small_zigzag": C.swBreakLine_SmallZigZag, "straight": C.swBreakLine_Straight,
               "curve": C.swBreakLine_Curve, "jagged": C.swBreakLine_Jagged}
+    breaks = len(v.GetBreakLines() or [])
     doc.ClearSelection2(True)
     doc.Extension.SelectByID2(view, "DRAWINGVIEW", 0, 0, 0, False, 0, None, 0)
     line = v.InsertBreak3(orient, p1, p2, styles[style], 1, False)
     doc.ClearSelection2(True)
     if line is None:
         raise SwError("SolidWorks could not insert the break; both points must lie within the view.")
+    if len(v.GetBreakLines() or []) == breaks:  # it returns one all the same
+        raise SwError(f"SolidWorks added no break to {view}: the part between start and end overlaps a break that the view has already. "
+                      "Give points clear of that one.")
+    # in a view that is broken already the new break shows at once, and IsBroken says nothing about it
     for _ in range(2):  # BreakView can leave the view whole, with the break lines drawn across it
         doc.Extension.SelectByID2(view, "DRAWINGVIEW", 0, 0, 0, False, 0, None, 0)
         drw.BreakView()
@@ -3052,40 +3172,56 @@ def breakout_section(
     doc = SW.active("drawing")
     drw = SW.drawing(doc)
     v = _view(drw, view)
-    at = _to_sheet(v, center)
-    r = mm(radius) * v.ScaleDecimal
-    if not _overlap((at[0] - r, at[1] - r, at[0] + r, at[1] + r), _outline(v)):  # SolidWorks makes one there, and reports success
-        raise SwError(f"The region around {center} lies outside {view}; give a centre on the part as seen in the view.")
-    sx, sy = _view_sketch_xy(v, *at)
-    hatched, flat, before = v.GetFaceHatchCount(), _flat_cuts(v), len(v.GetBreakOutSections() or [])
+    sx, sy = _view_sketch_xy(v, *_region(v, center, radius))
+    before, sections = _cut_faces(v), len(v.GetBreakOutSections() or [])
     missed = "The break-out cut no material; increase depth or move the centre onto the part."
     with _sketching(doc, drw, v) as made:
         _sketched(doc, made, lambda sm: [sm.CreateCircleByRadius(sx, sy, 0, mm(radius))], "break-out region")
         ok = drw.CreateBreakOutSection(mm(depth))
         doc.ClearSelection2(True)
-        made += list(v.GetBreakOutSections() or [])[before:]
+        made += list(v.GetBreakOutSections() or [])[sections:]
         doc.ForceRebuild3(True)
         if not ok:
             raise SwError("SolidWorks could not create the break-out section; the region must overlap the part in the view.")
-        cut = v.GetFaceHatchCount() - hatched
-        flat = _flat_cuts(v) - flat
-        if cut <= 0 and not before and not _only_surfaces(v):  # over an earlier one, a deeper cut takes that one's faces away
+        after = _cut_faces(v)
+        new = _new_faces(before, after)
+        nothing = not new and len(after) == len(before)  # over an earlier break-out, a deeper one takes that one's faces away
+        if nothing and not _only_surfaces(v):
             raise SwError(missed)
     out = _view_result(v)
-    out["cut_faces"] = flat  # none where the depth ends inside a bore, which is open to the viewer then
-    if cut <= 0:
+    out["cut_faces"] = sum(flat for flat, _ in new)  # none where the depth ends inside a bore, which is open to the viewer then
+    if nothing:
         out["warning"] = missed
     return out
 
 
-def _flat_cuts(view: Any) -> int:
-    """Hatched faces of a view that lie in a cutting plane. SolidWorks counts the round wall of a break-out as well."""
-    flat = 0
+def _region(view: Any, center: list[float], radius: float) -> list[float]:
+    """The centre on the sheet (metres) of a circle to draw on a view. Beside the part SolidWorks makes an empty detail or
+    break-out of one, and reports success."""
+    x, y = _to_sheet(view, center)
+    r = mm(radius) * view.ScaleDecimal
+    # the ends of a broken view are drawn nearer to each other, but places in it are still those of the whole part
+    if not view.IsBroken() and not _overlap((x - r, y - r, x + r, y + r), _outline(view)):
+        raise SwError(f"The region around {center} lies outside {view.Name}; give a centre on the part as seen in the view.")
+    return [x, y]
+
+
+def _cut_faces(view: Any) -> list[tuple[bool, list[float]]]:
+    """The hatched faces of a view: whether each is flat (SolidWorks hatches the round wall of a break-out as well), and its
+    box and area."""
+    out = []
     hatches = SW.cast_all(view.GetFaceHatches() or [], "IFaceHatch")  # held to the end: a face is gone with the hatch it came from
     for h in hatches:
-        face = h.Face if h is not None else None
-        flat += face is not None and bool(SW.cast(SW.cast(face, "IFace2").GetSurface(), "ISurface").IsPlane())
-    return flat
+        if h is None or (face := SW.cast(h.Face, "IFace2")) is None:
+            continue
+        box = face.GetBox
+        out.append((bool(SW.cast(face.GetSurface(), "ISurface").IsPlane()), [*(box() if callable(box) else box), face.GetArea()]))
+    return out
+
+
+def _new_faces(before: list[tuple[bool, list[float]]], after: list[tuple[bool, list[float]]]) -> list[tuple[bool, list[float]]]:
+    """The faces that were not there before, told by their place and size."""
+    return [f for f in after if not any(max(abs(a - b) for a, b in zip(f[1], was[1])) < 1e-7 for was in before)]
 
 
 def _room(outline: tuple, area: tuple, taken: list[tuple]) -> dict[str, float]:
@@ -3167,7 +3303,9 @@ def _find_dim(names: dict[str, str], name: str, view: str) -> str:
 # symbols of the drawing font: as they are written here, and as SolidWorks keeps them in a text
 _SYMBOLS = {"Ø": "<MOD-DIAM>", "↧": "<HOLE-DEPTH>", "⌴": "<HOLE-SPOT>", "⌵": "<HOLE-SINK>", "°": "<MOD-DEG>", "±": "<MOD-PM>"}
 _TEXT_PARTS = {"prefix": "swDimensionTextPrefix", "suffix": "swDimensionTextSuffix", "above": "swDimensionTextCalloutAbove", "below": "swDimensionTextCalloutBelow"}
-_SIZE_SYMBOL = re.compile(r"(<MOD-DIAM>|S?R)\s*$")
+_DIAMETER = re.compile(r"<MOD-DIAM>\s*$")
+_RADIUS = re.compile(r"S?R\s*$")
+_RADIUS_ALONE = re.compile(r"(?:(?<![^\W\d_])|(?<=\d[xX]))S?R\s*$")  # 'R', '4X R' and '4XR', not 'OUTER'
 
 
 def _tagged(text: str) -> str:
@@ -3207,30 +3345,30 @@ def _text_spec(name: str, spec: dict[str, str]) -> dict[str, str]:
     return {part: _tagged(str(text)) for part, text in spec.items()}
 
 
-def _prefixed(text: str, was: str) -> str:
-    """A new prefix; the Ø or R of a diameter or radius stands in the same place and stays behind it."""
-    size = _SIZE_SYMBOL.search(was)
-    return text if size is None or _SIZE_SYMBOL.search(text) else text + size.group(0)
+def _prefixed(text: str, was: str, round_size: bool) -> str:
+    """A new prefix; the Ø or R of the size stands in the same place and stays behind it. Only the dimension of a diameter or
+    radius (round_size) has an R there: a length can have a prefix that ends in one, such as 'OVER'."""
+    if size := _DIAMETER.search(was):
+        own = _DIAMETER
+    elif round_size and (size := _RADIUS.search(was)):  # the last thing there, also behind a text without a space: '4XR'
+        own = _RADIUS_ALONE
+    return text if size is None or own.search(text) else text + size.group(0)
 
 
-def _set_texts(texts: list[tuple[str, Any, dict[str, str]]]) -> None:
-    """Put checked texts on (name, IDisplayDimension, texts); all go back to what they were when SolidWorks refuses one."""
-    was = []
-    try:
-        for name, dd, parts in texts:
-            for part, text in parts.items():
-                which = getattr(SW.C, _TEXT_PARTS[part])
-                old = dd.GetText(which)
-                was.append((dd, which, old))
-                if part == "prefix":
-                    text = _prefixed(text, old)
-                dd.SetText(which, text)
-                if dd.GetText(which) != text:
-                    raise SwError(f"SolidWorks did not take the {part} of {name}: it reads '{dd.GetText(which)}'.")
-    except Exception:
-        for dd, which, old in reversed(was):
-            dd.SetText(which, old)
-        raise
+def _set_texts(texts: list[tuple[str, Any, dict[str, str]]], undo: list[Any]) -> None:
+    """Put checked texts on (name, IDisplayDimension, texts); what puts the old ones back goes on the list `undo`."""
+    C = SW.C
+    round_sizes = C.swRadialDimension, C.swDiameterDimension, C.swRadialLinearDimension, C.swDiametricLinearDimension
+    for name, dd, parts in texts:
+        for part, text in parts.items():
+            which = getattr(C, _TEXT_PARTS[part])
+            old = dd.GetText(which)
+            undo.append(partial(dd.SetText, which, old))
+            if part == "prefix":
+                text = _prefixed(text, old, dd.GetType() in round_sizes)
+            dd.SetText(which, text)
+            if dd.GetText(which) != text:
+                raise SwError(f"SolidWorks did not take the {part} of {name}: it reads '{dd.GetText(which)}'.")
 
 
 _TOLERANCES = {"none": "swTolNONE", "basic": "swTolBASIC", "symmetric": "swTolSYMMETRIC", "bilateral": "swTolBILAT", "limit": "swTolLIMIT",
@@ -3275,29 +3413,67 @@ def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, 
     return kind, (lower, upper), None
 
 
-def _set_tolerances(tolerances: list[tuple[str, Any, tuple]]) -> None:
-    """Put checked tolerances on (name, IDimension, spec); all go back to what they were when SolidWorks refuses one."""
+def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -> None:
+    """Put checked tolerances on (name, IDimension, spec); what puts the old ones back goes on the list `undo`."""
     C = SW.C
-    was = []
-    try:
-        for name, dim, (kind, limits, fits) in tolerances:
-            tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
-            was.append((tol, tol.Type, (tol.GetMinValue(), tol.GetMaxValue()), (tol.GetHoleFitValue(), tol.GetShaftFitValue())))
-            tol.Type = getattr(C, _TOLERANCES[kind])
-            if fits and not tol.SetFitValues(*fits):
-                raise SwError(f"SolidWorks rejected the fit {'/'.join(f for f in fits if f)} on {name}.")
-            if limits:
-                conv = math.radians if dim.GetType() == C.swDimensionParamTypeDoubleAngular else mm
-                if not tol.SetValues(*[conv(v) for v in limits]):
-                    raise SwError(f"SolidWorks rejected the tolerance on {name}.")
-    except Exception:
-        for tol, kind, limits, fits in reversed(was):
-            tol.Type = kind
-            if any(fits):
-                tol.SetFitValues(*fits)
-            elif any(limits):
-                tol.SetValues(*limits)
-        raise
+
+    def back(tol: Any, kind: int, limits: tuple[float, float], fits: tuple[str, str]) -> None:
+        tol.Type = kind
+        if any(fits):
+            tol.SetFitValues(*fits)
+        elif any(limits):
+            tol.SetValues(*limits)
+
+    for name, dim, (kind, limits, fits) in tolerances:
+        tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
+        undo.append(partial(back, tol, tol.Type, (tol.GetMinValue(), tol.GetMaxValue()), (tol.GetHoleFitValue(), tol.GetShaftFitValue())))
+        tol.Type = getattr(C, _TOLERANCES[kind])
+        if fits and not tol.SetFitValues(*fits):
+            raise SwError(f"SolidWorks rejected the fit {'/'.join(f for f in fits if f)} on {name}.")
+        if limits:
+            conv = math.radians if dim.GetType() == C.swDimensionParamTypeDoubleAngular else mm
+            if not tol.SetValues(*[conv(v) for v in limits]):
+                raise SwError(f"SolidWorks rejected the tolerance on {name}.")
+
+
+def _set_decimals(precision: list[tuple[str, Any, int]], undo: list[Any]) -> None:
+    """Give (name, IDisplayDimension, places) their decimals; what puts the old ones back goes on the list `undo`."""
+    keep = SW.C.swDoNotChangePrecisionSetting
+    for name, dd, places in precision:
+        undo.append(partial(dd.SetPrecision3, dd.GetPrimaryPrecision2(), keep, dd.GetPrimaryTolPrecision2(), keep))
+        dd.SetPrecision3(places, keep, places, keep)
+        if dd.GetPrimaryPrecision2() != places:
+            raise SwError(f"SolidWorks did not set {name} to {places} decimals.")
+
+
+def _arrange(doc: Any, drw: Any, v: Any, dims: list[tuple[str, Any, Any]], spacing: float) -> tuple[dict[str, tuple[float, float]], list[str], dict]:
+    """Stack the linear ones of a view's dimensions in rows around it. Returns where they went, which of them found no room,
+    and what _tidy_annotations did with the rest."""
+    k = v.ScaleDecimal or 1.0
+    linear = []
+    for n, dd, dim in dims:
+        if dd.GetType() != SW.C.swLinearDimension:
+            continue
+        ann = SW.cast(dd.GetAnnotation(), "IAnnotation")
+        vertical = _is_vertical(ann)
+        if vertical is not None:
+            linear.append((n, abs(dim.SystemValue) * k, tuple(list(ann.GetPosition())[:2]), vertical, _text_depth(ann, vertical)))
+    area = _drawing_area(drw)
+    o = _outline(v)
+    grown = _with_ordinates(o, _ordinates(v))  # rows of ordinate dimensions stay, and the others go outside them
+    linear = [(n, size, _outside((x, y), o, grown, vertical), vertical, depth) for n, size, (x, y), vertical, depth in linear]
+    room = _room(grown, area, _taken_boxes(drw, v.Name))
+    # chained dimensions touch and share a row
+    arranged = shapes.arrange_dimensions(linear, grown, spacing, clearance=mm(2), room=room)
+    for name, dd, _ in dims:
+        if name in arranged:
+            SW.cast(dd.GetAnnotation(), "IAnnotation").SetPosition2(*arranged[name], 0.0)
+    tidy = _tidy_annotations(doc, drw)  # diameter and radius dimensions, datums and frames off the views
+    x0, y0, x1, y1 = grown
+    off = sorted(n for n, (x, y) in arranged.items()
+                 if not (area[0] < x < area[2] and area[1] < y < area[3]) or y - y1 > room["top"] + 1e-6 or y0 - y > room["bottom"] + 1e-6
+                 or x - x1 > room["right"] + 1e-6 or x0 - x > room["left"] + 1e-6)
+    return arranged, off, tidy
 
 
 @tool(WRITES, changes=lambda a: bool(a["move"] or a["text"] or a["tolerance"] or a["decimals"] or a["arrange"]))
@@ -3343,40 +3519,18 @@ def view_dimensions(
         if not 0 <= places <= 8:
             raise SwError(f"{n}: decimals is a number of places from 0 to 8, not {places}.")
     arranged: dict[str, Any] = {}
-    if arrange:
-        k = v.ScaleDecimal or 1.0
-        linear = []
-        for n, dd, dim in dims:
-            if dd.GetType() != C.swLinearDimension:
-                continue
-            ann = SW.cast(dd.GetAnnotation(), "IAnnotation")
-            vertical = _is_vertical(ann)
-            if vertical is not None:
-                linear.append((n, abs(dim.SystemValue) * k, tuple(list(ann.GetPosition())[:2]), vertical, _text_depth(ann, vertical)))
-        area = _drawing_area(drw)
-        o = _outline(v)
-        grown = _with_ordinates(o, _ordinates(v))  # rows of ordinate dimensions stay, and the others go outside them
-        linear = [(n, size, _outside((x, y), o, grown, vertical), vertical, depth) for n, size, (x, y), vertical, depth in linear]
-        room = _room(grown, area, _taken_boxes(drw, v.Name))
-        # chained dimensions touch and share a row
-        arranged = shapes.arrange_dimensions(linear, grown, mm(spacing), clearance=mm(2), room=room)
-        for name, (x, y) in arranged.items():
-            SW.cast(by_name[name][0].GetAnnotation(), "IAnnotation").SetPosition2(x, y, 0.0)
-        tidy = _tidy_annotations(doc, drw)  # diameter and radius dimensions, datums and frames off the views
-        x0, y0, x1, y1 = grown
-        off = sorted(n for n, (x, y) in arranged.items()
-                     if not (area[0] < x < area[2] and area[1] < y < area[3]) or y - y1 > room["top"] + 1e-6 or y0 - y > room["bottom"] + 1e-6
-                     or x - x1 > room["right"] + 1e-6 or x0 - x > room["left"] + 1e-6)
-    for name, (given, pos) in moves.items():
-        if not SW.cast(by_name[name][0].GetAnnotation(), "IAnnotation").SetPosition2(mm(pos[0]), mm(pos[1]), 0.0):
-            raise SwError(f"SolidWorks could not move {given}.")
-    _set_tolerances(tolerances)
-    _set_texts(texts)
-    for name, places in precision.items():
-        dd = by_name[name][0]
-        dd.SetPrecision3(places, C.swDoNotChangePrecisionSetting, places, C.swDoNotChangePrecisionSetting)
-        if dd.GetPrimaryPrecision2() != places:
-            raise SwError(f"SolidWorks did not set {name} to {places} decimals (it cannot for a hole callout).")
+    with _undone(doc) as undo:
+        _set_decimals([(n, by_name[n][0], places) for n, places in precision.items()], undo)
+        _set_tolerances(tolerances, undo)
+        _set_texts(texts, undo)
+        if arrange:
+            doc.GraphicsRedraw2()  # the room a dimension takes is that of its new text
+            arranged, off, tidy = _arrange(doc, drw, v, dims, mm(spacing))
+        for name, (given, pos) in moves.items():
+            ann = SW.cast(by_name[name][0].GetAnnotation(), "IAnnotation")
+            undo.append(partial(ann.SetPosition2, *list(ann.GetPosition())[:3]))
+            if not ann.SetPosition2(mm(pos[0]), mm(pos[1]), 0.0):
+                raise SwError(f"SolidWorks could not move {given}, so nothing was changed{' but the arrangement' if arrange else ''}.")
     if move or text or tolerance or decimals or arranged:
         SW.rebuild(doc)
         doc.GraphicsRedraw2()

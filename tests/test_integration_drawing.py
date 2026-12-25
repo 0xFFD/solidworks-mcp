@@ -208,6 +208,7 @@ def test_views_placed_labelled_and_taken_back(tmp_path: Path):
             assert "must look like" in await c.fails("detail_view", view=front, center=[20, 10, 0], radius=5, scale="2")
             assert "does not pass through" in await c.fails("section_view", view=front, offset=300)
             assert "lies outside" in await c.fails("breakout_section", view=front, center=[500, 10, 0], radius=5, depth=5)
+            assert "lies outside" in await c.fails("detail_view", view=front, center=[500, 10, 0], radius=5)
             assert "cut no material" in await c.fails("breakout_section", view=top, center=[56, 20, -37], radius=2, depth=5)  # beside the slope
             assert await views() == before
             for v in (front, top):  # nothing drawn is left, nor a cutting line without its view
@@ -231,7 +232,14 @@ def test_views_placed_labelled_and_taken_back(tmp_path: Path):
             left = await c.call("projected_view", view=front, direction="left", gap=9)  # half as wide as its parent
             assert size[front][0] - left["outline_mm"][2] == pytest.approx(9, abs=0.1), (left, size[front])
             cut = await c.call("breakout_section", view=front, center=[30, 10, 0], radius=6, depth=10)
-            assert cut["cut_faces"] > 0 and "warning" not in cut
+            assert cut["cut_faces"] == 1 and "warning" not in cut
+            deeper = await c.call("breakout_section", view=front, center=[30, 10, 0], radius=8, depth=15)
+            assert deeper["cut_faces"] == 1 and "warning" not in deeper  # its floor, for that of the first
+            for miss in ({"center": [30, 10, 0], "radius": 5, "depth": 8}, {"center": [30, 10, 0], "radius": 5, "depth": 15}):  # all gone already
+                assert "cut no material" in await c.fails("breakout_section", view=front, **miss)
+            assert solidworks(lambda SW: len(drawing_view(SW, front).GetBreakOutSections() or [])) == 2
+            blank = await c.call("detail_view", view=front, center=[10, 10, 0], radius=4)
+            assert "no edge" in blank["warning"] and "no edge" not in detail.get("warning", "")
             assert "already exists" in await c.fails("create_drawing", model="wedge.sldprt", save_as="wedge.slddrw")
         finally:
             for name in ("wedge.slddrw", "wedge.sldprt"):
@@ -277,11 +285,18 @@ def test_dimensions_of_configurations_and_parts(tmp_path: Path):
                 await c.fails("view_dimensions", view=view, tolerance=tolerance)
                 assert all("tolerance" not in r for r in (await c.call("view_dimensions", view=view))["dimensions"])
             await c.fails("view_dimensions", view=view, decimals={name: 12})
+            lug = await c.call("add_view", orientation="top", model="lug.sldprt", position=[80, 50])
+            table = {"kind": "general", "dimensions": {"D1@Sketch1": "L"}}
+            own = await c.call("drawing_table", **table, view=lug["view"])
+            assert own["model"] == "lug.SLDPRT" and own["cells"] == [["CONFIG", "L"], ["Default", "40"]]
             rows = (await c.call("view_dimensions", view=view, tolerance={name: {"type": "bilateral", "upper": 0.05, "lower": 0.02}, other: {"type": "max"}},
                                  decimals={name: 3}))["dimensions"]
             got = {r["name"]: r for r in rows}
             assert got[name]["tolerance"] == {"type": "bilateral", "plus": 0.05, "minus": -0.02} and got[name]["decimals"] == 3
             assert got[other]["tolerance"] == {"type": "max"}
+            await c.call("sheets", action="add", name="Sizes")  # without a view of its own
+            family = await c.call("drawing_table", **table, configurations=["-001", "-002"])
+            assert family["model"] == "fam.SLDPRT" and family["cells"] == [["CONFIG", "L"], ["-001", "50"], ["-002", "80"]]
             await c.call("close_document")
 
             await c.call("new_document", kind="assembly")
@@ -424,6 +439,7 @@ def test_views_edited(tmp_path: Path):
                 lines = await c.call("edit_view", view=front, centerlines=["face@12,10,-8"])
                 assert lines["centerlines"] == {"added": added, "total": 2} and ("note" in lines) is (not added)
             assert "cylindrical" in await c.fails("edit_view", view=front, centerlines=["face@50,20,-30"])
+            assert "end-on" in await c.fails("edit_view", view=top, centerlines=["face@12,10,-8"])
 
             half = await c.call("edit_view", view=front, scale="1:2", position=[200, 120], display="hidden_visible")
             assert half["scale"] == 0.5 and half["display"] == "hidden_visible" and centre(half["outline_mm"]) == pytest.approx([200, 120], abs=0.1)
@@ -485,6 +501,7 @@ def test_callouts_ordinates_and_dimension_text(tmp_path: Path):
             assert before == {call["dimension"]: call["text"], tapped["dimension"]: tapped["text"]}
             assert "end-on" in await c.fails("drawing_dimension", view=front, refs=[rim], kind="hole_callout")
             assert "not a hole" in await c.fails("drawing_dimension", view=top, refs=["edge@50,20,0"], kind="hole_callout")
+            assert "several holes" in await c.fails("drawing_dimension", view=top, refs=["face@50,20,-10"], kind="hole_callout")
 
             holes = ["edge@16,20,-12", "edge@92,20,-12", "edge@16,20,-48"]
             across = await c.call("drawing_dimension", view=top, refs=["vertex@0,20,0", *holes, "edge@100,20,-30"], kind="ordinate", orientation="horizontal")
@@ -503,19 +520,77 @@ def test_callouts_ordinates_and_dimension_text(tmp_path: Path):
             assert "in line" in await c.fails("drawing_dimension", view=top, refs=[rim, "edge@92,20,-12"], kind="ordinate", orientation="vertical")
 
             across_all = await c.call("drawing_dimension", view=front, refs=["vertex@0,0,0", "vertex@100,0,0"], orientation="horizontal")
+            over = (await c.call("view_dimensions", view=front, text={across_all["dimension"]: {"prefix": "OVER "}}))["dimensions"][0]
+            assert over["text"] == "OVER 100.00"  # and its R is no radius
             text = {across_all["dimension"]: {"prefix": "2X ", "suffix": " TYP", "above": "SEE NOTE 1", "below": "BOTH SIDES"}}
             row = (await c.call("view_dimensions", view=front, text=text))["dimensions"][0]
             assert row["value"] == pytest.approx(100) and row["text"].split("\n") == ["SEE NOTE 1", "2X 100.00 TYP", "BOTH SIDES"]
             await c.fails("view_dimensions", view=top, text={call["dimension"]: {"prefix": "4X "}, tapped["dimension"]: {"prefix": "2X "}})
             assert await shown() == before  # the wizard's own callout has no room for it, and neither was changed
-            await c.call("view_dimensions", view=top, text={call["dimension"]: {"prefix": "4X "}})
-            assert await shown() == {**before, call["dimension"]: "4X Ø8.00 THRU"}
+            for prefix in ("OUTER ", "4X "):  # the last letter of a word is no radius either
+                await c.call("view_dimensions", view=top, text={call["dimension"]: {"prefix": prefix}})
+                assert await shown() == {**before, call["dimension"]: f"{prefix}Ø8.00 THRU"}
+            fewer = {r["name"]: r for r in (await c.call("view_dimensions", view=top, decimals={call["dimension"]: 1, tapped["dimension"]: 1}))["dimensions"]}
+            assert fewer[call["dimension"]]["text"] == "4X Ø8.0 THRU" and "4.2 " in fewer[tapped["dimension"]]["text"], fewer
             places = {r["name"]: r["position_mm"] for r in (await c.call("view_dimensions", view=top, arrange=True))["dimensions"]}
             assert all(places[r["dimension"]] == r["position_mm"] for r in across["dimensions"] + up["dimensions"])
             assert places[overall["dimension"]][1] > level + 15
+            name = across_all["dimension"]  # everything in one call, the place last
+            row = (await c.call("view_dimensions", view=front, arrange=True, move={name: [120, 100]}, decimals={name: 1}, text={name: {"above": "", "below": ""}},
+                                tolerance={name: {"plus": 0.2, "minus": 0.1}}))["dimensions"][0]
+            assert row["position_mm"] == pytest.approx([120, 100], abs=0.01) and row["decimals"] == 1 and "SEE" not in row["text"]
+            assert row["tolerance"] == {"type": "bilateral", "plus": 0.2, "minus": 0.1}
         finally:
             await c.call("close_document")
             await c.call("close_document", name="plate.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_holes_called_out_and_marked(tmp_path: Path):
+    """A hole is called out with its depth whichever end or face of it is named, and a boss not at all; a face that cannot have
+    a centreline in a view is named; annotations that do not fit a view stay in theirs, and the view goes."""
+
+    async def body(c: Session):
+        async def circle(on: str, at: list[float], diameter: float, **extrude):
+            await c.call("start_sketch", on=on)
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": at, "diameter": diameter}])
+            await c.call("finish_sketch")
+            await c.call("extrude", **extrude)
+
+        await block(c, 100, 60, 20)
+        await circle("face@50,20,-5", [30, 20, -30], 30, depth=10)
+        await circle("face@42,30,-30", [30, 30, -30], 10, cut=True, end="through_all")
+        await circle("face@50,20,-5", [80, 20, -30], 6, cut=True, depth=10)
+        await circle("face@100,10,-30", [100, 10, -50], 8, cut=True, depth=20)
+        await c.call("add_datum", face="face@50,20,-5", label="A")
+        await c.call("add_datum", face="face@0,10,-30", label="B")
+        views = (await c.call("annotation_views"))["views"]
+        names = [n["name"] for v in views for n in v["annotations"]]
+        assert "must face that direction" in await c.fails("annotation_views", action="create", direction="top", annotations=names)
+        assert (await c.call("annotation_views"))["views"] == views
+        await c.call("save_document", path="boss.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A2", annotations=False, isometric=False, scale="1:1")
+            top, right = d["views"][1]["name"], d["views"][2]["name"]
+            for ref in ("face@83,15,-30", "edge@83,20,-30", "edge@83,10,-30", "face@80,10,-30"):  # its wall, its rim, the edge around its floor, the floor
+                assert (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"] == "Ø6.00↧10.00", ref
+            assert (await c.call("drawing_dimension", view=top, refs=["face@42,30,-30"], kind="hole_callout"))["text"] == "Ø10.00 THRU"
+            assert (await c.call("drawing_dimension", view=right, refs=["face@90,14,-50"], kind="hole_callout"))["text"] == "Ø8.00↧20.00"
+            for ref in ("edge@45,30,-30", "face@45,25,-30"):
+                assert "not a hole" in await c.fails("drawing_dimension", view=top, refs=[ref], kind="hole_callout")
+
+            along, across = "face@90,14,-50", "face@83,15,-30"
+            assert "end-on" in await c.fails("edit_view", view=right, centerlines=[along])
+            for refs, added, without in (([along, across], 1, [along]), ([along], 0, [along]), ([across], 0, None)):
+                lines = await c.call("edit_view", view=right, centerlines=refs)
+                assert lines["centerlines"] == {"added": added, "total": 1, **({"without": without} if without else {})}, lines
+                assert (along in lines["note"]) if without else ("have one already" in lines["note"])
+            both = (await c.call("edit_view", view=right, scale="1:2", centerlines=[across]))["note"]
+            assert "have one already" in both and "text size" in both
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="boss.SLDPRT")
 
     run(tmp_path, body)
 
@@ -541,10 +616,10 @@ def test_revisions_added_and_breaks_checked(tmp_path: Path):
             made = await c.call("drawing_table", kind="revision", revisions=[{"rev": "A", "description": "INITIAL RELEASE"}])
             assert made["revision_table"] == "created"
             more = await c.call("drawing_table", kind="revision", revisions=[
-                {"rev": "B", "description": "BORE WAS 14", "approved": "QA", "symbols": [[60, 380], [80, 380]]}, {"rev": "C", "symbols": [[100, 380]]}])
+                {"rev": "B", "description": "BORE WAS 14", "approved": "QA", "symbols": [[60, 380], [80, 380]]}, {"rev": "C", "approved": None, "date": None, "symbols": [[100, 380]]}])
             assert more["revision_table"] == "added" and more["symbols"] == 3
             assert [r[1:3] for r in more["rows"][-3:]] == [["A", "INITIAL RELEASE"], ["B", "BORE WAS 14"], ["C", ""]]
-            assert more["rows"][-2][4] == "QA" and all(r[3] for r in more["rows"][-3:])  # the dates fill in
+            assert [r[4] for r in more["rows"][-2:]] == ["QA", ""] and all(r[3] for r in more["rows"][-3:])  # the dates fill in
             assert more["box_mm"][3] - more["box_mm"][1] > made["box_mm"][3] - made["box_mm"][1]
             assert solidworks(symbols) == ["B", "B", "C"]
             for rows in ([{"rev": "D"}, {"rev": "b"}], [{"rev": "D"}, {"rev": "D"}]):
@@ -564,6 +639,11 @@ def test_revisions_added_and_breaks_checked(tmp_path: Path):
             lengths = [o[2] - o[0] for o in (whole, first, second)]
             assert 30 < lengths[0] - lengths[1] < 50 and 30 < lengths[1] - lengths[2] < 50, lengths  # 100 mm at 1:2, less the gap
             assert (await c.call("drawing_views"))["views"][1]["broken"] is True
+            assert "overlaps a break" in await c.fails("broken_view", view=top, start=[60, 30, -15], end=[200, 30, -15])  # SolidWorks adds none
+            # places in a broken view are those of the whole part, also near an end that is drawn further in: the bore is 7 mm down
+            assert (await c.call("breakout_section", view=top, center=[390, 30, -15], radius=6, depth=5))["cut_faces"] == 1
+            end = await c.call("detail_view", view=top, center=[398, 30, -15], radius=8)
+            assert "no edge" not in end.get("warning", ""), end
         finally:
             await c.call("close_document")
             await c.call("close_document", name="bar.SLDPRT")

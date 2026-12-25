@@ -686,10 +686,12 @@ def test_gdt_and_fillets(tmp_path: Path):
             await c.call("finish_sketch")
             seed = await c.call("extrude", cut=True, end="through_all")
             table = [[-20, 8, -20], [0, 8, -10], [25, 8, 5], [40, 8, 25]]
-            await c.call("driven_pattern", features=[seed["feature"]], points=table)
+            rivets = await c.call("driven_pattern", features=[seed["feature"]], points=table)
+            assert rivets["instances"] == 5 and "note" not in rivets
             centres = {(f["axis_point"][0], f["axis_point"][2]) for f in (await c.call("list_faces", type="cylinder"))["faces"] if f.get("hole")}
             assert centres == {(-40.0, -20.0)} | {(p[0], p[2]) for p in table}
-            await c.call("driven_pattern", features=[seed["feature"]], curve="edge@0,8,40", count=4, spacing=25)
+            row = await c.call("driven_pattern", features=[seed["feature"]], curve="edge@0,8,40", count=4, spacing=25)
+            assert row["instances"] == 4 and "note" not in row
             assert len([f for f in (await c.call("list_faces", type="cylinder"))["faces"] if f.get("hole")]) == 8
             grid = await c.call("linear_pattern", features=[seed["feature"]], direction="edge@0,8,-40", count=2, spacing=10,
                                 direction2="edge@-60,8,0", count2=2, spacing2=10)
@@ -2189,11 +2191,16 @@ def test_core_features_revolve_shell_draft(tmp_path: Path):
         await c.call("sketch", entities=[{"type": "rectangle", "corner1": [-20, -20], "corner2": [20, 20]}])
         await c.call("finish_sketch")
         await c.call("extrude", depth=20)
-        out = await c.call("draft", angle=5, neutral="face@0,0,0", faces=["face@20,10,0", "face@-20,10,0", "face@0,10,20", "face@0,10,-20"])
-        top = 40 - 2 * 20 * math.tan(math.radians(5))
-        frustum = 20 / 3 * (40**2 + top**2 + 40 * top)
-        assert out["volume_mm3"] == pytest.approx(frustum, rel=1e-4) or out["volume_mm3"] == pytest.approx(
-            20 / 3 * (40**2 + (80 - top) ** 2 + 40 * (80 - top)), rel=1e-4)  # in or out, depending on the pull direction
+        sides = ["face@20,10,0", "face@-20,10,0", "face@0,10,20", "face@0,10,-20"]
+        lean = 2 * 20 * math.tan(math.radians(5))
+        narrow, wide = (20 / 3 * (40**2 + top**2 + 40 * top) for top in (40 - lean, 40 + lean))
+        for neutral, reverse, volume in (("face@0,0,0", False, wide), ("face@0,0,0", True, narrow), ("plane:Top", True, wide), ("plane:Top", False, narrow)):
+            out = await c.call("draft", angle=5, neutral=neutral, faces=sides, reverse=reverse)
+            assert out["volume_mm3"] == pytest.approx(volume, rel=1e-6) and out["volume_change_mm3"] == pytest.approx(volume - 32000, abs=0.01), (neutral, reverse)
+            turned = await c.call("edit_feature", feature=out["feature"], reverse=not reverse)
+            assert turned["volume_mm3"] == pytest.approx(narrow + wide - volume, rel=1e-6)
+            if reverse or neutral != "plane:Top":
+                await c.call("feature_action", features=[out["feature"]], action="delete")
         await c.call("save_document", path="drafted.sldprt")
         # documents: open the cup again (it is closed) and switch between the two
         opened = await c.call("open_document", path="cup.sldprt")

@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
+import pywintypes
 
 from solidworks_mcp import cli, mesh, registry, tools_doc, tools_release
 from solidworks_mcp.config import Settings
@@ -19,6 +20,8 @@ CONSTANTS = {
     "swDefaultTemplatePart": 8, "swDefaultTemplateAssembly": 9, "swDefaultTemplateDrawing": 10, "swFileLocationsDocumentTemplates": 6,
     "swOpenDocOptions_Silent": 1, "swOpenDocOptions_ReadOnly": 2, "swOpenDocOptions_OverrideDefaultLoadLightweight": 64, "swFileNotFoundError": 2,
     "swCustomInfoText": 30, "swCustomInfoDate": 64, "swNote": 6, "swComponentSuppressed": 0, "swCustomPropertyReplaceValue": 2, "swCustomPropertyDeleteAndAdd": 1, "swCustomInfoAddResult_AddedOrChanged": 0,
+    "swCustomInfoDeleteResult_OK": 0, "swCustomInfoDeleteResult_NotPresent": 1, "swConfiguration_SheetMetal": 3, "swConfiguration_SpeedPak": 4,
+    "swStepAP": 75, "swStepExportPreference": 142, "swAcisOutputAsSolidAndSurface": 0, "swStepExportAtomicSave": 786,
     "swGenericSaveError": 1, "swReadOnlySaveError": 2, "swFileNameEmpty": 4, "swFileNameContainsAtSign": 8, "swFileLockError": 16,
     "swFileSaveFormatNotAvailable": 32, "swFileSaveWithRebuildError": 64, "swFileSaveAsDoNotOverwrite": 128,
     "swFileSaveAsInvalidFileExtension": 256, "swFileSaveAsNoSelection": 512, "swFileSaveAsBadEDrawingsVersion": 1024,
@@ -67,15 +70,25 @@ class Doc:
         self.levels = {"": Properties(**properties), **{c: Properties(**p) for c, p in (configurations or {}).items()}}
         self.active = next(iter(configurations or {"Default": 0}))
         self.Extension = self
-        self.saves, self.save_result, self.read_only = 0, (True, 0, 0), False
+        self.saves, self.save_result, self.read_only, self.changed = 0, (True, 0, 0), False, False
         self.components, self.views, self.notes, self.sheets = [], [], {}, ["Sheet1"]
 
     ConfigurationManager = property(lambda self: types.SimpleNamespace(ActiveConfiguration=types.SimpleNamespace(Name=self.active)))
+
+    def ShowConfiguration2(self, name):
+        self.active = name
+        return True
+
+    def GetConfigurationByName(self, name):
+        parent = name.removesuffix("SM-FLAT-PATTERN")
+        return types.SimpleNamespace(Name=name, Type=0 if parent == name else 3, GetParent=lambda: types.SimpleNamespace(Name=parent))
+
     GetPathName = lambda self: self.path  # noqa: E731
     GetTitle = lambda self: self.title  # noqa: E731
     GetType = lambda self: self.kind  # noqa: E731
     GetNext = lambda self: None  # noqa: E731
-    GetSaveFlag = lambda self: False  # noqa: E731
+    GetSaveFlag = lambda self: self.changed  # noqa: E731
+    SetSaveFlag = lambda self: setattr(self, "changed", True)  # noqa: E731
     IsOpenedReadOnly = lambda self: self.read_only  # noqa: E731
     GetConfigurationNames = lambda self: [c for c in self.levels if c] or ["Default"]  # noqa: E731
     CustomPropertyManager = lambda self, c: self.levels.setdefault(c, Properties())  # noqa: E731
@@ -84,6 +97,10 @@ class Doc:
 
     def Save3(self, *_):
         self.saves += 1
+        if self.save_result[0]:
+            self.changed = False
+            if Path(self.path).is_file():  # every save gives a file with another checksum
+                Path(self.path).write_text(f"{Path(self.path).read_text()}\nsaved")
         return self.save_result
 
     def SaveAs3(self, name, *_):
@@ -125,7 +142,7 @@ class FakeSW:
 
     def __init__(self):
         self.C = types.SimpleNamespace(**CONSTANTS)
-        self.docs, self.activated, self.templates = [], [], {}
+        self.docs, self.activated, self.templates, self.alive = [], [], {}, True
         self.app = FakeApp(GetDocumentDependencies2=self._refs, ReplaceReferencedDocument=self._replace, GetFirstDocument=self._first, GetDocuments=lambda: self.docs,
                            GetUserPreferenceStringValue=lambda k: self.templates.get(k, ""),
                            GetOpenDocumentByName=lambda p: next((d for d in self.docs if d.path.lower() == p.lower()), None))
@@ -148,6 +165,9 @@ class FakeSW:
             d.GetNext = lambda following=following: following
         return self.docs[0] if self.docs else None
 
+    def session(self):
+        return self.app if self.alive else None
+
     cast = staticmethod(lambda obj, iface: obj)
     cast_all = staticmethod(lambda objs, iface: list(objs or []))
     drawing = assembly = part = staticmethod(lambda doc: doc)
@@ -156,6 +176,7 @@ class FakeSW:
         return self.docs[0]
 
     def activate(self, doc):
+        assert self.alive, "this would start another SolidWorks"
         self.activated.append(doc)
 
 
@@ -370,6 +391,82 @@ def test_a_bad_name_is_refused_before_the_import(sw, monkeypatch):
             tools_doc.import_file("motor.step", save_as=name)
 
 
+@pytest.fixture
+def model(sw):
+    """A part whose exports write small files as SolidWorks would."""
+    part = Doc(sw.ws / "motor.sldprt")
+    part.ClearSelection2 = lambda all_: None
+    part.GetBodies2 = lambda kind, visible: ["body"]
+    part.GetMBDSTEP242Data = lambda: None
+    options = {75: 214, 142: 1, 786: True}  # curves, and a file for each component
+    part.wrote = []
+
+    def save(path, *_):
+        part.wrote.append((Path(path).name, dict(options)))
+        Path(path).write_text(part.step)
+        return True, 0, 0
+
+    part.SaveAs3, part.step, part.options = save, "FILE_SCHEMA(('AUTOMOTIVE_DESIGN')); MANIFOLD_SOLID_BREP", options
+    for n in ("IntegerValue", "Toggle"):
+        setattr(sw.app, f"GetUserPreference{n}", options.get)
+        setattr(sw.app, f"SetUserPreference{n}", options.__setitem__)
+    sw.docs = [part]
+    return part
+
+
+def test_an_export_says_that_it_replaced_a_file(sw, model):
+    assert "replaced" not in tools_doc.export("a.step")
+    out = tools_doc.export("a.step")
+    assert out["replaced"] is True and out["step_protocol"] == "AP214" and out["solids"] == 1
+    model.SaveAs3 = lambda *a: (True, 0, 0)  # says so, and leaves the old file
+    for name in ("a.step", "a.x_t"):
+        (sw.ws / "a.x_t").write_text("old")
+        with pytest.raises(SwError, match="SolidWorks wrote no file"):
+            tools_doc.export(name)
+
+
+def test_a_step_file_holds_the_solids_of_the_model(sw, model):
+    tools_doc.export("a.step")
+    assert model.wrote == [("a.step", {75: 214, 142: 0, 786: False})] and model.options == {75: 214, 142: 1, 786: True}  # not by the user's options
+    asm = Doc(sw.ws / "top.sldasm", 2)
+    part = lambda bodies, hidden=False: types.SimpleNamespace(GetBodies2=lambda kind: bodies, IsHidden=lambda suppressed: hidden)
+    empty = {"step_protocol": "AP214", "solids": 0, "faces": 0}
+    for parts, ok in (([part(None), part(["body"])], False), ([part(None), part(["body"], hidden=True)], True), ([], True)):  # surfaces only, or nothing to show
+        asm.components = parts
+        if ok:
+            assert tools_doc._check_step(asm, empty) == empty
+        else:
+            with pytest.raises(SwError, match="holds no solid geometry"):
+                tools_doc._check_step(asm, empty)
+    model.step = "FILE_SCHEMA(('AUTOMOTIVE_DESIGN')); COMPOSITE_CURVE"
+    with pytest.raises(SwError, match="holds no solid geometry"):
+        tools_doc.export("b.step")
+
+
+def test_closing_what_an_open_assembly_uses_discards_nothing(sw):
+    """SolidWorks closes the window of such a part and keeps it as it is; a part without a window goes with the assembly."""
+    part, top, other = Doc(sw.ws / "plate.sldprt"), Doc(sw.ws / "top.sldasm", 2), Doc("", 2, title="Assem1")
+    sw.ws.mkdir(exist_ok=True)
+    (sw.ws / "top.sldasm").write_text(part.path.upper())
+    other.components = [component("plate-1", part)]
+
+    def close(name):
+        doc = next(d for d in sw.docs if name in (d.path, d.title))
+        doc.Visible = doc.changed = False  # its mark goes with the window
+        users = top in sw.docs and top.Visible
+        sw.docs = [d for d in sw.docs if d.Visible or (d is part and users)]
+
+    sw.app.CloseDoc = close
+    sw.docs, part.changed = [part, top, other], True
+    out = tools_doc.close_document("plate.sldprt")
+    assert out["discarded_changes"] is False and "plate.sldprt is still used by top.sldasm and Assem1" in out["note"] and part in sw.docs
+    tools_doc.close_document("Assem1")
+    out = tools_doc.close_document("top.sldasm", save=True)
+    assert out["discarded_changes"] is False and "plate.sldprt, loaded only for this document, had unsaved changes, which went with it" in out["note"] and sw.docs == []
+    part.Visible, sw.docs = True, [part]
+    assert tools_doc.close_document("plate.sldprt") == {"closed": "plate.sldprt", "discarded_changes": True}
+
+
 # ------------------------------------------------------------------------------------------ properties and equations
 
 
@@ -383,6 +480,17 @@ def test_a_property_of_another_type_takes_the_new_value(sw):
     p.Add3 = lambda *a: 1
     with pytest.raises(SwError, match="did not take 'B' for the property Revision"):
         tools_doc.write_property(p, "Revision", "B")
+
+
+def test_a_property_is_an_unsaved_change(sw):
+    part = Doc(sw.ws / "a.sldprt", PartNo="P-1")
+    sw.docs = [part]
+    tools_doc.custom_properties()
+    assert not part.changed
+    for value in ("P-2", ""):
+        part.changed = False
+        tools_doc.custom_properties(set={"PartNo": value})
+        assert part.changed
 
 
 def test_marked_means_what_an_export_goes_by(sw):
@@ -569,7 +677,7 @@ def frame(sw, monkeypatch):
     top.components = [component("plate-1", plate), component("bolt-1", bolt), component("bolt-2", bolt), component("x-1", None, suppressed=True, path=sw.ws / "x.sldprt")]
     sw.docs = [top, plate, bolt]
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
-    monkeypatch.setattr(tools_release, "export", lambda path, step_ap="auto": {"file": str(Path(path).write_text("issued"))})
+    monkeypatch.setattr(tools_release, "export", lambda path, step_ap="auto", mesh=None: {"file": str(Path(path).write_text("issued"))})
     log = sw.ws / "releases" / "release_log.csv"
     log.parent.mkdir()
 
@@ -626,6 +734,48 @@ def test_an_assembly_is_issued_with_its_files(frame, sw):
         frame.release("B", components="pack")
 
 
+def test_the_markings_of_all_files_that_go_out_count(frame, sw, monkeypatch):
+    """A packed set holds files that no export shows, and the native files go out whatever the exports are."""
+    files = {n: Doc(sw.ws / f"{n}.sldprt", ExportControl="ITAR") for n in ("spare", "base", "other")}
+    for d in files.values():
+        Path(d.path).write_text(d.title)
+    frame.top.components.append(component("spare-1", files["spare"], suppressed=True))
+    Path(frame.top.path).write_text(f"{Path(frame.top.path).read_text()}{files['spare'].path}\n")
+    Path(frame.plate.path).write_text(files["base"].path)  # it is derived from it
+    drawing = _drawing(sw, frame.top, files["other"], own="EAR99", notes=["no marking"])
+    Path(drawing.path).write_text(f"{frame.top.path}\n{files['other'].path}")
+    monkeypatch.setattr(tools_release, "_add_revision_row", lambda *a: "added")
+    sw.docs = [frame.top, frame.plate, frame.bolt, drawing, *files.values()]
+    for d in (frame.top, frame.plate, frame.bolt):
+        d.levels[""].Add3("ExportControl", 30, "EAR99", 1)
+    frame.plate.levels |= {"Default": Properties(), "-002": Properties(ExportControl="CUI")}  # not in the assembly, but in the file
+    out = frame.release(components="pack", drawing="d.slddrw")
+    said = next(w for w in out["warnings"] if w.startswith("Native files"))
+    assert "differ from EAR99: base.sldprt: ITAR, other.sldprt: ITAR, plate.sldprt: CUI and EAR99, spare.sldprt: ITAR;" in said
+    assert any("'EAR99' is not shown on Sheet1" in w for w in out["warnings"])  # no pdf was asked for, but the drawing itself went out
+    sw.start(audit_enabled=False, require_marking=True)
+    with pytest.raises(SwError, match="'EAR99' is not shown on Sheet1"):
+        frame.release("B", drawing="d.slddrw")
+    drawing.notes = {"Sheet1": ["EAR99"]}
+    sw.docs.remove(files["spare"])
+    with pytest.raises(SwError, match="marking of spare.sldprt could not be read.*Open it with open_document, or take it out of the model"):
+        frame.release("B", components="pack", drawing="d.slddrw")
+    assert frame.release("B", components="ignore")["revision"] == "B"
+    frame.top.levels[""].Delete2("ExportControl")
+    with pytest.raises(SwError, match="no 'ExportControl'"):
+        tools_release.release("C", "x", "QA", exports=[])
+
+
+def test_a_dry_run_lists_every_problem_of_the_exports(frame, sw):
+    sw.start(audit_enabled=False, require_marking=True)
+    ask = lambda **kw: tools_release.release("A", "x", "QA", exports=["flat_dxf", "pdf", "step", "x_t"], dry_run=True, **kw)["problems"]
+    assert [p[:40] for p in ask()] == ["A flat_dxf export needs a sheet metal pa", "pdf and dxf are made from the drawing; g", "Export blocked: the document has no 'Exp"]
+    drawing = _drawing(sw, frame.top, own="EAR99", notes=["no marking"])
+    Path(drawing.path).write_text("")
+    sw.docs.append(drawing)
+    assert len(said := ask(drawing="d.slddrw")) == 3 and "'EAR99' is not shown on Sheet1" in said[2]
+
+
 def test_a_dry_run_lists_everything_and_touches_nothing(frame, sw, monkeypatch):
     rebuilt = []
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [rebuilt.append(rebuild), "Fillet1"][1:])
@@ -641,7 +791,7 @@ def test_a_dry_run_lists_everything_and_touches_nothing(frame, sw, monkeypatch):
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
     sw.start(audit_enabled=False)
     frame.top.read_only = False
-    ready = {"ready": True, "problems": [], "part_no": "TOP-1", "revision": "C", "previous": "B"}
+    ready = {"ready": True, "problems": [], "part_no": "TOP-1", "configuration": "Default", "revision": "C", "previous": "B"}
     assert frame.release("C", dry_run=True) == ready
     tried = []
     monkeypatch.setattr(tools_release, "_export_step", lambda doc, ext, p, ap: tried.append((ap, p)))
@@ -661,19 +811,22 @@ def shop(sw, monkeypatch):
     for d in (part, drawing):
         Path(d.path).write_text("native")
     sw.docs = [drawing, part]
-    shop = types.SimpleNamespace(part=part, drawing=drawing, rows=[], fail=None, releases=sw.ws / "releases")
+    shop = types.SimpleNamespace(part=part, drawing=drawing, rows=[], fail=None, says={}, exported=[], releases=sw.ws / "releases")
 
-    def row(doc, rev, *_):
+    def row(doc, rev, *_, undo):
+        undo.append(("the row", shop.rows.pop))
         shop.rows.append(rev)
-        return "added", shop.rows.pop
+        return "added"
 
-    def export(path, step_ap="auto"):
-        if shop.fail == Path(path).suffix:
+    def export(path, step_ap="auto", mesh=None):
+        kind = Path(path).suffix
+        if shop.fail == kind:
             raise SwError("Export blocked: no licence.")
+        shop.exported.append((kind, part.active, mesh))
         Path(path).write_text("issued")
-        return {"file": path}
+        return {"file": path, **shop.says.get(kind, {})}
 
-    monkeypatch.setattr(tools_release, "_add_revision_row", row)
+    monkeypatch.setattr(tools_release, "_add_revision_row", lambda *a: row(*a[:-1], undo=a[-1]))
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
     monkeypatch.setattr(tools_release, "export", export)
     monkeypatch.setattr(tools_release, "export_marking", lambda *a: ("", []))
@@ -682,13 +835,15 @@ def shop(sw, monkeypatch):
 
 
 def test_a_failed_release_is_taken_back_and_can_be_repeated(shop):
-    shop.fail = ".pdf"  # the second export, after the documents were stamped and saved
-    with pytest.raises(SwError, match="Export blocked: no licence. Nothing was released. The revision stamp was taken back."):
+    before = Path(shop.part.path).read_text()
+    shop.fail = ".pdf"  # the second export, after the documents were stamped
+    with pytest.raises(SwError, match="Export blocked: no licence. Nothing was released. The revision stamp was taken back. .* so they are as they were. If SolidWorks "
+                                      "now shows unsaved changes of brk.sldprt and brk.slddrw, that is the rebuild and the stamp"):
         shop.release("A")
     assert shop.rows == [] and not (shop.releases / "BRK-1").exists() and not (shop.releases / "release_log.csv").exists()
     assert shop.part.levels[""].rows == {"PartNo": (30, "BRK-1"), "Revision": (3, "7")} and shop.drawing.levels[""].rows == {}
     assert shop.part.levels["Default"].rows == {"Revision": (30, "7")}
-    assert shop.part.saves == shop.drawing.saves == 2  # with the stamp, and again without it
+    assert shop.part.saves == shop.drawing.saves == 0 and Path(shop.part.path).read_text() == before  # still the file that was released last
     shop.fail = None
     done = shop.release("A")
     assert shop.rows == ["A"] and done["history"] == ["A"] and done["previous"] is None
@@ -700,6 +855,129 @@ def test_a_failed_save_stops_the_release(shop):
     with pytest.raises(SwError, match="Could not save .*brk.slddrw: swReadOnlySaveError") as e:
         shop.release("A")
     assert "Nothing was released" in str(e.value) and shop.rows == [] and not (shop.releases / "BRK-1").exists()
+    assert shop.part.saves == 2 and "brk.sldprt had been saved with the stamp and saved again without it" in str(e.value)
+
+
+def test_a_release_cleans_up_when_solidworks_is_gone(sw, shop, monkeypatch):
+    def crash(*a, **kw):
+        """From now on every call into the documents fails, and SolidWorks would be started anew by asking for one."""
+        def gone(*a, **kw):
+            raise pywintypes.com_error(-2147023174, "The RPC server is unavailable.", None, None)
+
+        sw.alive = False
+        for d in (shop.part, shop.drawing):
+            for n in ("GetPathName", "GetTitle", "Save3", "ForceRebuild3", "GetType", "CustomPropertyManager", "ShowConfiguration2"):
+                monkeypatch.setattr(d, n, gone, raising=False)
+        gone()
+
+    export = tools_release.export
+    with monkeypatch.context() as m:
+        m.setattr(tools_release, "export", lambda path, **kw: crash() if path.endswith(".pdf") else export(path, **kw))
+        with pytest.raises(SwError, match="closed or crashed.* Nothing was released. The files of the documents had not been saved yet, so they are as they were.$"):
+            shop.release("A")
+    assert not (shop.releases / "BRK-1").exists() and shop.part.saves == 0
+
+
+def test_a_crash_after_the_first_save_names_what_stays(sw, shop, monkeypatch):
+    def crash(*a, **kw):
+        sw.alive = False
+        raise pywintypes.com_error(-2147023174, "The RPC server is unavailable.", None, None)
+
+    monkeypatch.setattr(shop.drawing, "Save3", crash, raising=False)
+    with pytest.raises(SwError, match="Nothing was released. This could not be taken back: brk.sldprt as it was saved with the stamp. A release of the same revision"):
+        shop.release("A")
+    assert not (shop.releases / "BRK-1").exists() and shop.part.saves == 1
+
+
+def test_a_property_that_is_refused_is_the_error_that_is_told(shop):
+    shop.part.levels["Default"] = Properties()
+    shop.part.levels[""] = Properties(PartNo="BRK-1")
+    add = shop.part.levels[""].Add3
+    shop.part.levels[""].Add3 = lambda name, *a: 1 if name == "ApprovedBy" else add(name, *a)
+    with pytest.raises(SwError, match="did not take 'QA' for the property ApprovedBy .*The revision stamp was taken back"):
+        shop.release("A")
+    assert shop.part.levels[""].rows == {"PartNo": (30, "BRK-1")}
+    shop.part.levels[""].Delete2 = lambda name: 2  # and now they stay
+    with pytest.raises(SwError, match="did not take 'QA'.*could not be taken back: the stamp of brk.sldprt"):
+        shop.release("A")
+
+
+def test_what_the_exports_say_is_passed_on(shop):
+    shop.says = {".step": {"step_protocol": "AP214", "solids": 1, "note": "AP242 not available (licence); exported AP214"}}
+    done = shop.release("A", exports=["step", "stl"])
+    assert done["warnings"] == ["BRK-1_A.step: AP242 not available (licence); exported AP214"]
+    step = next(f for f in done["files"] if f["file"].endswith(".step"))
+    assert (step["step_protocol"], step["solids"]) == ("AP214", 1)
+    assert json.loads((Path(done["folder"]) / "manifest.json").read_text(encoding="utf-8"))["files"][2]["step_protocol"] == "AP214"
+    assert shop.exported[-1] == (".stl", "Default", {"keep_position": True})  # on the origin of the model, whatever the user's option is
+
+
+@pytest.fixture
+def family(sw, shop):
+    """A part with two dash numbers, -001 active, and a drawing of each."""
+    p = shop.part
+    p.levels = {"": Properties(Revision="-"), "-001": Properties(PartNo="BRK-1-001"), "-002": Properties(PartNo="BRK-1-002")}
+    p.active, shop.drawing.views = "-001", [("Sheet1", p, "-002SM-FLAT-PATTERN"), ("Sheet1", p, "-002")]
+    shop.first = Doc(sw.ws / "brk-001.slddrw", 3)
+    shop.first.views = [("Sheet1", p, "-001")]
+    Path(shop.first.path).write_text("native")
+    return shop
+
+
+def test_the_files_are_those_of_the_configuration_on_the_drawing(sw, family):
+    out = family.release("A", dry_run=True)
+    assert out["ready"] and (out["part_no"], out["configuration"]) == ("BRK-1-002", "-002") and family.part.active == "-001"
+    done = family.release("A", exports=["step", "pdf"])
+    assert done["configuration"] == "-002" and [e[:2] for e in family.exported] == [(".step", "-002"), (".pdf", "-002")]
+    assert family.part.active == "-001" and json.loads((Path(done["folder"]) / "manifest.json").read_text(encoding="utf-8"))["configuration"] == "-002"
+    family.fail = ".step"
+    with pytest.raises(SwError, match="no licence"):
+        family.release("B")
+    assert family.part.active == "-001"
+    # a drawing of several configurations goes with the active one, which has to be among them
+    family.part.levels["-003"] = Properties()
+    family.drawing.views = [("Sheet1", family.part, c) for c in ("-002", "-003")]
+    with pytest.raises(SwError, match="brk.slddrw shows the configurations -002, -003 of brk.sldprt, but -001 is active. Activate"):
+        family.release("B")
+    assert "-001 is active" in family.release("B", dry_run=True)["problems"][0]
+    family.part.active = "-003"
+    assert family.release("B", dry_run=True)["configuration"] == "-003"
+
+
+def test_dash_numbers_are_released_one_by_one(sw, family):
+    assert family.release("A", exports=["step"])["part_no"] == "BRK-1-002"
+    levels = lambda: {c: p.rows.get("Revision", (0, None))[1] for c, p in family.part.levels.items() if c in ("-001", "-002")}
+    assert levels() == {"-001": None, "-002": "A"} and family.part.levels[""].rows["Revision"][1] == "-"  # it would show on the other one
+    sw.docs = [family.first, family.part]
+    done = family.release("A", exports=["step"])
+    assert done["part_no"] == "BRK-1-001" and done["previous"] is None and levels() == {"-001": "A", "-002": "A"}
+    status = lambda *a, **kw: tools_release.release_status(*a, **kw)
+    sw.docs = [family.part, family.first]
+    assert {k: v for k, v in status()["active"].items() if k != "document"} == {"state": "as released", "part_no": "BRK-1-001", "revision": "A"}
+    assert status(revision="A")["releases"][0]["part_no"] == "BRK-1-001"
+    family.part.active = "-002"  # the file has been saved since, for the other one
+    assert {k: v for k, v in status()["active"].items() if k != "document"} == {
+        "state": "changed since its release", "part_no": "BRK-1-002", "revision": "A", "file_released_as": "BRK-1-001 A"}
+    # an assembly of both can be released, and is told what the checksum does not show
+    top = Doc(sw.ws / "top.sldasm", 2, PartNo="TOP-1")
+    Path(top.path).write_text("")
+    top.components = [component("brk-1", family.part, "-001"), component("brk-2", family.part, "-002"), component("brk-3", family.part, "-002")]
+    sw.docs = [top, family.part]
+    done = family.release("A", exports=["step"], components="check")
+    assert done["components"] == {"brk.sldprt (-001)": "BRK-1-001 A", "brk.sldprt (-002)": "changed since BRK-1-002 A (the file was released as BRK-1-001 A)"}
+    assert done["warnings"] == [w for w in done["warnings"] if "released again as BRK-1-001 A after BRK-1-002 A" in w] and len(done["warnings"]) == 1
+    family.part.levels["-002"].rows["PartNo"] = (30, "BRK-1-009")
+    with pytest.raises(SwError, match=r"brk.sldprt \(BRK-1-009\) is not released"):
+        family.release("B", exports=["step"], components="check")
+
+
+def test_a_number_of_its_own_starts_a_history(sw, family):
+    numbers = {c: family.part.levels[c].rows.pop("PartNo") for c in ("-001", "-002")}
+    assert family.release("A", exports=["step"])["part_no"] == "brk"
+    for c, n in numbers.items():
+        family.part.levels[c].rows["PartNo"] = n
+    out = family.release("A", dry_run=True)
+    assert out["ready"] and "brk.sldprt has been released as brk (A). BRK-1-002, the number of the configuration" in out["warnings"][0]
 
 
 def test_read_only_documents_are_refused_before_the_stamp(shop):
@@ -727,6 +1005,99 @@ def test_issued_files_stay_as_they_were_issued(shop):
     assert done["history"] == ["P1", "A"]
     log = tools_release._history(shop.releases / "release_log.csv", "BRK-1")
     assert log[-1]["description"] == "CHANGED [new revision scheme after P1]" and log[0]["description"] == "CHANGED"
+
+
+def test_a_log_saved_in_another_form_is_not_an_empty_one(sw, shop, capsys):
+    for r in "AB":
+        shop.release(r)
+    log = shop.releases / "release_log.csv"
+    good = log.read_text(encoding="utf-8")
+    lines = [x for x in good.splitlines() if x]
+    quoted = ['"' + x.replace('"', '""') + '"' for x in lines]
+    for text, why in (("\n".join(quoted), "line 1 does not name the columns part_no, revision"), ("\n".join([lines[0], *quoted[1:]]), "line 2 does not have the 7 cells"),
+                      ("\n".join(lines).replace(",", ";"), "line 1 does not name"), ("\n".join([*lines, "BRK-1,C,2026-12-24,HOLE, WIDER,QA,f,0"]), "line 12 does not have")):
+        log.write_text(text, encoding="utf-8-sig")
+        assert why in shop.release("A1", dry_run=True)["problems"][0]
+        for ask in (lambda: shop.release("A1"), tools_release.release_status, lambda: tools_release.release_status("BRK-1")):
+            with pytest.raises(SwError, match=f"release_log.csv cannot be used: {why}.*Put back a copy"):
+                ask()
+        assert cli.main(["verify-release", "--workspace", str(sw.ws)]) == 2 and why in capsys.readouterr().out
+    log.write_bytes(good.replace("CHANGED", "Ø6").encode("cp1252"))
+    with pytest.raises(SwError, match="not saved as UTF-8"):
+        shop.release("C")
+    log.write_text("\n".join([*lines, ",,,,,,"]), encoding="utf-8-sig")  # an empty line of a spreadsheet is no damage
+    assert shop.release("C", dry_run=True)["previous"] == "B"
+
+
+def test_releases_that_the_log_has_lost_are_not_forgotten(sw, shop, capsys):
+    for r in "AB":
+        shop.release(r)
+    log = shop.releases / "release_log.csv"
+    whole = log.read_text(encoding="utf-8")
+    log.unlink()
+    with pytest.raises(SwError, match="does not list BRK-1/A, BRK-1/B, which look like releases of BRK-1.*Put back the log"):
+        shop.release("A2")
+    assert shop.part.saves == 2 and cli.main(["verify-release", "--workspace", str(sw.ws)]) == 2 and "does not list them: BRK-1/A, BRK-1/B" in capsys.readouterr().out
+    (shop.releases / "BRK-1" / "A").rename(sw.ws / "elsewhere")
+    with pytest.raises(SwError, match="already holds an issued release of BRK-1"):
+        shop.release("B")
+    log.write_text(whole, encoding="utf-8")
+    assert shop.release("C", dry_run=True)["ready"] and len(shop.release("B", dry_run=True)["problems"]) == 1  # released already, and nothing else
+
+
+def test_what_an_interrupted_release_left_is_not_taken_over(shop):
+    left = shop.releases / "BRK-1" / "A"
+    (left / "assembly_files").mkdir(parents=True)
+    (left / "BRK-1_A.dxf").write_text("old try")
+    with pytest.raises(SwError, match="A is not empty, although BRK-1 A is not released: it holds assembly_files, BRK-1_A.dxf, probably from"):
+        shop.release("A")
+    assert "is not empty" in shop.release("A", dry_run=True)["problems"][0] and "ReleaseDate" not in shop.part.levels[""].rows
+    (left / "assembly_files").rmdir()
+    (left / "BRK-1_A.dxf").rename(left / "Thumbs.db")
+    assert shop.release("A")["history"] == ["A"] and tools_release.release_status("BRK-1")["ok"]
+
+
+def test_an_edited_manifest_is_noticed(sw, shop, capsys):
+    folder = Path(shop.release("A")["folder"])
+    manifest, log = folder / "manifest.json", shop.releases / "release_log.csv"
+    good, rows = manifest.read_text(encoding="utf-8"), log.read_text(encoding="utf-8")
+    manifest.chmod(stat.S_IWRITE)
+    check = lambda: (lambda r: (r["ok"], r["files"]["manifest.json"], r.get("log_differs")))(tools_release.release_status("BRK-1")["releases"][0])
+    assert check() == (True, "ok", None)
+    old = "".join(x for x in rows.splitlines(True) if "manifest.json" not in x)  # a log from before the manifest was in it
+    for k, v in (("approved_by", "SOMEBODY"), ("description", "other"), ("revision", "Z"), ("components", [{"file": "x"}])):
+        manifest.write_text(json.dumps(json.loads(good) | {k: v}), encoding="utf-8")
+        log.write_text(rows, encoding="utf-8")
+        assert check() == (False, "changed", None)
+        log.write_text(old, encoding="utf-8")
+        assert check() == ((False, "changed", None) if k != "components" else (True, "ok", None))
+    manifest.write_text(good, encoding="utf-8")
+    log.write_text(rows.replace(",QA,", ",QB,"), encoding="utf-8")
+    assert check() == (False, "ok", ["approved_by"])
+    assert cli.main(["verify-release", "--workspace", str(sw.ws)]) == 1 and "the log's approved_by is not the manifest's" in capsys.readouterr().out
+    today = json.loads(good)["date"]
+    log.write_text(rows.replace(f",{today},", ",24/12/2026,"), encoding="utf-8")  # as Excel writes a date
+    assert check() == (True, "ok", None)
+
+
+def test_a_drawing_of_several_models_keeps_its_release(sw, shop):
+    nut = Doc(sw.ws / "nut.sldprt")
+    Path(nut.path).write_text("nut")
+    shop.drawing.views.append(("Sheet1", nut, ""))
+    sw.docs = [shop.part, shop.drawing, nut]
+    shop.release("A", drawing="brk.slddrw")
+    sw.docs = [shop.drawing, shop.part, nut]
+    active = lambda: {k: v for k, v in tools_release.release_status()["active"].items() if k != "document"}
+    assert active() == {"state": "as released", "part_no": "BRK-1", "revision": "A"}
+    Path(shop.drawing.path).write_text("another view")
+    assert active() == {"state": "changed since its release", "part_no": "BRK-1", "revision": "A"}
+    assert tools_release.release_status(revision="A")["releases"][0]["part_no"] == "BRK-1"
+    Path(shop.drawing.path).unlink()
+    assert active() == {"state": "its file is missing", "part_no": "brk"}
+    sw.docs = [shop.part]
+    Path(shop.part.path).unlink()
+    with pytest.raises(SwError, match="brk.sldprt is not there any more.*save_document path="):
+        shop.release("B", exports=["step"])
 
 
 def test_the_manifest_holds_the_head_of_the_audit_log(sw, shop):

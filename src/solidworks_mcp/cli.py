@@ -185,10 +185,11 @@ def cmd_verify_release(ns: argparse.Namespace) -> int:
     try:
         checked = check_releases(s.releases, ns.part, ns.rev)
     except SwError as e:
-        print(f"NOT FOUND: {e}")
+        print(f"NOT CHECKED: {e}")
         return 2
     for r in checked:
         wrong = [f"{name} {state}" for name, state in r["files"].items() if state != "ok"] + [f"{name} was not issued" for name in r.get("unlogged", [])]
+        wrong += [f"the log's {name} is not the manifest's" for name in r.get("log_differs", [])]
         print(f"{'OK' if r['ok'] else 'CHANGED'}: {r['part_no']} {r['revision']}, released {r['date']} by {r['approved_by']}: "
               + (", ".join(wrong) if wrong else f"{len(r['files'])} files as issued"))
     unlisted = [] if ns.part else unlisted_releases(s.releases)

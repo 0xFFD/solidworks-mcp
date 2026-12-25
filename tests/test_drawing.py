@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from solidworks_mcp import registry
+from solidworks_mcp import registry, tools_features
 from solidworks_mcp import tools_drawing as td
 from solidworks_mcp.com import SW
 from solidworks_mcp.config import Settings
@@ -148,21 +148,147 @@ class Tolerance:
         return True
 
 
-def test_a_refused_tolerance_puts_the_others_back(monkeypatch):
-    """Two dimensions in one call, the second refused: both are what they were."""
-    consts = SimpleNamespace(**{name: i for i, name in enumerate(td._TOLERANCES.values())}, swDimensionParamTypeDoubleAngular=1)
+class Shown:
+    """A display dimension of a diameter with its annotation; `takes` is what it accepts as text, `moves` whether it moves."""
+
+    def __init__(self, takes=lambda text: True, moves=True, kind=6):
+        self.texts, self.takes, self.moves, self.kind = {1: "<MOD-DIAM>", 2: ""}, takes, moves, kind
+        self.places, self.most, self.at = (-2, -3), 8, (0.1, 0.2, 0.0)
+
+    def GetType(self): return self.kind
+    def IsHoleCallout(self): return False
+    def GetAnnotation(self): return self
+    def GetPosition(self): return self.at
+    def GetText(self, which): return self.texts[which]
+    def GetPrimaryPrecision2(self): return self.places[0]
+    def GetPrimaryTolPrecision2(self): return self.places[1]
+
+    def SetText(self, which, text):
+        if self.takes(text):
+            self.texts[which] = text
+
+    def SetPrecision3(self, places, _dual, tolerance, _dual_tolerance):
+        if places <= self.most:
+            self.places = places, tolerance
+
+    def SetPosition2(self, *at):
+        if self.moves:
+            self.at = at
+        return self.moves
+
+
+@pytest.fixture
+def two_dimensions(monkeypatch):
+    """A view that shows two diameters, D1@S and D2@S, for view_dimensions to change; the document as SolidWorks has it."""
+    consts = SimpleNamespace(**{name: i for i, name in enumerate(td._TOLERANCES.values())}, swDimensionParamTypeDoubleAngular=1,
+                             swDimensionTextPrefix=1, swDimensionTextSuffix=2, swRadialDimension=5, swDiameterDimension=6,
+                             swRadialLinearDimension=14, swDiametricLinearDimension=15, swDoNotChangePrecisionSetting=-1)
     monkeypatch.setattr(SW, "_C", consts)
     monkeypatch.setattr(SW, "cast", lambda obj, iface: obj)
-    good, bad = Tolerance(), Tolerance()
-    dims = [SimpleNamespace(Tolerance=t, GetType=lambda: 2) for t in (good, bad)]
-    spec = td._tolerance_spec("D", {"type": "bilateral", "plus": 0.2, "minus": 0.05})
-    td._set_tolerances([("D1", dims[0], spec)])
-    assert good.Type == consts.swTolBILAT and good.limits == pytest.approx((-0.00005, 0.0002))
-    good.Type, good.limits = 1, (-0.1, 0.1)
-    bad.takes = False
-    with pytest.raises(SwError, match="rejected the tolerance on D2"):
-        td._set_tolerances([("D1", dims[0], spec), ("D2", dims[1], spec)])
-    assert (good.Type, good.limits, bad.Type, bad.limits) == (1, (-0.1, 0.1), 1, (-0.1, 0.1))
+    doc = SimpleNamespace(ForceRebuild3=lambda _: True, GraphicsRedraw2=lambda: None)
+    dims = [(f"D{i}@S", Shown(), SimpleNamespace(FullName=f"D{i}@S@p.Part", GetType=lambda: 2, Tolerance=Tolerance())) for i in (1, 2)]
+    monkeypatch.setattr(SW, "active", lambda kind: doc)
+    monkeypatch.setattr(SW, "drawing", lambda doc: None)
+    monkeypatch.setattr(td, "_view", lambda drw, name: None)
+    monkeypatch.setattr(td, "_view_dims", lambda view: dims)
+    return dims
+
+
+def test_what_solidworks_refuses_of_a_dimension_changes_none(two_dimensions):
+    """Whatever cannot be set on the second dimension, both are what they were: value text, tolerance, decimals and place."""
+    (_, one, dim), (_, two, other) = two_dimensions
+
+    def state():
+        return [(dict(d.texts), d.places, d.at, x.Tolerance.Type, x.Tolerance.limits) for _, d, x in two_dimensions]
+
+    was = state()
+    asked = {"text": {n: {"prefix": "4X ", "suffix": " TYP"} for n in ("D1@S", "D2@S")}, "decimals": {"D1@S": 3, "D2@S": 1},
+             "tolerance": {n: {"plus": 0.2, "minus": 0.05} for n in ("D1@S", "D2@S")}, "move": {"D1@S": [50, 60], "D2@S": [50, 70]}}
+    for refuse, back, message in (
+            (lambda: setattr(two, "most", 0), lambda: setattr(two, "most", 8), "did not set D2@S to 1 decimals"),
+            (lambda: setattr(other.Tolerance, "takes", False), lambda: setattr(other.Tolerance, "takes", True), "rejected the tolerance on D2@S"),
+            (lambda: setattr(two, "takes", lambda text: text != " TYP"), lambda: setattr(two, "takes", lambda text: True), "suffix of D2@S: it reads ''"),
+            (lambda: setattr(two, "moves", False), lambda: setattr(two, "moves", True), "could not move D2@S, so nothing was changed")):
+        refuse()
+        with pytest.raises(SwError, match=message):
+            td.view_dimensions("V", **asked)
+        back()
+        assert state() == was
+    undo = []
+    td._set_decimals([("D1@S", one, 3)], undo)
+    td._set_tolerances([("D1@S", dim, td._tolerance_spec("D1@S", {"plus": 0.2, "minus": 0.05}))], undo)
+    td._set_texts([("D1@S", one, {"prefix": "4X ", "suffix": " TYP"})], undo)
+    assert one.texts == {1: "4X <MOD-DIAM>", 2: " TYP"} and one.places == (3, 3) and dim.Tolerance.limits == pytest.approx((-0.00005, 0.0002))
+
+
+class AnnotationView:
+    """An annotation view that takes the annotations named in `fit`, and says it moved the others as well."""
+
+    UnassignedView = False
+
+    def __init__(self, name, fit):
+        self.Name, self.fit, self.Annotations = name, fit, []
+
+    def MoveAnnotations(self, annotations):
+        for a in annotations:
+            if a.name in self.fit:
+                if a.view:
+                    a.view.Annotations.remove(a)
+                a.view = self
+                self.Annotations.append(a)
+        return True
+
+
+class Annotated:
+    """A model (and its extension) with the datums A, on top, and B, on a side, in one annotation view."""
+
+    def __init__(self, deletes):
+        self.Extension = self.SelectionManager = self
+        self.deletes, self.AnnotationViews, self.picked = deletes, [AnnotationView("*Front", "AB")], []
+        b = SimpleNamespace(name="B", view=None, GetName=lambda: "B", GetType=lambda: 0, GetNext3=lambda: None)
+        self.first = SimpleNamespace(name="A", view=None, GetName=lambda: "A", GetType=lambda: 0, GetNext3=lambda: b)
+        self.AnnotationViews[0].MoveAnnotations([self.first, b])
+
+    def GetFirstAnnotation2(self): return self.first
+    def GraphicsRedraw2(self): pass
+    def CreateSelectData(self): pass
+    def ClearSelection2(self, _): self.picked = []
+
+    def InsertAnnotationView(self, *_):
+        self.AnnotationViews = [*self.AnnotationViews, AnnotationView("*Top", "A")]
+        return self.AnnotationViews[-1]
+
+    def SelectByID2(self, name, kind, *_):
+        self.picked += [v for v in self.AnnotationViews if v.Name == name and kind == "ANNVIEW"]
+
+    def DeleteSelection2(self, _):
+        self.AnnotationViews = [v for v in self.AnnotationViews if not (self.deletes and v in self.picked)]
+
+
+def test_annotations_that_do_not_fit_a_new_view_stay_in_theirs(monkeypatch):
+    """A datum on a side face does not go into a view from the top: the other goes back, and the new view is deleted."""
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(swTopView=5, swDelete_Absorbed=2))
+    monkeypatch.setattr(SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(SW, "try_cast", lambda obj, iface: obj if type(obj).__name__ == iface[1:] else None)
+    monkeypatch.setattr(td, "doc_kind", lambda doc: "part")
+    monkeypatch.setattr(tools_features, "_dispatch_array", list)
+
+    def create(model, names):
+        monkeypatch.setattr(SW, "active", lambda: model)
+        return td.annotation_views(action="create", direction="top", annotations=names)
+
+    def held(model):
+        return [(v.Name, sorted(a.name for a in v.Annotations)) for v in model.AnnotationViews]
+
+    model = Annotated(deletes=True)
+    with pytest.raises(SwError, match="did not move B into the view from the top: they must face that direction.$"):
+        create(model, ["A", "B"])
+    assert held(model) == [("*Front", ["A", "B"])]
+    assert create(model, ["A"])["annotations"] == ["A"] and held(model) == [("*Front", ["B"]), ("*Top", ["A"])]
+    model = Annotated(deletes=False)
+    with pytest.raises(SwError, match="did not move B .* could not be deleted and is still on the model"):
+        create(model, ["A", "B"])
+    assert held(model) == [("*Front", ["A", "B"]), ("*Top", [])]
 
 
 def test_view_labels():
@@ -179,6 +305,11 @@ def test_revision_rows():
     rows = td._revision_rows([{"Rev": " A ", "DESCRIPTION": "INITIAL RELEASE"}, {"rev": "B", "symbols": [[120, 85.5]]}])
     assert rows == [{"rev": "A", "description": "INITIAL RELEASE", "symbols": []}, {"rev": "B", "symbols": [(120, 85.5)]}]
     assert td._revision_rows(None) == []
+    # a field without a value is left to SolidWorks, which fills in the date
+    assert td._revision_rows([{"rev": "B", "zone": None, "description": "HOLE WAS 6.0", "approved": None, "date": "", "symbols": None}]) == [
+        {"rev": "B", "description": "HOLE WAS 6.0", "symbols": []}]
+    with pytest.raises(SwError, match="needs a 'rev'"):
+        td._revision_rows([{"rev": None, "description": "x"}])
     with pytest.raises(SwError, match="Revision a is given twice"):
         td._revision_rows([{"rev": "A"}, {"rev": "a"}])
     with pytest.raises(SwError, match=r"Revision A: symbols are places on the sheet, \[\[x, y\], ...\]"):
@@ -312,31 +443,74 @@ def test_dimension_text_parts():
     with pytest.raises(SwError, match="give prefix"):
         td._text_spec("D1", {})
     # SolidWorks keeps the symbol of the size in the prefix: it stays behind the text, once
-    assert td._prefixed("4X ", "<MOD-DIAM>") == "4X <MOD-DIAM>" == td._prefixed("4X ", "2X <MOD-DIAM>") == td._prefixed("4X <MOD-DIAM>", "<MOD-DIAM>")
-    assert td._prefixed("2X ", "R") == "2X R" and td._prefixed("", "3X <MOD-DIAM>") == "<MOD-DIAM>" and td._prefixed("M", "") == "M"
+    assert td._prefixed("4X ", "<MOD-DIAM>", True) == "4X <MOD-DIAM>" == td._prefixed("4X ", "2X <MOD-DIAM>", False) == td._prefixed("4X <MOD-DIAM>", "<MOD-DIAM>", True)
+    assert td._prefixed("", "3X <MOD-DIAM>", True) == "<MOD-DIAM>" and td._prefixed("M", "", False) == "M"
 
 
-class Shown:
-    """A display dimension; `takes` is what it accepts."""
+@pytest.mark.parametrize("round_size, prefixes", [
+    # each given in turn, and the prefix it leaves
+    (True, [("<MOD-DIAM>", "<MOD-DIAM>"), ("OUTER ", "OUTER <MOD-DIAM>"), ("4X FOR ", "4X FOR <MOD-DIAM>"), ("", "<MOD-DIAM>")]),
+    (True, [("R", "R"), ("OUTER ", "OUTER R"), ("4X", "4XR"), ("2X R", "2X R"), ("3XR", "3XR"), ("", "R")]),
+    (True, [("SR", "SR"), ("2X ", "2X SR"), ("R", "R")]),
+    (False, [("OVER ", "OVER "), ("2X ", "2X "), ("REAR", "REAR"), ("", "")])])  # a length has no symbol to keep
+def test_the_symbol_of_a_size_is_no_letter_of_a_word(round_size, prefixes):
+    now = ""
+    for given, left in prefixes:
+        now = td._prefixed(given, now, round_size)
+        assert now == left
 
-    def __init__(self, takes=lambda text: True):
-        self.texts, self.takes = {1: "<MOD-DIAM>", 2: ""}, takes
 
-    def GetText(self, which): return self.texts[which]
+class Face:
+    """A flat face at a height with round openings [(x, y, radius)], or a round wall (x, y, radius) that is a hole's or a boss's;
+    `point` makes it a drill point. Edges are (x, y, radius, height), each between two faces."""
 
-    def SetText(self, which, text):
-        if self.takes(text):
-            self.texts[which] = text
+    def __init__(self, z=0.0, holes=(), wall=None, inside=True, point=False):
+        self.z, self.holes, self.wall, self.inside, self.point, self.edges = z, holes, wall, inside, point, []
+
+    def GetSurface(self): return SimpleNamespace(IsCylinder=lambda: bool(self.wall) and not self.point, IsCone=lambda: self.point, IsPlane=lambda: not self.wall)
+    def FaceInSurfaceSense(self): return self.inside
+    def GetEdges(self): return self.edges
+
+    def GetClosestPointOn(self, x, y, z):
+        radius = self.wall[2] * (0.86 if self.point else 1) if self.wall else next((r for a, b, r in self.holes if (a, b) == (x, y)), 0)
+        return (x + radius, y, z)
 
 
-def test_a_refused_text_puts_the_others_back(monkeypatch):
-    monkeypatch.setattr(SW, "_C", SimpleNamespace(swDimensionTextPrefix=1, swDimensionTextSuffix=2))
-    good, bad = Shown(), Shown(lambda text: text != " TYP")
-    td._set_texts([("D1", good, {"prefix": "4X ", "suffix": " THRU"})])
-    assert good.texts == {1: "4X <MOD-DIAM>", 2: " THRU"}
-    with pytest.raises(SwError, match="did not take the suffix of D2: it reads ''"):
-        td._set_texts([("D1", good, {"prefix": "6X "}), ("D2", bad, {"prefix": "2X ", "suffix": " TYP"})])
-    assert good.texts == {1: "4X <MOD-DIAM>", 2: " THRU"} and bad.texts == {1: "<MOD-DIAM>", 2: ""}
+def rim(x, y, radius, z, *faces):
+    circle = SimpleNamespace(IsCircle=lambda: True, CircleParams=(x, y, z, 0, 0, 1, radius))
+    edge = SimpleNamespace(GetCurve=lambda: circle, GetTwoAdjacentFaces2=lambda: faces, at=(x, z))
+    for f in faces:
+        f.edges.append(edge)
+    return edge
+
+
+def test_a_hole_is_called_out_from_its_open_end(monkeypatch):
+    """A plate with a hole through it, a blind one, a drilled one and a boss with a hole of its own."""
+    monkeypatch.setattr(SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(SW, "cast_all", lambda objs, iface: list(objs or []))
+    top, under = Face(20, [(12, 0, 4), (30, 0, 2.5), (50, 0, 3), (80, 0, 15)]), Face(0, [(12, 0, 4), (80, 0, 5)])
+    through, blind, drilled, boss, bore = (Face(wall=w) for w in ((12, 0, 4), (30, 0, 2.5), (50, 0, 3), (80, 0, 15), (80, 0, 5)))
+    boss.inside = False
+    floor, tip, boss_top = Face(10), Face(wall=(50, 0, 3), point=True), Face(30, [(80, 0, 5)])
+    ends = [rim(12, 0, 4, 0, through, under), rim(12, 0, 4, 20, through, top)]
+    bottom, mouth = rim(30, 0, 2.5, 10, blind, floor), rim(30, 0, 2.5, 20, blind, top)
+    tip_edge, drilled_mouth = rim(50, 0, 3, 10, tip, drilled), rim(50, 0, 3, 20, drilled, top)
+    boss_foot, boss_rim = rim(80, 0, 15, 20, boss, top), rim(80, 0, 15, 30, boss, boss_top)
+    bores = [rim(80, 0, 5, 0, bore, under), rim(80, 0, 5, 30, bore, boss_top)]
+
+    def called(kind, obj):
+        return td._open_ends(SimpleNamespace(kind=kind, obj=obj), "it")
+
+    assert called("face", through) == ends and called("edge", ends[1]) == ends[1:]
+    assert called("face", blind) == called("edge", bottom) == called("face", floor) == called("edge", mouth) == [mouth]  # from the bottom it reads THRU
+    assert called("face", drilled) == called("face", tip) == called("edge", tip_edge) == [drilled_mouth]
+    assert called("face", boss_top) == bores  # the one hole in it
+    for kind, obj in (("face", boss), ("edge", boss_rim), ("edge", boss_foot)):
+        with pytest.raises(SwError, match="it is not a hole"):
+            called(kind, obj)
+    for flat in (top, under):
+        with pytest.raises(SwError, match="several holes in it"):
+            called("face", flat)
 
 
 def test_edit_view_is_known_to_delete():

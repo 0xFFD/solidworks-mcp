@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import json
 import stat
@@ -257,16 +258,22 @@ def test_sheets_in_a_dxf_and_a_release_taken_back(tmp_path: Path):
             await c.call("export", path="both.dxf")
             assert "SECOND SHEET" in (tmp_path / "both.dxf").read_text("latin-1")
 
-            blocked = tmp_path / "releases" / "BRK-7" / "A" / "BRK-7_A.pdf"
-            blocked.mkdir(parents=True)  # the PDF cannot be written: everything before it has been done by then
-            err = await c.fails("release", revision="A", description="FIRST", approved_by="QA")
-            assert "Nothing was released. The revision stamp was taken back." in err
-            for name in ("brk.slddrw", "brk.sldprt"):
-                await c.call("activate_document", name=name)
-                info = await c.call("sw_info")
-                assert "Revision" not in (await c.call("custom_properties"))["properties"] and not info["active"]["unsaved_changes"], name
-            assert not (tmp_path / "releases" / "release_log.csv").exists() and [p.name for p in blocked.parent.iterdir()] == ["BRK-7_A.pdf"]
-            blocked.rmdir()
+            folder = tmp_path / "releases" / "BRK-7" / "A"
+
+            async def block_the_pdf():
+                while not folder.is_dir():  # made after the documents were stamped, and the STEP file goes first
+                    await asyncio.sleep(0.01)
+                (folder / "BRK-7_A.pdf").mkdir()
+
+            await c.call("save_document")
+            native = [tmp_path / "brk.slddrw", tmp_path / "brk.sldprt"]
+            before = [p.read_bytes() for p in native]
+            err, _ = await asyncio.gather(c.fails("release", revision="A", description="FIRST", approved_by="QA"), block_the_pdf())
+            assert "BRK-7_A.pdf is a folder" in err and "Nothing was released. The revision stamp was taken back." in err
+            assert [p.read_bytes() for p in native] == before and not folder.parent.exists() and not (tmp_path / "releases" / "release_log.csv").exists()
+            for p in native:
+                await c.call("activate_document", name=p.name)
+                assert "Revision" not in (await c.call("custom_properties"))["properties"], p.name
 
             await c.call("activate_document", name="brk.slddrw")
             done = await c.call("release", revision="A", description="FIRST", approved_by="QA")
@@ -274,8 +281,9 @@ def test_sheets_in_a_dxf_and_a_release_taken_back(tmp_path: Path):
             table = raw(lambda sw: _revision_rows(sw))
             assert sum("A" in row for row in table) == 1, table
             with open(done["log"], newline="", encoding="utf-8") as f:
-                assert [r["revision"] for r in csv.DictReader(f)] == ["A"] * 4
-            folder = Path(done["folder"])
+                assert [Path(r["file"]).name for r in csv.DictReader(f) if r["revision"] == "A"] == [
+                    "brk.SLDPRT", "brk.SLDDRW", "BRK-7_A.step", "BRK-7_A.pdf", "manifest.json"]
+            assert not (await c.call("sw_info"))["active"]["unsaved_changes"] and Path(done["folder"]) == folder
             assert all(not p.stat().st_mode & stat.S_IWRITE for p in folder.iterdir())
             assert json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["audit"]["seq"] > 10
             assert "issued" in await c.fails("export", path="releases/BRK-7/A/BRK-7_A.pdf")
@@ -284,6 +292,135 @@ def test_sheets_in_a_dxf_and_a_release_taken_back(tmp_path: Path):
             await c.call("close_document", name="brk.sldprt")
 
     run(tmp_path, body, "--require-marking")
+
+
+def test_a_dash_number_is_released_from_its_drawing(tmp_path: Path):
+    """The model files are those of the configuration on the drawing, the other one stays active, and the stamp goes to
+    the dash number that is released. Closing the part while its drawing is open throws nothing away."""
+
+    async def body(c: Session):
+        await block(c, 60, 40, 10)
+        await c.call("save_document", path="brk.sldprt")
+        try:
+            await c.call("configuration_table", rows=[
+                {"config": f"-00{i}", "dimensions": {"D1@Boss-Extrude1": 10 * i}, "properties": {"PartNo": f"BRK-1-00{i}"}} for i in (1, 2)])
+            await c.call("configurations", action="activate", name="-001")
+            await c.call("save_document")
+            await c.call("create_drawing", sheet="A3", isometric=False, configuration="-002", save_as="brk-002.slddrw")
+            await c.call("add_note", text='REV $PRPSHEET:"Revision"', position=[30, 30])
+            await c.call("save_document")
+            what = dict(description="FIRST", approved_by="QA", exports=["step", "stl", "pdf"], step_ap="214")
+            dry = await c.call("release", revision="A", dry_run=True, **what)
+            assert dry["ready"] and (dry["part_no"], dry["configuration"]) == ("BRK-1-002", "-002")
+            done = await c.call("release", revision="A", **what)
+            folder = Path(done["folder"])
+            assert done["configuration"] == "-002" and stl_size(folder / "BRK-1-002_A.stl") == pytest.approx([60, 20, 40], abs=1e-3)
+            step = next(f for f in done["files"] if f["file"].endswith(".step"))
+            assert (step["step_protocol"], step["solids"]) == ("AP214", 1)
+            assert "REV A" in raw(_sheet_texts)
+            await c.call("activate_document", name="brk.sldprt")
+            assert (await c.call("bounding_box"))["size"][1] == pytest.approx(10)  # -001 is active again
+            props = {n: (await c.call("custom_properties", configuration=n))["properties"].get("Revision") for n in ("", "-001", "-002")}
+            assert props == {"": None, "-001": None, "-002": "A"}
+            status = await c.call("release_status")
+            assert status["active"]["state"] == "not released" and status["active"]["part_no"] == "BRK-1-001" and status["active"]["file_released_as"] == "BRK-1-002 A"
+            done = await c.call("release", revision="A", **(what | {"exports": ["stl"]}))
+            assert done["part_no"] == "BRK-1-001" and stl_size(Path(done["folder"]) / "BRK-1-001_A.stl") == pytest.approx([60, 10, 40], abs=1e-3)
+
+            await c.call("set_dimensions", values={"D1@Boss-Extrude1": 33})
+            closed = await c.call("close_document", name="brk.sldprt")
+            assert closed["discarded_changes"] is False and "brk.SLDPRT is still used by brk-002.SLDDRW" in closed["note"]
+            closed = await c.call("close_document", name="brk-002.slddrw")
+            assert "brk.SLDPRT, loaded only for this document, had unsaved changes" in closed["note"]
+            await c.call("open_document", path="brk.sldprt")
+            assert (await c.call("bounding_box"))["size"][1] == pytest.approx(10)  # now they are gone
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def test_a_step_file_holds_solids_whatever_the_options(tmp_path: Path):
+    """The user's options for curves in place of solids and for a file per component do not reach an export."""
+
+    async def body(c: Session):
+        await block(c, 20, 20, 5)
+        await c.call("save_document", path="plate.sldprt")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("insert_component", path="plate.sldprt", position=[50, 0, 0])
+            await c.call("save_document", path="top.sldasm")
+            for ap in ("auto", "214"):
+                before = set(tmp_path.rglob("*"))
+                out = await c.call("export", path=f"{ap}.step", step_ap=ap)
+                assert out["solids"] >= 1 and set(tmp_path.rglob("*")) - before == {tmp_path / f"{ap}.step"}, out
+        finally:
+            close_all(tmp_path)
+
+    def options(sw, *values):
+        C, app = sw.C, sw.app
+        was = app.GetUserPreferenceIntegerValue(C.swStepExportPreference), app.GetUserPreferenceToggle(C.swStepExportAtomicSave)
+        if values:
+            app.SetUserPreferenceIntegerValue(C.swStepExportPreference, values[0])
+            app.SetUserPreferenceToggle(C.swStepExportAtomicSave, values[1])
+        return was
+
+    was = raw(options)
+    try:
+        raw(lambda sw: options(sw, 1, True))
+        run(tmp_path, body)
+        assert raw(options) == (1, True)
+    finally:
+        raw(lambda sw: options(sw, *was))
+
+
+def test_closing_tells_what_is_lost(tmp_path: Path):
+    """A property alone is an unsaved change too, and a part that an assembly uses keeps its changes until that is closed."""
+
+    async def body(c: Session):
+        await block(c, 20, 20, 5)
+        await c.call("save_document", path="plate.sldprt")
+        await c.call("custom_properties", set={"PartNo": "P-1"})
+        assert (await c.call("close_document"))["discarded_changes"] is True
+        await c.call("open_document", path="plate.sldprt")
+        assert "PartNo" not in (await c.call("custom_properties"))["properties"]
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("save_document", path="top.sldasm")
+            await c.call("activate_document", name="plate.sldprt")
+            await c.call("set_dimensions", values={"D1@Boss-Extrude1": 9})
+            closed = await c.call("close_document", name="plate.sldprt")
+            assert closed["discarded_changes"] is False and "plate.SLDPRT is still used by top.SLDASM" in closed["note"], closed
+            await c.call("rebuild")
+            assert (await c.call("bounding_box"))["size"][1] == pytest.approx(9)  # the assembly shows the change
+            closed = await c.call("close_document", name="top.sldasm", save=True)
+            assert "plate.SLDPRT, loaded only for this document, had unsaved changes" in closed["note"], closed
+            await c.call("open_document", path="plate.sldprt")
+            assert (await c.call("bounding_box"))["size"][1] == pytest.approx(5)
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def _sheet_texts(sw):
+    views = [v for on_sheet in sw.drawing(sw.active("drawing")).GetViews() for v in sw.cast_all(list(on_sheet), "IView")]
+    notes = [a for v in views for a in sw.cast_all(v.GetAnnotations() or [], "IAnnotation") if a.GetType() == sw.C.swNote]
+    return [sw.cast(a.GetSpecificAnnotation(), "INote").GetText() for a in notes]
+
+
+def close_all(folder: Path) -> None:
+    """Close the documents of a test, those that show others first."""
+
+    def close(sw):
+        for kind in (3, 2, 1):
+            for path in [d.GetPathName() for d in sw.cast_all(sw.app.GetDocuments() or [], "IModelDoc2") if d.GetType() == kind]:
+                if folder in Path(path).parents:
+                    sw.app.CloseDoc(path)
+
+    raw(close)
 
 
 def _revision_rows(sw):

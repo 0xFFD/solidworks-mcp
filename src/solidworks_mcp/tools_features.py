@@ -399,6 +399,7 @@ def extrude(
     doc = SW.active("part")
     C = SW.C
     target = g.resolve(doc, up_to) if up_to else None
+    stop = _as_points(doc, [up_to] if up_to else None)  # an index may mean something else after the first attempt
     others = _other_bodies(doc, bodies) if bodies else {}
     name = _select_sketch(doc, sketch)
     fm = doc.FeatureManager
@@ -441,6 +442,8 @@ def extrude(
         up = 1 if cut == (reverse != flipped) else -1  # the way it goes, seen from the sketch's normal
         if _wall_is_outside(SW.cast(f, "IFeature"), SketchFrame(sk), out_at, mm(thin), up * mm(start_offset)) != (thin_side == "outside"):
             _discard_keeping_sketch(doc, SW.cast(f, "IFeature"))
+            if target:  # what the first wall touched is dead, although the wall is gone again
+                target = g.resolve(doc, stop[0])
             f = attempt(reverse != flipped, 1 - side)
     what = "cut" if cut else "extrusion"
     if thin:
@@ -490,13 +493,16 @@ def revolve(
         return doc.FeatureManager.FeatureRevolve2(True, True, bool(thin), cut, reverse, False, t, C.swEndCondBlind, rad(angle), 0.0,
                                                   False, False, 0.0, 0.0, side, mm(thin), 0.0, merge, True, True)
 
-    f = attempt(_THIN[thin_side] if thin else 0)
-    if f is not None and thin and thin_side != "middle":
+    at = None
+    if thin and thin_side != "middle":  # before the wall is there: it can take the axis' edge away, or its index
         sk = _sketch_of(doc, name)
         frame = SketchFrame(sk)
-        if (at := _outward(sk, _axis_in(doc, sk, frame, axis))) and _wall_is_outside(SW.cast(f, "IFeature"), frame, at, mm(thin)) != (thin_side == "outside"):
-            _discard_keeping_sketch(doc, SW.cast(f, "IFeature"))
-            f = attempt(1 - _THIN[thin_side])
+        at = _outward(sk, _axis_in(doc, sk, frame, axis))
+        axis = _as_points(doc, [axis])[0] if axis else None
+    f = attempt(_THIN[thin_side] if thin else 0)
+    if f is not None and at and _wall_is_outside(SW.cast(f, "IFeature"), frame, at, mm(thin)) != (thin_side == "outside"):
+        _discard_keeping_sketch(doc, SW.cast(f, "IFeature"))
+        f = attempt(1 - _THIN[thin_side])
     out = result(doc, f, "revolve", ("The profile" + (" must be one chain of lines or a closed outline," if thin else " must be closed (thin= makes a wall from an open one)")
                                      + " and lie entirely on one side of the axis; add a centerline or pass axis=."))
     out["solid_bodies"] = len(g.bodies(doc, hidden=True))
@@ -533,6 +539,10 @@ def sweep(
     twist: Annotated[float, Field(description="Constant twist along the path, degrees.")] = 0.0,
 ) -> dict:
     """Swept boss or cut along a path."""
+    if profile is not None and circular_diameter is not None:
+        raise SwError("profile and circular_diameter are two sections: give the sketch, or the diameter of a round one.")
+    if guides and profile is None:
+        raise SwError("guides shape a drawn profile, and a section made with circular_diameter does not follow them: draw the circle and give it as profile.")
     doc = SW.active("part")
     C = SW.C
     if doc.SketchManager.ActiveSketch is not None:
@@ -572,8 +582,8 @@ def helix(
     """Helix or spiral curve from a sketched circle, used as a sweep path for springs, coils, augers
     and modelled threads (sweep(path='Helix/Spiral1', profile=...) with the profile sketched on a plane
     through the helix start point)."""
-    if spiral and height:
-        raise SwError("A spiral is flat, so it has no height: give pitch (its radial growth per turn) and revolutions.")
+    if spiral and (height or taper_angle):
+        raise SwError(f"A spiral is flat, so it has no {'height' if height else 'taper'}: give pitch (its radial growth per turn) and revolutions.")
     if pitch and revolutions and height and abs(height - pitch * revolutions) > 1e-6 * abs(height):
         raise SwError(f"Give two of pitch, revolutions and height: {revolutions:g} turns of {pitch:g} mm are {pitch * revolutions:g} mm high, not {height:g}.")
     doc = SW.active("part")
@@ -710,6 +720,12 @@ def _apply_setback(doc: Any, f: Any, setback: list[dict[str, Any]]) -> None:
         raise SwError(refused)
 
 
+def _swallowed(across: float) -> str:
+    """The warning for a fillet that is wider than the flat face _fillet_overflow found, this many mm across."""
+    return (f"The radius is wider than the flat face beside the edge ({across:.2f} mm across), so the fillet "
+            "swallows that face instead of rounding the edge; check the radius.")
+
+
 def _fillet_overflow(edges: list[Any], r: float) -> float | None:
     """Narrowest flat face beside a straight edge that a fillet of radius r would swallow (metres across, measured
     from the edge), or None when every face is wider than r."""
@@ -750,7 +766,7 @@ def fillet(
         "constant: one radius on edges; variable: radius changing along one edge from radii[0] at its start to radii[1] at its end, "
         "or along a chain of connected edges with vertex_radii; "
         "face: blend between two face sets (faces and faces2) that need not share an edge; full_round: replace the centre face "
-        "with a full round between two side faces (rib and boss ends)."))] = "constant",
+        "with a full round between two side faces (rib and boss ends). radii or vertex_radii set it to variable, faces2 to face."))] = "constant",
     radii: Annotated[list[float] | None, Field(description="Variable fillet: [radius at start, radius at end] in mm (list_edges gives the edge's start and end).")] = None,
     vertex_radii: Annotated[list[dict[str, Any]] | None, Field(description=(
         "Variable fillet along a chain of edges: the radius at every vertex of the chain, [{vertex: [x, y, z], radius: mm}] "
@@ -768,6 +784,15 @@ def fillet(
     doc = SW.active("part")
     C = SW.C
     fm = doc.FeatureManager
+    if kind == "constant" and (faces2 or radii or vertex_radii):  # these say which kind is meant
+        kind = "face" if faces2 else "variable"
+    for name, value, kinds in (("edges", edges, ("constant", "variable")), ("faces", faces, ("constant", "face", "full_round")), ("faces2", faces2, ("face",)),
+                               ("radii", radii, ("variable",)), ("vertex_radii", vertex_radii, ("variable",)), ("distance2", distance2, ("constant",)),
+                               ("conic_rho", conic_rho, ("constant",)), ("setback", setback, ("constant",))):
+        if value not in (None, []) and kind not in kinds:
+            raise SwError(f"{name} does not go with a {kind.replace('_', ' ')} fillet, only with kind={' or '.join(map(repr, kinds))}; leave it out or make two fillets.")
+    if radii and vertex_radii:
+        raise SwError("Give radii for one edge or vertex_radii for a chain of them, not both.")
 
     def face_objs(refs: list[str] | None, what: str) -> list[Any]:
         out = []
@@ -804,8 +829,7 @@ def fillet(
                 out = result(doc, made, "fillet")
                 out["setback"] = setback
         if too_wide:
-            out["warning"] = (f"The radius is wider than the flat face beside the edge ({too_wide:.2f} mm across), so the fillet "
-                              "swallows that face instead of rounding the edge; check the radius.")
+            out["warning"] = _swallowed(too_wide)
         return out
     # variable, face and full round fillets go through FeatureFillet3 with the selection marks it expects
     before = _volume(doc)
@@ -953,16 +977,22 @@ def draft(
     angle: Annotated[float, Field(description="Draft angle in degrees.")],
     neutral: Annotated[str, Field(description="Neutral plane or face.")],
     faces: Annotated[list[str], Field(description="Faces to draft.")],
-    reverse: bool = False,
+    reverse: Annotated[bool, Field(description=(
+        "Lean the faces the other way. By default the part narrows in the direction of the neutral plane's normal (a block on plane:Top gets "
+        "narrower upwards), and that of a neutral face points out of the part: away from it, a block gets wider and a pocket narrower."))] = False,
 ) -> dict:
-    """Neutral-plane draft on faces (castings, forgings, moulded parts)."""
+    """Neutral-plane draft on faces (castings, forgings, moulded parts). volume_change_mm3 tells which way it went: above 0 when material was added."""
     doc = SW.active("part")
+    before = _volume(doc)
     doc.ClearSelection2(True)
     g.select(doc, neutral, mark=1)
     for r in faces:
         g.select(doc, r, mark=2)
     f = doc.FeatureManager.InsertMultiFaceDraft(rad(angle), reverse, False, 0, False, False)
-    return result(doc, f, "draft")
+    out = result(doc, f, "draft")
+    if before is not None and "volume_mm3" in out:
+        out["volume_change_mm3"] = round(out["volume_mm3"] - before, 3)
+    return out
 
 
 # ------------------------------------------------------------------------------------------ holes
@@ -1475,6 +1505,18 @@ def _skip_array(items: list[int]) -> Any:
     return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_I4, items or [0])
 
 
+def _missed(doc: Any, feat: Any, seeds: list[str], copies: int, turn: str = "") -> str | None:
+    """SolidWorks leaves out copies that miss the part and says nothing: what to tell when there are too few faces for all."""
+    if any(n.lower().startswith("body:") for n in seeds):
+        return None
+    seed = sum(g.resolve(doc, _seed_ref(n)).obj.GetFaceCount() for n in seeds)
+    made = SW.cast(feat, "IFeature").GetFaceCount()
+    if made >= seed * copies:
+        return None
+    return (f"The {copies} copies should have {seed * copies} faces and have {made}: some may have missed the part "
+            + (f"(then turn a direction round with {turn}) " if turn else "") + "or run into each other.")
+
+
 @tool(WRITES)
 def linear_pattern(
     features: Annotated[list[str], Field(description="Feature names to pattern, or bodies ('body:Name' from list_bodies) for a body pattern.")],
@@ -1493,6 +1535,8 @@ def linear_pattern(
         raise SwError("count2 is for a second direction: give direction2 (an edge, an axis, or a plane or face for its normal) and spacing2 as well.")
     if count2 > 1 and spacing2 <= 0:
         raise SwError("count2 needs spacing2 above 0 (reverse2 goes the other way).")
+    if count2 == 1 and (direction2 is not None or spacing2 or reverse2):
+        raise SwError("direction2, spacing2 and reverse2 are for a second direction: give count2, the instances along it, as well.")
     left_out = _skipped(skip, count, count2 if count2 > 1 else None) if skip else []
     doc = SW.active("part")
 
@@ -1518,14 +1562,8 @@ def linear_pattern(
             out = result(doc, f, "linear pattern", hint)
     out["instances"] = count * count2 - len(left_out)
     notes = ["Direction 1 was reversed so the instances land on the part."] if flipped else []
-    if not any(n.lower().startswith("body:") for n in features):
-        # SolidWorks leaves out instances that miss the part and says nothing
-        seed = sum(g.resolve(doc, _seed_ref(n)).obj.GetFaceCount() for n in features)
-        made = SW.cast(f, "IFeature").GetFaceCount()
-        copies = out["instances"] - 1
-        if made < seed * copies:
-            notes.append(f"The {copies} copies should have {seed * copies} faces and have {made}: some may have missed the part "
-                         "(then turn a direction round with reverse or reverse2) or run into each other.")
+    if short := _missed(doc, f, features, out["instances"] - 1, "reverse or reverse2"):
+        notes.append(short)
     if notes:
         out["note"] = " ".join(notes)
     return out
@@ -1565,7 +1603,18 @@ def circular_pattern(
             _skip_instances(doc, SW.cast(f, "IFeature"), "ICircularPatternFeatureData", left_out)
             out = result(doc, f, "circular pattern")
     out["instances"] = count - len(left_out)
+    if symmetric:
+        out.update(_spread(SW.cast(SW.cast(f, "IFeature").GetDefinition(), "ICircularPatternFeatureData")))
+    if short := _missed(doc, f, features, out["instances"] - 1):
+        out["note"] = short
     return out
+
+
+def _spread(data: Any) -> dict[str, float]:
+    """Of a circular pattern to both sides of its seed: the angle between its instances and from the first to the last."""
+    n = data.TotalInstances - 1  # on either side
+    between = math.degrees(data.Spacing) / (n if n and data.EqualSpacing else 1)
+    return {"angle_between": round(between, 4), "angle_total": round(2 * n * between, 4)}
 
 
 @tool(WRITES)
@@ -1585,6 +1634,8 @@ def driven_pattern(
     modes = [m for m, v in (("points", points), ("sketch", sketch), ("curve", curve)) if v]
     if len(modes) != 1:
         raise SwError("Give exactly one of points, sketch or curve.")
+    if stray := [n for n, v in (("on", on and not points), ("spacing", spacing is not None and not curve), ("reverse", reverse and not curve)) if v]:
+        raise SwError(f"{', '.join(stray)} does not apply to a pattern by {modes[0]}: on goes with points; spacing and reverse go with curve.")
     if points and any(len(p) != 3 for p in points):
         raise SwError("Points are [x, y, z] in model mm.")
     for n in features:  # a wrong name is told before the point sketch is made
@@ -1598,11 +1649,19 @@ def driven_pattern(
         if curve:
             g.select(doc, _curve_ref(curve), mark=1)
             doc.FeatureCurvePattern(count, mm(spacing or 0), 1, 0.0, reverse, False, spacing is None, False, True, False, False, False)
-            return created_since(doc, before, "curve pattern", "Check that the curve runs past the seed and that every instance stays on the part.")
+            out = created_since(doc, before, "curve pattern", "Check that the curve runs past the seed and that every instance stays on the part.")
+            out["instances"] = count
+            if short := _missed(doc, g.feature_by_name(doc, out["feature"]), features, count - 1, "reverse"):
+                out["note"] = short
+            return out
         g.select(doc, _curve_ref(sketch), mark=64)
         f = doc.FeatureManager.FeatureSketchDrivenPattern(True, False)
         out = result(doc, f, "sketch-driven pattern", "Every sketch point must leave the copy on the part.")
-    out["instances"] = len(points) if points else None
+    # a copy for every point drawn as one, not for the ends of lines and the centres of circles
+    copies = sum(p.Type == SW.C.swSketchPointType_User for p in SW.cast_all(_sketch_of(doc, sketch).GetSketchPoints2(), "ISketchPoint"))
+    out["instances"] = copies + 1  # the seed as well
+    if short := _missed(doc, f, features, copies):
+        out["note"] = short
     return out
 
 
@@ -1634,6 +1693,8 @@ def mirror(
     merge: Annotated[bool, Field(description="Merge mirrored bodies with the originals.")] = True,
 ) -> dict:
     """Mirror features or bodies about a plane."""
+    if bodies and features:
+        raise SwError("bodies=true mirrors every solid body, whatever features names. Leave one of them out; to mirror some bodies, name them in features ('body:Name').")
     doc = SW.active("part")
     doc.ClearSelection2(True)
     if bodies:
@@ -1695,6 +1756,8 @@ def move_body(
     c = [mm(v) for v in (list(center) + [0, 0, 0])[:3]]
     r = [rad(v) for v in (list(rotate) + [0, 0, 0])[:3]]
     both = any(t) and any(r)
+    if count > 1 and not copy:
+        raise SwError("count is the number of copies: give copy=true with it, or leave it out to move the bodies themselves.")
     if both and copy and count > 1:
         raise SwError("Copies that turn and shift at once are made one call at a time: repeat with count=1 and the next step's translate and rotate.")
     doc = SW.active("part")
@@ -2053,6 +2116,12 @@ def _end_ref(feat: Any, data: Any) -> g.Ref | None:
     return None
 
 
+def _has_target(end: int) -> bool:
+    """Whether an end condition stops at a face, plane, body or corner, which then says which way the feature goes."""
+    C = SW.C
+    return end in (C.swEndCondUpToSurface, C.swEndCondOffsetFromSurface, C.swEndCondUpToBody, C.swEndCondUpToVertex)
+
+
 def _edit_ends(doc: Any, feat: Any, data: Any, up_to: str | None, offset: float | None, start_offset: float | None, reverse: bool | None) -> list[str]:
     """Change where an extrusion stops (at `up_to`, at an offset from it or from the face it stops at now) and where it
     starts, in its definition. Returns what was changed."""
@@ -2066,11 +2135,11 @@ def _edit_ends(doc: Any, feat: Any, data: Any, up_to: str | None, offset: float 
         start = to_mm(data.FromOffsetDistance) * (1 if bool(data.FromOffsetReverse) == (was != cut) else -1)
     if offset is not None and not up_to and end not in (C.swEndCondUpToSurface, C.swEndCondOffsetFromSurface):
         raise SwError(f"{feat.Name} does not end at a face or plane, so there is nothing to measure offset from; give up_to as well.")
-    if up_to or end in (C.swEndCondUpToSurface, C.swEndCondOffsetFromSurface, C.swEndCondUpToBody, C.swEndCondUpToVertex):
+    if up_to or _has_target(end):
         ref = g.resolve(doc, up_to) if up_to else _end_ref(feat, data)
         if ref is None:
-            if offset is not None:
-                raise SwError(f"Could not tell what {feat.Name} ends at; give up_to as well.")
+            if offset is not None or reverse is not None:
+                raise SwError(f"Could not tell what {feat.Name} ends at; give up_to as well" + (" (and leave reverse out)." if reverse is not None else "."))
         else:
             by = offset
             if by is None:  # the offset it has now stays, unless it goes to something else
@@ -2081,6 +2150,9 @@ def _edit_ends(doc: Any, feat: Any, data: Any, up_to: str | None, offset: float 
             if by:
                 data.SetDepth(True, mm(abs(by)))
                 data.SetReverseOffset(True, by < 0)
+            if reverse is not None and rev != reverse:
+                raise SwError(f"{feat.Name} cannot be turned round: {ref.label} lies on the side it goes to now. "
+                              "Give another end with reverse, such as depth, or up_to alone.")
             data.ReverseDirection = rev
     if start_offset is not None or data.FromType == C.swStartOffset:
         data.FromType = C.swStartOffset if start else C.swStartSketchPlane
@@ -2137,7 +2209,8 @@ def edit_feature(
 ) -> dict:
     """Change how an existing feature is defined without rebuilding it from scratch: an extrude's end
     condition (blind to through-all or up to a face, and back), depth, start, direction and second side; revolve angle; fillet
-    radius or edges; chamfer distance and angle; shell thickness; pattern counts and spacing; Hole Wizard
+    radius or edges; chamfer distance and angle; shell thickness; pattern counts, spacing and angle (that of a circular
+    pattern to both sides goes from its first instance to its last, and a new count alone keeps the one between two); Hole Wizard
     size, depth and end condition; draft angle; sweep diameter and twist; helix pitch, turns and height; how far a body
     is moved, turned or scaled; wrap depth; a reference plane's references, offset, angle and side; a reference axis's
     references. Later features the change breaks are listed in broken_later. Plain driving dimensions can also be changed
@@ -2152,6 +2225,10 @@ def edit_feature(
         raise SwError(f"depth2 does not apply to end='{end}', which already goes both ways; leave one of them out.")
     if depth is not None and offset is not None:
         raise SwError("depth and offset are two ends: give depth for a blind feature, or offset for one that stops at a face.")
+    if offset is not None and end not in (None, "up_to"):
+        raise SwError(f"offset is measured from the face or plane a feature stops at, so it does not go with end='{end}'; leave one of them out.")
+    if size is None and (standard or fastener):
+        raise SwError("standard and fastener say which table size= is taken from: give size as well.")
     if up_to and reverse is not None:
         raise SwError("up_to says which way the feature goes; leave reverse out.")
     if distance is not None and distance < 0 and reverse is not None:
@@ -2178,23 +2255,22 @@ def edit_feature(
     changed: list[str] = []
     notes: list[str] = []
     spacing_dims: list[tuple[str, float]] = []
+    seeds: list[str] = []
+    rounded: list[Any] = []
+    too_wide: float | None = None
 
     def unsupported(name: str) -> SwError:
         return SwError(f"{name} does not apply to a {t} feature.")
 
     try:
         if iface == "IExtrudeFeatureData2":
-            if depth is not None and end is None and data.GetEndCondition(True) not in (C.swEndCondBlind, C.swEndCondMidPlane):
-                end = "blind"  # the other ends take no depth
+            if data.GetEndCondition(True) not in (C.swEndCondBlind, C.swEndCondMidPlane):  # the other ends take no depth
+                if depth is not None and end is None:
+                    end = "blind"
+                elif depth is None and end in ("blind", "midplane"):  # what SolidWorks holds as its depth is not one anybody gave
+                    raise SwError(f"{feature} has no depth of its own as it ends now: give depth with end='{end}'.")
             if depth2 and end is None and data.GetEndCondition(True) == C.swEndCondMidPlane:
                 raise SwError(f"{feature} is a midplane feature, which already goes both ways; give end='blind' and depth with depth2.")
-            if up_to or offset is not None or start_offset is not None:
-                changed += _edit_ends(doc, f, data, _there(doc, feature, [up_to], new_stop)[0] if up_to else None, offset, start_offset, reverse)
-                if up_to and data.BothDirections and depth2 is None:
-                    if data.GetEndCondition(False) == C.swEndCondThroughAll:
-                        data.BothDirections = False
-                    else:
-                        notes.append("The second direction was kept; depth2=0 removes it.")
             if end not in (None, "up_to"):
                 if end == "through_all_both":
                     data.BothDirections = True
@@ -2209,6 +2285,13 @@ def edit_feature(
                         else:
                             notes.append("The second direction was kept; depth2=0 removes it.")
                 changed.append("end")
+            if up_to or offset is not None or start_offset is not None or reverse is not None and _has_target(data.GetEndCondition(True)):
+                changed += _edit_ends(doc, f, data, _there(doc, feature, [up_to], new_stop)[0] if up_to else None, offset, start_offset, reverse)
+                if up_to and data.BothDirections and depth2 is None:
+                    if data.GetEndCondition(False) == C.swEndCondThroughAll:
+                        data.BothDirections = False
+                    else:
+                        notes.append("The second direction was kept; depth2=0 removes it.")
             if depth is not None:
                 data.SetDepth(True, mm(depth))
                 changed.append("depth")
@@ -2227,6 +2310,8 @@ def edit_feature(
                 data.FlipSideToCut = flip_side_to_cut
                 changed.append("flip_side_to_cut")
             if merge is not None:
+                if _is_cut(data):
+                    raise unsupported("merge (it is a cut)")
                 data.Merge = merge
                 changed.append("merge")
             if thickness is not None:
@@ -2247,6 +2332,8 @@ def edit_feature(
                 changed.append(_edit_wall(data, thickness, unsupported))
         elif iface == "ISimpleFilletFeatureData2":
             if radius is not None:
+                if data.Type == C.swFullRoundFillet:
+                    raise unsupported("radius (a full round has that of its faces)")
                 data.DefaultRadius = mm(radius)
                 changed.append("radius")
         elif iface == "IChamferFeatureData2":
@@ -2287,13 +2374,18 @@ def edit_feature(
         elif iface == "ICircularPatternFeatureData":
             both = data.Direction2 and data.Symmetric  # the counts and the angle are then those of either side
             if count is not None:
-                if both and count % 2 == 0:
-                    raise SwError(f"{feature} is symmetric about its seed, so its count is odd; {count} is even.")
+                if both and (count % 2 == 0 or count < 3):
+                    raise SwError(f"{feature} is symmetric about its seed, so its count is odd and 3 or more, not {count}.")
                 data.TotalInstances = (count + 1) // 2 if both else int(count)
                 changed.append("count")
             if angle is not None:
-                data.Spacing = rad(angle / 2 if both and data.EqualSpacing else angle)
+                step = angle
+                if both:  # given from the first instance to the last, as in circular_pattern; SolidWorks holds that of one side, or the one between two
+                    step = angle / 2 if data.EqualSpacing else angle / max(_around(data) - 1, 1)
+                data.Spacing = rad(step)
                 changed.append("angle")
+            if both and (angle is not None or count is not None and not data.EqualSpacing) and (total := _spread(data)["angle_total"]) >= 360:
+                raise SwError(f"{feature} would go over {total:g} degrees from its first instance to its last and meet itself; give a smaller angle.")
             if reverse is not None:
                 data.ReverseDirection = reverse
                 changed.append("reverse")
@@ -2321,6 +2413,8 @@ def edit_feature(
             if end is not None:
                 if end not in ("blind", "through_all"):
                     raise unsupported(f"end='{end}'")
+                if end == "blind" and was_through and depth is None:
+                    raise SwError(f"{feature} goes through and has no depth of its own: give depth with end='blind'.")
                 data.EndCondition = getattr(C, END[end])
                 changed.append("end")
             if depth is not None:
@@ -2363,6 +2457,8 @@ def edit_feature(
                 data.Close = close
                 changed.append("close")
             if merge is not None:
+                if t == "BlendCut":
+                    raise unsupported("merge (it is a cut)")
                 data.Merge = merge
                 changed.append("merge")
         elif iface == "ISweepFeatureData":
@@ -2384,6 +2480,8 @@ def edit_feature(
                 data.SetTwistAngle(rad(twist))
                 changed.append("twist")
             if merge is not None:
+                if t == "SweepCut":
+                    raise unsupported("merge (it is a cut)")
                 data.Merge = merge
                 changed.append("merge")
         elif iface == "IRefPlaneFeatureData":
@@ -2477,8 +2575,13 @@ def edit_feature(
         if edges is not None:
             if iface not in ("ISimpleFilletFeatureData2", "IChamferFeatureData2"):
                 raise unsupported("edges")
-            data.Edges = _dispatch_array(_edges_from(doc, _there(doc, feature, edges, new_edges), None))
+            if iface == "ISimpleFilletFeatureData2" and data.Type != C.swConstRadiusFillet:
+                raise unsupported("edges (it goes between faces)")
+            rounded = _edges_from(doc, _there(doc, feature, edges, new_edges), None)
+            data.Edges = _dispatch_array(rounded)
             changed.append("edges")
+        if iface == "ISimpleFilletFeatureData2" and (radius is not None or rounded) and data.Type == C.swConstRadiusFillet:
+            too_wide = _fillet_overflow(rounded or SW.cast_all(data.Edges, "IEdge"), max(data.DefaultRadius, data.DefaultDistance if data.AsymmetricFillet else 0.0))
         given = {k for k, v in dict(end=end, depth=depth, depth2=depth2, reverse=reverse, flip_side_to_cut=flip_side_to_cut, merge=merge, angle=angle,
                                     radius=radius, distance=distance, thickness=thickness, count=count, spacing=spacing, count2=count2,
                                     spacing2=spacing2, size=size, thread_depth=thread_depth, diameter=diameter, twist=twist, profiles=profiles, path=path,
@@ -2489,6 +2592,8 @@ def edit_feature(
             raise unsupported(", ".join(ignored))
         if not changed:
             raise SwError("Nothing to change: give at least one new value.")
+        if iface in ("ILinearPatternFeatureData", "ICircularPatternFeatureData") and not data.BodyPattern:
+            seeds = [x.Name for x in SW.cast_all(data.PatternFeatureArray, "IFeature")]
     except BaseException:
         _let_go(data)
         raise
@@ -2509,6 +2614,8 @@ def edit_feature(
         notes.append("The change left errors in the features listed in broken_later: edit those as well, or take this change back.")
     if notes:
         out["note"] = " ".join(notes)
+    if too_wide:
+        out["warning"] = _swallowed(too_wide)
     if iface == "IWizardHoleFeatureData2":
         data = _hole_data(f)
         out["diameter_mm"] = _hole_measure(data, _HOLE_DIAMETER)
@@ -2519,6 +2626,10 @@ def edit_feature(
             out["note"] = f"{out['note']} {flat}" if "note" in out else flat
     elif iface in ("ILinearPatternFeatureData", "ICircularPatternFeatureData"):
         out["instances"] = _instances(f, iface)
+        if iface == "ICircularPatternFeatureData" and (data := SW.cast(f.GetDefinition(), iface)).Direction2 and data.Symmetric:
+            out.update(_spread(data))
+        if (short := _missed(doc, f, seeds, out["instances"] - 1)) and short not in out.get("note", ""):
+            out["note"] = f"{out['note']} {short}" if "note" in out else short
     elif iface == "IHelixFeatureData":
         out.pop("volume_mm3", None)
         out.update(_helix_facts(f))

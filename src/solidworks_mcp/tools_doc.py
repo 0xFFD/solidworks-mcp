@@ -701,8 +701,9 @@ def export(
         "model is; an STL can otherwise be moved into positive coordinates. Without mesh the user's SolidWorks options apply."))] = None,
 ) -> dict:
     """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged). An
-    existing file of that name is replaced. Mesh files (.stl, .3mf) are in mm; the result gives the triangles and the size
-    read back from the file, and moved_mm when the mesh does not lie where the model is."""
+    existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
+    the result gives the triangles and the size read back from the file, and moved_mm when the mesh does not lie where
+    the model is."""
     doc = SW.active()
     kind = doc_kind(doc)
     p = app().path(path)
@@ -723,6 +724,7 @@ def export(
             "The export goes out without them: SolidWorks treats a component whose file is missing as suppressed."))
     sw, C = SW.app, SW.C
     ext = SW.cast(doc.Extension, "IModelDocExtension")
+    old = _written(p)
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
     out: dict = {"format": sfx.lstrip(".")}
     if sfx in (".step", ".stp"):
@@ -744,8 +746,8 @@ def export(
             toggles[C.swSTLDontTranslateToPositive] = True
         with _preferences(ints, toggles), _fineness(fineness) as used:
             ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, data, None, 0, 0)
-        if not ok or not p.exists():
-            raise SwError(f"Export to {p.name} failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
+        if not ok or _written(p) in (None, old):
+            raise SwError(f"Export to {p.name} failed: {_save_errors(err) or 'SolidWorks wrote no file'}." + (" The file of that name is the old one." if old and p.exists() else ""))
         if sfx in _MESH_UNIT_PREFS:
             from .tools_inspect import bounding_box
 
@@ -754,12 +756,18 @@ def export(
             out["size_mm"] = box["size"]
             if sfx != ".wrl":
                 out.update(_read_back(p, box), **({"mesh": used} if used else {}))
-    out = {"file": str(p), "bytes": p.stat().st_size, **out}
+    out = {"file": str(p), "bytes": p.stat().st_size, **({"replaced": True} if old else {}), **out}
     if mark:
         out["marking"] = mark
     if warnings:
         out["warning"] = " ".join(warnings)
     return out
+
+
+def _written(p: Path) -> tuple[int, int] | None:
+    """When a file was written, and its size; None when there is none. An export has made a file when this has changed:
+    one of the same name can have been there before."""
+    return ((s := p.stat()).st_mtime_ns, s.st_size) if p.exists() else None
 
 
 def _mesh_options(given: dict[str, Any] | None) -> dict[str, Any]:
@@ -870,7 +878,9 @@ def _preferences(ints: dict[int, int] | None = None, toggles: dict[int, bool] | 
 
 def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
     C = SW.C
-    note = None
+    note, old = None, _written(p)
+    # The user's options can write curves in place of solids, and an assembly as a file for each component with only references in this one.
+    whole = {C.swStepExportPreference: C.swAcisOutputAsSolidAndSurface}, {C.swStepExportAtomicSave: False}
     if step_ap in ("auto", "242"):
         data = SW.cast(ext.GetMBDSTEP242Data(), "IMBDSTEP242Data")
         r = None
@@ -878,10 +888,11 @@ def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
         if data is not None:
             data.PublishFileName = str(target)
             data.PublishWithAllCustomProperties = True
-            r = ext.PublishSTEP242File2(data)
+            with _preferences(*whole):
+                r = ext.PublishSTEP242File2(data)
         if r == 0 and target.exists() and target != p:
             os.replace(target, p)
-        if r == 0 and p.exists():
+        if r == 0 and _written(p) not in (None, old):
             info = verify_step(p)
             info["custom_properties_included"] = True
             return _check_step(doc, info)
@@ -889,9 +900,9 @@ def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
         if step_ap == "242":
             raise SwError(f"STEP AP242 publishing failed ({why}). AP242 needs the SOLIDWORKS MBD licence; use step_ap='214' otherwise.")
         note = f"AP242 not available ({why}); exported AP214"
-    with _preferences(ints={C.swStepAP: 203 if step_ap == "203" else 214}):
+    with _preferences({C.swStepAP: 203 if step_ap == "203" else 214, **whole[0]}, whole[1]):
         ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, None, None, 0, 0)
-    if not ok or not p.exists():
+    if not ok or _written(p) in (None, old):
         raise SwError(f"STEP export failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
     info = verify_step(p)
     if note:
@@ -900,30 +911,77 @@ def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
 
 
 def _check_step(doc, info: dict) -> dict:
-    if doc_kind(doc) == "part" and SW.part(doc).GetBodies2(0, True) and info["solids"] == 0:
+    if info["solids"] == 0 and _has_solids(doc):
         raise SwError(f"The STEP file was written but holds no solid geometry ({info}). Rebuild the model and export again.")
     return info
+
+
+def _has_solids(doc) -> bool:
+    """Whether a part, or a component of an assembly, shows a solid body, which then belongs in an export."""
+    if doc_kind(doc) == "part":
+        return bool(SW.part(doc).GetBodies2(0, True))
+    resolve_components(doc)
+    return any(c.GetBodies2(0) for c in SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2") if not c.IsHidden(True))
 
 
 @tool(DESTRUCTIVE)
 def close_document(
     name: Annotated[str | None, Field(description="Title or path of the document; default is the active one.")] = None,
-    save: Annotated[bool, Field(description="Save before closing. Unsaved changes are discarded when false.")] = False,
+    save: Annotated[bool, Field(description="Save before closing. When false, unsaved changes are discarded, unless an open assembly or drawing still uses the document: SolidWorks then keeps it loaded as it is.")] = False,
 ) -> dict:
-    """Close a document."""
+    """Close a document. The result says whether unsaved changes were discarded."""
     doc = find_doc(name) if name else SW.active()
-    title = doc.GetTitle()
+    title, path = doc.GetTitle(), doc.GetPathName()
     discarded = bool(doc.GetSaveFlag()) and not save
-    note = None
+    notes = []
     if save:
-        if not doc.GetPathName():
+        if not path:
             raise SwError("This document has never been saved; call save_document(path=...) first.")
-        note = save_in_place(doc)[1]
-    SW.app.CloseDoc(doc.GetPathName() or title)  # by path: two open files can share a title
+        if note := save_in_place(doc)[1]:
+            notes.append(note)
+    changed = [p for d in _loaded().values() if not d.Visible and (p := d.GetPathName()) and p != path and d.GetSaveFlag()]
+    SW.app.CloseDoc(path or title)  # by path: two open files can share a title
+    left = _loaded()
+    if path and discarded and (still := left.get(path.lower())) is not None:
+        discarded = False
+        still.SetSaveFlag()  # it can be gone with the window, although nothing was saved: release and the closing of its user go by it
+        users = " and ".join(_users(path)) or "another open document"
+        notes.append(f"Only its window was closed: {Path(path).name} is still used by {users}, so SolidWorks keeps it loaded with the unsaved changes, which show there and "
+                     "in every export. To throw them away close those documents too, without saving; open_document shows it again.")
+    if gone := [Path(p).name for p in changed if p.lower() not in left]:
+        notes.append(f"{', '.join(gone)}, loaded only for this document, had unsaved changes, which went with it. A rebuild counts as one; if there was more, make it again and "
+                     "save it with that file open (open_document, save_document).")
     out = {"closed": title, "discarded_changes": discarded}
-    if note:
-        out["note"] = note
+    if notes:
+        out["note"] = " ".join(notes)
     return out
+
+
+def _loaded() -> dict[str, Any]:
+    """The documents SolidWorks has in memory by their path in lower case, also those without a window."""
+    return {(d.GetPathName() or d.GetTitle()).lower(): d for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2")}
+
+
+def _users(path: str) -> list[str]:
+    """The open documents that use a file."""
+    out = []
+    for d in all_docs():
+        own, kind = d.GetPathName(), doc_kind(d)
+        used = uses(own) if own else []
+        if kind == "assembly":  # what was put into it since it was saved
+            used += [c.GetPathName() for c in SW.cast_all(SW.assembly(d).GetComponents(False) or [], "IComponent2")]
+        elif kind == "drawing":
+            used += [m.GetPathName() for m in _drawing_models(d)]
+        if path.lower() in {str(f).lower() for f in used}:
+            out.append(Path(own or d.GetTitle()).name)
+    return out
+
+
+def uses(path: str | Path, all_levels: bool = True) -> list[Path]:
+    """The files that a document file refers to. A component kept inside an assembly is among them, as Part1^Top in a
+    temporary folder."""
+    found = SW.app.GetDocumentDependencies2(str(path), all_levels, False, False) or ()  # name, path, name, path, ...
+    return [Path(f) for f in found[1::2]]
 
 
 @tool(WRITES, changes=lambda a: bool(a["units"] or a["drafting_standard"]) or a["decimals"] is not None)
@@ -995,6 +1053,7 @@ def custom_properties(
         except SwError as e:
             raise SwError(f"{e}" + (f" Already set: {', '.join(done)}." if done else "")) from None
         done.append(k)
+        doc.SetSaveFlag()  # SolidWorks does not take a property for a change, and would close the document without a word about it
     props = {}
     for name in cpm.GetNames() or ():
         r = cpm.Get6(name, False)
