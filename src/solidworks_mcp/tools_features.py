@@ -2076,6 +2076,22 @@ def _surfaces(doc: Any) -> list[str]:
     return [b.Name for b in g.surface_bodies(doc)]
 
 
+# what each kind of surface() takes besides start and end
+_SURFACE_TAKES = {
+    "extrude": ("sketch", "depth", "reverse"), "revolve": ("sketch", "angle", "axis", "reverse"), "planar": ("sketch",), "loft": ("profiles", "closed"),
+    "offset": ("faces", "distance", "reverse"), "boundary": ("profiles", "profiles2"), "sweep": ("profiles", "path"),
+    "ruled": ("edges", "distance", "direction", "reverse"), "extend": ("edges", "distance", "direction"), "untrim": ("body",),
+}
+
+
+def _check_surface(kind: str, given: dict[str, Any]) -> None:
+    """Refuse what this kind of surface would ignore."""
+    usual, takes = {"depth": 10.0, "angle": 360.0}, _SURFACE_TAKES[kind]
+    if wrong := next((n for n, v in given.items() if v and v != usual.get(n) and n not in takes), None):
+        other = {"depth": "distance", "distance": "depth"}.get(wrong)
+        raise SwError(f"{wrong} does not apply to kind='{kind}', which takes {', '.join(takes)}" + (f"; give its length as {other}." if other in takes else "; leave it out."))
+
+
 @tool(WRITES)
 def surface(
     kind: Annotated[Literal["extrude", "revolve", "loft", "planar", "offset", "boundary", "sweep", "ruled", "extend", "untrim"], Field(description=(
@@ -2090,7 +2106,7 @@ def surface(
     angle: Annotated[float, Field(description="revolve: angle in degrees.")] = 360.0,
     axis: Annotated[str | None, Field(description="revolve: axis reference when the sketch has no centerline.")] = None,
     distance: Annotated[float, Field(description="offset: distance in mm (0 copies the faces). ruled, extend: length of the strip or extension.")] = 0.0,
-    reverse: bool = False,
+    reverse: Annotated[bool, Field(description="extrude, revolve, offset, ruled: go the other way.")] = False,
     closed: Annotated[bool, Field(description="loft: close the loft back to the first profile.")] = False,
     edges: Annotated[list[str] | None, Field(description="ruled: edges the strip starts from; extend: open edges of the surface body ('edge@x,y,z').")] = None,
     body: Annotated[str | None, Field(description="untrim: the surface body ('body:Name').")] = None,
@@ -2105,18 +2121,16 @@ def surface(
     """Surface bodies: skins and fairings, cutting and splitting tools (split_body(tools=['body:Surface-Extrude1'])), parting
     faces. list_bodies lists them; trim_surface, fill_surface, knit_surfaces, thicken and replace_face work on them.
     Example: surface(kind='extend', edges=['edge@20,0,0'], distance=10)."""
-    given = {"edges": edges, "body": body, "path": path, "profiles2": profiles2, "direction": direction}
-    takes = {"boundary": {"profiles2"}, "sweep": {"path"}, "ruled": {"edges", "direction"}, "extend": {"edges", "direction"}, "untrim": {"body"}}.get(kind, set())
-    if wrong := [k for k, v in given.items() if v and k not in takes]:
-        raise SwError(f"{wrong[0]} does not apply to kind='{kind}'; leave it out.")
+    _check_surface(kind, {"sketch": sketch, "profiles": profiles, "faces": faces, "depth": depth, "angle": angle, "axis": axis, "distance": distance, "reverse": reverse,
+                          "closed": closed, "edges": edges, "body": body, "path": path, "profiles2": profiles2, "direction": direction})
     if _check_ends(closed, (start, end), (1.0, 1.0)) and kind != "loft":
         raise SwError("start and end shape the ends of kind='loft'; leave them out.")
     doc = SW.active("part")
     angles: dict[str, float] = {}
-    if takes:
+    if kind in ("boundary", "sweep", "ruled", "extend", "untrim"):
         from .tools_surface import more_surface
 
-        return more_surface(doc, kind, profiles or [], distance, reverse, **given)
+        return more_surface(doc, kind, profiles or [], distance, reverse, edges, body, path, profiles2, direction)
     C = SW.C
     fm = doc.FeatureManager
     before = _last_feature(doc).Name
@@ -2519,8 +2533,8 @@ def _check_edit(doc: Any, feat: Any, iface: str, asked: dict[str, Any], was: dic
         return now, None
     if iface == "IBaseFlangeFeatureData" and set(asked) == {"radius"}:
         return now, "No bend has changed: the radius is for bends without one of their own, and for those made from now on."
-    raise SwError(f"SolidWorks took the change of {feat.Name} ({', '.join(asked)}), but the part has the same volume and size as before: it has "
-                  "no meaning for this feature, or what it adds misses the part. Take it back with undo.")
+    raise SwError(f"SolidWorks took the change of {feat.Name} ({', '.join(asked)}), but the part has the same volume and size as before and no face of it "
+                  "has moved: it has no meaning for this feature, what it adds misses the part, or a later feature takes it away again. Take it back with undo.")
 
 
 def _set_measures(iface: str, data: Any, given: dict[str, float]) -> list[str]:
@@ -2574,8 +2588,11 @@ def _curve_through(points: list[list[float]]) -> list[float]:
 
 
 def _shape(doc: Any) -> list[Any]:
-    """What an edit of a feature shows in: the volume, and the faces and the box of every body."""
-    return [_volume(doc), *([b.GetFaceCount(), *(round(c * 1e6) for c in b.GetBodyBox())] for b in _all_bodies(doc))]
+    """What an edit of a feature shows in: the volume, the box of every body, and that of each of its faces, because equal
+    holes that move inside a plate change nothing else. Hidden bodies count: a surface is often hidden once it is used."""
+    box = lambda x: tuple(round(c * 1e6) for c in x)  # noqa: E731
+    bodies = g.bodies(doc, hidden=True) + g.surface_bodies(doc, hidden=True)
+    return [_volume(doc), *([box(b.GetBodyBox()), *sorted(box(f.GetBox()) for f in SW.cast_all(b.GetFaces(), "IFace2"))] for b in bodies)]
 
 
 @tool(WRITES)
@@ -3166,6 +3183,8 @@ def ref_plane(
     """Reference plane for sketches, mirrors and sections. Returns where it is (plane: origin_mm and normal)."""
     if distance and mode not in ("offset", "normal_to_curve") or angle and mode not in ("angle", "tangent"):
         raise SwError(f"{'distance' if distance and mode not in ('offset', 'normal_to_curve') else 'angle'} does not apply to mode='{mode}'; leave it out.")
+    if flip and mode not in ("offset", "angle", "tangent"):
+        raise SwError(f"flip does not apply to mode='{mode}', where there is only one such plane; leave it out.")
     doc = SW.active("part")
     C = SW.C
     doc.ClearSelection2(True)
@@ -3241,7 +3260,8 @@ def _pick(doc: Any, obj: Any, mark: int) -> None:
 
 def _curve_pieces(doc: Any, name: str, whole: bool = False) -> list[tuple[Any, list[tuple[Any, list[float]]]]]:
     """A curve (an edge, a sketch, or a helix or another curve feature) as its pieces, each with its ends: the start and the
-    end point, and where they are (model metres). A closed piece has none. Of a curve feature the first piece, or `whole`."""
+    end point, and where they are (model metres). A closed piece has none. With `whole`, a sketch
+    with something else in it is refused instead of leaving that out."""
     ref = g.resolve(doc, f"feature:{name}" if ":" not in name and g.feature_by_name(doc, name) is not None else _curve_ref(name))
     if ref.kind == "feature" and ref.obj.GetTypeName2() in ("ProfileFeature", "3DProfileFeature"):
         sk = SW.cast(ref.obj.GetSpecificFeature2(), "ISketch")
@@ -3258,7 +3278,7 @@ def _curve_pieces(doc: Any, name: str, whole: bool = False) -> list[tuple[Any, l
             out.append((seg, [(p, put([p.X, p.Y, p.Z])) for p in SW.cast_all(pts[:1] + pts[-1:], "ISketchPoint")]))
         return out
     curve = SW.try_cast(ref.obj.GetSpecificFeature2(), "IReferenceCurve") if ref.kind == "feature" else None
-    edges = SW.cast_all(curve.GetSegments() if whole else [curve.GetFirstSegment()], "IEdge") if curve is not None else [ref.obj] if ref.kind == "edge" else []
+    edges = SW.cast_all(curve.GetSegments(), "IEdge") if curve is not None else [ref.obj] if ref.kind == "edge" else []
     if not edges:
         raise SwError(f"{name} is not a curve; give an edge ('edge@x,y,z'), a sketch ('sketch:Name') or a helix by its name.")
     ends = [SW.cast_all([v for v in (e.GetStartVertex(), e.GetEndVertex()) if v is not None], "IVertex") for e in edges]
@@ -3313,17 +3333,22 @@ def _plane_on_curve(doc: Any, refs: list[str], along: float) -> dict:
     elif not along:
         if not free:
             raise SwError(f"{refs[0]} is closed, so it has no start: give a point on it as refs[1], or a distance along it.")
-        _, piece, _, point, _ = min(free, key=lambda e: e[2])  # the end a line was started from, before one it was drawn to
+        # of a sketch the end a line was started from, before one it was drawn to; of a curve feature its first one, as curve() tells it
+        _, piece, _, point, _ = free[0] if SW.try_cast(piece, "IEdge") is not None else min(free, key=lambda e: e[2])
 
     def make() -> dict:
         doc.ClearSelection2(True)
         _pick(doc, piece, 0)
         _pick(doc, point, 1)
-        return _new_plane(doc, (C.swRefPlaneReferenceConstraint_Perpendicular, 0, C.swRefPlaneReferenceConstraint_Coincident, 0, 0, 0))
+        out = _new_plane(doc, (C.swRefPlaneReferenceConstraint_Perpendicular, 0, C.swRefPlaneReferenceConstraint_Coincident, 0, 0, 0))
+        if (off := _off_square(piece, point, out["plane"]["normal"])) > 0.1:
+            raise SwError(f"SolidWorks made the plane {off:.1f} degrees off square to {refs[0]} at that point, so it was removed again. Give the edge or the sketch "
+                          "the curve was made from as refs[0] instead.")
+        return out
 
-    if not along:
-        return make()
     with _or_nothing(doc):
+        if not along:
+            return make()
         doc.ClearSelection2(True)
         _pick(doc, piece, 0)
         made = doc.FeatureManager.InsertReferencePoint(C.swRefPointAlongCurve, C.swRefPointAlongCurveDistance, mm(along), 1)
@@ -3333,6 +3358,18 @@ def _plane_on_curve(doc: Any, refs: list[str], along: float) -> dict:
         out = make()
     out["point"] = point.Name
     return out
+
+
+def _off_square(piece: Any, point: Any, normal: list[float]) -> float:
+    """How far a plane is from standing square to an edge at a point (a vertex or a reference point), degrees. 0 for a piece of
+    a sketch: SolidWorks keeps the pieces of a curve feature as edges of their own, and those it can mistake."""
+    if (edge := SW.try_cast(piece, "IEdge")) is None:
+        return 0.0
+    vertex = SW.try_cast(point, "IVertex")
+    at = vertex.GetPoint() if vertex is not None else SW.cast(SW.cast(SW.cast(point, "IFeature").GetSpecificFeature2(), "IRefPoint").GetRefPoint(), "IMathPoint").ArrayData
+    curve = SW.cast(edge.GetCurve(), "ICurve")
+    t = list(curve.Evaluate2(curve.GetClosestPointOn(*list(at)[:3])[3], 1))[3:6]
+    return math.degrees(math.acos(min(1.0, abs(sum(a * b for a, b in zip(t, normal))) / (math.hypot(*t) * math.hypot(*normal)))))
 
 
 def _is_number(text: str) -> bool:
@@ -3871,9 +3908,9 @@ def _reach(body: Any, frame: Any) -> tuple[float, float]:
     return out[0], out[1]
 
 
-def _shrink(doc: Any, body: Any, surface_ref: str | None, plane: str, k: float) -> tuple[Any, str | None]:
+def _shrink(doc: Any, body: Any, surface_ref: str | None, plane: str, k: float) -> tuple[Any, str | None, list[float]]:
     """Scale the part, and the parting surface with it so that the two still line up, by k about the point of the parting
-    plane in line with the part's centroid. Returns the scaled body and surface."""
+    plane in line with the part's centroid. Returns the scaled body and surface, and that point (metres)."""
     from .tools_sketch import start_sketch
 
     mark = _tree_end(doc)
@@ -3894,7 +3931,7 @@ def _shrink(doc: Any, body: Any, surface_ref: str | None, plane: str, k: float) 
     sheet = [b.Name for b in g.surface_bodies(doc) if b.Name not in before]
     if len(solid) != 1 or len(sheet) != (1 if surface_ref else 0):
         raise SwError("SolidWorks could not scale the part for shrinkage.")
-    return solid[0], f"body:{sheet[0]}" if sheet else None
+    return solid[0], f"body:{sheet[0]}" if sheet else None, fixed
 
 
 def _split_by_surface(doc: Any, up: str, down: str, surface_ref: str, frame: Any) -> tuple[str, str]:
@@ -3951,8 +3988,9 @@ def mould_split(
 ) -> dict:
     """Mould or layup tool halves: a cavity block on one side of the parting line and a core block on the other,
     each with the part's shape cut out (composite layup tools, cast and moulded parts). The parting line is flat
-    (the parting plane), follows a parting surface, or is found on the part (parting='auto'); draft_check shows first whether the part comes
-    out of its mould. The part is left as it is (scaled by the shrinkage, if any)."""
+    (the parting plane), follows a parting surface, or is found on the part (parting='auto'). parting.opens tells whether the halves come
+    apart square to the plane, and a warning where they catch. draft_check compares the directions first (both_halves are the faces the
+    parting line has to cross); it does not judge the plane given here. The part is left as it is (scaled by the shrinkage, if any)."""
     if parting and parting_surface:
         raise SwError("Give parting='auto' or a parting_surface, not both.")
     if walls != "cavity" and not parting:
@@ -3972,10 +4010,12 @@ def _mould_halves(doc: Any, body: Any, plane: str, margin: float, above: float, 
                   auto: str | None = None) -> dict:
     """The halves of a mould; `auto` is the half that forms walls either could, when the parting line is to be found on the part."""
     from .tools_sketch import finish_sketch, sketch, start_sketch
+    from .tools_surface import auto_halves, opening_facts
 
     plane = _as_points(doc, [plane])[0]  # a face's index changes with the first feature
+    k, fixed = 1 + shrinkage / 100, [0.0] * 3
     if shrinkage:
-        body, surface_ref = _shrink(doc, body, surface_ref, plane, 1 + shrinkage / 100)
+        body, surface_ref, fixed = _shrink(doc, body, surface_ref, plane, k)
     name = body.Name
     # the part's outline on the parting plane, from its box corners in the plane's sketch coordinates
     block_sketch = start_sketch(on=plane)["sketch"]
@@ -3991,10 +4031,9 @@ def _mould_halves(doc: Any, body: Any, plane: str, margin: float, above: float, 
     sketch(entities=[{"type": "rectangle", "corner1": lo, "corner2": hi}])
     finish_sketch()
     if auto:
-        from .tools_surface import auto_halves
-
         corners = [[mm(x), mm(y)] for x in (lo[0], hi[0]) for y in (lo[1], hi[1])]
-        return {**auto_halves(doc, name, plane, frame, corners, block_sketch, above, below, auto), "shrinkage_percent": shrinkage}
+        as_was = lambda p: [q + (c - q) / k for c, q in zip(p, fixed)]  # noqa: E731
+        return {**auto_halves(doc, name, plane, frame, corners, block_sketch, above, below, auto, as_was), "shrinkage_percent": shrinkage}
     before = {x.Name for x in g.bodies(doc)}
     extrude(depth=above, merge=False, sketch=block_sketch)
     up = [x for x in g.bodies(doc) if x.Name not in before]
@@ -4021,4 +4060,5 @@ def _mould_halves(doc: Any, body: Any, plane: str, margin: float, above: float, 
         raise SwError("The mould halves and the part do not add up to the block; check the part lies within the block.")
     return {"part": name, "cavity": {"body": halves["cavity"], "volume_mm3": round(vols["cavity"] * 1e9, 3)},
             "core": {"body": halves["core"], "volume_mm3": round(vols["core"] * 1e9, 3)},
-            "block_mm3": round(block * 1e9, 3), "shrinkage_percent": shrinkage}
+            "block_mm3": round(block * 1e9, 3), "shrinkage_percent": shrinkage,
+            **opening_facts(doc, halves["cavity"], halves["core"], name, frame)}

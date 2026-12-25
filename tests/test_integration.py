@@ -1408,6 +1408,7 @@ def test_mould_split(tmp_path: Path):
             part = (await c.call("extrude", depth=20, draft=3))["volume_mm3"]
             m = await c.call("mould_split", parting_plane="plane:Top", margin=20, above=30, below=30)
             assert m["core"]["volume_mm3"] == pytest.approx(100 * 80 * 30) and m["cavity"]["volume_mm3"] == pytest.approx(100 * 80 * 30 - part)
+            assert m["parting"]["opens"].startswith("yes") and "warning" not in m
             assert len((await c.call("list_bodies"))["bodies"]) == 3  # part, cavity, core
         finally:
             await c.call("close_document")
@@ -1796,6 +1797,7 @@ def test_mould_split_stepped_parting(tmp_path: Path):
             assert out["block_mm3"] == pytest.approx(480000)
             assert out["cavity"]["volume_mm3"] == pytest.approx(120000 + 100000 - 12000 - 6000)
             assert out["core"]["volume_mm3"] == pytest.approx(480000 - 48000 - 202000)
+            assert out["parting"]["opens"].startswith("yes")
         finally:
             await c.call("close_document")
 

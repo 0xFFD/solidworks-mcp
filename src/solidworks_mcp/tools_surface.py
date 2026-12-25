@@ -7,7 +7,7 @@ import contextlib
 import itertools
 import math
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -228,9 +228,14 @@ def _at(p: Vec) -> str:
     return "face@" + ",".join(f"{round(to_mm(c), 4) + 0.0:g}" for c in p)
 
 
+def _on_face(spots: list[Spot]) -> Vec:
+    """A point that names the face of these spots."""
+    return max(spots, key=lambda s: s.area).at
+
+
 def _where(spots: list[Spot]) -> str:
     """The face of these spots as a reference."""
-    return _at(max(spots, key=lambda s: s.area).at)
+    return _at(_on_face(spots))
 
 
 _MINOR = 0.05  # part of a face that may fall short before it is listed: a fillet always starts without draft
@@ -242,6 +247,7 @@ def _draft_report(spots: list[Spot], sides: list[str], slopes: list[float], min_
     of: dict[int, list[int]] = {}
     for k, s in enumerate(spots):
         of.setdefault(s.face, []).append(k)
+    minor = 0.0
     lists: dict[str, list[dict]] = {"undercuts": [], "no_draft": [], "low_draft": [], "both_halves": []}
     for mine in of.values():
         whole = sum(spots[k].area for k in mine)
@@ -253,7 +259,8 @@ def _draft_report(spots: list[Spot], sides: list[str], slopes: list[float], min_
         if {"+", "-"} <= {sides[k] for k in seen}:
             lists["both_halves"].append({"face": _where([spots[k] for k in seen]), "area_mm2": size(mine)})
         low = [k for k in seen if _draft(slopes[k]) < min_draft - 1e-3]
-        if sum(spots[k].area for k in low) <= _MINOR * whole:
+        if (short := sum(spots[k].area for k in low)) <= _MINOR * whole:
+            minor += short
             continue
         row = {"face": _where([spots[k] for k in low]), "area_mm2": size(low)}
         if min(abs(slopes[k]) for k in low) < _FLAT:
@@ -266,6 +273,8 @@ def _draft_report(spots: list[Spot], sides: list[str], slopes: list[float], min_
         out[name] = rows[:_ROWS]
         if len(rows) > _ROWS:
             out[f"{name}_not_shown"] = len(rows) - _ROWS
+    if minor:
+        out["minor_low_draft_mm2"] = round(minor * 1e6, 3)
     return out
 
 
@@ -290,9 +299,10 @@ def draft_check(
     min_draft: Annotated[float, Field(gt=0, lt=45, description="Draft every wall should have, degrees.")] = 1.0,
     body: Annotated[str | None, Field(description="Solid body ('body:Name'); default the only one.")] = None,
 ) -> dict:
-    """Whether a cast or moulded part comes out of a two-part mould: undercuts (faces no half can form: they need a slide or
-    another shape), no_draft and low_draft (walls with less than min_draft; add it with draft), and both_halves (faces the
-    parting line crosses). mould_split(parting='auto') then makes the halves. Read-only."""
+    """Whether a cast or moulded part comes out of a two-part mould that is parted where the part is widest: undercuts (faces no
+    half can form: they need a slide or another shape), no_draft and low_draft (walls with less than min_draft; add it with
+    draft), and both_halves (faces the parting line has to cross). A wall is listed when more than 5 % of its face falls short;
+    minor_low_draft_mm2 adds up the rest. mould_split(parting='auto') then makes the halves. Read-only."""
     doc = SW.active("part")
     part = _one_body(doc, body)
     faces = SW.cast_all(part.GetFaces(), "IFace2")
@@ -309,6 +319,9 @@ def draft_check(
         out["directions"] = [{"pull": t[2], "undercut_area_mm2": round(t[0] * 1e6, 3), "no_draft_area_mm2": round(t[1] * 1e6, 3)} for t in tried]
     out["note"] = (f"Looked at in {len(spots)} spots of {len(faces)} faces, each standing for about {_mm2(sum(s.area for s in spots) / len(spots))} mm2: "
                    "a smaller undercut can be missed. Areas of partly affected faces are estimates.")
+    if "minor_low_draft_mm2" in out:
+        out["note"] += (f" A fillet always starts without draft, so faces with less than {min_draft:g} degrees on up to {_MINOR:.0%} of their area are not "
+                        "listed and count as ok; minor_low_draft_mm2 is what they come to.")
     return out
 
 
@@ -341,11 +354,19 @@ def _loops(ends: list[tuple | None]) -> list[list[int]]:
     return out
 
 
+def _span(edge: Any) -> tuple[Any, float, float]:
+    """The curve of an edge, and the parameters it lies between there. Of an edge that runs against its curve SolidWorks gives
+    them with the other sign."""
+    curve, prm = SW.cast(edge.GetCurve(), "ICurve"), SW.cast(edge.GetCurveParams3(), "ICurveParamData")
+    a, b = prm.UMinValue, prm.UMaxValue
+    at = list(curve.Evaluate2(a, 0))[:3]
+    return (curve, a, b) if min(math.dist(at, list(p)[:3]) for p in (prm.StartPoint, prm.EndPoint)) < 1e-6 else (curve, -b, -a)
+
+
 def _edge_points(edge: Any) -> list[Vec]:
     """Points along an edge, metres: enough to say how far it spreads."""
     if edge.GetStartVertex() is None:  # closed: the edge is its whole curve
-        curve, prm = SW.cast(edge.GetCurve(), "ICurve"), SW.cast(edge.GetCurveParams3(), "ICurveParamData")
-        a, b = prm.UMinValue, prm.UMaxValue
+        curve, a, b = _span(edge)
         return [list(curve.Evaluate2(a + (b - a) * k / 16, 0))[:3] for k in range(16)]
     info = g.edge_info(edge, 0)
     return [[mm(c) for c in info[k]] for k in ("start", "mid", "end")]
@@ -361,12 +382,13 @@ def _half(sides: set[str], walls: str) -> str:
     return "+" if "+" in sides else "-" if "-" in sides else walls
 
 
-def _faces_of(spots: list[Spot], sides: list[str], wanted: Any) -> list[str]:
+def _faces_of(spots: list[Spot], sides: list[str], wanted: Any) -> list[Vec]:
+    """A point on each of the faces that have a spot like that."""
     of: dict[int, list[Spot]] = {}
     for s, side in zip(spots, sides):
         if wanted(s, side):
             of.setdefault(s.face, []).append(s)
-    return [_where(v) for v in of.values()]
+    return [_on_face(v) for v in of.values()]
 
 
 @dataclass
@@ -383,9 +405,6 @@ class Shape:
     def sign(self, i: int) -> str:
         """'+' or '-' for a face one half forms, '0' for a wall either could, 'x' for one that takes both."""
         return "x" if {"+", "-"} <= self.kinds[i] else _half(self.kinds[i], "0")
-
-    def refs(self, faces: list[int]) -> str:
-        return ", ".join(_faces_of(self.spots, self.sides, lambda s, side: s.face in faces)[:12])
 
 
 def _face_key(face: Any) -> tuple:
@@ -504,13 +523,15 @@ def _halves_of(shape: Shape, walls: str, cut: list[tuple[Vec, Vec]]) -> list[str
     return out
 
 
-def _parting(doc: Any, name: str, plane: g.Ref, frame: Any, corners: list[Vec], walls: str) -> dict:
+def _parting(doc: Any, name: str, plane: g.Ref, frame: Any, corners: list[Vec], walls: str, as_was: Callable[[Vec], Vec]) -> dict:
     """The surfaces that part a mould round the body `name`: one out from its parting line past the block's `corners` (on
-    the plane, metres), and one across each opening through it. Returns the body's name as it is then, and theirs."""
+    the plane, metres), and one across each opening through it. Returns the body's name as it is then, and theirs.
+    `as_was` is as in auto_halves."""
     pull = _normal(frame)
+    refs = lambda points: ", ".join(_at(as_was(p)) for p in points[:12])  # noqa: E731
     shape = _shape(doc, name, pull)
     if hidden := _faces_of(shape.spots, shape.sides, lambda s, side: side == "x"):
-        raise SwError(f"No half can form {len(hidden)} of the part's faces when the mould opens square to this plane (undercuts): {', '.join(hidden[:12])}. "
+        raise SwError(f"No half can form {len(hidden)} of the part's faces when the mould opens square to this plane (undercuts): {refs(hidden)}. "
                       "Change the shape, choose another plane (draft_check compares the directions), or leave them to slides and split the mould "
                       "with your own parting_surface.")
     if crossed := [f for i, f in enumerate(shape.faces) if shape.sign(i) == "x" and not _upright(f, pull)]:
@@ -523,7 +544,7 @@ def _parting(doc: Any, name: str, plane: g.Ref, frame: Any, corners: list[Vec], 
             name = _divide(doc, name, key, lines)
         shape = _shape(doc, name, pull)
     if left := [i for i in range(len(shape.faces)) if shape.sign(i) == "x"]:
-        raise SwError(f"The parting line runs across {shape.refs(left)}, where the part gives it no edge. "
+        raise SwError(f"The parting line runs across {refs(_faces_of(shape.spots, shape.sides, lambda s, side: s.face in left))}, where the part gives it no edge. "
                       "Divide the face there, or make the parting surface yourself and pass it as parting_surface.")
     half = _halves_of(shape, walls, cut)
     line = [(e, ends) for e, faces, ends in shape.edges if len({half[i] for i in faces}) == 2]
@@ -605,22 +626,50 @@ def _reaches(body: Any, frame: Any, corners: list[Vec]) -> Iterator[bool]:
             yield bool(found) and sign * frame.to_sketch(p)[i] > max(sign * c[i] for c in corners) - 1e-9
 
 
-def _stuck(doc: Any, mover: Any, others: list[Any], way: Vec) -> tuple[list[str], int]:
-    """Where a body runs into the others when it leaves along `way`, and the number of spots that were tried."""
+def _stuck(doc: Any, mover: Any, others: list[Any], way: Vec) -> tuple[list[Vec], int]:
+    """Where a body runs into the others when it leaves along `way` (a point on each face that does), and the number of
+    spots that were tried."""
     spots = _spots(SW.cast_all(mover.GetFaces(), "IFace2"))
     # from just inside the body, so that what it only touches along the way does not count
     hit = _blocked(doc, others, [_on(s.at, s.normal, -_LIFT) for s in spots], [way] * len(spots))
     return _faces_of(spots, ["x" if h else "0" for h in hit], lambda s, side: side == "x"), len(spots)
 
 
-def auto_halves(doc: Any, part: str, plane: str, frame: Any, corners: list[Vec], block_sketch: str, above: float, below: float, walls: str) -> dict:
-    """mould_split(parting='auto'): the two halves of a mould round the part, parted along a line found on it."""
+def opening(doc: Any, cavity: Any, core: Any, part: str, pull: Vec) -> tuple[dict[str, list[Vec]], str]:
+    """What happens when a mould opens along `pull`: where each half that does not come away catches on the other or on the
+    part, and the words for the result when none does."""
+    out, tried = {}, 0
+    for side, half, other, way in (("cavity", cavity, core, pull), ("core", core, cavity, [-c for c in pull])):
+        hit, n = _stuck(doc, half, [other, g.resolve(doc, f"body:{part}").obj], way)
+        tried += n
+        if hit:
+            out[side] = hit
+    return out, f"yes, tried at {tried} spots of the halves"
+
+
+def opening_facts(doc: Any, cavity: str, core: str, part: str, frame: Any) -> dict[str, Any]:
+    """The same, for the result of a mould (bodies by name) that was parted where the caller wanted, on the plane of `frame`.
+    One that catches is made all the same, with a warning: slides may be meant for these places, or a layup that bends."""
+    caught, opens = opening(doc, *(g.resolve(doc, f"body:{b}").obj for b in (cavity, core)), part, _normal(frame))
+    if not caught:
+        return {"parting": {"opens": opens}}
+    where = " and ".join(f"the {side} catches at {', '.join(map(_at, points[:8]))}" for side, points in caught.items())
+    return {"parting": {"opens": "no"}, "warning": (
+        f"The mould does not open square to the plane: {where}. Put the parting line where the part is widest (draft_check lists the faces it has "
+        "to cross as both_halves, and undercuts that no parting line helps), or let parting='auto' find it. Keep these halves only if slides or a "
+        "part that bends are meant for these places.")}
+
+
+def auto_halves(doc: Any, part: str, plane: str, frame: Any, corners: list[Vec], block_sketch: str, above: float, below: float, walls: str,
+                as_was: Callable[[Vec], Vec]) -> dict:
+    """mould_split(parting='auto'): the two halves of a mould round the part, parted along a line found on it. `as_was` gives
+    for a point of the part where it was before the shrinkage: a refusal leaves the part unscaled, and names its faces there."""
     from .tools_features import _reach, combine, extrude, move_body
 
     before = _names(g.bodies(doc))
     move_body(bodies=[f"body:{part}"], copy=True)
     copy = _new_name(doc, before, "copy the part")
-    made = _parting(doc, copy, _plane_ref(doc, plane), frame, corners, "-" if walls == "core" else "+")
+    made = _parting(doc, copy, _plane_ref(doc, plane), frame, corners, "-" if walls == "core" else "+", as_was)
     before = _names(g.bodies(doc))
     extrude(depth=above, depth2=below, merge=False, sketch=block_sketch)
     block = _new_name(doc, before, "build the mould block")
@@ -639,17 +688,14 @@ def auto_halves(doc: Any, part: str, plane: str, frame: Any, corners: list[Vec],
     if abs(sum(volumes.values()) + volume - whole) > 1e-5 * whole or abs(_volume_of(doc, part) - volume) > 1e-9 * volume:
         raise SwError("The mould halves and the part do not add up to the block; check the part lies within the block.")
     core, cavity = sorted(pieces, key=lambda b: _reach(b, frame)[0])
-    pull = _normal(frame)
-    spots = 0
-    for half, other, way in ((cavity, core, pull), (core, cavity, [-c for c in pull])):
-        hit, n = _stuck(doc, half, [other, g.resolve(doc, f"body:{part}").obj], way)
-        spots += n
-        if hit:
-            raise SwError(f"The halves would not come apart: they catch at {', '.join(hit[:8])}. Make the parting surface yourself and pass it as parting_surface.")
+    caught, opens = opening(doc, cavity, core, part, _normal(frame))
+    if caught:
+        where = ", ".join(_at(as_was(p)) for points in caught.values() for p in points[:8])
+        raise SwError(f"The halves would not come apart: they catch at {where}. Make the parting surface yourself and pass it as parting_surface.")
     say = lambda b: {"body": b.Name, "volume_mm3": round(volumes[b.Name] * 1e9, 3)}  # noqa: E731
     return {"part": part, "cavity": say(cavity), "core": say(core), "block_mm3": round(whole * 1e9, 3),
             "parting": {"surface": f"body:{made['surface']}", "edges": made["edges"], "shut_offs": [f"body:{n}" for n in made["shut_offs"]],
-                        "walls": walls, "opens": f"yes, tried at {spots} spots of the halves"}}
+                        "walls": walls, "opens": opens}}
 
 
 def _split_block(doc: Any, block: str, tools: list[str], frame: Any) -> None:
@@ -703,6 +749,10 @@ def _plane_ref(doc: Any, plane: str) -> g.Ref:
 _MARGIN = 0.01  # m of box round the tank
 _SPILL = 1e-6  # m to which the height where a tank runs over is found
 _DROP = 1e-11  # m3 (0.01 mm3) that is no more than rounding
+_LITTLE = 1e-3  # part of the liquid below which a pool that runs out lower down (the socket of a screw) is not worth a word
+_STEPS = 24  # heights tried whatever the shape
+_TRIES = 200  # heights of the shape's own that are tried at most: each takes SolidWorks a boolean operation
+_EDGES = 5000  # edges looked at for these heights
 
 
 def _along(body: Any, way: Vec) -> float:
@@ -727,14 +777,36 @@ def _copy_of(body: Any) -> Any:
     return SW.cast(body.Copy2(False), "IBody2")
 
 
-def _outlet(volume: Callable[[float], float], low: float, high: float, steps: int = 24) -> float:
-    """The height up to which the most is held: it grows with the height until an opening is reached, then drops."""
-    heights = [low + (high - low) * k / steps for k in range(1, steps + 1)]
-    held = [volume(h) for h in heights]
-    k = max(range(steps), key=lambda i: held[i])
-    if held[k] <= _DROP or k == steps - 1:
-        return heights[k]
-    a, b, best = heights[k], heights[k + 1], held[k]
+def _outlet(volume: Callable[[float], float], low: float, high: float, turns: Sequence[float] = (), area: float = math.inf,
+            little: float = _DROP) -> tuple[float, bool]:
+    """The height up to which the most is held: it grows with the height until an opening is reached, then drops. An opening
+    starts where the shape turns (`turns`), so what is held is looked at just below these heights as well as at even steps.
+    `area` is how wide the space is at most, and less than `little` is not looked for. The other value says whether no
+    height had to be left out for lack of time."""
+    held = {low: 0.0, **{h: volume(h) for h in (low + (high - low) * k / _STEPS for k in range(1, _STEPS + 1))}}
+    best = max(held.values())
+
+    def at_most(h: float) -> float:
+        """What is held up to a height is held in a layer above a lower height, and up to that one."""
+        return held[under := max(k for k in held if k <= h)] + area * (h - under)
+
+    likely: list[float] = []
+    for h in sorted(h - _SPILL for h in turns if low + 2 * _SPILL < h < high):
+        if not likely or h - likely[-1] > 1e-5:
+            likely.append(h)
+    tries, whole = 0, True
+    for h in (h for step in (64, 16, 4, 1) for h in likely[::step]):  # all over first: much held somewhere rules out most of the rest
+        if h not in held and at_most(h) > max(best, little):
+            if tries == _TRIES:
+                whole = False
+                break
+            tries, held[h] = tries + 1, volume(h)
+            best = max(best, held[h])
+    heights = sorted(held)
+    k = max(range(len(heights)), key=lambda i: held[heights[i]])
+    if best <= _DROP or k == len(heights) - 1:
+        return heights[k], whole
+    a, b = heights[k], heights[k + 1]
     while b - a > _SPILL:
         m = (a + b) / 2
         if (v := volume(m)) >= best:
@@ -743,8 +815,71 @@ def _outlet(volume: Callable[[float], float], low: float, high: float, steps: in
             b = m
     for digits in (3, 4, 5):  # the opening usually starts at a round height, where a rim can still be level with the liquid
         if a - _SPILL <= (h := round(b, digits)) <= b + _SPILL and volume(h) >= best:
-            return h
-    return a
+            return h, whole
+    return a, whole
+
+
+def _turns_of(bodies: list[Any], up: Vec) -> tuple[list[float], bool]:
+    """The heights along `up` where the shape of bodies turns: their corners, the highest and lowest points of curved edges,
+    and those of round faces (a rounded rim). The other value says whether these are all: a freeform face can turn anywhere,
+    and the edges of a large assembly are too many to look at."""
+    out, whole, left = [_along(b, up) for b in bodies], True, _EDGES
+    size = lambda b: math.dist((box := list(b.GetBodyBox()))[:3], box[3:6])  # noqa: E731
+    for b in sorted(bodies, key=size, reverse=True):  # the tank before its screws
+        if (n := b.GetEdgeCount()) > left:
+            whole = False
+            continue
+        left -= n
+        out += [_dot(list(v.GetPoint())[:3], up) for v in SW.cast_all(b.GetVertices(), "IVertex")]
+        for e in SW.cast_all(b.GetEdges(), "IEdge"):
+            curve = SW.cast(e.GetCurve(), "ICurve")
+            if curve.IsCircle():
+                prm = list(curve.CircleParams)
+                out += _round_heights(prm[:3], prm[3:6], prm[6], 0.0, up)
+            elif not curve.IsLine():
+                out += _curve_heights(e, up)
+        for f in SW.cast_all(b.GetFaces(), "IFace2"):
+            surf = SW.cast(f.GetSurface(), "ISurface")
+            if surf.IsCylinder():
+                prm = list(surf.CylinderParams)
+                if abs(_dot(prm[3:6], up)) < 1e-9:  # one that slopes is highest at an edge
+                    out += [_dot(prm[:3], up) + s * prm[6] for s in (1.0, -1.0)]
+            elif surf.IsSphere():
+                prm = list(surf.SphereParams)
+                out += [_dot(prm[:3], up) + s * prm[3] for s in (1.0, -1.0)]
+            elif surf.IsTorus():
+                prm = list(surf.TorusParams)
+                out += _round_heights(prm[:3], prm[3:6], prm[6], prm[7], up)
+            elif not (surf.IsPlane() or surf.IsCone()):
+                whole = False
+    return out, whole
+
+
+def _round_heights(centre: Vec, axis: Vec, radius: float, thick: float, up: Vec) -> list[float]:
+    """Where a circle, or a ring that is `thick` (a radius), is level."""
+    reach = radius * math.sqrt(max(0.0, 1 - _dot(axis, up) ** 2))
+    return [_dot(centre, up) + s * reach + t for s in (1.0, -1.0) for t in ((thick, -thick) if thick else (0.0,))]
+
+
+def _curve_heights(edge: Any, up: Vec) -> list[float]:
+    """Where a curved edge is level (the rim of a hole in a round wall)."""
+    curve, a, b = _span(edge)
+    closed, n = edge.GetStartVertex() is None, 24
+    high = lambda t: _dot(list(curve.Evaluate2(a + (b - a) * (t % 1.0 if closed else min(max(t, 0.0), 1.0)), 0))[:3], up)  # noqa: E731
+    seen = [high(k / n) for k in range(n if closed else n + 1)]
+    out = []
+    for k in range(n) if closed else range(1, n):
+        before, here, after = seen[k - 1], seen[k], seen[(k + 1) % len(seen)]
+        if not (here >= max(before, after) or here <= min(before, after)) or before == here == after:
+            continue
+        t, step = k / n, 1 / n
+        for _ in range(3):  # the turning point of a parabola through three points, each time closer together
+            if bend := before - 2 * here + after:
+                t += step * max(-1.0, min(1.0, (before - after) / 2 / bend))
+            step /= 16
+            before, here, after = high(t - step), high(t), high(t + step)
+        out.append(here)
+    return out
 
 
 class _Inside:
@@ -756,6 +891,9 @@ class _Inside:
         lo, hi = [min(b[k] for b in boxes) for k in range(3)], [max(b[k + 3] for b in boxes) for k in range(3)]
         self.middle, self.across = [(a + b) / 2 for a, b in zip(lo, hi)], math.dist(lo, hi) + 2 * _MARGIN
         self.low, self.high = min(-_along(b, [-c for c in up]) for b in bodies), max(_along(b, up) for b in bodies)
+        side = _unit(_cross(up, min(_AXES.values(), key=lambda a: abs(_dot(a, up)))))
+        self.area = math.prod(sum(abs(c) * (q - p) for c, p, q in zip(d, lo, hi)) for d in (side, _cross(up, side)))  # the box seen from above
+        self.turns, self.whole = _turns_of(bodies, up)
         space = [self.up_to(self.high + _MARGIN)]
         for b in bodies:
             space = [piece for s in space for piece in _boolean(s, _copy_of(b), SW.C.SWBODYCUT)]
@@ -767,16 +905,26 @@ class _Inside:
         centre = _on(self.middle, self.up, floor - _dot(self.middle, self.up))
         return SW.cast(self.modeler.CreateBodyFromBox3(_doubles([*centre, *self.up, self.across, self.across, height - floor])), "IBody2")
 
-    def held(self, height: float) -> list[Any]:
-        """The closed spaces below a height, largest first: every piece but the one round the outside."""
+    def parts(self, height: float, space: list[Any] | None = None) -> tuple[list[Any], list[Any]]:
+        """The space (or that part of it) below a height: the pieces that are closed off, largest first, and those that are
+        open to the outside."""
         if height <= self.low:
-            return []
-        pieces = [p for s in self.space for p in _boolean(s, self.up_to(height), SW.C.SWBODYINTERSECT)]
-        inside = [p for p in pieces if -_along(p, [-c for c in self.up]) > self.low - _MARGIN / 2]
-        return sorted(inside, key=_volume_in, reverse=True)
+            return [], []
+        closed, open_ = [], []
+        for s in self.space if space is None else space:
+            for p in _boolean(s, self.up_to(height), SW.C.SWBODYINTERSECT):
+                (closed if -_along(p, [-c for c in self.up]) > self.low - _MARGIN / 2 else open_).append(p)
+        return sorted(closed, key=_volume_in, reverse=True), open_
 
-    def volume(self, height: float) -> float:
-        return sum(_volume_in(b) for b in self.held(height))
+    def volume(self, height: float, space: list[Any] | None = None) -> float:
+        return sum(map(_volume_in, self.parts(height, space)[0]))
+
+    def looked(self, whole: bool, high: float) -> str:
+        """How closely openings were looked for, when not everywhere they can start."""
+        if whole and self.whole:
+            return ""
+        return (f" Openings were looked for every {to_mm(high - self.low) / _STEPS:.3g} mm at least, but not at every height where one can start "
+                "(there are freeform faces or very many edges): a compartment that is shallower than that can be missed.")
 
 
 def _volume_in(body: Any) -> float:
@@ -788,13 +936,18 @@ def _tank_bodies(doc: Any, bodies: list[str] | None) -> list[Any]:
     if doc_kind(doc) == "assembly":
         if bodies:
             raise SwError("bodies names bodies of a part; in an assembly every visible component counts. Hide those that should not.")
-        out = []
-        for c in g.components(doc):
-            if g.is_suppressed(c) or c.IsHidden(True):
+        out, hidden = [], []
+        for c in sorted(g.components(doc), key=lambda c: c.Name2.count("/")):  # parents first: their parts are hidden with them
+            if g.is_suppressed(c):
+                continue
+            if c.IsHidden(False) or any(c.Name2.startswith(h + "/") for h in hidden):
+                hidden.append(c.Name2)
                 continue
             for b in SW.cast_all(c.GetBodies2(0), "IBody2"):
+                if not b.Visible:
+                    continue
                 out.append(_copy_of(b))
-                if not out[-1].ApplyTransform(c.Transform2):
+                if not out[-1].ApplyTransform(SW.cast(c.GetSpecificTransform(True), "IMathTransform")):  # where it is when an exploded view is collapsed
                     raise SwError(f"SolidWorks could not place {c.Name2}.")
         return out
     return [_copy_of(_one_body(doc, b)) for b in bodies] if bodies else [_copy_of(b) for b in g.bodies(doc)]
@@ -811,6 +964,9 @@ def _surface_at(doc: Any, level: float | str, up: Vec) -> tuple[float, Vec]:
             at = list(SW.cast(plane.Transform, "IMathTransform").ArrayData)[9:12]
         else:
             raise SwError(f"{level} is not a plane or a flat face; give one, or a height in mm along up.")
+        if comp := g.component_of(level):  # its face is in the component's own coordinates
+            put = g.Placement(g.find_component(doc, comp), assembled=True)
+            at, n = put.point(at), put.direction(n)
         if abs(_dot(n, up)) < 1e-6:
             raise SwError(f"{level} stands upright, so it cannot be a liquid's surface. Name the direction that is up with up=.")
         if _dot(n, up) < 0:
@@ -823,14 +979,15 @@ def _surface_at(doc: Any, level: float | str, up: Vec) -> tuple[float, Vec]:
 def cavity_volume(
     level: Annotated[float | str | None, Field(description=(
         "Surface of the liquid: a height in mm along `up`, measured from the origin, or a plane or flat face (tilted for a tank that is not level). "
-        "Left out: brim-full, up to the lowest opening (all of a closed tank)."))] = None,
+        "Left out: brim-full, the height at which it holds most (all of a closed tank)."))] = None,
     up: Annotated[Literal["x", "y", "z", "-x", "-y", "-z"], Field(description="Direction that is up.")] = "y",
     density: Annotated[float | None, Field(gt=0, description="Density of the liquid in kg/m3 (water 1000, kerosene 800), for its mass.")] = None,
     bodies: Annotated[list[str] | None, Field(description="Solid bodies that hold it ('body:Name'); default all visible ones, in an assembly all visible components.")] = None,
     create: Annotated[bool, Field(description="Part only: also make the liquid solid bodies, for mass studies or mould cores. They do not follow later changes of the tank.")] = False,
 ) -> dict:
     """What a tank, sump or housing holds up to a level: volume, litres, centroid and mass of the liquid, with everything inside
-    (baffles, fittings) taken off. Works on the open part or assembly without changing it (unless create)."""
+    (baffles, fittings) taken off. Works on the open part or assembly without changing it (unless create); an exploded assembly
+    is measured as assembled."""
     doc = SW.active()
     if doc_kind(doc) not in ("part", "assembly") or create and doc_kind(doc) != "part":
         raise SwError("create needs a part." if create else "This needs a part or an assembly.")
@@ -839,30 +996,35 @@ def cavity_volume(
         raise SwError("There is no visible solid body.")
     height, way = _surface_at(doc, level, _axis(up)) if level is not None else (None, _axis(up))
     inside = _Inside(solids, way)
-    out: dict[str, Any] = {}
-    if height is None:
-        height = _outlet(inside.volume, inside.low, inside.high)
-        held = inside.held(height)
-        if not held:
-            raise SwError("Nothing in it is closed off at any height: no part of it would hold a liquid with this direction up.")
-        closed = inside.volume(inside.high + _MARGIN / 2)
-        out["level_mm"] = round(to_mm(height), 3)
-        out["note"] = ("Closed all round, so filled completely." if closed >= sum(map(_volume_in, held)) - 1e-15 else
-                       "Filled up to the lowest opening, where it runs over.")
-    else:
-        held = inside.held(height)
-        # what is held lower down, but runs out before the level is reached
-        lost = lambda h: inside.volume(h) - sum(_volume_in(p) for b in held for p in _boolean(b, inside.up_to(h), SW.C.SWBODYINTERSECT))  # noqa: E731
-        below = _outlet(lost, inside.low, height) if height > inside.low else height
-        most = lost(below)
-        runs = f"it holds {most * 1e9:.1f} mm3 up to {to_mm(below):.6g} mm, where it runs out through an opening"
-        if not held:
-            raise SwError(f"The liquid cannot stand at {to_mm(height):.6g} mm: " + (f"{runs}." if most > _DROP else "nothing below that is closed off, or the level lies outside the tank."))
-        out["level_mm"] = round(to_mm(height), 3)
-        if most > _DROP:
-            out["note"] = f"Part of the tank is open below this level and is not counted: {runs}."
+    notes, whole = [], True
+    brim = height is None
+    if brim:
+        height, whole = _outlet(inside.volume, inside.low, inside.high, inside.turns, inside.area)
+    held, open_ = inside.parts(height)
     masses = [list(b.GetMassProperties(1.0)) for b in held]
     total = sum(m[3] for m in masses)
+    if brim and not held:
+        raise SwError("Nothing in it is closed off at any height: no part of it would hold a liquid with this direction up." + inside.looked(whole, inside.high))
+    if brim and inside.volume(inside.high + _MARGIN / 2) >= total - 1e-15:
+        height = min(height, max(_along(b, way) for b in held))
+        notes.append("Closed all round, so filled completely.")
+    elif brim:
+        notes.append("Filled to the height at which it holds most: any higher and it runs over.")
+    # what is held lower down, but runs out before the level is reached
+    top = min(height, inside.high)
+    below, most, little = top, 0.0, max(_DROP, _LITTLE * total)
+    if top > inside.low:
+        below, all_ = _outlet(lambda h: inside.volume(h, open_), inside.low, top, inside.turns, inside.area, little)
+        most, whole = inside.volume(below, open_), whole and all_
+    runs = f"it holds {most * 1e9:.1f} mm3 up to {to_mm(below):.6g} mm, where it runs out through an opening"
+    if not held:
+        raise SwError(f"The liquid cannot stand at {to_mm(height):.6g} mm: " + (
+            f"{runs}." if most > _DROP else "nothing below that is closed off, or the level lies outside the tank." + inside.looked(whole, top)))
+    if most > little:
+        notes.append(f"Part of the tank is open below this level and is not counted: {runs}.")
+    if looked := inside.looked(whole, inside.high if brim else top).strip():
+        notes.append(looked)
+    out: dict[str, Any] = {"level_mm": round(to_mm(height), 3), **({"note": " ".join(notes)} if notes else {})}
     say = lambda c, v: {"volume_mm3": round(v * 1e9, 3), "litres": round(v * 1e3, 6), "centroid_mm": [round(to_mm(x), 4) + 0.0 for x in c],  # noqa: E731
                         **({"mass_kg": round(v * density, 6)} if density else {})}
     out = {**say([sum(m[k] * m[3] for m in masses) / total for k in range(3)], total), **out}
@@ -961,7 +1123,7 @@ def curve(
             raise SwError("Each point is [x, y, z] in mm.")
         if len(points) < 2:
             raise SwError("A curve needs at least two points.")
-        if twice := next((i for i, (p, q) in enumerate(zip(points, points[1:])) if math.dist(p, q) < 1e-3), None):
+        if (twice := next((i for i, (p, q) in enumerate(zip(points, points[1:]), 1) if math.dist(p, q) < 1e-3), None)) is not None:
             raise SwError(f"Points {twice} and {twice + 1} are the same.")
     elif kind == "projected" and bool(faces) == bool(refs) or refs and kind == "projected" and len(refs) != 1:
         raise SwError("Give the faces the sketch lands on, or one second sketch in refs.")
@@ -1190,8 +1352,7 @@ def _to(face: Any, p: Vec) -> float:
 
 def _marks(edge: Any) -> list[tuple[Vec, Vec]]:
     """Three points inside an edge, with its direction there."""
-    curve, prm = SW.cast(edge.GetCurve(), "ICurve"), SW.cast(edge.GetCurveParams3(), "ICurveParamData")
-    a, b = prm.UMinValue, prm.UMaxValue
+    curve, a, b = _span(edge)
     at = [list(curve.Evaluate2(a + (b - a) * k / 4, 1)) for k in (1, 2, 3)]
     return [(v[:3], v[3:6]) for v in at]
 

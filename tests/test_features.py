@@ -208,6 +208,7 @@ def test_gaps_in_a_pattern_to_both_sides():
     ({"mode": "tangent", "refs": ["face@0,0,0"]}, "needs a cylindrical or conical face"),
     ({"mode": "midplane", "refs": ["plane:Top", "plane:Front"], "distance": 3}, "distance does not apply to mode='midplane'"),
     ({"mode": "normal_to_curve", "refs": ["edge@0,0,0"], "angle": 3}, "angle does not apply"),
+    ({"mode": "normal_to_curve", "refs": ["edge@0,0,0"], "flip": True}, "flip does not apply"),
     ({"mode": "normal_to_curve", "refs": ["edge@0,0,0"], "distance": -3}, "cannot be negative"),
     ({"mode": "normal_to_curve", "refs": ["edge@0,0,0", "vertex@0,0,0"], "distance": 3}, "not both"),
 ])

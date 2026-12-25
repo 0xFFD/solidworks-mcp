@@ -4,6 +4,7 @@ that a refused call leaves the model as it was. Run with: pytest -m integration 
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 
 import pytest
@@ -53,10 +54,6 @@ async def stepped(c: Session) -> float:
 
 def test_draft_and_undercuts(tmp_path: Path):
     """What each pull direction can form of a block with a cross hole, of a drafted boss and of a stepped part."""
-    import subprocess, sys  # TEMPORARY
-    with open("_probe/p16.out", "w") as f:
-        try: subprocess.run([sys.executable, "_probe/p16.py"], stdout=f, stderr=subprocess.STDOUT, timeout=200)
-        except subprocess.TimeoutExpired: f.write("TIMEOUT")
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
@@ -73,9 +70,11 @@ def test_draft_and_undercuts(tmp_path: Path):
             best = await c.call("draft_check")
             assert best["pull"] == [0, 0, 1] and not best["undercuts"]
             assert [d["undercut_area_mm2"] > 0 for d in best["directions"]] == [True, True, False]
-            msg = await c.fails("mould_split", parting_plane="plane:Top", parting="auto")
-            assert "undercuts" in msg and bore["face"] in msg
-            assert await tree(c) == before
+            for shrinkage in (0, 2):  # the bore is named where it is, not where the scaled part had it
+                msg = await c.fails("mould_split", parting_plane="plane:Top", parting="auto", shrinkage=shrinkage)
+                assert "undercuts" in msg and await tree(c) == before
+                x, y = map(float, re.search(r"face@([-\d.]+),([-\d.]+),", msg).groups())
+                assert math.hypot(x, y - 10) == pytest.approx(4, abs=1e-3)
         finally:
             await c.call("close_document")
         await c.call("new_document", kind="part")
@@ -120,6 +119,7 @@ def test_mould_parted_along_the_part(tmp_path: Path):
         try:
             await outline(c, {"type": "circle", "center": [0, 0], "radius": 10}, on="plane:Right")
             await c.call("extrude", depth=60, end="midplane")
+            name = next(iter(await solids(c)))
             out = await c.call("draft_check", pull="y")
             assert len(out["both_halves"]) == 1 and not out["undercuts"]
             out = await c.call("mould_split", parting_plane="plane:Top", parting="auto", margin=20, above=20, below=20)
@@ -127,6 +127,14 @@ def test_mould_parted_along_the_part(tmp_path: Path):
             each = 100 * 60 * 20 - math.pi * 50 * 60
             assert out["cavity"]["volume_mm3"] == pytest.approx(each, rel=1e-4)
             assert out["core"]["volume_mm3"] == pytest.approx(each, rel=1e-4)
+            # on a plane through the axis the halves come apart; 5 mm higher the core holds the cylinder behind an opening that is narrower
+            out = await c.call("mould_split", parting_plane="plane:Top", part=f"body:{name}", above=20, below=20)
+            assert out["parting"]["opens"].startswith("yes") and "warning" not in out
+            higher = (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=5))["feature"]
+            out = await c.call("mould_split", parting_plane=f"plane:{higher}", part=f"body:{name}", above=20, below=20)
+            assert out["parting"]["opens"] == "no" and "the core catches at face@" in out["warning"] and "cavity" not in out["warning"]
+            below = 100 * math.pi - (100 * math.acos(0.5) - 5 * math.sqrt(75))  # of the circle
+            assert out["core"]["volume_mm3"] == pytest.approx(100 * 60 * 20 - below * 60)
         finally:
             await c.call("close_document")
 
@@ -158,6 +166,11 @@ def test_what_a_tank_holds(tmp_path: Path):
             assert "regions" not in out and out["volume_mm3"] == pytest.approx(22 * 46 * 8)
             assert "open below" in out["note"] and "4048.0 mm3 up to 6 mm" in out["note"]
             assert "run" in await c.fails("cavity_volume", level=25)
+            await outline(c, {"type": "center_rectangle", "center": [60, 0], "size": [2, 2]})
+            await c.call("extrude", depth=1000, merge=False)  # a post beside it, against which the tank is shallow
+            out = await c.call("cavity_volume")  # the room without the hole, up to the top of the baffle
+            assert out["level_mm"] == 22 and out["volume_mm3"] == pytest.approx(22 * 46 * 20)
+            assert "holds most" in out["note"] and "4048.0 mm3 up to 6 mm" in out["note"]
             out = await c.call("cavity_volume", level=10, create=True)
             assert (await solids(c))[out["bodies"][0].removeprefix("body:")] == pytest.approx(22 * 46 * 8)
         finally:
@@ -178,10 +191,24 @@ def test_what_a_tank_holds(tmp_path: Path):
             assert out["volume_mm3"] == pytest.approx(46 * 46 * 28) and "Closed all round" in out["note"]
             out = await c.call("cavity_volume", level=20)
             assert out["volume_mm3"] == pytest.approx(38088) and out["centroid_mm"] == pytest.approx([100, 11, 0], abs=1e-3)
+            for up in (0, 50):  # a level at the underside of the lid, also while an exploded view shows the lid 50 mm higher
+                if up:
+                    await c.call("exploded_view", steps=[{"components": ["lid-1"], "direction": "y", "distance": up}])
+                out = await c.call("cavity_volume", level=f"face@lid-1/100,{30 + up},0")
+                assert out["level_mm"] == 30 and out["volume_mm3"] == pytest.approx(46 * 46 * 28)
+            out = await c.call("cavity_volume")
+            assert out["volume_mm3"] == pytest.approx(46 * 46 * 28) and out["level_mm"] == 30 and "Closed all round" in out["note"]
         finally:
             await c.call("close_document")
 
     run(tmp_path, body)
+
+
+def assert_square(out: dict, at: list[float], way: list[float]) -> None:
+    """A plane through a point, square to a direction (either way round)."""
+    plane = out["plane"]
+    assert plane["origin_mm"] == pytest.approx(at, abs=1e-3)
+    assert [abs(c) for c in plane["normal"]] == pytest.approx([abs(c) for c in way], abs=1e-3)
 
 
 def test_curves_as_paths(tmp_path: Path):
@@ -205,6 +232,7 @@ def test_curves_as_paths(tmp_path: Path):
             sk = await outline(c, line([-10, 30], [10, 30]), on="plane:Front")
             out = await c.call("curve", kind="projected", sketch=sk, faces=["face@0,50,20"])
             assert out["length_mm"] == pytest.approx(40 * math.asin(0.5), abs=1e-3)
+            assert_square(await c.call("ref_plane", mode="normal_to_curve", refs=[out["use_as"]]), out["start_mm"], [math.cos(math.pi / 6), 0, 0.5])
             groove = await c.call("sweep", path=out["use_as"], circular_diameter=3, cut=True)
             assert groove["volume_mm3"] < 24000 * math.pi - 60
             await outline(c, line([90, 30], [110, 30]), on="plane:Front")
@@ -214,6 +242,12 @@ def test_curves_as_paths(tmp_path: Path):
             await block(c, 40, 30, 80, merge=False)
             out = await c.call("curve", kind="composite", refs=["edge@0,80,15", "edge@20,80,0"])
             assert out["length_mm"] == pytest.approx(70) and out["pieces"] == 2
+            assert_square(await c.call("ref_plane", mode="normal_to_curve", refs=[out["use_as"]]), out["start_mm"], [1, 0, 0] if out["start_mm"][0] < 0 else [0, 0, 1])
+            for at, way in (([-20, 80, 15], [1, 0, 0]), ([20, 80, -15], [0, 0, 1])):  # square to the piece that ends there
+                assert_square(await c.call("ref_plane", mode="normal_to_curve", refs=[out["use_as"], "vertex@" + ",".join(map(str, at))]), at, way)
+            await outline(c, {"type": "circle", "center": [100, 0], "radius": 10})
+            turns = await c.call("helix", pitch=5, revolutions=4)
+            assert_square(await c.call("ref_plane", mode="normal_to_curve", refs=[turns["feature"]]), turns["start_point"], turns["start_tangent"])
         finally:
             await c.call("close_document")
 
@@ -259,6 +293,27 @@ def test_more_surfaces(tmp_path: Path):
             out = await c.call("replace_face", faces=["face@0,20,0"], surface=f"body:{skin}")
             under = 30 * math.sqrt(r**2 - 900) + r**2 * math.asin(30 / r) - 65 * 60  # area below the arc, 60 wide
             assert out["volume_mm3"] == pytest.approx(under * 40, rel=1e-6)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_edits_that_only_move_holes(tmp_path: Path):
+    """Equal holes that move inside a plate change neither its volume nor its size: a change all the same."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 80, 60, 10)
+            await outline(c, {"type": "circle", "center": [0, 0], "radius": 1}, on="face@20,10,20")
+            hole = (await c.call("extrude", end="through_all", cut=True))["feature"]
+            row = await c.call("driven_pattern", features=[hole], curve="edge@0,10,30", count=2, spacing=13)
+            out = await c.call("edit_feature", feature=row["feature"], spacing=12)
+            assert out["now"]["spacing"] == 12 and out["volume_mm3"] == pytest.approx(row["volume_mm3"]) and "note" not in out
+            holes = [f["axis_point"][0] for f in (await c.call("list_faces"))["faces"] if f.get("hole")]
+            assert sorted(map(abs, holes)) == pytest.approx([0, 12])
+            assert "nothing has changed" in (await c.call("edit_feature", feature=row["feature"], spacing=12))["note"]
         finally:
             await c.call("close_document")
 
