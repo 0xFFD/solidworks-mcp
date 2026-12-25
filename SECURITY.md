@@ -14,8 +14,11 @@ environments that handle sensitive and export-controlled data:
 - Every tool call, refused ones included, is recorded in a hash-chained audit log that
   `solidworks-mcp verify-audit` checks. A call that cannot be recorded is not made.
 - `--read-only` limits the agent to calls that do not change models or files.
-- `--require-marking` blocks exports of documents without an export-control marking, and of drawings whose
-  exported sheets do not show it. Pictures of parts and assemblies are not blocked.
+- `--require-marking` blocks exports, releases and tables written as files (cut lists, bend tables,
+  configuration tables, inspection lists) of documents without an export-control marking, and exports of
+  drawings whose sheets do not show it. Pictures of parts and assemblies are not blocked.
+- Spreadsheets (.xlsx) are read with a limit of 20 MB on what they unpack to, DXF files with one of 20 MB, and
+  a spreadsheet with a DOCTYPE (entities) is refused.
 - Issued releases are set read-only and no other tool writes in the releases folder. The attribute protects
   against accidents, not against somebody with access to the files; the checksums and the audit head in the
   manifest show changes.
@@ -31,8 +34,8 @@ What it does not do:
   saved in place.
 - The audit log proves that the records in it are unchanged and in order. Someone with access to the
   file can still cut records off its end, or delete or rewrite it as a whole. `verify-audit` compares the
-  log with the records noted in all release manifests, and `verify-release` compares issued files with
-  their checksums; neither detects someone who rewrites the log, the manifests and the release log
+  log with the records noted in all release manifests, and `verify-release` compares issued files, their
+  manifest included, with the checksums in the release log; neither detects someone who rewrites the log, the manifests and the release log
   together. To detect that, and changes since the last release, keep the number and hash of the last
   record elsewhere (`verify-audit` prints them) and check with
   `verify-audit --expect-seq N --expect-hash HASH`, or ship the log to write-once storage.

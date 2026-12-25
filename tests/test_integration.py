@@ -1618,7 +1618,7 @@ def test_explode_along_references(tmp_path: Path):
             n = math.sqrt(sum(v * v for v in d))
             assert out["moved_mm"]["pin-1"] == pytest.approx([50 * v / n for v in d], abs=1e-3)  # along the edge, start to end
             assert out["moved_mm"]["pin-2"] == pytest.approx([10, -15, 0], abs=1e-3)  # into the top face's normal, then along x
-            assert "only moves" in await c.fails("exploded_view", steps=[{"components": ["pin-1"], "direction": "face@wedge-1/10,5,-10", "distance": 5, "rotate": 30}])
+            assert "leave axis out" in await c.fails("exploded_view", steps=[{"components": ["pin-1"], "direction": "face@wedge-1/10,5,-10", "distance": 5, "rotate": 30, "axis": "x"}])
         finally:
             await c.call("close_document")
 

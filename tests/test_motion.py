@@ -1,0 +1,751 @@
+"""Mechanisms led through their travel, and stacks measured in the model: what can be checked without SolidWorks."""
+
+from __future__ import annotations
+
+import math
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from test_assembly import CONSTANTS, Component, Doc, Feature, Located, sw, turned_about  # noqa: F401 - sw is a fixture
+
+from solidworks_mcp import followers as fo
+from solidworks_mcp import motor_laws as ml
+from solidworks_mcp import stack_model as sm
+from solidworks_mcp import tools_assembly as ta
+from solidworks_mcp import tools_inspect as ti
+from solidworks_mcp import tools_motion as tm
+from solidworks_mcp.com import SW
+from solidworks_mcp.errors import SwError
+
+
+def turned(deg: float) -> list[list[float]]:
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return [[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]
+
+
+class CrankSlider(tm.Drive):
+    """A crank of 20 mm and a rod of 60 mm in closed form instead of in SolidWorks. `stop` is how far it turns, `leap` an angle
+    at which the slider goes over to the other side in a step of more than `fine` deg."""
+
+    def __init__(self, at: float = 0.0, stop: float = math.inf, leap: float | None = None, fine: float = 0.0):
+        self.stop, self.leap, self.fine, self.other = stop, leap, fine, False
+        self.now, self.solved = at, 0
+        self.top = ["crank", "slider"]
+        self.trail, self.jumps, self.failed = [(at, self.poses(), {})], [], at
+
+    def poses(self) -> dict[str, tm.Pose]:
+        t = math.radians(self.now)
+        reach = math.sqrt(3600 - (20 * math.sin(t)) ** 2) * (-1 if self.other else 1)
+        return {"crank": (turned(self.now), [0.0, 0.0, 0.0]), "slider": (turned(0), [(20 * math.cos(t) + reach) / 1000, 0.0, 0.0])}
+
+    def solve(self, value: float) -> str:
+        self.solved += 1
+        if value > self.stop:
+            return "LimitAngle1 cannot be met there"
+        if self.leap is not None and self.at < self.leap <= value and value - self.at > self.fine:
+            self.other = True
+        self.now = value
+        before, poses = self.trail[-1][1], self.poses()
+        self.trail.append((value, poses, {n: tm._shift(before[n], poses[n]) for n in self.top}))
+        return ""
+
+    def back_to(self, mark: int) -> None:
+        del self.trail[mark:]
+        self.now, self.other = self.at, self.trail[-1][1]["slider"][1][0] < 0
+
+
+def slider(deg: float) -> float:
+    t = math.radians(deg)
+    return 20 * math.cos(t) + math.sqrt(3600 - (20 * math.sin(t)) ** 2)
+
+
+# ------------------------------------------------------------------------------------------------ positions
+
+
+def test_positions_of_a_drive():
+    assert tm._positions({"mate": "Angle1", "from": 0, "to": 180, "steps": 4}, 30) == [0, 45, 90, 135, 180]
+    assert tm._positions({"mate": "D", "to": 10, "steps": 2}, 4) == [4, 7, 10] and tm._positions({"values": [5, 0, 2]}, 9) == [5, 0, 2]
+    assert len(tm._positions({"to": 360}, 0)) == 13
+    for bad, why in (({}, "needs to="), ({"to": 5, "values": [1]}, "not both"), ({"to": 3}, "where the mechanism stands"), ({"to": 5, "steps": 500}, "501 positions"),
+                     ({"to": "far"}, "are numbers"), ({"values": []}, "0 positions"), ({"to": 5, "steps": -1}, "1 or more"), ({"to": math.inf}, "positions")):
+        with pytest.raises(SwError, match=why):
+            tm._positions(bad, 3)
+
+
+def test_drive_is_checked():
+    assert tm._check_drive({"mate": "Angle1", "to": 5}) == "mate" and tm._check_drive({"component": "A-1", "along": "x", "to": 5}) == "component"
+    for bad, why in (({"to": 5}, "needs mate"), ({"mate": "A", "component": "B", "about": "x"}, "needs mate"), ({"mate": "A", "about": "x"}, "by a mate has no about"),
+                     ({"component": "B", "to": 5}, "needs about"), ({"component": "B", "about": "x", "along": "y"}, "one of them"), ({"mate": "A", "speed": 5}, "no speed")):
+        with pytest.raises(SwError, match=why):
+            tm._check_drive(bad)
+
+
+def test_what_an_angle_mate_can_tell():
+    assert [tm._fold(v) for v in (0, 10, 180, 190, 350, 360, 370, -10)] == [0, 10, 180, 170, 10, 0, 10, 10]
+
+
+def test_poses_there_and_back():
+    pose = (turned(30), [0.1, -0.2, 0.3])
+    p = [0.01, 0.02, 0.03]
+    assert tm._local(pose, tm._world(pose, p)) == pytest.approx(p)
+    assert tm._world(pose, [1, 0, 0], True) == pytest.approx([math.cos(math.radians(30)), 0.5, 0])
+    assert tm._between([0, 0, 2], [0, 3, 0]) == 90 and tm._between([1, 0, 0], [-1, 0, 0]) == 180
+
+
+# ------------------------------------------------------------------------------------------------ the travel
+
+
+def test_crank_slider_positions_ratio_and_stroke():
+    mv = CrankSlider(at=10)
+    rows, stops, left_out = tm.sweep(mv, [0, 45, 90, 135, 180], dict)
+    assert not stops and not left_out and not mv.jumps
+    steps, travel, unsure = tm._motion(mv, rows, ["crank", "slider"])
+    assert [s["slider"]["origin_mm"][0] for s in steps] == pytest.approx([80, 72.4517, 56.5685, 44.1674, 40], abs=1e-4)
+    assert travel["slider"]["stroke_mm"] == [40, 0, 0] and "axis" not in travel["slider"] and not unsure
+    assert [s["crank"]["turned_deg"] for s in steps] == pytest.approx([-10, 35, 80, 125, 170]) and travel["crank"]["axis"] == [0, 0, 1]
+    # close to 90 deg the slider goes 20 mm per radian
+    mv = CrankSlider(at=80)
+    rows, _, _ = tm.sweep(mv, [89, 90, 91], dict)
+    ratio = tm._motion(mv, rows, ["slider", "crank"])[0][1]
+    assert ratio["slider"]["per_deg"]["mm"][0] == pytest.approx(-20 * math.pi / 180, abs=2e-4) and ratio["crank"]["per_deg"]["deg"] == 1
+
+
+def test_long_steps_are_made_in_parts_and_whole_turns_counted():
+    mv = CrankSlider()
+    rows, _, _ = tm.sweep(mv, [0, 360, 720], dict)
+    assert mv.solved == 1 + 12 + 12 and max(b[0] - a[0] for a, b in zip(mv.trail, mv.trail[1:])) == 30
+    assert [s["crank"]["turned_deg"] for s in tm._motion(mv, rows, ["crank"])[0]] == pytest.approx([0, 360, 720])
+
+
+def test_end_of_the_travel_is_found():
+    mv = CrankSlider(stop=40)
+    rows, stops, left_out = tm.sweep(mv, [0, 30, 60, 90, 20], dict)
+    assert [r["value"] for r in rows] == pytest.approx([0, 30, 40, 20], abs=tm._EDGE) and rows[2]["value"] <= 40
+    assert stops[0]["at"] == rows[2]["value"] and stops[0]["side"] == 1 and "LimitAngle1" in stops[0]["why"] and left_out == 2
+
+
+def test_jump_to_another_solution():
+    # quick but steady motion is none: the slider starts slowly at the dead centre
+    mv = CrankSlider()
+    tm.sweep(mv, [2 * k for k in range(91)], dict)
+    assert not mv.jumps
+    # a solver that changes over in a long step only stays on its solution in small ones
+    mv = CrankSlider(leap=50, fine=2)
+    tm.sweep(mv, [10 * k for k in range(10)], dict)
+    assert not mv.jumps and mv.trail[-1][1]["slider"][1][0] == pytest.approx(slider(90) / 1000)
+    # one that changes over however small the step is noted, where it does
+    mv = CrankSlider(leap=52, fine=0)
+    tm.sweep(mv, [10 * k for k in range(10)], dict)
+    (jump,) = mv.jumps
+    assert jump["component"] == "slider" and jump["between"] == [51.25, 52.5] and jump["moved_mm"] > 100
+
+
+# ------------------------------------------------------------------------------------------------ clearances
+
+
+def test_smallest_value_in_a_valley():
+    x, y = tm.smallest(lambda v: (v - 3.3) ** 2 + 7, 0, 10, 30)
+    assert x == pytest.approx(3.3, abs=1e-3) and y == pytest.approx(7, abs=1e-6)
+    looks = []
+    tm.smallest(lambda v: looks.append(v) or abs(v), -1, 1)
+    assert len(looks) == tm._LOOKS
+
+
+def gaps_over(mv: CrankSlider, values: list[float], gap):
+    """The smallest gap found for a pair whose distance is a function of the position."""
+    rows, _, _ = tm.sweep(mv, values, lambda: {"gaps": [gap(mv.at)]})
+    return tm._refined(mv, rows, 0, lambda: (gap(mv.at), {}))
+
+
+def test_smallest_clearance_between_positions():
+    # a pin of 6 mm on a radius of 30 mm passes a wall 40 mm from the axis at 100 deg: 40 - 30 - 3 = 7
+    wall = lambda v: 40 - 30 * math.cos(math.radians(v - 100)) - 3
+    found = gaps_over(CrankSlider(), [30 * k for k in range(7)], wall)
+    assert found["mm"] == pytest.approx(7, abs=0.01) and found["at"] == pytest.approx(100, abs=1.5)
+    # smallest at the end of the travel: nothing to look for beyond it
+    assert gaps_over(CrankSlider(), [0, 30, 60], wall) == {"mm": pytest.approx(wall(60)), "at": 60}
+    # they meet at 45 deg: 0 is all that SolidWorks says from there on
+    found = gaps_over(CrankSlider(), [0, 30, 60, 90], lambda v: max(0.0, 45 - v))
+    assert found["mm"] == 0 and found["at"] == pytest.approx(45, abs=0.05)
+    assert gaps_over(CrankSlider(), [0, 30, 60], lambda v: 0.0) == {"mm": 0, "at": 0}  # mated faces touch all the way
+
+
+def test_clashes_by_pair():
+    items = [{"components": ["B-1", "A-1"], "volume_mm3": 2.5}, {"components": ["A-1", "C-1"], "volume_mm3": 0}]
+    assert tm._clashes(items) == {("A-1", "B-1"): 2.5}
+
+
+# ------------------------------------------------------------------------------------------------ stacks measured in the model
+
+
+class Size:
+    """A dimension of the model (m or rad) with a symmetric tolerance; `held` is a value that an equation gives it at every rebuild."""
+
+    def __init__(self, name, value, tol=0.0, angle=False, held=False, refuses=lambda v: False):
+        self.FullName, self.value, self.angle, self.held, self.refuses = name, value, angle, held, refuses
+        self.first, self.DrivenState, self.set = value, 0, []
+        self.Tolerance = SimpleNamespace(Type=4 if tol else 0, GetMaxValue=lambda: tol, GetMinValue=lambda: -tol, GetHoleFitValue=lambda: "", GetShaftFitValue=lambda: "")
+
+    SystemValue = property(lambda self: self.value)
+
+    def GetType(self): return int(self.angle)
+    def GetSystemValue3(self, option, names): return (self.value,)
+
+    def SetSystemValue3(self, value, where, names):
+        if self.refuses(value):
+            return 2
+        self.value = value
+        self.set.append(value)
+        return 0
+
+
+@pytest.fixture
+def plate(sw, monkeypatch):  # noqa: F811
+    """A plate of height H with a hole of diameter D at the distance L from a corner, under the angle T."""
+    deg = math.radians
+    sizes = {"H": Size("H", 0.080, 0.0002), "L": Size("L", 0.100, 0.0003), "T": Size("T", deg(30), deg(0.5), angle=True), "D": Size("D", 0.010, 0.0001)}
+    doc = sw(Doc("part", [Feature("Plate")], dims=sizes))
+    doc.sizes, doc.lost = sizes, lambda: False
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swDimensionDriven=1))
+
+    def rebuild(d):
+        d.rebuilt.append(1)
+        for size in d.sizes.values():
+            if size.held:
+                size.value = size.first
+        d.features[0].error = 10 if d.sizes["H"].value > 0.0805 else 0
+
+    monkeypatch.setattr(SW, "rebuild", rebuild)
+
+    class End:
+        def __init__(self, d, ref): self.ref = ref
+
+        def shape(self):
+            if doc.lost():
+                raise SwError(f"{self.ref} is gone.")
+            at = {n: size.value * 1000 for n, size in sizes.items()}
+            if self.ref == "top":
+                return sm.Shape("plane", [10, at["H"], 0], [0, 1, 0])
+            t = sizes["T"].value
+            return sm.Shape("axis", [at["L"] * math.cos(t), at["L"] * math.sin(t), 0], [0, 0, 1], at["D"] / 2, True)
+
+    monkeypatch.setattr(sm, "End", End)
+    return doc
+
+
+BETWEEN = {"between": ["hole", "top"]}
+ALL = [{"dimension": n} for n in "HLTD"]
+
+
+def test_stack_measured_in_the_model(plate):
+    r = ti.tolerance_stack(contributors=ALL, result=BETWEEN, requirement={"min": 23.8}, samples=2000)
+    assert r["nominal"] == 25 and [row["sensitivity"] for row in r["contributors"]] == pytest.approx([1, -0.5, -1.51148, -0.5], abs=2e-5)
+    assert r["contributors"][2]["curvature"] == pytest.approx(0.015231, abs=1e-6) and r["contributors"][2]["unit"] == "deg" and "curvature" not in r["contributors"][0]
+    assert r["worst_case"] == pytest.approx([23.8462, 26.1576], abs=1e-4)  # the movements one by one, and
+    assert r["worst_case_measured"] == pytest.approx([23.8439, 26.1554], abs=1e-4)  # all at once: H - L sin t - D / 2
+    assert r["rss"][1] - r["rss"][0] == pytest.approx(2 * 0.79759, abs=1e-3) and sum(row["share_rss"] for row in r["contributors"]) == pytest.approx(1, abs=2e-3)
+    assert r["worst_case_ok"] is True and r["restored"] is True and r["rebuilds"] == 12 == len(plate.rebuilt) and "warning" not in r
+    assert all(size.value == size.first for size in plate.sizes.values())
+    # the measured corner counts as well: 23.8450 lies between the two
+    assert ti.tolerance_stack(contributors=ALL, result=BETWEEN, requirement={"min": 23.845}, samples=1000)["worst_case_ok"] is False
+
+
+def test_measured_stack_takes_limits_and_other_contributors(plate):
+    r = ti.tolerance_stack(result=BETWEEN, samples=1000, contributors=[
+        {"dimension": "H", "lower": -0.1, "upper": 0, "name": "height"}, {"gdt": "position", "tolerance": 0.2}, {"nominal": 2, "plus": 0.1, "minus": 0, "direction": -1}])
+    assert r["nominal"] == 23 and r["worst_case"] == r["worst_case_measured"] == [22.7, 23.1]  # 25 - 0.1 - 0.1 - 2.1 and 25 + 0.1 - 2
+    assert [(row["name"], row["source"]) for row in r["contributors"]] == [("height", "given"), ("position 0.2", "given"), ("#3", "given")]
+    # a tolerance large enough to close the gap goes on below zero
+    r = ti.tolerance_stack(contributors=[{"dimension": "D", "plus": 60, "minus": 0}], result=BETWEEN, samples=1000)
+    assert r["worst_case"] == [-5, 25] == r["worst_case_measured"] and r["rebuilds"] == 4  # the one corner is the limit it was measured at
+
+
+def test_measured_stack_puts_everything_back(plate):
+    def refused(why, contributors=ALL, **more):
+        with pytest.raises(SwError, match=why):
+            ti.tolerance_stack(**{"contributors": contributors, "result": BETWEEN, "samples": 1000} | more)
+        assert all(size.value == size.first for size in plate.sizes.values())
+
+    refused("With H = 81: the model does not rebuild .Plate.*Every dimension is back", [{"dimension": "H", "plus": 1}])
+    assert plate.features[0].error == 0
+    plate.sizes["D"].held = True
+    refused("after the rebuild D had another value than the one set: an equation")
+    plate.sizes["D"].held = False
+    plate.sizes["L"].refuses = lambda v: v > 0.1002
+    refused("With L = 100.3: SolidWorks does not take it: the value is invalid")
+    plate.sizes["L"].refuses = lambda v: False
+    plate.lost = lambda: plate.sizes["T"].value > math.radians(30.2)
+    refused("With T = 30.5: hole is gone")
+    # a value that does not go back is named
+    plate.sizes["L"].refuses = lambda v: v == 0.1 and plate.sizes["L"].set
+    with pytest.raises(SwError, match="could not be put back completely: L .was 100.: SolidWorks does not take it"):
+        ti.tolerance_stack(contributors=[{"dimension": "L"}], result=BETWEEN)
+
+
+def test_measured_stack_checks_before_it_touches_anything(plate):
+    for contributors, more, why in (
+            ([{"dimension": "H", "direction": -1}], {}, "the model itself says how H counts; leave direction out"),
+            ([{"dimension": "H"}, {"dimension": "H"}], {}, "the same dimension as H"),
+            ([{"nominal": 1, "plus": 0.1}], {}, "names none"), ([{"dimension": "X"}], {}, "no dimension 'X'"),
+            (ALL, {"expression": "H"}, "not both"), (ALL, {"result": {"between": ["top"]}}, "the two references"),
+            (ALL, {"result": BETWEEN | {"of": 1}}, "result has no of"), (ALL, {"result": BETWEEN | {"value": "gap"}}, "value must be one of")):
+        with pytest.raises(SwError, match=why):
+            ti.tolerance_stack(**{"contributors": contributors, "result": BETWEEN} | more)
+    plate.sizes["H"].Tolerance.Type = plate.sizes["D"].Tolerance.Type = 0
+    with pytest.raises(SwError, match="No tolerance on H, D. Give plus"):
+        ti.tolerance_stack(contributors=ALL, result=BETWEEN)
+    plate.sizes["L"].DrivenState = 1
+    with pytest.raises(SwError, match="L is a driven dimension"):
+        ti.tolerance_stack(contributors=ALL, result=BETWEEN)
+    plate.SketchManager.ActiveSketch = object()
+    with pytest.raises(SwError, match="A sketch is open"):
+        ti.tolerance_stack(contributors=ALL, result=BETWEEN)
+    assert not plate.rebuilt and not any(size.set for size in plate.sizes.values())
+
+
+def test_gap_between_shapes():
+    plane, axis, point = (partial(sm.Shape, kind) for kind in ("plane", "axis", "point"))
+    x, y, z = [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]
+
+    def gap(a, b, value="distance", then=None):
+        """Read once, or a second time after the ends have moved: the first reading gives the sign."""
+        read = sm.Gap(value)
+        first = read(a, b)
+        return read(*then) if then else first
+
+    slot = plane([0, 0, 0], x)
+    assert gap(slot, plane([12, 5, 5], [-1.0, 0, 0])) == 12 and gap(slot, plane([-12, 0, 0], x)) == 12
+    assert gap(slot, plane([12, 0, 0], x), then=(slot, plane([-1, 0, 0], x))) == -1  # not 1: it went through
+    assert gap(slot, plane([0, 0, 0], x), then=(slot, plane([-0.1, 0, 0], x))) == -0.1
+    # a wall beside a hole, from either end; without the radii
+    hole = axis([20, 0, 7], z, radius=5, hole=True)
+    assert gap(slot, hole) == gap(hole, slot) == 15 and gap(slot, hole, "center_distance") == 20
+    # a pin in its hole, two holes side by side, an edge along a pin, a ball over a plane
+    assert gap(hole, axis([20.1, 0, 0], z, radius=4.8)) == pytest.approx(0.1) and gap(hole, axis([32, 0, 0], z, radius=4, hole=True)) == 3
+    assert gap(axis([20, 9, 0], z), axis([20, 0, 0], z, radius=5)) == 4 and gap(slot, point([9, 3, 3], radius=2)) == 7
+    assert gap(point([0, 0, 0]), point([3, 4, 0])) == 5 and gap(point([20, 8, 99]), hole, "center_distance") == 8
+    # coordinates keep their sign, and need something that has one
+    assert gap(hole, slot, "dx") == -20 and gap(point([0, 1, 0]), plane([5, 5, 5], y), "dy") == 4 and gap(slot, point([0, 0, 4]), "dx") == 0
+    assert gap(axis([0, 0, 0], z), axis([0, 3, 0], x), "dy") == 3
+    for a, b, value, why in ((slot, hole, "dz", "not square to Z"), (hole, hole, "dz", "no single Z position"), (slot, plane([0, 0, 0], y), "distance", "not parallel"),
+                             (hole, axis([0, 0, 0], x), "distance", "axes are not parallel"), (slot, axis([0, 0, 0], x), "distance", "not parallel"),
+                             (slot, slot, "angle", "the two are parallel"), (slot, axis([0, 0, 0], x), "angle", "square to the flat one"), (slot, point([0, 0, 0]), "angle", "no direction")):
+        with pytest.raises(SwError, match=why):
+            gap(a, b, value)
+    # angles go on past 90 deg, and an axis past a plane
+    lean = lambda d: [math.cos(math.radians(d)), math.sin(math.radians(d)), 0]
+    assert gap(slot, plane([0, 0, 0], lean(60)), "angle") == pytest.approx(60) and gap(slot, plane([0, 0, 0], lean(150)), "angle") == pytest.approx(30)
+    assert gap(slot, plane([0, 0, 0], y), "angle", then=(slot, plane([0, 0, 0], lean(91)))) == pytest.approx(91)
+    assert gap(slot, axis([0, 0, 0], y), "angle", then=(slot, axis([0, 0, 0], lean(91)))) == pytest.approx(-1)
+
+
+def test_measured_stack_of_a_component(sw, monkeypatch):  # noqa: F811
+    """A dimension of a part is set in the configuration the component uses; its twins are named."""
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swDimensionDriven=1))
+    size, asked = Size("D1@Boss@plate.Part", 0.012, 0.0001), []
+    size.SetSystemValue3 = lambda value, where, names: asked.append((where, names)) or setattr(size, "value", value) or 0
+    model = Doc("part")
+    model.GetTitle = lambda: "plate"
+    comp = lambda name, **more: SimpleNamespace(**{"Name2": name, "ReferencedConfiguration": "Long", "GetSuppression2": lambda: 2, "GetPathName": lambda: "C:\\w\\plate.SLDPRT",
+                                                   "GetModelDoc2": lambda: model, "FeatureByName": lambda n: SimpleNamespace(Parameter=lambda d: size if (n, d) == ("Boss", "D1") else None)} | more)
+    doc = sw(Doc("assembly", comps=[comp("plate-1"), comp("plate-2"), comp("lid-1", GetModelDoc2=lambda: None, GetPathName=lambda: "C:\\w\\lid.SLDPRT")]))
+    monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [0, 0, 0 if ref == "floor" else 20.5 - 2000 * size.value], [0, 0, 1.0])))
+    r = ti.tolerance_stack(contributors=[{"dimension": "D1@Boss@plate-1"}], result={"between": ["floor", "top"]}, samples=1000)
+    assert (r["nominal"], r["contributors"][0]["sensitivity"], r["worst_case_measured"]) == (3.5, 2, [3.3, 3.7])  # |20.5 - 2 x 12| grows with the thickness
+    assert asked[0] == (3, ["Long"]) and size.value == 0.012 and "plate-1, plate-2 are the same part" in r["warning"] and len(doc.rebuilt) == 4
+    for name, why in (("D1@Boss@lid-1", "lid-1 is lightweight.*action='resolve'"), ("D2@Boss@plate-1", "plate-1 has no dimension 'D2@Boss'"),
+                      ("D1@Boss@plate.Part", "'D1@Boss@plate-1'"), ("D1@Boss@cap-1", "named with its component")):
+        with pytest.raises(SwError, match=why):
+            ti.tolerance_stack(contributors=[{"dimension": name}], result={"between": ["floor", "top"]})
+
+
+def test_bonus_that_grows_with_the_hole():
+    c = [{"name": "edge", "nominal": 20}, {"name": "u", "nominal": 0, "plus": 1}, {"name": "hole", "nominal": 10, "plus": 0.2, "minus": 0}]
+    assert ti.tolerance_stack(contributors=c, expression="edge + u * (0.2 + hole - 10) / 2 - hole / 2", samples=1000)["worst_case"] == [14.7, 15.1]
+
+
+def test_tolerances_of_model_dimensions(sw, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS))
+
+    class Tol:
+        def __init__(self): self.Type, self.limits = 0, (0.0, 0.0)
+        def GetMinValue(self): return self.limits[0]
+        def GetMaxValue(self): return self.limits[1]
+        def GetHoleFitValue(self): return ""
+        GetShaftFitValue = GetHoleFitValue
+        def SetValues(self, low, high):
+            self.limits = (low, high)
+            return high < 0.001
+
+    sizes = {n: Size(n, 0.01) for n in ("D1@A", "D2@A")}
+    for size in sizes.values():
+        size.Tolerance = Tol()
+    sw(Doc("part", dims=sizes))
+    out = ti.set_dimensions(tolerances={"D1@A": {"type": "symmetric", "plus": 0.2}}, values={"D2@A": 12})
+    assert out["changed"] == {"D2@A": 12} and out["tolerances"] == {"D1@A": {"type": "symmetric", "plus": 0.2}}
+    assert ti._toleranced(sizes["D1@A"], "D1@A") == (10, 0.2, 0.2, "mm")
+    with pytest.raises(SwError, match="rejected the tolerance on D2@A.*Nothing was changed"):
+        ti.set_dimensions(tolerances={"D1@A": {"plus": 0.3, "minus": 0.1}, "D2@A": {"plus": 5}}, values={"D2@A": 13})
+    sizes["D2@A"].refuses = lambda v: v > 0.02
+    with pytest.raises(SwError, match="rejected D2@A = 30.*Nothing was changed"):
+        ti.set_dimensions(tolerances={"D1@A": {"plus": 0.3, "minus": 0.1}}, values={"D2@A": 30})
+    assert ti._toleranced(sizes["D1@A"], "D1@A") == (10, 0.2, 0.2, "mm") and sizes["D2@A"].Tolerance.Type == 0 and sizes["D2@A"].value == 0.012
+    with pytest.raises(SwError, match="Give values"):
+        ti.set_dimensions()
+
+
+# ------------------------------------------------------------------------------------------------ followers of a path
+
+
+class Line:
+    def __init__(self, a, b): self.a, self.b = a, b
+
+    def GetClosestPointOn(self, *p):
+        way = fo.unit([q - v for v, q in zip(self.a, self.b)])
+        t = fo.dot([q - v for v, q in zip(self.a, p)], way)
+        return (*fo.ahead(self.a, way, t), t, 0)
+
+    def Evaluate2(self, t, n):
+        way = fo.unit([q - v for v, q in zip(self.a, self.b)])
+        return (*fo.ahead(self.a, way, t), *way, 1)
+
+
+class Circle:
+    """In the XY plane of its own coordinates, running against the clock."""
+
+    def __init__(self, x, y, r): self.x, self.y, self.r = x, y, r
+
+    def GetClosestPointOn(self, *p):
+        t = math.atan2(p[1] - self.y, p[0] - self.x)
+        return (*self.Evaluate2(t, 0)[:3], t, 0)
+
+    def Evaluate2(self, t, n):
+        c, s = math.cos(t), math.sin(t)
+        return (self.x + self.r * c, self.y + self.r * s, 0.0, -self.r * s, self.r * c, 0.0, 1)
+
+    def arc(self, a, b): return [list(self.Evaluate2(math.radians(a + (b - a) * k / 8), 0)[:3]) for k in range(9)]
+
+
+def track(*curves, out=lambda p: list(p), back=lambda p: list(p)):
+    return fo.Track([fo.Piece(c, points, out, back) for c, points in curves])
+
+
+BEND = Circle(0.1, 0.1, 0.1)  # R 100 mm, tangent to the X axis at x = 100 mm
+
+
+def test_path_of_a_line_and_an_arc():
+    line = Line([0.1, 0, 0], [0, 0, 0])  # drawn against the arc's sense
+    t = track((line, [[0.1, 0, 0], [0, 0, 0]]), (BEND, BEND.arc(-90, 0)))
+    t.check_corners()
+    assert t.length == pytest.approx(0.1 + 0.1 * math.pi / 2, rel=1e-2) and not t.closed and len(t.joints) == 1
+    first, last = t.samples[0], t.samples[-1]
+    assert {tuple(round(c, 9) for c in s.at) for s in (first, last)} == {(0, 0, 0), (0.2, 0.1, 0)}
+    side = 1 if first.at[0] < 0.05 else -1
+    assert all(fo.dot(a.way, [q - p for p, q in zip(a.at, b.at)]) > 0 for a, b in zip(t.samples, t.samples[1:]))  # one sense all along
+    assert all(math.dist(s.at[:2], (0.1, 0.1)) == pytest.approx(0.1, abs=1e-12) for s in t.samples if s.at[0] > 0.1 + 1e-9)  # on the arc, not on its chords
+    # 30 deg into the bend the tangent has turned by 30 deg; exact between the samples
+    q, way = t.at([0.1 + 0.11 * math.sin(math.radians(30)), 0.1 - 0.11 * math.cos(math.radians(30)), 0.004])
+    assert math.dist(q[:2], (0.1, 0.1)) == pytest.approx(0.1) and [side * c for c in way] == pytest.approx([math.cos(math.radians(30)), 0.5, 0])
+    # the second corner, 40 mm ahead: the line goes on, and round the bend it runs on a radius of sqrt(100^2 + 40^2)
+    points = fo.ahead_curve(t, side, 0.04)
+    far = [p for s, p in zip(t.samples, points) if s.at[0] > 0.1 + 1e-9]
+    assert all(math.dist(p[:2], (0.1, 0.1)) == pytest.approx(0.1077033, abs=1e-7) for p in far)
+    assert all(p == pytest.approx([s.at[0] + 0.04, 0, 0]) for s, p in zip(t.samples, points) if s.at[0] < 0.1 - 1e-9)
+    assert fo.fitted(t, side, 0.04, lambda p: min(math.dist(p, q) for q in points)) < 0.0003  # half a step at most: it asks for places on that curve
+
+
+def test_path_in_a_sketch_on_another_plane():
+    # sketch x, y on the Top plane are x and -z of the assembly
+    t = track((BEND, BEND.arc(-90, 0)), out=lambda p: [p[0], p[2] + 0.05, -p[1]], back=lambda p: [p[0], -p[2], p[1] - 0.05])
+    assert t.samples[0].at == pytest.approx([0.1, 0.05, 0]) and t.samples[-1].at == pytest.approx([0.2, 0.05, -0.1])
+    assert t.samples[-1].way == pytest.approx([0, 0, -1]) and t.at([0.21, 0.05, -0.1])[0] == pytest.approx([0.2, 0.05, -0.1])
+
+
+def test_corner_in_a_path():
+    a, b = Line([0, 0, 0], [0.1, 0, 0]), [0.2, 0.1 * math.tan(math.radians(10)), 0]
+    t = track((a, [a.a, a.b]), (Line(a.b, b), [a.b, b]))
+    with pytest.raises(SwError, match=r"corner of 10.0 deg at \[100.0, 0.0, 0.0\] mm.*two_point"):
+        t.check_corners()
+    round_track = Circle(0, 0, 0.05)
+    closed = track((round_track, round_track.arc(0, 360)))
+    closed.check_corners()
+    assert closed.closed and len(closed.joints) == 1
+
+
+def test_two_corners_on_the_path():
+    t = track((BEND, BEND.arc(-90, 90)))
+    for length, angle, middle in ((0.04, 11.537, 2.0204), (0.1, 30, 13.3975)):  # asin(L / 2R), R - sqrt(R^2 - L^2 / 4)
+        i, q = t.spot(100, 1, length)
+        p = t.samples[i]
+        assert i == 100 and math.dist(p.at, q) == pytest.approx(length, abs=1e-7)
+        assert fo.between([b - a for a, b in zip(p.at, q)], p.way) == pytest.approx(angle, abs=2e-3)
+        half = [(a + b) / 2 for a, b in zip(p.at, q)]
+        assert 1000 * math.dist(half, t.at(half)[0]) == pytest.approx(middle, abs=1e-3)
+    # near the end it starts far enough back, either way round
+    n = len(t.samples)
+    i, q = t.spot(n - 3, 1, 0.04)
+    assert i < n - 3 and math.dist(t.samples[i].at, t.samples[-1].at) >= 0.04 and math.dist(q, t.samples[-1].at) < 0.0006
+    i, q = t.spot(3, -1, 0.04)
+    assert i > 3 and math.dist(t.samples[i].at, q) == pytest.approx(0.04, abs=1e-6)
+    with pytest.raises(SwError, match="shorter than the 250 mm"):
+        t.spot(0, 1, 0.25)
+
+
+def test_follower_is_turned_along_the_path():
+    x, y, z = [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]
+    assert fo.turned_to(x, x, z, z) == [x, y, z]
+    lean = fo.unit([1, 1, 0.5])
+    rows = fo.turned_to(y, lean, z, z)  # its own Y goes ahead, its Z stays as upright as the climb leaves it, and X is level
+    assert rows[1] == pytest.approx(lean) and rows[0][2] == pytest.approx(0) and rows[2][2] > 0.9
+    assert all(fo.dot(rows[a], rows[b]) == pytest.approx(float(a == b), abs=1e-12) for a in range(3) for b in range(3)) and fo.cross(rows[0], rows[1]) == pytest.approx(rows[2])
+
+
+def test_path_options_of_a_mate():
+    given = {"distance": None, "angle": None, "percent": None, "slot_position": "free", "path_orientation": "tangent", "forward": "vertex@A-1/0,0,0", "up": "plane:Top", "reverse": True}
+    assert ta._check_mate_options("path", "free", given) is None
+    assert "forward, up, reverse had no effect: type='path' with path_orientation='fixed'" in ta._check_mate_options("path", "free", given | {"path_orientation": "fixed"})
+    assert "path_orientation, forward, up, reverse had no effect: type='lock'" in ta._check_mate_options("lock", "free", given)
+
+
+# ------------------------------------------------------------------------------------------------ exploded views that turn
+
+
+def lean(v, axis, deg):
+    """A vector turned about a unit axis through the origin."""
+    rows = turned_about(axis, deg)
+    return [sum(v[j] * rows[j][k] for j in range(3)) for k in range(3)]
+
+
+class Exploded:
+    """An assembly whose one step moves and turns its components along `way`, against the sense asked for where `against` says so."""
+
+    def __init__(self, way, against=(False, False), group=False, takes_axis=True):
+        self.way, self.against, self.group, self.takes_axis = way, against, group, takes_axis
+        self.steps, self.shown = [], []
+        self.home = {"A-1": [0.0, 0.0, 0.0], "B-1": [0.1, 0.0, 0.0]}
+        self.middle = [0.02, 0.01, 0.008]  # of the box of each, from its origin
+        self.comps = [type("Placed", (Component,), {"Transform2": property(lambda c: self.place(c.Name2))})(n) for n in self.home]
+
+    def place(self, name):
+        rows, at = [[1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]], self.home[name]
+        for st in self.steps:
+            go = st.dist * (-1 if st.ReverseTranslationDirection != self.against[0] else 1)
+            deg = st.deg * (-1 if st.ReverseRotationDirection != self.against[1] else 1)
+            axis = self.way if st.axis else (0.0, 0.0, 1.0)
+            centre = [a + b for a, b in zip(self.home["A-1" if self.group else name], self.middle)]
+            rows = [lean(r, axis, deg) for r in rows]
+            at = [c + a + go * w for c, a, w in zip(centre, lean([p - c for p, c in zip(at, centre)], axis, deg), self.way)]
+        return SimpleNamespace(ArrayData=[*rows[0], *rows[1], *rows[2], *at, 1, 0, 0, 0])
+
+    def AddExplodeStep2(self, dist, index, reverse, angle, ring, *flags):
+        st = SimpleNamespace(Name="Step1", dist=dist, deg=math.degrees(angle), axis=False, ReverseTranslationDirection=reverse, ReverseRotationDirection=False, SetExplodeDirection=lambda obj, k: True)
+        st.SetRotationAxis = lambda obj, k: setattr(st, "axis", self.takes_axis)
+        self.steps.append(st)
+        return st, 0
+
+
+@pytest.mark.parametrize("against", [(False, False), (True, False), (False, True), (True, True)])
+def test_explode_step_that_turns_about_its_direction(sw, monkeypatch, against):  # noqa: F811
+    way = (math.cos(math.radians(30)), 0.5, 0.0)
+
+    def run(distance, rotate, comps=("A-1",), **more):
+        doc = Exploded(way, against, **more)
+        sw(doc)
+        monkeypatch.setattr(SW, "assembly", lambda d: SimpleNamespace(
+            ShowExploded2=lambda *a: doc.shown.append(a), GetExplodedViewNames=lambda: ["Exploded View1"], GetComponents=lambda top: doc.comps))
+        monkeypatch.setattr(SW, "rebuild", lambda d: True)
+        doc.GetType, doc.GetComponents, doc.ClearSelection2 = lambda: 2, lambda top: doc.comps, lambda all: None
+        monkeypatch.setattr(ta.g, "select", lambda *a, **k: None)
+        monkeypatch.setattr(ta.g, "resolve", lambda d, ref: SimpleNamespace(kind="edge", obj=None))
+        monkeypatch.setattr(ta, "_way_of", lambda d, name, ref: list(way))
+        plan = ta._explode_plan(doc, [{"components": list(comps), "direction": "edge@A-1/20,20,16", "distance": distance, "rotate": rotate}])
+        added = []
+        return doc, added, lambda: ta._explode_step(doc, doc, 0, plan[0], added)
+
+    doc, added, step = run(50, 90)
+    assert step() == {"components": ["A-1"], "direction": "edge@A-1/20,20,16", "distance": 50, "rotate": 90, "measured": {"A-1": {"moved_mm": 50, "turned_deg": 90}}}
+    assert added == ["Step1"] and doc.shown == [(True, "Exploded View1")]
+    # drawn back the other way it turns right-handed about that way: against the edge
+    assert run(-50, 90)[2]()["measured"] == {"A-1": {"moved_mm": -50, "turned_deg": -90}}
+    assert run(-50, -30)[2]()["measured"] == {"A-1": {"moved_mm": -50, "turned_deg": 30}} and run(0, 30)[2]()["measured"]["A-1"] == {"moved_mm": 0, "turned_deg": 30}
+    assert run(30, 720)[2]()["measured"]["A-1"]["turned_deg"] == pytest.approx(0, abs=1e-3) and abs(run(30, 180)[2]()["measured"]["A-1"]["turned_deg"]) == 180
+    assert run(50, 90, ("A-1", "B-1"))[2]()["turned"] == "each about an axis of its own" and run(50, 90, ("A-1", "B-1"), group=True)[2]()["turned"] == "together, about one axis"
+    with pytest.raises(SwError, match=r"turned A-1 about \[0.0, 0.0, -?1.0\] and not about edge@A-1"):
+        run(50, 90, takes_axis=False)[2]()
+    with pytest.raises(SwError, match="leave axis out"):
+        ta._explode_plan(doc, [{"components": ["A-1"], "direction": "edge@A-1/20,20,16", "rotate": 30, "axis": "z"}])
+
+
+# ------------------------------------------------------------------------------------------------------ motors with a law
+
+
+def test_smooth_curve_through_a_table():
+    at = ml.through([(0, 0), (1, 10), (4, 10)])
+    assert [at(t) for t in (-1, 0, 1, 2.5, 4, 9)] == pytest.approx([0, 0, 10, 10, 10, 10])  # level where the table is, and never past it
+    assert max(at(k / 100) for k in range(400)) == pytest.approx(10) and all(at(k / 100) <= at((k + 1) / 100) for k in range(100))
+    assert ml.through([(0, 0), (2, 5)])(0.5) == 1.25 and ml.through([(0, 0), (1, 2), (3, 6)])(1.7) == pytest.approx(3.4)  # a straight line stays one
+    peak = ml.through([(0, 0), (0.5, 40), (1, -20)])
+    assert max(peak(k / 100) for k in range(101)) == peak(0.5) == 40
+
+
+def test_laws_of_motors():
+    law = lambda length=1.0, **m: ml.law_of("motors[0]", m, length)  # noqa: E731
+    assert law(rpm=60) is None and law(kind="linear", speed=5) is None
+    there = law(oscillate={"travel": 30, "frequency": 1})
+    assert (there.unit, there.asked, there.points) == ("deg", ("oscillate", 30, 1), []) and there.value(0.25) == pytest.approx(15) and there.value(0.5) == pytest.approx(30)
+    # what SolidWorks was seen to show, 12.130, is the mean of two steps
+    assert (there.value(0.25) + there.value(0.1875)) / 2 == pytest.approx(12.130, abs=5e-4) and there.around(0.25)[0] < 12.13 < there.around(0.25)[1] < 15.4
+    both = law(oscillate={"amplitude": 15, "frequency": 2})
+    assert both.asked == ("table",) and both.travel == pytest.approx(30, rel=1e-3) and both.fastest == pytest.approx(15 * 4 * math.pi, rel=1e-3)
+    assert len(both.points) == 32 + 1 + 3 and both.points[4] == (0.125, pytest.approx(15))
+    move = law(kind="linear", move={"by": -25, "start": 0.2, "duration": 0.5})
+    assert (move.unit, move.asked) == ("mm", ("move", -25, 0.2, 0.5)) and [move.value(t) for t in (0.1, 0.45, 0.7, 1)] == pytest.approx([0, -12.5, -25, -25])
+    table = law(4.0, table=[[0, 0], [0.51, 10], [1, 10]], hold=True)
+    assert table.value(3.9) == 10 and {0, 0.51, 1, 4} <= {t for t, _ in table.points} and min(b[0] - a[0] for a, b in zip(table.points, table.points[1:])) > 1 / 300
+    assert law(formula="25*sin(2*pi*t)").value(0.25) == 25 and law(0.73, formula="sqrt(0.73 - t) - sqrt(0.73)").points[-1][1] == pytest.approx(-math.sqrt(0.73))
+
+
+@pytest.mark.parametrize("motor, says", [
+    ({"rpm": 5, "move": {"by": 90, "duration": 1}}, "takes one of rpm, speed, .* not rpm and move"),
+    ({"hold": True, "rpm": 5}, "hold goes with table"),
+    ({"oscillate": {"amplitude": 5}}, "oscillate takes .amplitude, frequency."),
+    ({"oscillate": {"amplitude": 5, "travel": 10, "frequency": 1}}, "oscillate takes"),
+    ({"oscillate": {"amplitude": 5, "frequency": 9}}, "at most 4 Hz"),
+    ({"oscillate": {"amplitude": "wide", "frequency": 1}}, "oscillate.amplitude needs a number, not 'wide'"),
+    ({"move": 90}, "move takes .by, duration, start."),
+    ({"move": {"by": 90, "start": 0.7, "duration": 0.5}}, "ends at 1.2 s and the study at 1 s; set duration=1.2"),
+    ({"move": {"by": 90, "duration": 0}}, "lasts more than 0 s"),
+    ({"move": {"by": 90, "duration": 0.05}}, "too quick to be shown"),
+    ({"move": {"by": 0, "duration": 1}}, "asks for no motion"),
+    ({"table": [[0, 5], [1, 10]]}, "they would jump"),
+    ({"table": [[0, 0]]}, "two or more"),
+    ({"table": [[0, 0], [0.5, 10], [0.5, 20], [1, 0]]}, "table.2. is at 0.5 s, not after 0.5 s"),
+    ({"table": [[0, 0], [0.5, 10]]}, "Set hold=true to keep its last value"),
+    ({"table": [[0, 0], [2, 10]]}, "set duration=2"),
+    ({"formula": "5*cos(t)"}, r"is 5 at t = 0.*'5\*cos\(t\) - \(5\)'"),
+    ({"formula": "5*time"}, "Unknown name 'time'.*one of t, the time in seconds"),
+    ({"formula": "9*sin(2*pi*32*t)"}, "too quick to be shown"),
+    ({"formula": "1/(t - 0.5) + 2"}, "no value at t = 0.5 s"),
+    ({"formula": "__import__('os')"}, "motors.0.: The expression"),
+])
+def test_laws_that_cannot_be_shown(motor, says):
+    with pytest.raises(SwError, match=says):
+        ml.law_of("motors[0]", motor, 1.0)
+
+
+class Motor:
+    """The data of a motor as SolidWorks was seen to take it, in radians and metres."""
+
+    ReverseDirection, law, files = False, None, []  # noqa: RUF012
+
+    def ConstantSpeedMotor(self, speed): self.law = lambda t: speed * t
+    def OscillatingMotor(self, size, f): self.law = lambda t: size / 2 * (1 - math.cos(2 * math.pi * f * t))
+    def InterpolatedMotor(self, drive, scheme): assert (drive, scheme) == (0, 1)
+    def GetInterpolatedValue(self, t): return self.law(t)
+
+    def DistanceMotor(self, size, start, lasts):
+        assert size > 0
+        self.law = lambda t: size * (u := min(1, max(0, (t - start) / lasts))) * u * (3 - 2 * u)
+
+    def LoadSplineData(self, path):
+        self.files.append(path)
+        self.law = ml.through([tuple(map(float, row.split(","))) for row in Path(path).read_text().splitlines()])
+        return True
+
+
+def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **args):  # noqa: F811
+    """motion_study of one part on a motor. Like SolidWorks it moves in steps of 1/16 s, shows the mean of the law at two of
+    them and turns a motor against the axis."""
+    clock, made = SimpleNamespace(t=0.0), []
+    turns = motor.get("kind", "rotary") == "rotary"
+
+    class Led(Located):
+        @property
+        def Transform2(self):
+            t = math.floor(clock.t * 16 + 1e-9) / 16
+            v = held((made[0].law(t) + made[0].law(max(0, t - 1 / 16))) / 2 * (1 if made[0].ReverseDirection else -1)) if made else 0
+            return SimpleNamespace(ArrayData=[c for r in turned_about((0, 0, 1), math.degrees(v) if turns else 0) for c in r] + [0.1, 0 if turns else v, 0, 1, 0, 0, 0])
+        @Transform2.setter
+        def Transform2(self, t): pass
+
+    class Study:
+        Name, IsActive, IsPlaying, end = "Motion Study 1", False, False, 0.0
+        def Activate(self): pass
+        def SetDuration(self, t): self.end = t
+        def SetTime(self, t): clock.t = t
+        def GetTime(self): return clock.t
+        def CreateDefinition(self, kind): return motor_data()
+
+        def CreateFeature(self, data):
+            made.append(data)
+            return data
+
+        def Calculate(self):
+            clock.t = self.end
+            return True
+
+    dropped = []
+    manager = SimpleNamespace(CreateMotionStudy=Study, ActivateMotionStudy=lambda label: True, DeleteMotionStudy=lambda name: dropped.append(name) or True, GetMotionStudyNames=list)
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup")], comps=[Led("flap-1")]))
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swSimulationMotorDrive_Displacement=0))
+    doc.GraphicsRedraw2 = lambda: None
+    doc.Extension = SimpleNamespace(GetMotionStudyManager=lambda: manager)
+    monkeypatch.setattr(ta.g, "resolve", lambda d, ref: SimpleNamespace(obj=ref))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    try:
+        out = ta.motion_study(motors=[{"face": "face@flap-1/0,0,0", **motor}], **args)
+    except SwError:
+        assert dropped == ["Motion Study 1 failed"]  # nothing is left behind
+        raise
+    return out, made[0]
+
+
+def test_study_with_a_motor_of_its_own_law(sw, monkeypatch):  # noqa: F811
+    out, _ = motor_study(sw, monkeypatch, {"oscillate": {"travel": 30, "frequency": 1}}, times=[0.25, 1.0])
+    assert [r["motors"] for r in out["results"]] == [[{"motor": 0, "law_deg": 15, "reached_deg": 12.13}], [{"motor": 0, "law_deg": 0, "reached_deg": 0.571}]]
+    assert out["results"][0]["components"]["flap-1"] == {"moved_mm": [0, 0, 0], "turned_deg": 12.13, "axis": [0, 0, -1]}
+    assert out["motor_laws"] == [{"motor": 0, "component": "flap-1", "unit": "deg", "travel": 30, "fastest_per_s": pytest.approx(94.24, abs=0.02), "positive_axis": [0, 0, -1]}]
+    assert "1/32 s" in out["law_note"] and "motor_note" not in out
+    # a negative travel turns the motor round, and so does reverse; the law keeps its sign
+    out, data = motor_study(sw, monkeypatch, {"move": {"by": -90, "start": 0.2, "duration": 0.5}}, times=[0.2, 1.0])
+    assert data.ReverseDirection and out["motor_laws"][0]["positive_axis"] == [0, 0, -1] and "law_note" not in out
+    assert [r["motors"][0]["reached_deg"] for r in out["results"]] == [0, -90] and out["results"][1]["components"]["flap-1"]["axis"] == [0, 0, 1]
+    out, data = motor_study(sw, monkeypatch, {"move": {"by": -90, "duration": 0.5}, "reverse": True})
+    assert not data.ReverseDirection and out["motor_laws"][0]["positive_axis"] == [0, 0, 1] and out["results"][0]["motors"][0]["reached_deg"] == -90
+    # more than a turn is counted out; at the end of the move the mean of the last two steps is still 0.7 deg short
+    assert motor_study(sw, monkeypatch, {"move": {"by": 500, "duration": 2}}, duration=2.0)[0]["results"][0]["motors"][0]["reached_deg"] == 499.283
+
+
+def test_study_with_a_table_or_a_formula(sw, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(Motor, "files", [])
+    out, _ = motor_study(sw, monkeypatch, {"table": [[0, 0], [1, 10], [4, 10]]}, duration=4.0, times=[2, 4])
+    assert [r["motors"][0] for r in out["results"]] == [{"motor": 0, "law_deg": 10, "reached_deg": 10}] * 2 and not {"law_note", "motor_note"} & out.keys()
+    out, _ = motor_study(sw, monkeypatch, {"kind": "linear", "formula": "-25*t**2"}, times=[0.5, 1.0])
+    assert [r["motors"][0]["law_mm"] for r in out["results"]] == [-6.25, -25] and out["motor_laws"][0]["positive_direction"] == [0, -1, 0]
+    assert [r["motors"][0]["reached_mm"] for r in out["results"]] == pytest.approx([-25 * (0.25 + 0.4375**2) / 2, -25 * (1 + 0.9375**2) / 2], abs=2e-3)
+    out, _ = motor_study(sw, monkeypatch, {"oscillate": {"amplitude": 15, "frequency": 1}}, times=[0.25, 0.75])
+    assert [r["motors"][0]["reached_deg"] for r in out["results"]] == pytest.approx([14.429, -14.429], abs=2e-3)
+    assert len(Motor.files) == 3 and not any(Path(f).exists() for f in Motor.files)
+
+
+def test_study_says_when_the_motor_was_not_followed(sw, monkeypatch):  # noqa: F811
+    out, _ = motor_study(sw, monkeypatch, {"move": {"by": 90, "duration": 0.5}}, held=lambda v: max(v, -math.radians(40)))
+    assert out["results"][0]["motors"] == [{"motor": 0, "law_deg": 90, "reached_deg": 40}]
+    assert out["motor_note"] == "motors[0] had taken flap-1 to 40.0 deg at 1 s, where its law asks for 90.0: look for a mate that holds the part back."
+    out, _ = motor_study(sw, monkeypatch, {"move": {"by": 720, "duration": 0.5}}, held=lambda v: v / 2)
+    assert "up to 2160 deg/s: Basic Motion turns no motor faster than 120 rpm" in out["motor_note"]
+    out, _ = motor_study(sw, monkeypatch, {"formula": "20*t"}, held=lambda v: 0.0)
+    assert out["results"][0]["motors"][0]["reached_deg"] == 0 and "to 0.0 deg at 1 s" in out["motor_note"]
+
+
+def test_study_whose_table_is_not_taken(sw, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(Motor, "files", [])
+    refusing = type("Refusing", (Motor,), {"LoadSplineData": lambda self, path: self.files.append(path)})
+    with pytest.raises(SwError, match="did not take the table"):
+        motor_study(sw, monkeypatch, {"formula": "20*t"}, motor_data=refusing)
+    other = type("Other", (Motor,), {"GetInterpolatedValue": lambda self, t: self.law(t) * 1.1})
+    with pytest.raises(SwError, match="another way than it was given"):
+        motor_study(sw, monkeypatch, {"formula": "20*t"}, motor_data=other)
+    assert not any(Path(f).exists() for f in Motor.files) and Motor.files

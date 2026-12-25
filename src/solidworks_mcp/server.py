@@ -24,6 +24,7 @@ from . import (  # noqa: F401
     tools_features,
     tools_guide,
     tools_inspect,
+    tools_motion,
     tools_recognize,
     tools_release,
     tools_select,
@@ -59,7 +60,7 @@ does what, with the details left out here. Choose missing numbers yourself, stat
    dfm_check, tolerance_stack. Strength by hand formulas: member_check, frame_check, joint_check, plate_check. ok: null means that
    something was not checked: read not_checked and tell the user.
 6. Assemblies: insert_component, add_mate, list_mates, edit_component, interference_check (minimum_clearance for gaps), bom,
-   motion_study, exploded_view, subassembly.
+   motion_range (positions over a travel), motion_study, exploded_view, subassembly.
 7. Data: set_material, custom_properties (part number, revision, export-control marking), configurations, configuration_table
    (dash numbers, also from .xlsx or .csv), equations, add_datum, add_geometric_tolerance, dimxpert.
 8. Output: save_document (replaces an existing SolidWorks file only with overwrite=true), export, create_drawing and the view,

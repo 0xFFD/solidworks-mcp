@@ -11,7 +11,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from . import geometry as g
-from . import shapes
+from . import motor_laws
 from .com import SW, const_name, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
@@ -292,6 +292,9 @@ def _check_mate_options(type: str, slot_position: str, given: dict[str, Any]) ->
     if given["percent"] is not None and not 0 <= given["percent"] <= 100:
         raise SwError(f"percent goes from 0 to 100, not {given['percent']:g}.")
     takes = _MATE_OPTIONS.get(type, {"alignment"}) | ({slot_position, "flip"} if type == "slot" and slot_position in ("distance", "percent") else set())
+    if type == "path":
+        kind += f" with path_orientation='{given['path_orientation']}'"
+        takes |= {"forward", "up", "reverse"} if given["path_orientation"] in ("tangent", "two_point") else set()
     if unused := [k for k, v in given.items() if v not in (None, False, 0, "closest", "free") and k not in takes]:
         return (f"{', '.join(unused)} had no effect: {kind} does not take {'it' if len(unused) == 1 else 'them'}."
                 + (" A limit_angle mate besides the hinge holds its stops." if type == "hinge" and {"minimum", "maximum", "angle"} & set(unused) else ""))
@@ -414,26 +417,15 @@ def _segment_points(seg: Any) -> list[list[float]]:
     return [tp[i:i + 3] for i in range(0, len(tp), 3)] or [a, b]
 
 
-def _chain_spline(doc: Any, segs: list[Any], made: list[str]) -> tuple[Any, float, str]:
-    """A 3D sketch spline through a chain of sketch curves, resampled every 0.5 mm; returns it, its largest
-    deviation from the chain (mm) and the new sketch's name, which is added to `made` as well."""
+def _spline_through(doc: Any, points: list[list[float]], made: list[str]) -> tuple[Any, str]:
+    """A spline through points (m) in a 3D sketch of its own; returns it and the sketch's name, which is added to `made` as well."""
     from .tools_sketch import sketch_name
 
-    pieces = [_segment_points(s) for s in segs]
-    order = shapes.order_chain([(tuple(p[0]), tuple(p[-1])) for p in pieces], tol=1e-7)
-    chain: list[list[float]] = []
-    for i, rev in order:
-        pts = pieces[i][::-1] if rev else pieces[i]
-        chain += pts if not chain else pts[1:]
-    dense = [chain[0]]
-    for a, b in zip(chain, chain[1:]):
-        n = max(1, int(math.dist(a, b) / 0.0005))
-        dense += [[a[k] + (b[k] - a[k]) * j / n for k in range(3)] for j in range(1, n + 1)]
     sm = doc.SketchManager
     sm.Insert3DSketch(True)
     sm.AddToDB = True
     try:
-        spline = sm.CreateSpline2(_doubles([c for p in dense for c in p]), True)
+        spline = sm.CreateSpline2(_doubles([c for p in points for c in p]), True)
     finally:
         sm.AddToDB = False
     name = sketch_name(doc, SW.cast(sm.ActiveSketch, "ISketch"))
@@ -441,10 +433,37 @@ def _chain_spline(doc: Any, segs: list[Any], made: list[str]) -> tuple[Any, floa
     sm.Insert3DSketch(True)
     if spline is None:
         raise SwError("Could not fit a spline along the path.")
-    spline = SW.cast(spline, "ISketchSegment")
-    curve = SW.cast(spline.GetCurve(), "ICurve")
-    dev = max(math.dist(p, list(curve.GetClosestPointOn(*p))[:3]) for q in pieces for p in q)
-    return spline, to_mm(dev), name
+    return SW.cast(spline, "ISketchSegment"), name
+
+
+def _path_segments(doc: Any, path: str) -> tuple[Any, list[Any], str | None]:
+    """The sketch a path reference names, its curves, and the component it belongs to."""
+    ref = g.resolve(doc, path)
+    if ref.kind != "feature" or ref.obj.GetTypeName2() not in ("ProfileFeature", "3DProfileFeature"):
+        raise SwError(f"{path} is not a sketch.")
+    sketch = SW.cast(ref.obj.GetSpecificFeature2(), "ISketch")
+    segs = [x for x in SW.cast_all(sketch.GetSketchSegments(), "ISketchSegment") if not x.ConstructionGeometry]
+    if not segs:
+        raise SwError(f"{path} holds no curves.")
+    if ref.component and len(segs) > 1:
+        raise SwError(f"{path} holds {len(segs)} curves. A sketch of a component can be a path when it is one line, arc or spline; draw a longer path in the assembly.")
+    return sketch, segs, ref.component
+
+
+def _corner(doc: Any, ref: str, what: str) -> tuple[Any, Any]:
+    """The component a 'vertex@Comp-1/x,y,z' reference names, and its corner nearest that point."""
+    import re
+
+    m = re.match(r"^vertex@\s*([^/]+)/\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$", ref.strip())
+    if not m:
+        raise SwError(f"A path mate needs {what} = 'vertex@Comp-1/x,y,z' (the component corner nearest that point).")
+    comp = g.find_component(doc, m.group(1))
+    xf = g.Placement(comp)
+    target = [mm(float(m.group(k))) for k in (2, 3, 4)]
+    verts = [v for b in SW.cast_all(comp.GetBodies2(0), "IBody2") for v in SW.cast_all(b.GetVertices(), "IVertex")]
+    if not verts:
+        raise SwError(f"{m.group(1)} has no vertices to put on the path.")
+    return comp, min(verts, key=lambda v: math.dist(xf.point(v.GetPoint()), target))
 
 
 def _square_faces(comp: Any) -> list[tuple[Any, str]]:
@@ -466,22 +485,15 @@ def _square_faces(comp: Any) -> list[tuple[Any, str]]:
                   "works without them.")
 
 
-def _path_mate(doc, asm, refs: list[str], orientation: str, made: list[str]) -> dict:
+def _path_mate(doc, asm, refs: list[str], orientation: str, forward: str | None, up: str | None, reverse: bool, made: list[str]) -> dict:
     """A path mate as a point-on-curve coincidence: SolidWorks' own path mate has no API (no path mate data in the
     type library, and AddMate5 makes nothing), but a vertex coincident with a curve follows it the same way.
     What it creates is added to `made`."""
-    import re
+    from . import followers
 
-    m = re.match(r"^vertex@\s*([^/]+)/\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*,\s*(-?[\d.]+)\s*$", refs[0].strip())
-    if not m:
-        raise SwError("A path mate needs refs[0] = 'vertex@Comp-1/x,y,z' (the component corner nearest that point).")
-    comp = g.find_component(doc, m.group(1))
-    xf = g.Placement(comp)
-    target = [mm(float(m.group(k))) for k in (2, 3, 4)]
-    verts = [v for b in SW.cast_all(comp.GetBodies2(0), "IBody2") for v in SW.cast_all(b.GetVertices(), "IVertex")]
-    if not verts:
-        raise SwError(f"{m.group(1)} has no vertices to put on the path.")
-    vtx = min(verts, key=lambda v: math.dist(xf.point(v.GetPoint()), target))
+    if orientation in ("tangent", "two_point"):
+        return followers.follow(doc, asm, refs, orientation, forward, up, reverse, made)
+    comp, vtx = _corner(doc, refs[0], "refs[0]")
     locks = _square_faces(comp) if orientation == "fixed" else []  # pitch, yaw and roll held by two parallel mates
     path = refs[1].strip()
     out: dict[str, Any] = {"mate": None, "type": "path"}
@@ -493,18 +505,14 @@ def _path_mate(doc, asm, refs: list[str], orientation: str, made: list[str]) -> 
     if path.startswith("edge"):
         g.select(doc, path, mark=1)
     else:
-        ref = g.resolve(doc, path)
-        if ref.kind != "feature" or ref.obj.GetTypeName2() not in ("ProfileFeature", "3DProfileFeature"):
-            raise SwError(f"{path} is not a sketch.")
-        segs = [x for x in SW.cast_all(SW.cast(ref.obj.GetSpecificFeature2(), "ISketch").GetSketchSegments(), "ISketchSegment") if not x.ConstructionGeometry]
-        if not segs:
-            raise SwError(f"{path} holds no curves.")
-        if ref.component and len(segs) > 1:
-            raise SwError(f"{path} holds {len(segs)} curves. A sketch of a component can be a path when it is one line, arc or spline; draw a longer path in the assembly.")
+        segs = _path_segments(doc, path)[1]
         if len(segs) > 1:  # a chain: one spline fitted closely through it, since a point-on-curve mate takes one curve
             doc.ClearSelection2(True)
-            curve, deviation, fitted = _chain_spline(doc, segs, made)
-            out.update(path_fitted=fitted, fit_deviation_mm=round(deviation, 5))
+            track = followers.Track(followers.path_pieces(doc, path)[0])
+            curve, fitted = _spline_through(doc, [s.at for s in track.samples], made)
+            line = SW.cast(curve.GetCurve(), "ICurve")
+            deviation = followers.fitted(track, 1, 0.0, lambda p: math.dist(p, list(line.GetClosestPointOn(*p))[:3]))
+            out.update(path_fitted=fitted, fit_deviation_mm=round(to_mm(deviation), 5))
             SW.cast(vtx, "IEntity").Select4(True, data)
             segs = [curve]
         data2 = SW.cast(sel.CreateSelectData(), "ISelectData")
@@ -526,7 +534,7 @@ def _path_mate(doc, asm, refs: list[str], orientation: str, made: list[str]) -> 
         res = asm.AddMate5(C.swMatePARALLEL, C.swMateAlignCLOSEST, False, 0, 0, 0, 0.001, 0.001, 0, 0, 0, False, False, 0, 0)
         doc.ClearSelection2(True)
         if (res[0] if isinstance(res, tuple) else res) is None:
-            raise SwError(f"Could not lock the orientation of {m.group(1)} to {plane}.")
+            raise SwError(f"Could not lock the orientation of {comp.Name2} to {plane}.")
         made.append(_last_mate(doc))
         out.setdefault("orientation_mates", []).append(made[-1])
     if locks:
@@ -624,17 +632,24 @@ def add_mate(
     faces: Annotated[list[str] | None, Field(description="hinge: the two planar faces that stay in contact.")] = None,
     slot_position: Annotated[Literal["free", "center", "distance", "percent"], Field(description="slot: free along the slot, centred, at distance (mm from the slot end) or at percent.")] = "free",
     percent: Annotated[float | None, Field(description="slot: position along the slot in percent (slot_position='percent'; default 50).")] = None,
-    path_orientation: Annotated[Literal["free", "fixed"], Field(description=(
+    path_orientation: Annotated[Literal["free", "fixed", "tangent", "two_point"], Field(description=(
         "path: free lets the component turn as it moves; fixed keeps its orientation (pitch, yaw and roll locked) with "
-        "parallel mates to the assembly planes, as for a carriage that translates along a track."))] = "free",
+        "parallel mates to the assembly planes, as for a carriage that translates along a track; tangent turns it with the path, the "
+        "line from refs[0] to forward along the tangent (a path without corners); two_point has refs[0] and forward both ride on the "
+        "path, like a carriage on two rollers, which cuts the corner in bends (angle_to_tangent_deg, mid_offset_mm)."))] = "free",
+    forward: Annotated[str | None, Field(description="path, tangent or two_point: a second corner of the component ahead of refs[0], 'vertex@Comp-1/x,y,z'.")] = None,
+    up: Annotated[str | None, Field(description="path, tangent or two_point: a plane or flat face whose normal is up, e.g. 'plane:Top': the component, upright as it stands now, does not roll. Without it the roll stays free.")] = None,
+    reverse: Annotated[bool, Field(description="path, tangent or two_point: look the other way along the path than forward points now.")] = False,
 ) -> dict:
     """Mate two entities of different components, including limit, width, symmetric and gear mates. A mate that
-    over-defines the assembly or cannot be solved is refused, and the assembly stays as it was."""
+    over-defines the assembly or cannot be solved is refused, and the assembly stays as it was. A follower with path_orientation
+    tangent or two_point is moved onto the path first, and from then on goes along it in steps shorter than half the distance from
+    refs[0] to forward: after a longer jump SolidWorks can turn it round."""
     if len(refs) != 2:
         raise SwError("A mate needs exactly two references.")
     unused = _check_mate_options(type, slot_position, {
         "distance": distance, "angle": angle, "alignment": alignment, "flip": flip, "minimum": minimum, "maximum": maximum, "plane": plane, "tab": tab,
-        "ratio": ratio, "faces": faces, "slot_position": slot_position, "percent": percent, "path_orientation": path_orientation})
+        "ratio": ratio, "faces": faces, "slot_position": slot_position, "percent": percent, "path_orientation": path_orientation, "forward": forward, "up": up, "reverse": reverse})
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
     before = _broken_mates(doc)
@@ -643,7 +658,7 @@ def add_mate(
             _advanced_mate(doc, asm, type, refs, distance, angle, alignment, flip, minimum, maximum, plane, tab, ratio, faces, slot_position, percent, made)
             out: dict[str, Any] = {"mate": made[-1], "type": type}
         elif type == "path":
-            out = _path_mate(doc, asm, refs, path_orientation, made)
+            out = _path_mate(doc, asm, refs, path_orientation, forward, up, reverse, made)
         else:
             _plain_mate(doc, asm, type, refs, distance, angle, alignment, flip, made)
             out = {"mate": made[-1], "type": type}
@@ -850,13 +865,15 @@ def _explode_plan(doc: Any, steps: list[dict[str, Any]]) -> list[dict[str, Any]]
             if len(comps) < 2 or dist <= 0:
                 raise SwError(f"steps[{i}]: a radial step needs two or more components and a distance above 0.")
             if angle:
-                raise SwError(f"steps[{i}]: a radial step only moves; rotate in a step of its own about x, y or z.")
+                raise SwError(f"steps[{i}]: a radial step only moves; rotate in a step of its own about x, y, z or a reference.")
         elif direction.lstrip("-+").lower() not in _AXES:
             if "@" not in direction and ":" not in direction:
                 raise SwError(f"steps[{i}]: direction must be x, y, z, -x, -y, -z, or an edge, axis or planar face reference.")
-            if angle:
-                raise SwError(f"steps[{i}]: a step along a reference only moves; rotate in a step of its own about x, y or z.")
+            if angle and st.get("axis"):
+                raise SwError(f"steps[{i}]: a step along a reference turns about that direction; leave axis out, or turn about x, y or z in a step of its own.")
             step["ref"] = g.resolve(doc, direction)
+            if angle:
+                step["way"] = _way_of(doc, direction, step["ref"])
         else:
             direction = direction.lower()
             step["axis"] = str(st.get("axis") or direction.lstrip("-+")).lower()
@@ -866,14 +883,86 @@ def _explode_plan(doc: Any, steps: list[dict[str, Any]]) -> list[dict[str, Any]]
     return plan
 
 
+def _way_of(doc: Any, name: str, ref: g.Ref) -> list[float]:
+    """The direction of a reference in the assembly: a face's normal, an axis, or an edge from its start to its end."""
+    from .tools_motion import _line_of
+
+    way = _line_of(doc, name)[1]
+    if ref.kind == "edge" and SW.cast(ref.obj.GetCurve(), "ICurve").IsLine():
+        start, end = g.edge_ends(ref.obj, SW.cast(ref.obj.GetCurveParams3(), "ICurveParamData"))
+        owner = g.component_of(name)
+        run = [b - a for a, b in zip(start, end)]
+        run = g.Placement(g.find_component(doc, owner)).direction(run) if owner else run
+        if sum(a * b for a, b in zip(run, way)) < 0:
+            way = [-c for c in way]
+    return way
+
+
+def _half_turn(deg: float) -> float:
+    """An angle as it is seen afterwards: -180 to 180 deg, whole turns left out."""
+    return deg - 360 * round(deg / 360)
+
+
+def _turned_along(doc: Any, i: int, st: dict[str, Any], step: Any, home: dict[str, tuple]) -> dict[str, Any]:
+    """Make a step that is to move along a reference and turn about it do so, whatever sense SolidWorks gives the two: both are
+    measured from where the components were before the step (`home`), and turned over where they run the other way."""
+    way, dist, angle, name = st["way"], st["distance"], st["rotate"], st["direction"]
+    turn = _half_turn(math.copysign(1.0, dist or 1.0) * angle)  # right-handed about the way it moves
+
+    def seen() -> dict[str, tuple[float, float]]:
+        """How far each component went along the reference (mm) and turned about it (deg, right-handed)."""
+        SW.rebuild(doc)
+        out = {}
+        for n, (rows, at) in home.items():
+            r, p = _pose(g.find_component(doc, n))
+            deg, axis = _relative_rotation(rows, r)
+            about = sum(a * b for a, b in zip(axis, way))
+            if deg > 0.01 and abs(about) < 0.9999:
+                raise SwError(f"steps[{i}]: SolidWorks turned {n} about {axis} and not about {name}. Give an edge or an axis as the direction.")
+            out[n] = to_mm(sum((q - o) * w for o, q, w in zip(at, p, way))), deg * (1 if about >= 0 else -1)
+        return out
+
+    def off(got: dict[str, tuple[float, float]], k: int, want: float) -> bool:
+        return any(abs(_half_turn(v[k] - want) if k else v[k] - want) > 0.01 for v in got.values())
+
+    step.SetExplodeDirection(st["ref"].obj, 2)
+    step.SetRotationAxis(st["ref"].obj, 0)  # after the step exists: selected for it, an entity counts once, as its direction
+    got = seen()
+    if off(got, 0, dist):
+        step.ReverseTranslationDirection = not step.ReverseTranslationDirection
+        got = seen()
+    if off(got, 1, turn):
+        step.ReverseRotationDirection = not step.ReverseRotationDirection
+        got = seen()
+    if off(got, 0, dist) or off(got, 1, turn):
+        n, (far, deg) = next(iter(got.items()))
+        raise SwError(f"steps[{i}]: along {name} SolidWorks moved {n} by {far:.3f} mm and turned it by {deg:.3f} deg, instead of {dist:g} mm and {turn:g} deg.")
+    out: dict[str, Any] = {"measured": {n: {"moved_mm": round(far, 3) + 0.0, "turned_deg": round(deg, 3) + 0.0} for n, (far, deg) in got.items()}}
+    if len(home) > 1 and abs(turn) > 0.1:
+        (r0, a0), (_, b0) = list(home.values())[:2]
+        (r1, a1), (_, b1) = (_pose(g.find_component(doc, n)) for n in list(home)[:2])
+        before, after = ([q - p for p, q in zip(u, v)] for u, v in ((a0, b0), (a1, b1)))
+        own = [sum(before[k] * r0[j][k] for k in range(3)) for j in range(3)]  # turned as one the distance between them turns as well
+        group = math.dist(after, [sum(own[j] * r1[j][k] for j in range(3)) for k in range(3)]) < 1e-6
+        out["turned"] = "together, about one axis" if group else "each about an axis of its own"
+    return out
+
+
 def _explode_step(doc: Any, cfg: Any, i: int, st: dict[str, Any], added: list[str]) -> dict:
     """Add one checked step; its name goes to `added` as soon as it exists."""
     comps, dist, angle, direction = st["components"], st["distance"], st["rotate"], st["direction"]
+    home = {}
+    if st["ref"] and angle:  # what it does is measured, so what was there before it has to be shown
+        SW.assembly(doc).ShowExploded2(True, list(SW.assembly(doc).GetExplodedViewNames() or [""])[0])
+        SW.rebuild(doc)
+        home = {n: _pose(g.find_component(doc, n)) for n in comps}
     doc.ClearSelection2(True)
     for c in comps:
         g.select(doc, f"comp:{c}", mark=1)
     if st["radial"]:  # SolidWorks takes the axis through the centre of the ring, square to its plane
         res = cfg.AddRadialExplodeStep(mm(dist), 0.0, False)
+    elif st["ref"] and angle:
+        res = cfg.AddExplodeStep2(mm(abs(dist)), -1, False, math.radians(abs(angle)), 0, False, False, False)
     elif st["ref"]:
         res = cfg.AddExplodeStep2(mm(abs(dist)), 0, False, 0.0, 0, False, False, False)
     else:  # the direction index picks an axis of the move triad, which starts aligned with the assembly axes
@@ -888,6 +977,8 @@ def _explode_step(doc: Any, cfg: Any, i: int, st: dict[str, Any], added: list[st
     added.append(step.Name)
     if st["radial"]:
         return {"components": comps, "radial": True, "distance": dist}
+    if st["ref"] and angle:
+        return {"components": comps, "direction": direction, "distance": dist, "rotate": angle, **_turned_along(doc, i, st, step, home)}
     if st["ref"]:  # the reference sets the step triad's Z axis (index 2): along an edge, or a face's normal
         step.SetExplodeDirection(st["ref"].obj, 2)
         step.ReverseTranslationDirection = dist < 0
@@ -902,7 +993,8 @@ def exploded_view(
         "direction axis)}. direction may also be a reference: along an edge or axis ('edge@Comp-1/x,y,z', from its start "
         "to its end; 'axis:Comp-1/Axis1') or square to a planar face or a plane ('face@Comp-1/x,y,z', along its normal; "
         "'plane:Comp-1/Top'); a negative distance reverses it "
-        "(the result reports how far each component moved). A step may only rotate (distance 0). "
+        "(the result reports how far each component moved). With a reference, rotate turns the parts about that direction, through their own "
+        "middle, right-handed seen along the way they move, as a bolt is screwed out (measured says what came of it). A step may only rotate (distance 0). "
         "{components, radial: true, distance} moves a ring of parts "
         "(bolts around a flange, fasteners around a bulkhead) straight out from their common centre axis. Omit steps to "
         "just show or hide the exploded view."))] = None,
@@ -1383,15 +1475,21 @@ def _check_angle_limit(lim: dict[str, Any], start: dict, frames: list[tuple[floa
 @tool(WRITES)
 def motion_study(
     motors: Annotated[list[dict[str, Any]], Field(min_length=1, description=(
-        "Motors: {face: 'face@Comp-1/x,y,z' (a cylindrical face for rotary, a planar face for linear), kind: 'rotary' | 'linear', "
-        "rpm (rotary, at most 120: Basic Motion turns no faster) or speed (linear, mm/s), reverse}."))],
+        "Motors: {face: 'face@Comp-1/x,y,z' (a cylindrical face for rotary, a planar face for linear), kind: 'rotary' | 'linear', reverse, "
+        "and one of: rpm (rotary, at most 120: Basic Motion turns no faster) or speed (linear, mm/s); "
+        "move {by, duration, start} (a travel, eased in and out); oscillate {amplitude, frequency} (Hz, to either side of the start) or "
+        "{travel, frequency} (from the start and back); table [[0, 0], [t, travel], ...] (a smooth curve through the points; "
+        "hold: true keeps the last to the end); formula '25*sin(2*pi*t)' (t in s, angles of sin in radians)}. Travel is from the start, "
+        "in deg (rotary) or mm (linear)."))],
     duration: Annotated[float, Field(gt=0, description="Study length in seconds.")] = 1.0,
     times: Annotated[list[float] | None, Field(description="Times (s) to report the components at; default the end.")] = None,
 ) -> dict:
     """Motion study of the active assembly driven by motors (mechanisms, actuators, control surface linkages):
     calculates it and reports how far every component has moved and turned at the given times, to check travel,
     ratios and clearances. turned_deg counts whole turns: 450 is a turn and a quarter about axis. The study stays in the
-    assembly for playback and video; one that fails is taken out again."""
+    assembly for playback and video; one that fails is taken out again. For a motor with a move, oscillate, table or formula each
+    time also gives its law and what the solved pose reached, which lags it by about 1/32 s. For exact positions, ratios and
+    clearances without a time (and with limit mates on) use motion_range."""
     doc = SW.active("assembly")
     C = SW.C
     for t in times or []:
@@ -1402,18 +1500,23 @@ def motion_study(
     comps = [c for c in g.components(doc) if "/" not in c.Name2]
     start = {c.Name2: _pose(c) for c in comps}
     mgr = SW.cast(doc.Extension.GetMotionStudyManager(), "IMotionStudyManager")
+    laws: dict[int, motor_laws.Law] = {}
     for i, m in enumerate(motors):
-        if extra := sorted(set(m) - {"face", "kind", "rpm", "speed", "reverse"}):
-            raise SwError(f"motors[{i}] has no {', '.join(extra)}; it takes face, kind, rpm or speed, and reverse.")
+        if extra := sorted(set(m) - {"face", "kind", "rpm", "speed", "reverse", "hold", *motor_laws.LAWS}):
+            raise SwError(f"motors[{i}] has no {', '.join(extra)}; it takes face, kind, reverse and one of rpm, speed, {', '.join(motor_laws.LAWS)}.")
         kind = str(m.get("kind", "rotary")).lower()
         if kind not in ("rotary", "linear") or not m.get("face"):
             raise SwError(f"motors[{i}] needs face and kind 'rotary' or 'linear'.")
+        if law := motor_laws.law_of(f"motors[{i}]", m, duration):
+            laws[i] = law
+            g.resolve(doc, m["face"])
+            continue
         try:
             speed = float(m.get("rpm" if kind == "rotary" else "speed") or 0)
         except (TypeError, ValueError):
             speed = 0.0
         if not speed:
-            raise SwError(f"motors[{i}]: a {kind} motor needs {'rpm' if kind == 'rotary' else 'speed (mm/s)'}, a number other than 0.")
+            raise SwError(f"motors[{i}]: a {kind} motor needs {'rpm' if kind == 'rotary' else 'speed (mm/s)'}, a number other than 0, or one of {', '.join(motor_laws.LAWS)}.")
         g.resolve(doc, m["face"])  # a wrong reference is reported before there is a study to put it in
     import time as _time
 
@@ -1429,9 +1532,12 @@ def motion_study(
             face = g.resolve(doc, m["face"]).obj
             md.Location = face
             md.DirectionReference = face
-            speed = float(m["rpm"]) * 2 * math.pi / 60 if kind == "rotary" else mm(float(m["speed"]))  # rad/s or m/s
-            md.ReverseDirection = bool(m.get("reverse", False)) != (speed < 0)  # a negative speed is not taken as given
-            md.ConstantSpeedMotor(abs(speed))
+            if i in laws:
+                motor_laws.put(f"motors[{i}]", md, laws[i], bool(m.get("reverse", False)))
+            else:
+                speed = float(m["rpm"]) * 2 * math.pi / 60 if kind == "rotary" else mm(float(m["speed"]))  # rad/s or m/s
+                md.ReverseDirection = bool(m.get("reverse", False)) != (speed < 0)  # a negative speed is not taken as given
+                md.ConstantSpeedMotor(abs(speed))
             if st.CreateFeature(md) is None:
                 raise SwError(f"motors[{i}]: SolidWorks could not add the motor on {m['face']} (rotary needs a cylindrical or circular "
                               "reference, linear a planar face or straight edge).")
@@ -1469,7 +1575,7 @@ def motion_study(
             f.SetSuppression2(C.swSuppressFeature, C.swThisConfiguration, None)
         if limits:
             SW.rebuild(doc)
-        return _run_study(doc, mgr, build, solve, comps + inner, start, duration, times, limit_info, motors, driven)
+        return _run_study(doc, mgr, build, solve, comps + inner, start, duration, times, limit_info, motors, driven, laws)
     finally:  # on the Model tab again: on a study's tab this would change the study
         for f in limits:
             f.SetSuppression2(C.swUnSuppressFeature, C.swThisConfiguration, None)
@@ -1477,10 +1583,12 @@ def motion_study(
             SW.rebuild(doc)
 
 
-def _frames(motors: list[dict[str, Any]], duration: float) -> list[float]:
-    """Times at which to look at a solved study, close enough together to follow the motors round (10 deg of the fastest)."""
-    fastest = max(min(abs(float(m.get("rpm") or 0)), 120) * 6 for m in motors)  # deg/s
-    n = min(400, max(24, math.ceil(fastest * duration / 10)))
+def _frames(motors: list[dict[str, Any]], duration: float, laws: dict[int, motor_laws.Law] | None = None) -> list[float]:
+    """Times at which to look at a solved study, close enough together to follow the motors round (10 deg of the fastest),
+    and at every step of one that goes back and forth."""
+    fastest = max([min(abs(float(m.get("rpm") or 0)), 120) * 6 for m in motors]  # deg/s
+                  + [min(law.fastest, motor_laws.TOP_SPEED) for law in (laws or {}).values() if law.unit == "deg"])
+    n = min(400, max(24, math.ceil(fastest * duration / 10), math.ceil(duration / motor_laws.STEP) if laws else 0))
     return [duration * k / n for k in range(1, n + 1)]
 
 
@@ -1516,8 +1624,69 @@ def _drop_study(mgr: Any, st: Any) -> str:
     return f" {name} is left in the assembly: delete it in SolidWorks" + ("." if on_model else ", and click the Model tab before editing further.")
 
 
+def _traced(law: motor_laws.Law, start: tuple, path: list[tuple[float, tuple]]) -> tuple[list[float], list[float]] | None:
+    """How far a motor has taken its component (deg or mm) at each time of a path of poses, counted the way its law counts,
+    and the axis or direction that counts up. Nothing tells which way SolidWorks turns a motor: it is the way that fits the
+    law. None for a part that turns about more than one axis, and for one that a linear motor also turns."""
+    run, axis, _ = _swing([start[0], *(r for _, (r, _) in path)])
+    run = run[1:]
+    if law.unit == "mm":
+        if max(map(abs, run)) > 0.05:
+            return None
+        moves = [[to_mm(b - a) for a, b in zip(start[1], p)] for _, (_, p) in path]
+        far = max(moves, key=lambda v: math.hypot(*v))
+        axis = [v / math.hypot(*far) for v in far] if math.hypot(*far) > 1e-6 else [0.0, 0.0, 0.0]
+        run = [sum(a * b for a, b in zip(v, axis)) for v in moves]
+    if axis is None:
+        return None
+    way = -1 if sum(law.value(t) * v for (t, _), v in zip(path, run)) < 0 else 1
+    return [way * v for v in run], [round(way * v, 4) + 0.0 for v in axis]
+
+
+def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start: dict, seen: list[tuple[float, dict]], ends: list[tuple],
+                 rows: list[dict]) -> dict:
+    """Law and reached travel of every motor that has a law, in the row of each time; what the study says about them."""
+    info: list[dict] = []
+    held: list[str] = []
+    late = False
+    for i, law in laws.items():
+        name = driven.get(i)
+        about: dict[str, Any] = {"motor": i, "component": name, "unit": law.unit, "travel": round(law.travel, 4), "fastest_per_s": round(law.fastest, 2)}
+        path = sorted([(t, at[name], -1) for t, at in seen if name in at] + [(solved, poses[name], k) for k, (_, solved, poses) in enumerate(ends) if name in poses],
+                      key=lambda p: p[0])
+        traced = _traced(law, start[name], [(t, pose) for t, pose, _ in path]) if name and path else None
+        if traced:
+            about["positive_axis" if law.unit == "deg" else "positive_direction"] = traced[1]
+        reached = {k: v for (_, _, k), v in zip(path, traced[0] if traced else [])}
+        off = None
+        for k, (t, solved, _) in enumerate(ends):
+            want, got = law.value(solved), reached.get(k)
+            rows[k].setdefault("motors", []).append({"motor": i, f"law_{law.unit}": round(want, 3) + 0.0, f"reached_{law.unit}": None if got is None else round(got, 3) + 0.0})
+            if got is None:
+                continue
+            late = late or abs(got - want) > 0.01 * law.travel
+            low, high = law.around(solved)
+            if off is None and not low <= got <= high:
+                off = f"motors[{i}] had taken {name} to {got:.1f} {law.unit} at {t:g} s, where its law asks for {want:.1f}"
+                if law.unit == "deg" and law.fastest > motor_laws.TOP_SPEED:
+                    off += f" and for up to {law.fastest:.0f} deg/s: Basic Motion turns no motor faster than 120 rpm, 720 deg/s, so show it slower, over a longer duration"
+                else:
+                    off += ": look for a mate that holds the part back"
+        if off:
+            held.append(off)
+        info.append(about)
+    out: dict[str, Any] = {"motor_laws": info}
+    if late:
+        out["law_note"] = ("Basic Motion moves in steps of 1/16 s and gives the mean of two of them, so a pose lags the law by about 1/32 s. The same motion over a longer "
+                           "duration comes closer to it; motion_range gives exact positions.")
+    if held:
+        out["motor_note"] = "; ".join(held) + "."
+    return out
+
+
 def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], start: dict, duration: float,
-               times: list[float] | None, limit_info: list[dict], motors: list[dict[str, Any]], driven: dict[int, str]) -> dict:
+               times: list[float] | None, limit_info: list[dict], motors: list[dict[str, Any]], driven: dict[int, str],
+               laws: dict[int, motor_laws.Law] | None = None) -> dict:
     st = SW.cast(mgr.CreateMotionStudy(), "IMotionStudy")
     if st is None:
         raise SwError("SolidWorks could not create a motion study.")
@@ -1535,9 +1704,13 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
         # an end state does not tell 90 degrees from 450: the stored frames, coarse as they are, show the turns up to it
         loose = [c for c in comps if "/" in c.Name2 or not c.IsFixed()]  # fixed in its sub-assembly is not fixed here
         frames: list[tuple[float, dict]] = []
-        for t in _frames(motors, duration):
+        led: list[tuple[float, dict]] = []  # the parts of the motors with a law
+        for t in _frames(motors, duration, laws):
             st.SetTime(t)
-            frames.append((t, {c.Name2: _pose(c)[0] for c in loose}))
+            poses = {c.Name2: _pose(c) for c in loose}
+            frames.append((t, {n: r for n, (r, _) in poses.items()}))
+            if laws:
+                led.append((t, {n: poses[n] for i in laws if (n := driven.get(i)) in poses}))
     except Exception as e:
         left = _drop_study(mgr, st)
         if left and isinstance(e, SwError):
@@ -1567,6 +1740,8 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
     doc.GraphicsRedraw2()
     back = [c.Name2 for c in comps if "/" not in c.Name2 and max(abs(a - b) for a, b in zip(_pose(c)[1], start[c.Name2][1])) > 1e-7]
     out = {"study": st.Name, "duration_s": duration, "results": rows}
+    if laws:
+        out.update(_follow_laws(laws, driven, start, led, ends, rows))
     if limit_info:
         whole = sorted(frames + [(t, {n: r for n, (r, _) in poses.items()}) for t, _, poses in ends], key=lambda f: f[0])
         for lim in limit_info:
@@ -1579,7 +1754,7 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
             out["note"] += (" possibly_exceeded_at_s: the turn is more than the nearer limit allows and less than the farther one. It passed the limit if it went towards "
                             "the nearer one, which the study cannot tell: compare axis with the way the mate opens.")
     if slow:
-        out["motor_note"] = ("; ".join(slow.values()) + ". Basic Motion turns no motor faster than 120 rpm: a lower rpm over a longer duration "
+        out["motor_note"] = (f"{out['motor_note']} " if "motor_note" in out else "") + ("; ".join(slow.values()) + ". Basic Motion turns no motor faster than 120 rpm: a lower rpm over a longer duration "
                              "shows the same turns and ratios. At a lower rpm, look for a mate that holds the part back.")
     if unsure:
         out["turned_note"] = (f"{', '.join(sorted(unsure))} turns too fast to count from the frames SolidWorks stores: its turned_deg may be "

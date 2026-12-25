@@ -258,16 +258,32 @@ def dimensions(
 
 @tool(WRITES)
 def set_dimensions(
-    values: Annotated[dict[str, float], Field(description="Full dimension name to new value: mm for lengths, degrees for angles, plain numbers for counts, e.g. {'D1@Boss-Extrude1': 12.5}.")],
+    values: Annotated[dict[str, float] | None, Field(description="Full dimension name to new value: mm for lengths, degrees for angles, plain numbers for counts, e.g. {'D1@Boss-Extrude1': 12.5}.")] = None,
     configurations: Annotated[list[str] | None, Field(description="Only change these configurations (names from configurations()); default is all.")] = None,
+    tolerances: Annotated[dict[str, dict[str, Any]] | None, Field(description=(
+        "Tolerances to put on dimensions of the model, which drawings show and tolerance_stack reads, e.g. {'D1@Sketch1': {type: 'symmetric', "
+        "plus: 0.2}, 'D2@Sketch1': {type: 'fit', hole: 'H7'}}; the same as tolerance in view_dimensions, type 'none' takes one away."))] = None,
 ) -> dict:
-    """Change driving dimensions (in all configurations unless some are named) and rebuild."""
+    """Change driving dimensions (in all configurations unless some are named) and rebuild, and set their tolerances."""
     doc = SW.active()
     C = SW.C
+    if not values and not tolerances:
+        raise SwError("Give values (new sizes), tolerances, or both.")
+    values = values or {}
     where, names = _config_scope(doc, configurations, C.swSetValue_InAllConfigurations, C.swSetValue_InSpecificConfigurations)
-    dims = {n: SW.cast(doc.Parameter(n), "IDimension") for n in values}
+    dims = {n: SW.cast(doc.Parameter(n), "IDimension") for n in [*values, *(tolerances or {})]}
     if missing := [n for n, d in dims.items() if d is None]:
         raise SwError(f"No dimension named {', '.join(repr(n) for n in missing)}. Use dimensions() to list them. Nothing was changed.")
+    undo: list[Any] = []  # what puts the old tolerances back
+    if tolerances:
+        from .tools_drawing import _set_tolerances, _tolerance_spec
+
+        try:
+            _set_tolerances([(n, dims[n], _tolerance_spec(n, spec)) for n, spec in tolerances.items()], undo)
+        except SwError as e:
+            for back in reversed(undo):
+                back()
+            raise SwError(f"{e} Nothing was changed.") from None
     changed = {}
     before: list[tuple[Any, str | None, float]] = []  # what was set, to put it back when a later one is refused
     for name, val in values.items():
@@ -284,16 +300,19 @@ def set_dimensions(
                     dim.SetSystemValue3(old, C.swSetValue_InThisConfiguration, None)
                 else:
                     dim.SetSystemValue3(old, C.swSetValue_InSpecificConfigurations, _name_array([cfg]))
+            for back in reversed(undo):
+                back()
             if before:
                 SW.rebuild(doc)
             raise SwError(f"SolidWorks rejected {name} = {val}: {why}. Nothing was changed.")
         before += was
         changed[name] = val
+    done: dict[str, Any] = {"changed": changed, **({"tolerances": tolerances} if tolerances else {})}
     if doc.SketchManager.ActiveSketch is not None:
         doc.GraphicsRedraw2()  # a rebuild would close the open sketch; it solves on its own
-        return {"changed": changed, "note": "The open sketch was updated; features update when it is closed."}
+        return {**done, "note": "The open sketch was updated; features update when it is closed."}
     SW.rebuild(doc)
-    out = {"changed": changed, "rebuild_errors": rebuild_errors(doc)}
+    out = {**done, "rebuild_errors": rebuild_errors(doc)}
     touched = sorted({n.split("@")[1] for n in values if "@" in n}) if doc_kind(doc) == "part" else []
     if plates := [n for n in touched if (f := g.feature_by_name(doc, n)) is not None and f.GetTypeName2() in ("EndCap", "Gusset")]:
         # their thickness is in the text of the cut list
@@ -921,8 +940,9 @@ _STACK_KEYS = {"gdt": {"gdt", "tolerance", "bonus"}, "dimension": {"dimension"} 
 _STACK_COMMON = {"name", "direction", "angle", "sensitivity", "distribution", "unit"}
 
 
-def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, float] | None, expression: str | None) -> tuple[float, float] | None:
-    """Refuse keys the stack would not read (a misspelt limit would make every check pass), and give the limits."""
+def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, float] | None, expression: str | None, measured: bool = False) -> tuple[float, float] | None:
+    """Refuse keys the stack would not read (a misspelt limit would make every check pass), and give the limits. `measured`:
+    the result is taken from the model."""
     for i, ct in enumerate(contributors):
         kind = next((k for k in _STACK_KEYS if k in ct), None)
         if kind is None:
@@ -933,8 +953,10 @@ def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, floa
         if expression and ("angle" in ct or int(ct.get("direction", 1)) != 1):
             raise SwError(f"contributors[{i}]: with an expression the formula alone says how a contributor counts, so its "
                           f"{'angle' if 'angle' in ct else 'direction'} would not be read; write it into the expression ('a - b', 'a * cos(radians(30))') and leave it out here.")
-        if not expression and str(ct.get("distribution", "normal")).lower() != "normal":
-            raise SwError(f"contributors[{i}]: distribution {ct['distribution']} counts only with an expression, whose simulation draws from it. "
+        if str(ct.get("distribution", "normal")).lower() not in ("normal", "uniform"):
+            raise SwError(f"contributors[{i}]: distribution must be normal or uniform.")
+        if not (expression or measured) and str(ct.get("distribution", "normal")).lower() != "normal":
+            raise SwError(f"contributors[{i}]: distribution {ct['distribution']} counts only with an expression or result, whose simulation draws from it. "
                           "Give the chain as one ('a - b', with a name for each contributor), or leave distribution out.")
     if not requirement:
         return None
@@ -996,11 +1018,61 @@ def _toleranced(dim: Any, where: str, read_tolerance: bool = True) -> tuple[floa
     return nominal, plus, minus, unit
 
 
-@tool(READ_ONLY)
+def _read_contributor(i: int, ct: dict[str, Any], holder: list, expression: str | None = None) -> tuple[dict[str, Any], tuple[float, float, float, float]]:
+    """A contributor as a row of the answer, and as nominal, plus, minus and sensitivity."""
+    d = int(ct.get("direction", 1))
+    if d not in (1, -1):
+        raise SwError(f"contributors[{i}]: direction must be 1 or -1.")
+    if "sensitivity" in ct:
+        sens = float(ct["sensitivity"])
+    elif "angle" in ct:
+        sens = d * math.cos(math.radians(float(ct["angle"])))
+    else:
+        sens = float(d)
+    if "gdt" in ct:
+        kind = str(ct["gdt"]).lower()
+        if kind not in _GDT_ZONES:
+            raise SwError(f"contributors[{i}]: gdt must be one of {', '.join(_GDT_ZONES)}.")
+        zone = float(ct.get("tolerance", 0)) + float(ct.get("bonus", 0))
+        if zone <= 0:
+            raise SwError(f"contributors[{i}]: give the {kind} tolerance zone (mm).")
+        nominal, plus, minus, unit = 0.0, zone / 2, zone / 2, "mm"
+        label = ct.get("name") or f"{kind} {zone:g}"
+    elif "dimension" in ct:
+        doc = _stack_model(holder)
+        dim = doc.Parameter(str(ct["dimension"]))
+        if dim is None:
+            raise SwError(f"contributors[{i}]: no dimension '{ct['dimension']}' in {doc.GetTitle()} (names as in the dimensions tool).")
+        label = str(ct["dimension"])
+        given = bool(_STACK_LIMITS & set(ct))
+        nominal, plus, minus, unit = _toleranced(SW.cast(dim, "IDimension"), label, not given)
+        if given:
+            plus, minus = _given_limits(ct, f"contributors[{i}]")
+    else:
+        nominal, (plus, minus), unit = float(ct["nominal"]), _given_limits(ct, f"contributors[{i}]"), str(ct.get("unit", "mm"))
+        label = ct.get("name") or f"#{i + 1}"
+    if plus < -minus:
+        raise SwError(f"contributors[{i}]: the upper limit (plus {plus:g}) is below the lower one (minus {minus:g}).")
+    if str(ct.get("unit", unit)).strip().lower() != unit.strip().lower():
+        raise SwError(f"contributors[{i}]: {label} counts in {unit}, not '{ct['unit']}'; give its values in {unit} and leave unit out.")
+    if unit != "mm" and not expression and "sensitivity" not in ct:
+        raise SwError(f"contributors[{i}]: {label} is {'an angle' if unit == 'deg' else 'a ' + unit}, not a length: give its sensitivity "
+                      f"(mm of result per {unit}), or an expression that uses it.")
+    row = {"name": label, "direction": d, "nominal": round(nominal, 4), "plus": round(plus, 4), "minus": round(minus, 4)}
+    if plus < 0 or minus < 0:  # both on one side of nominal
+        row["lower"], row["upper"] = -row["minus"], row["plus"]
+    if unit != "mm":
+        row["unit"] = unit
+    if sens != d:
+        row["sensitivity"] = round(sens, 6)
+    return row, (nominal, plus, minus, sens)
+
+
+@tool(READ_ONLY, changes=lambda a: a["result"] is not None)
 def tolerance_stack(
     contributors: Annotated[list[dict[str, Any]], Field(min_length=1, description=(
         "The chain, each {dimension: 'D1@Sketch1', direction: 1 | -1} (nominal and tolerance read from the model, fits such as "
-        "H7 included; set tolerances with view_dimensions, or give plus and minus here), {nominal, plus, minus, direction} in mm (minus as a positive number; "
+        "H7 included; set tolerances with set_dimensions, or give plus and minus here), {nominal, plus, minus, direction} in mm (minus as a positive number; "
         "limits that lie both above or both below nominal: lower and upper, the deviations with their sign, instead), or a "
         "geometric tolerance {gdt: 'position' | 'profile' | 'runout' | 'concentricity' | 'symmetry' | 'flatness' | ..., "
         "tolerance: zone mm, bonus: extra zone at MMC mm, direction} (counted as +/- half the zone about nominal). "
@@ -1013,8 +1085,14 @@ def tolerance_stack(
         "Non-linear result as a formula of the contributors' names, e.g. 'L * cos(radians(theta)) - gap' (numbers, + - * / **, "
         "sin cos tan asin acos atan atan2 sqrt hypot radians degrees exp log abs min max, pi). Each contributor then needs a "
         "name, and may give distribution 'normal' (band = +/-3 sigma) or 'uniform'; sensitivities come from the formula and a "
-        "Monte Carlo simulation is added."))] = None,
-    samples: Annotated[int, Field(ge=1000, le=200000, description="expression: Monte Carlo samples.")] = 20000,
+        "Monte Carlo simulation is added. A position tolerance whose MMC bonus grows with the hole: 'edge + u * (0.2 + hole - 10) / 2 - "
+        "hole / 2' for a zone of 0.2 at a smallest hole of 10, with u: {nominal: 0, plus: 1}."))] = None,
+    samples: Annotated[int, Field(ge=1000, le=200000, description="expression, result: Monte Carlo samples.")] = 20000,
+    result: Annotated[dict[str, Any] | None, Field(description=(
+        "Take the result from the active part or assembly instead of adding up a chain: {between: [ref, ref], value: 'distance' (default) | "
+        "'center_distance' | 'angle' | 'dx' | 'dy' | 'dz'}. Each contributor's dimension (a part's as 'D1@Sketch1@Bracket-1' in an assembly; no "
+        "direction, angle or sensitivity) is moved to its limits, the model rebuilt and the gap measured, two rebuilds a dimension and four "
+        "more; then everything is put back. between takes flat and round faces, straight edges, corners (vertex@x,y,z), planes, axes and points."))] = None,
 ) -> dict:
     """Tolerance stack-up: worst case and RSS (statistical) limits of a result such as a clearance, gap, edge
     distance or fastener grip, checked against the requirement. One-dimensional chains add the contributors;
@@ -1022,58 +1100,22 @@ def tolerance_stack(
     geometric tolerances (with MMC bonus) count as their zones. With an expression the result can be any formula of
     the contributors (linkages, angles, radii): sensitivities are derived from it and a Monte Carlo run gives the
     spread and the fraction inside the requirement; worst_case is then the range found by a numerical search over all
-    contributors within their limits."""
-    limits = _check_stack(contributors, requirement, expression)
+    contributors within their limits. With result the model gives the sensitivities itself, through its sketches, angles, mates
+    and equations, and worst_case_measured is the gap measured with every dimension at its worst limit at once. The model comes
+    back as it was (restored: true), though SolidWorks then counts it as changed; all instances of a part move together."""
+    limits = _check_stack(contributors, requirement, expression, result is not None)
     holder: list = []
+    if result is not None:
+        if expression:
+            raise SwError("Give expression (a formula) or result (measured on the model), not both.")
+        from .stack_model import stack
+
+        return stack(SW.active(), contributors, lambda i, ct: _read_contributor(i, ct, holder), result, limits, samples)
     rows, chain = [], []
     for i, ct in enumerate(contributors):
-        d = int(ct.get("direction", 1))
-        if d not in (1, -1):
-            raise SwError(f"contributors[{i}]: direction must be 1 or -1.")
-        if "sensitivity" in ct:
-            sens = float(ct["sensitivity"])
-        elif "angle" in ct:
-            sens = d * math.cos(math.radians(float(ct["angle"])))
-        else:
-            sens = float(d)
-        if "gdt" in ct:
-            kind = str(ct["gdt"]).lower()
-            if kind not in _GDT_ZONES:
-                raise SwError(f"contributors[{i}]: gdt must be one of {', '.join(_GDT_ZONES)}.")
-            zone = float(ct.get("tolerance", 0)) + float(ct.get("bonus", 0))
-            if zone <= 0:
-                raise SwError(f"contributors[{i}]: give the {kind} tolerance zone (mm).")
-            nominal, plus, minus, unit = 0.0, zone / 2, zone / 2, "mm"
-            label = ct.get("name") or f"{kind} {zone:g}"
-        elif "dimension" in ct:
-            doc = _stack_model(holder)
-            dim = doc.Parameter(str(ct["dimension"]))
-            if dim is None:
-                raise SwError(f"contributors[{i}]: no dimension '{ct['dimension']}' in {doc.GetTitle()} (names as in the dimensions tool).")
-            label = str(ct["dimension"])
-            given = bool(_STACK_LIMITS & set(ct))
-            nominal, plus, minus, unit = _toleranced(SW.cast(dim, "IDimension"), label, not given)
-            if given:
-                plus, minus = _given_limits(ct, f"contributors[{i}]")
-        else:
-            nominal, (plus, minus), unit = float(ct["nominal"]), _given_limits(ct, f"contributors[{i}]"), str(ct.get("unit", "mm"))
-            label = ct.get("name") or f"#{i + 1}"
-        if plus < -minus:
-            raise SwError(f"contributors[{i}]: the upper limit (plus {plus:g}) is below the lower one (minus {minus:g}).")
-        if str(ct.get("unit", unit)).strip().lower() != unit.strip().lower():
-            raise SwError(f"contributors[{i}]: {label} counts in {unit}, not '{ct['unit']}'; give its values in {unit} and leave unit out.")
-        if unit != "mm" and not expression and "sensitivity" not in ct:
-            raise SwError(f"contributors[{i}]: {label} is {'an angle' if unit == 'deg' else 'a ' + unit}, not a length: give its sensitivity "
-                          f"(mm of result per {unit}), or an expression that uses it.")
-        chain.append((nominal, plus, minus, sens))
-        row = {"name": label, "direction": d, "nominal": round(nominal, 4), "plus": round(plus, 4), "minus": round(minus, 4)}
-        if plus < 0 or minus < 0:  # both on one side of nominal
-            row["lower"], row["upper"] = -row["minus"], row["plus"]
-        if unit != "mm":
-            row["unit"] = unit
-        if sens != d:
-            row["sensitivity"] = round(sens, 6)
+        row, term = _read_contributor(i, ct, holder, expression)
         rows.append(row)
+        chain.append(term)
 
     def band(v: tuple[float, float]) -> list[float]:
         return [round(x, 4) + 0.0 for x in v]
