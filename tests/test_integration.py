@@ -2177,7 +2177,7 @@ def test_core_features_revolve_shell_draft(tmp_path: Path):
         await c.call("circular_pattern", features=[seed["feature"]], axis="axis:Axis1", count=6)
         holes = [f for f in (await c.call("list_faces", type="cylinder"))["faces"] if f.get("hole") and f["radius"] == pytest.approx(2.5)]
         assert len(holes) == 6
-        thread = await c.call("cosmetic_thread", edge="edge@0,40,18", note="M40x1.5-6H", diameter=36.4, depth=10)
+        thread = await c.call("cosmetic_thread", edge="edge@0,40,18", note="M38x1.5-6H", diameter=38, depth=10)
         assert thread["type"] == "CosmeticThread"
         await c.call("add_surface_finish", face="face@0,0,10", roughness="Ra 1.6")
         await c.call("add_note", text="BREAK SHARP EDGES 0.2-0.5", position=[0, 50, 0])
