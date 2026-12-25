@@ -73,7 +73,7 @@ def _wrong(doc: Any) -> dict[str, str]:
     """What the tree shows as failed or dangling, warnings included: a sketch that lost its face still rebuilds."""
     from .tools_features import feature_error
 
-    return {f.Name: e for f in g.iter_features(doc) if (e := feature_error(f))}
+    return {f.Name: e for f in g.tree_features(doc) if (e := feature_error(f))}
 
 
 def _annotated(doc: Any) -> dict[str, _Note] | None:

@@ -473,6 +473,27 @@ def fake(monkeypatch):
     return make
 
 
+def test_a_sketch_below_a_wizard_hole_has_its_own_name(monkeypatch):
+    """The position sketch of a hole stands only below the hole in the tree, and was taken for the last sketch beside it."""
+    from types import SimpleNamespace
+
+    from solidworks_mcp import tools_sketch as ts
+
+    def chain(kind, *names, sub=lambda: None):
+        feats = [SimpleNamespace(Name=n, GetTypeName2=lambda: kind, GetSpecificFeature2=lambda n=n: n, GetFirstSubFeature=sub) for n in names]
+        for i, f in enumerate(feats):
+            f.GetNextFeature = f.GetNextSubFeature = lambda i=i: feats[i + 1] if i + 1 < len(feats) else None
+        return feats
+
+    below = chain("3DProfileFeature", "Sketch2", "Sketch3")
+    top = chain("ProfileFeature", "Sketch1", "Sketch4") + chain("HoleWzd", "Hole1", sub=lambda: below[0])
+    top[1].GetNextFeature = lambda: top[2]
+    monkeypatch.setattr(ts, "SW", SimpleNamespace(app=SimpleNamespace(IsSame=lambda a, b: int(a == b))))
+    monkeypatch.setattr(ts.g, "SW", SimpleNamespace(cast=lambda obj, iface: obj))
+    doc = SimpleNamespace(FirstFeature=lambda: top[0])
+    assert [ts.sketch_name(doc, s) for s in ("Sketch1", "Sketch4", "Sketch3", "Sketch2", "one that is not in the tree yet")] == ["Sketch1", "Sketch4", "Sketch3", "Sketch2", "Sketch4"]
+
+
 def test_a_refused_entity_leaves_the_sketch_as_it_was(fake):
     ts, sk = fake()
     ts.sketch([{"type": "line", "from": [0, 0], "to": [9, 0]}])

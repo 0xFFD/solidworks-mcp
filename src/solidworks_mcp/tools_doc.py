@@ -18,12 +18,12 @@ from typing import Annotated, Any, Literal
 import pywintypes
 from pydantic import Field
 
-from . import __version__, pmi, relink
+from . import __version__, heal, pmi, relink
 from . import geometry as g
 from .com import SW, const_name, const_names, doc_kind, memory_left, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .mesh import read_mesh
-from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, plain_path, tool
+from .registry import DESTRUCTIVE, READ_ONLY, WRITES, _explain, app, plain_path, tool
 
 NATIVE = {".sldprt": 1, ".sldasm": 2, ".slddrw": 3}
 
@@ -600,7 +600,7 @@ IMPORTS = (".step", ".stp", ".igs", ".iges", ".x_t", ".x_b", ".sat", ".stl", ".3
 
 @tool(WRITES)
 def import_file(
-    path: Annotated[str, Field(description="STEP, IGES, Parasolid (.x_t/.x_b), ACIS (.sat), STL or 3MF file, e.g. a supplier's motor, connector or fastener model.")],
+    path: Annotated[str | None, Field(description="STEP, IGES, Parasolid (.x_t/.x_b), ACIS (.sat), STL or 3MF file, e.g. a supplier's motor, connector or fastener model. Only repair can do without.")] = None,
     save_as: Annotated[str | None, Field(description="Save the imported model under this name (needed before inserting it into an assembly); the extension, .sldprt or .sldasm, is added when it is missing.")] = None,
     mesh_as: Annotated[Literal["solid", "surface", "graphics"], Field(description=(
         "STL and 3MF: make the mesh a solid body (mass, measurement and mates work), a surface body, or a graphics-only body."))] = "solid",
@@ -612,12 +612,26 @@ def import_file(
         "to be saved."))] = None,
     keep_broken: Annotated[bool, Field(description=(
         "replace: keep the new geometry even when features (such as fillets on imported edges), datums or tolerances of your own lose their place or reach beyond the edge of their new face. Otherwise the part is put back."))] = False,
+    repair: Annotated[bool, Field(description=(
+        "Mend what is wrong with the import, before it is saved: missing faces, openings and loose surfaces, faulty faces, edges that do not meet. Without path in the active "
+        "part, which was imported before: save it first, because undo does not take a repair back. `repair` in the result compares volume, faces and size before and after, "
+        "and says what is left. A sound import stays untouched; any other loses the link to its file, which replace needs, also when nothing could be mended."))] = False,
 ) -> dict:
     """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data), or with replace read
     its new revision into the part that is there. Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry
-    on the result before using it. For IGES and SAT files `faces` counts the kinds of faces that came in."""
+    on the result before using it, and repair what it finds: import_file(repair=true). For IGES and SAT files `faces` counts
+    the kinds of faces that came in."""
     a = app()
+    if path is None:
+        if not repair:
+            raise SwError("Give the path of the file to import.")
+        if given := next((n for n, v in (("save_as", save_as), ("replace", replace), ("keep_broken", keep_broken)) if v), None):
+            raise SwError(f"{given} needs the path of a file. Without one, repair mends the import in the active part; save_document saves it.")
+        return doc_summary(SW.active("part")) | {"repair": heal.repair(SW.active("part"))}
     p = a.path(path, must_exist=True, suffixes=IMPORTS)
+    if repair and (p.suffix.lower() in _MESH_UNIT_PREFS or replace):
+        raise SwError("repair does not go with replace: replace first, then import_file(repair=true)." if replace else
+                      f"repair mends faces and edges, and a {p.suffix.lower()} file has only triangles.")
     if replace:
         if save_as:
             raise SwError("replace changes the active part and save_as makes a new one: leave one of them out.")
@@ -653,6 +667,16 @@ def import_file(
         doc.SetTitle2(next(t for i in itertools.count() if (t := f"{p.stem}-import{i or ''}").lower() not in titles))
     SW.activate(doc)
     out = doc_summary(doc)
+    if repair:
+        if doc_kind(doc) == "part":
+            try:
+                out["repair"] = heal.repair(doc)
+            except Exception as e:
+                if SW.session() is None:
+                    raise
+                raise SwError(f"{_explain('import_file', e)} The file itself was imported and is open as '{doc.GetTitle()}', not saved.") from None
+        else:
+            out["repair"] = {"repaired": False, "note": "It came in as an assembly. Open its parts one by one (open_document) and call import_file(repair=true) in each that check_geometry finds fault with."}
     if doc_kind(doc) == "part":
         out["solid_bodies"] = len(SW.part(doc).GetBodies2(0, True) or [])
         out["surface_bodies"] = len(SW.part(doc).GetBodies2(1, True) or [])
@@ -664,17 +688,23 @@ def import_file(
             m = read_mesh(p)
             unit = _UNIT_MM.get(m.unit, 1.0) if m.unit else {"mm": 1, "cm": 10, "m": 1000, "in": 25.4, "ft": 304.8}[mesh_units]
             out["size_mm"] = [round(v * unit, 4) for v in m.size]
+        hints: list[str] = []
         if neutral and (kinds := _face_kinds(doc)):
             out["faces"] = kinds
             if set(kinds) == {"freeform"}:
-                out["hint"] = ("Every face came in as a free-form one. Holes are then not listed as cylinders, recognised, mated or removed as a whole: "
-                               "ask for a STEP or Parasolid file of this part if you need that.")
+                hints.append("Every face came in as a free-form one. Holes are then not listed as cylinders, recognised, mated or removed as a whole: "
+                             "ask for a STEP or Parasolid file of this part if you need that.")
             elif n := kinds.get("revolved"):  # those stay as they are, but ACIS knows a cylinder and a cone in them
-                out["hint"] = (f"{n} faces came in as surfaces of revolution. The holes among them are not listed as cylinders, recognised, mated or removed as a whole. "
-                               f"To get real cylinders and cones: export(path='{p.stem}.sat'), close this import, and import_file the .sat file.")
+                hints.append(f"{n} faces came in as surfaces of revolution. The holes among them are not listed as cylinders, recognised, mated or removed as a whole. "
+                             f"To get real cylinders and cones: export(path='{p.stem}.sat'), close this import, and import_file the .sat file.")
         if out["surface_bodies"] and not out["solid_bodies"] and not options:
-            out["hint"] = (f"It came in as {out['surface_bodies']} open surface bodies and no solid. knit_surfaces(form_solid=true) joins them where their edges meet, fill_surface closes "
-                           "a face that is missing; run check_geometry afterwards.")
+            hints.insert(0, f"It came in as {out['surface_bodies']} open surface bodies and no solid. knit_surfaces(form_solid=true) joins them where their edges meet, fill_surface closes "
+                            f"a face that is missing; {'' if repair else 'import_file(repair=true) tries both by itself; '}check_geometry shows where they are open.")
+        elif out["surface_bodies"] and not options:
+            hints.insert(0, f"Beside {out['solid_bodies']} solid bodies {out['surface_bodies']} open surface bodies came in. Where they should be solid, check_geometry shows the "
+                            f"openings{'' if repair else ' and import_file(repair=true) closes them'}.")
+        if hints:
+            out["hint"] = " ".join(hints)
     if save_as:
         try:
             if suffix and NATIVE[suffix] != doc.GetType():
@@ -811,7 +841,7 @@ def export(
     the model is. pmi_warning says that datums and tolerances of the model did not get into a STEP file; an eDrawings
     file (.eprt; an .easm for those of the assembly itself only) shows those that are not hidden (pmi: 'present'). An
     exploded assembly goes into STEP, mesh and other model files as assembled; a warning names sheet metal that goes out
-    flat or unfolded."""
+    flat or unfolded, envelopes that are in the file, and hidden components and bodies that are not."""
     if coordinate_system:
         return _export_in_frame(SW.active(), coordinate_system, path, app().path(path).suffix.lower(), step_ap, mesh)
     return _export(path, step_ap, all_sheets, mesh)
@@ -839,6 +869,8 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
             "The export goes out without them: SolidWorks treats a component whose file is missing as suppressed."))
     if sfx not in IMAGES and (left := _left_unfolded(doc)):  # a picture shows what it shows
         warnings.append(left)
+    envelopes, notes = _shown_or_not(doc, kind, sfx)
+    warnings += notes
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     frame = _users_frame(doc) if sfx in _FRAMED and not framed else None
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
@@ -846,6 +878,8 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
         out = _write_export(doc, kind, ext, p, sfx, step_ap, all_sheets, fineness)
     if framed and out.pop("moved_mm", None):  # away from the model's own frame, as asked
         del out["note"]
+    if envelopes and sfx == ".wrl":  # its size is that of the model, which is measured without them
+        out.pop("size_mm", None)
     if exploded:
         out["note"] = " ".join(filter(None, [out.get("note"), "The assembly is shown exploded; the file has it as assembled. It was collapsed for the export and " + (
             "exploded again, which SolidWorks can count as an unsaved change." if doc.IsExploded() else "SolidWorks did not explode it again; exploded_view(show=true) does.")]))
@@ -857,6 +891,43 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
     if warnings:
         out["warning"] = " ".join(warnings)
     return out
+
+
+def _shown_or_not(doc: Any, kind: str, sfx: str) -> tuple[list[str], list[str]]:
+    """The envelopes that a model file will hold, and what to say of them and of what is hidden: SolidWorks writes what is shown, with
+    the envelopes, and leaves out what is hidden. Only a Parasolid file of a part has its hidden bodies as well."""
+    if sfx not in _FRAMED:
+        return [], []
+    hidden: list[str] = []
+    envelopes: list[str] = []
+    if kind == "part":
+        hidden = [b.Name for b in g.bodies(doc, hidden=True) if not b.Visible]
+        if hidden and sfx in (".x_t", ".x_b"):
+            return [], [f"The file also has what is hidden: {g.some(hidden)}. Delete or suppress what is not to go out."]
+        way = ""
+    else:
+        looked: set[tuple[str, str]] = set()
+        told: list[str] = []
+        for c in sorted(g.components(doc), key=lambda c: c.Name2.count("/")):  # sub-assemblies before what is in them
+            name = c.Name2
+            if g.is_suppressed(c) or g.belongs(name, told):
+                continue
+            unseen, envelope = c.IsHidden(False), c.IsEnvelope()
+            if unseen or envelope:
+                told.append(name)
+                if not (unseen and envelope):  # a hidden envelope is out of the file, where it belongs
+                    (hidden if unseen else envelopes).append(name)
+            elif (key := (c.GetPathName().lower(), c.ReferencedConfiguration)) not in looked:
+                looked.add(key)
+                hidden += [f"{b.Name} in {name}" for b in SW.cast_all(c.GetBodies2(0), "IBody2") if not b.Visible]
+        way = " (edit_component(action='show'))"
+    notes = []
+    if envelopes:
+        notes.append(f"The file also has {g.some(envelopes)}: {'an envelope, a reference shape that is' if len(envelopes) == 1 else 'envelopes, reference shapes that are'} "
+                     "no part of the product (mass, size and parts list leave them out). To export without, hide them first with edit_component(action='hide').")
+    if hidden:
+        notes.append(f"Hidden and so not in the file: {g.some(hidden)}. Show what belongs in it{way} and export again.")
+    return envelopes, notes
 
 
 @contextlib.contextmanager

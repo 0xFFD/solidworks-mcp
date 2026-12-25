@@ -352,6 +352,131 @@ def test_surfaces_trimmed_filled_and_knitted(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_the_sketches_of_a_hole_go_by_their_own_names(tmp_path: Path):
+    """They stand below the hole in the tree and not beside it: the name, dimensions and rebuild of the sketch before them were given for them."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "rectangle", "corner1": [-30, -20], "corner2": [30, 20]}])
+            base = (await c.call("finish_sketch", fully_define=True))["sketch"]
+            await c.call("extrude", depth=10)
+            await c.call("hole", size="Ø6.0", positions=[[-20, 10, 0], [20, 10, 5]])
+            assert f"@{base}" in str(await c.call("list_sketch", sketch=base, relations=True))
+            for name in ("Sketch2", "Sketch3"):
+                assert f"@{base}" not in str(await c.call("list_sketch", sketch=name, relations=True))
+                await c.call("edit_sketch", sketch=name)
+                assert (await c.call("finish_sketch"))["sketch"] == name
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_a_skin_of_several_faces_keeps_the_piece_pointed_at(tmp_path: Path):
+    """SolidWorks sees only the first face of such a skin: it opens a message box, or keeps another piece, when a piece is picked elsewhere.
+    So a piece without any of that face is kept by taking the others away, and one of several such pieces is refused."""
+
+    async def body(c: Session):
+        async def sheet(a, b, on="plane:Front", depth=20) -> str:
+            before = {s["name"] for s in (await c.call("list_bodies")).get("surfaces", [])}
+            await outline(c, {"type": "line", "from": a, "to": b}, on=on, coords="model")
+            (new,) = set((await c.call("surface", kind="extrude", depth=depth))["surfaces"]) - before
+            return new
+
+        async def skin_of(*lines) -> str:
+            await c.call("new_document", kind="part")
+            for a, b in lines:
+                await sheet([*a, 0], [*b, 0])
+            await c.call("knit_surfaces", tolerance=0.1)
+            (skin,) = [s["name"] for s in (await c.call("list_bodies"))["surfaces"]]
+            return skin
+
+        async def trimmed(skin, tool, keep, area):
+            out = await c.call("trim_surface", target=f"body:{skin}", tool_body=f"body:{tool}", keep=keep)
+            assert out["area_mm2"] == pytest.approx(area, abs=2) and "note" not in out, keep
+            await c.call("feature_action", features=[out["feature"]], action="delete")
+
+        skin = await skin_of(([0, 0], [40, 0]), ([40, 0.02], [80, 0.02]))
+        try:
+            side = (await c.call("ref_plane", mode="offset", refs=["plane:Right"], distance=15, flip=True))["feature"]
+            tool = await sheet([-15, -15, 8], [-15, 15, 8], on=side, depth=120)
+            for keep, area in (([20, 0, 4], 640), ([60, 0.02, 4], 640), ([20, 0, 15], 960), ([60, 0.02, 15], 960)):
+                assert "on the cut itself" in await c.fails("trim_surface", target=f"body:{skin}", tool_body=f"body:{tool}", keep=[20, 0, 8])
+                await trimmed(skin, tool, keep, area)  # right after one that was refused
+            for x, ends in ((60, ([20, 0, 5], [70, 0.02, 5])), (20, ([60, 0.02, 5], [10, 0, 5]))):  # one of the short ends has none of the first face
+                tool = await sheet([x, -15, 0], [x, 15, 0])
+                for keep, area in zip(ends, (1200, 400)):
+                    await trimmed(skin, tool, keep, area)
+        finally:
+            await c.call("close_document")
+        for step in (0, 0.02):
+            skin = await skin_of(([0, 0], [40, 0]), ([40 + step, 0], [40 + step, 30]), ([-step, 0], [-step, 30]))
+            try:
+                tool, refused = await sheet([-15, 12, 0], [55, 12, 0]), 0
+                await trimmed(skin, tool, [20, 0, 5], 1280)
+                for keep in ([-step, 20, 5], [40 + step, 20, 5]):
+                    try:
+                        await trimmed(skin, tool, keep, 360)
+                    except AssertionError as why:  # the first face is the floor, which neither wall has any of
+                        assert "Make the tool surface smaller" in str(why)
+                        await trimmed(skin, await sheet([keep[0] - 15, 14, 0], [keep[0] + 15, 14, 0]), keep, 320)
+                        refused += 1
+                assert refused in (0, 2)  # SolidWorks puts the faces of a knit in any order
+            finally:
+                await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_window_cut_in_a_tube_keeps_the_piece_pointed_at(tmp_path: Path):
+    """The window and the rest of a tube share all their edges, and SolidWorks kept one or the other unless told where to look; a tool that
+    does not reach the skin makes it open a message box, so that is refused; and it lengthens a cut that ends inside the skin."""
+
+    async def body(c: Session):
+        async def skins(tool, depth, start=0):
+            await c.call("new_document", kind="part")
+            await outline(c, {"type": "circle", "center": [0, 0], "radius": 20}, on="plane:Top")
+            tube = (await c.call("surface", kind="extrude", depth=50))["surfaces"][0]
+            on = (await c.call("ref_plane", mode="offset", refs=["plane:Front"], distance=start, flip=True))["feature"] if start else "plane:Front"
+            await outline(c, tool, on=on)
+            return tube, next(n for n in (await c.call("surface", kind="extrude", depth=depth))["surfaces"] if n != tube)
+
+        whole, pane = 2 * math.pi * 20 * 50, 4 * sum(20 * math.asin(math.sqrt(25 - y * y) / 20) for y in ((k + 0.5) / 400 for k in range(2000))) / 400
+        drill = {"type": "circle", "center": [0, 25], "radius": 5}
+        for reach, keep, area in (((30,), [-20, 10, 0], whole - pane), ((30,), [0, 25, 20], pane), ((80, 40), [-20, 10, 0], whole - 2 * pane), ((80, 40), [0, 25, 20], pane)):
+            tube, tool = await skins(drill, *reach)
+            try:
+                out = await c.call("trim_surface", target=f"body:{tube}", tool_body=f"body:{tool}", keep=keep)
+                assert out["area_mm2"] == pytest.approx(area, abs=0.1) and "note" not in out, (reach, keep, out)  # SolidWorks is 0.034 short for each window, 1 um along its edge
+            finally:
+                await c.call("close_document")
+        tube, tool = await skins(drill, 10)
+        try:
+            before = await names(c)
+            assert "does not cross" in await c.fails("trim_surface", target=f"body:{tube}", tool_body=f"body:{tool}", keep=[-20, 10, 0])
+            assert await names(c) == before
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "center_rectangle", "center": [0, 25], "size": [60, 50]}, on="plane:Front")
+            skin = (await c.call("surface", kind="planar"))["surfaces"][0]
+            for down, told in ((20, True), (60, False)):  # the sheet goes 20 or all of the 50 down
+                await outline(c, {"type": "line", "from": [0, -10], "to": [0, 10]}, on=(await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=52))["feature"])
+                tool = next(n for n in (await c.call("surface", kind="extrude", depth=down, reverse=True))["surfaces"] if n != skin)
+                out = await c.call("trim_surface", target=f"body:{skin}", tool_body=f"body:{tool}", keep=[-20, 40, 0])
+                assert ("ends inside" in out.get("note", "")) is told, out
+                assert out["area_mm2"] == pytest.approx(1500) or told
+                await c.call("feature_action", features=[out["feature"]], action="delete")
+                await c.call("delete_body", bodies=[f"body:{tool}"])
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
 def test_imported_holes_one_at_a_time(tmp_path: Path):
     """On an imported clevis one lug's hole is opened up, whole, then removed; the other lug's hole on the same axis stays."""
 

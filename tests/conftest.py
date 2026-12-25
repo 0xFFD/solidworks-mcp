@@ -13,6 +13,7 @@ def no_solidworks_in_unit_tests(request, monkeypatch):
         monkeypatch.setattr(guard, "live", True)
         yield
         return
+    monkeypatch.setattr(com, "memory_left", lambda: None)  # what this computer has left is no matter of a unit test
     yield
     monkeypatch.undo()
     # a method patched on the instance comes back as an attribute of the instance, which would hide a later patch of the class

@@ -37,10 +37,10 @@ def feature_error(f: Any) -> str | None:
 
 
 def _errors_after(doc: Any, name: str) -> dict[str, str]:
-    """The rebuild errors of the features that come after the named one in the tree."""
+    """The rebuild errors of the features that come after the named one in the tree, and of weld beads, which stand before all others."""
     out, after = {}, False
-    for f in g.iter_features(doc):
-        if after and (err := feature_error(f)):
+    for f in g.tree_features(doc):
+        if (after or f.GetTypeName2() == "CosmeticWeldBead") and (err := feature_error(f)):
             out[f.Name] = err
         after = after or f.Name == name
     return out
@@ -2275,6 +2275,69 @@ def combine(
 
 
 @tool(WRITES)
+def indent(
+    target: Annotated[str, Field(description="Solid body that is formed ('body:Name'): a tray, lid, housing wall or sheet.")],
+    tool_face: Annotated[str, Field(description=(
+        "A face of the body that is pressed into it ('face@x,y,z'), on the side of the target that is to bulge out: the target closes round the part of the tool with this face."))],
+    clearance: Annotated[float, Field(ge=0, description="Gap left between the tool body and the target, mm.")],
+    thickness: Annotated[float, Field(ge=0, description="Wall thickness of the bulge, mm. Not needed with cut.")] = 0.0,
+    cut: Annotated[bool, Field(description="Only cut an opening for the tool, wider by the clearance on all sides, and form no wall.")] = False,
+) -> dict:
+    """Press one body of a part into another, which gets a pocket of its shape with an even clearance and wall: inserts and blisters for
+    packaging, a housing that bulges over a motor or battery. The tool body has to pass through the target inside its outline, and stays
+    (delete_body removes it). The sizes stay editable: set_dimensions takes the names returned. Example:
+    indent(target='body:Lid', tool_face='face@0,0,-10', clearance=0.5, thickness=2)."""
+    from .heal import faults
+
+    if cut and thickness:
+        raise SwError("thickness is the wall of the bulge, and cut makes none: leave one of them out.")
+    if not cut and not thickness:
+        raise SwError("Give the wall thickness of the bulge, or cut=true for an opening without one.")
+    doc = SW.active("part")
+    form, ref = _body(doc, target), g.resolve(doc, tool_face)
+    if ref.kind != "face":
+        raise SwError(f"{tool_face} is not a face.")
+    press = SW.cast(ref.obj.GetBody(), "IBody2")
+    for b, name in ((form, target), (press, tool_face)):
+        if b.GetType() != SW.C.swSolidBody:
+            raise SwError(f"{name} belongs to a surface body; indent takes solid bodies (thicken makes one of a surface).")
+    if press.Name == form.Name:
+        raise SwError(f"{tool_face} belongs to {target} itself. Name a face of the body that is pressed into it.")
+    named = tool_face.split("@", 1)[1].split(",") if "@" in tool_face else g.face_info(ref.obj, 0)["point"]
+    at = list(ref.obj.GetClosestPointOn(*(mm(float(c)) for c in named)))[:3]  # a reference may be a little off its face
+    tool, target_name, count, whole = press.Name, form.Name, len(g.bodies(doc, hidden=True)), form.GetMassProperties(1.0)[3]
+    hint = (f"The body with {tool_face} has to pass through {target} (touching it is not enough) and to stay inside its outline, clearance and wall included; "
+            "a thinner wall or a smaller clearance may fit.")
+    with _or_nothing(doc):
+        doc.ClearSelection2(True)
+        g.Ref(form, "body", target).select(doc, mark=1)
+        ref.select(doc, mark=4)
+        f = doc.FeatureManager.InsertIndent(mm(1.0 if cut else thickness), mm(clearance), False, True, cut, False)
+        out = result(doc, f, "indent", hint)
+        if out.get("rebuild", "").startswith("error"):  # made with a wall over the edge of the target, and formed nothing
+            raise SwError(f"SolidWorks could not create the indent. {hint}")
+        now = {b.Name: b for b in g.bodies(doc, hidden=True)}
+        made = now.get(out["feature"], now.get(target_name))  # it takes the name of the feature, but not when it was given one or came from a file
+        if made is None or tool not in now or len(now) != count:
+            raise SwError(f"The indent did not leave {target} and the body pressed into it as one body each.")
+        change = (made.GetMassProperties(1.0)[3] - whole) * 1e9
+        if abs(change) < 1e-3:
+            raise SwError("The indent changed nothing.")
+        if faults(made)[0]:
+            raise SwError("SolidWorks made an indent with faulty faces. Another thickness or clearance may give a sound one.")
+        near = [math.dist(at, list(q)[:3]) for face in SW.cast_all(made.GetFaces(), "IFace2") if (q := face.GetClosestPointOn(*at)) is not None]
+        if not cut and min(near) > mm(clearance) + 1e-6:
+            raise SwError(f"{target} bulged out on the other side of {tool_face}: that face goes through the target and lies on both sides of it. Name a face of the tool that lies on one side.")
+        gap = doc.ClosestDistance(made, now[tool])[0]
+        out.update(body=f"body:{made.Name}", body_volume_mm3=round(made.GetMassProperties(1.0)[3] * 1e9, 3), volume_change_mm3=round(change, 3), tool=f"body:{tool}")
+        if gap >= 0:
+            out["clearance_mm"] = round(to_mm(gap), 4)
+        out["dimensions"] = {} if cut else {"thickness": f"D1@{out['feature']}"}
+        out["dimensions"]["clearance"] = f"D2@{out['feature']}"
+    return out
+
+
+@tool(WRITES)
 def move_body(
     bodies: Annotated[list[str], Field(description="Bodies to move or copy ('body:Name').")],
     translate: Annotated[list[float], Field(description="Translation [dx, dy, dz] in mm.")] = [0.0, 0.0, 0.0],  # noqa: B006
@@ -2376,7 +2439,7 @@ def _surfaces(doc: Any) -> list[str]:
 _SURFACE_TAKES = {
     "extrude": ("sketch", "depth", "reverse"), "revolve": ("sketch", "angle", "axis", "reverse"), "planar": ("sketch",), "loft": ("profiles", "closed"),
     "offset": ("faces", "distance", "reverse"), "boundary": ("profiles", "profiles2"), "sweep": ("profiles", "path"),
-    "ruled": ("edges", "distance", "direction", "reverse"), "extend": ("edges", "distance", "direction"), "untrim": ("body",),
+    "ruled": ("edges", "distance", "direction", "reverse"), "extend": ("edges", "distance", "direction"), "untrim": ("body", "edges"),
 }
 
 
@@ -2394,7 +2457,7 @@ def surface(
         "extrude: a sketch (open or closed) pulled into a surface; revolve: a sketch about its centerline or axis; "
         "loft: through two or more profile sketches (skins, fairings); planar: fill a closed sketch; offset: copy faces at a distance; "
         "boundary: through curves one way, or a net of curves both ways (profiles, profiles2); sweep: a profile along a path; "
-        "ruled: a straight strip out from edges (run-off strips, flanges); extend: lengthen a surface body past its edges; untrim: close the holes in a surface body."))],
+        "ruled: a straight strip out from edges (run-off strips, flanges); extend: lengthen a surface body past its edges; untrim: close holes in a surface body, all of them or single ones."))],
     sketch: Annotated[str | None, Field(description="extrude, revolve, planar: the sketch; default is the latest sketch.")] = None,
     profiles: Annotated[list[str] | None, Field(description="loft: profile sketches in order; boundary: the curves of the first direction (sketches or edges); sweep: the one profile.")] = None,
     faces: Annotated[list[str] | None, Field(description="offset: the faces to offset.")] = None,
@@ -2404,8 +2467,9 @@ def surface(
     distance: Annotated[float, Field(description="offset: distance in mm (0 copies the faces). ruled, extend: length of the strip or extension.")] = 0.0,
     reverse: Annotated[bool, Field(description="extrude, revolve, offset, ruled: go the other way.")] = False,
     closed: Annotated[bool, Field(description="loft: close the loft back to the first profile.")] = False,
-    edges: Annotated[list[str] | None, Field(description="ruled: edges the strip starts from; extend: open edges of the surface body ('edge@x,y,z').")] = None,
-    body: Annotated[str | None, Field(description="untrim: the surface body ('body:Name').")] = None,
+    edges: Annotated[list[str] | None, Field(description=(
+        "ruled: edges the strip starts from; extend: open edges of the surface body ('edge@x,y,z'); untrim: one edge of each hole to close, instead of body."))] = None,
+    body: Annotated[str | None, Field(description="untrim: the surface body ('body:Name') of which every hole is closed.")] = None,
     path: Annotated[str | None, Field(description="sweep: the path (sketch, edge or 'feature:Curve1').")] = None,
     profiles2: Annotated[list[str] | None, Field(description="boundary: the curves of the second direction, crossing the others.")] = None,
     direction: Annotated[str | None, Field(description=(
@@ -4386,47 +4450,88 @@ def trim_surface(
     fm = doc.FeatureManager
     p = [mm(c) for c in keep]
 
-    def on_body(body: Any) -> bool:
-        near = [f.GetClosestPointOn(*p) for f in SW.cast_all(body.GetFaces(), "IFace2")]
-        return any(q is not None and math.dist(p, list(q)[:3]) < 1e-5 for q in near)
+    def spot(body: Any) -> list[float] | None:
+        """The point to keep, where it lies on this piece."""
+        near = [list(q)[:3] for f in SW.cast_all(body.GetFaces(), "IFace2") if (q := f.GetClosestPointOn(*p)) is not None]
+        return next((q for q in near if math.dist(p, q) < 1e-5), None)
 
-    def select(body: Any, mark: int) -> None:
+    def select(body: Any, mark: int, at: list[float] | None = None) -> None:
         data = SW.cast(SW.cast(doc.SelectionManager, "ISelectionMgr").CreateSelectData(), "ISelectData")
         data.Mark = mark
+        if at:
+            data.X, data.Y, data.Z = at
         body.Select2(True, data)
 
-    # SolidWorks wants a piece picked but does not go by which: one mode keeps one piece, the other mode the other, and
-    # which is which changes with the tool. So the trim is made, looked at, and made in the other mode when it is wrong.
+    def pieces_of(remove: bool) -> list[Any]:
+        """The target divided, as SolidWorks shows it before it is asked which pieces to keep, or to remove."""
+        doc.SetPickMode()  # ends a division that was shown and not used: the next one would come to nothing
+        doc.ClearSelection2(True)
+        select(tl, 1)
+        select(tgt, 2)
+        return SW.cast_all(fm.GetPreTrimmedBodies(tgt) or [], "IBody2") if fm.PreTrimSurface(False, False, False, remove) else []
+
+    def on_first(piece: Any) -> list[float] | None:
+        """A point of the piece on the first face of the target. SolidWorks goes by the point that a piece is picked at, and it sees no other face:
+        with a point elsewhere it keeps another piece or opens a message box, and without one it keeps any piece."""
+        for face in SW.cast_all(piece.GetFaces(), "IFace2"):
+            box = face.GetBox()
+            at = g._inner_point(face, [(a + b) / 2 for a, b in zip(box[:3], box[3:])], False)
+            if (q := first.GetClosestPointOn(*at)) is not None and math.dist(at, q[:3]) < 1e-7:
+                return at
+        return None
+
+    tgt, tl = _body(doc, target), _body(doc, tool_body)
+    first = SW.cast(tgt.GetFaces()[0], "IFace2")
+    # asked first, because SolidWorks opens a message box when they do not meet, and waits there
+    copies = [SW.cast(b.Copy(), "IBody2") for b in (tgt, tl)]  # held, because their edges are gone when they are
+    met = SW.cast_all(copies[0].GetIntersectionEdges(copies[1]) or [], "IEdge")[::2]  # each of them on both bodies
+    if not met:
+        raise SwError(f"{tool_body} does not cross {target}, so it cannot trim it. Make the tool surface longer, or move it.")
+    short = _ends_inside(tgt, met)
+    del met, copies
     with _or_nothing(doc):
-        for remove in (False, True):
+        pieces = pieces_of(remove=False)
+        there = [x for x in pieces if spot(x)]
+        no = None
+        if len(pieces) < 2:
+            no = "The tool surface must cut the target into two pieces or more."
+        elif not there:
+            no = f"{keep} is not on any piece of the target."
+        elif len(there) > 1:
+            no = f"{keep} lies on the cut itself: give a point inside the piece to keep."
+        elif at := on_first(there[0]):
+            select(there[0], 2, at)
+        else:
+            rest = [(x, on_first(x)) for x in pieces_of(remove=True) if not spot(x)]
+            if not rest or not all(at for _, at in rest):
+                no = (f"SolidWorks cannot tell the piece at {keep} from the others, because the target is made of several faces. Make the tool surface "
+                      "smaller, so that it cuts only this piece off.")
+            else:
+                for x, at in rest:
+                    select(x, 2, at)
+        if no:
+            doc.SetPickMode()
             doc.ClearSelection2(True)
-            tgt, tl = _body(doc, target), _body(doc, tool_body)  # again each time: a trim taken out leaves the bodies dead
-            select(tl, 1)
-            select(tgt, 2)
-            if not fm.PreTrimSurface(False, False, False, remove):
-                doc.ClearSelection2(True)
-                raise SwError("SolidWorks could not trim: the tool surface must cross the target.")
-            pieces = SW.cast_all(fm.GetPreTrimmedBodies(tgt) or [], "IBody2")
-            if len(pieces) != 2:
-                doc.ClearSelection2(True)
-                raise SwError("The tool surface must cut the target into two pieces." if len(pieces) < 2 else
-                              "The tool cuts the target into more than two pieces; trim in steps with one boundary each.")
-            if (wanted := next((x for x in pieces if on_body(x)), None)) is None:
-                doc.ClearSelection2(True)
-                raise SwError(f"{keep} is not on either piece of the target.")
-            select(wanted, 2)
-            feat = fm.PostTrimSurface(False)
-            doc.ClearSelection2(True)
-            if feat is None:
-                continue
-            feat = SW.cast(feat, "IFeature")
-            kept = [x for x in g.surface_bodies(doc) if x.Name == feat.Name]
-            if kept and on_body(kept[0]):
-                out = result(doc, feat, "surface trim")
-                out["area_mm2"] = round(sum(f.GetArea() for f in SW.cast_all(kept[0].GetFaces(), "IFace2")) * 1e6, 3)
-                return out
-            _discard(doc, feat)
-        raise SwError(f"SolidWorks could not trim the surface so that the piece at {keep} stays; nothing was changed.")
+            raise SwError(no)
+        feat = SW.cast(fm.PostTrimSurface(False), "IFeature")
+        doc.ClearSelection2(True)
+        kept = [x for x in g.surface_bodies(doc) if x.Name == feat.Name] if feat is not None else []
+        if not kept or spot(kept[0]) is None:
+            raise SwError(f"SolidWorks could not trim the surface so that the piece at {keep} stays; nothing was changed.")
+        out = result(doc, feat, "surface trim")
+        out["area_mm2"] = _area_mm2(kept[0])
+        if short:
+            out["note"] = (f"{tool_body} ends inside {target}, at {[round(to_mm(c), 3) for c in short]}, and SolidWorks went on with the cut from there to an edge in a way of "
+                           "its own. Check the shape, or undo it and make the tool surface longer.")
+        return out
+
+
+def _ends_inside(sheet: Any, cut: list[Any]) -> list[float] | None:
+    """A place (m) where a line across a surface body ends before it comes to an edge of it, or None."""
+    ends = [list(prm[k:k + 3]) for e in cut if e.GetCurve() is not None and (prm := e.GetCurveParams2()) for k in (0, 3)]  # GetCurve comes first, says SolidWorks' help
+    loose = [p for i, p in enumerate(ends) if not any(math.dist(p, q) < 1.1e-4 for j, q in enumerate(ends) if j != i)]  # knitted faces can be 0.1 mm apart
+    rim = [e for e in SW.cast_all(sheet.GetEdges() or [], "IEdge") if None in (list(e.GetTwoAdjacentFaces2() or []) + [None])[:2]]
+    return next((p for p in loose if not any((q := e.GetClosestPointOn(*p)) is not None and math.dist(p, list(q)[:3]) < 1e-5 for e in rim)), None)
 
 
 def _reach(body: Any, frame: Any) -> tuple[float, float]:

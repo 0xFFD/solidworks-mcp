@@ -687,3 +687,48 @@ def test_assemblies_are_looked_into(tmp_path: Path):
             await c.call("close_document")
 
     run(tmp_path, body)
+
+
+def test_an_export_names_envelopes_and_what_is_hidden(tmp_path: Path):
+    """SolidWorks writes envelopes into a model file and leaves out what is hidden, except the hidden bodies of a part in Parasolid."""
+
+    def envelope(sw):
+        doc = sw.active("assembly")
+        assert sw.cast(doc.Extension, "IModelDocExtension").SelectByID2(f"room-1@{doc.GetTitle().removesuffix('.SLDASM')}", "COMPONENT", 0, 0, 0, False, 0, None, 0)
+        return sw.assembly(doc).CompConfigProperties5(sw.C.swComponentFullyResolved, sw.C.swComponentRigidSolving, True, False, "", True, True)
+
+    async def body(c: Session):
+        await block(c, 20, 20, 20)
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [100, 0], "corner2": [120, 20]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=40, merge=False)
+        await c.call("save_document", path="two.sldprt")
+        assert "warning" not in await c.call("export", path="two.step")
+        tall = next(b["name"] for b in (await c.call("list_bodies"))["bodies"] if b["volume_mm3"] > 10000)
+        raw(lambda sw: next(b for b in sw.cast_all(sw.part(sw.active("part")).GetBodies2(0, False), "IBody2") if b.Name == tall).HideBody(True))
+        for name, hidden in (("shown.step", True), ("all.x_t", False)):
+            out = await c.call("export", path=name)
+            assert (f"Hidden and so not in the file: {tall}." if hidden else f"The file also has what is hidden: {tall}.") in out["warning"], out
+            assert (await imported_box(c, name))["size"] == pytest.approx([20, 20, 20] if hidden else [120, 40, 20], abs=0.01)
+        await c.call("save_document")
+        await block(c, 300, 200, 100)
+        await c.call("save_document", path="room.sldprt")
+        await block(c, 10, 10, 10)
+        await c.call("save_document", path="pin.sldprt")
+        await c.call("new_document", kind="assembly")
+        for name in ("two", "room", "pin"):
+            await c.call("insert_component", path=f"{name}.sldprt")
+        await c.call("save_document", path="cell.sldasm")
+        raw(envelope)
+        await c.call("edit_component", components=["pin-1"], action="hide")
+        for name in ("cell.step", "cell.stl", "cell.wrl"):
+            out = await c.call("export", path=name)
+            assert "The file also has room-1: an envelope" in out["warning"] and f"not in the file: pin-1, {tall} in two-1." in out["warning"], out
+            assert name != "cell.wrl" or "size_mm" not in out, out
+        assert max(stl_size(tmp_path / "cell.stl")) >= 300
+        await c.call("edit_component", components=["room-1"], action="hide")
+        out = await c.call("export", path="cell.stl")
+        assert "room-1" not in out["warning"] and stl_size(tmp_path / "cell.stl") == pytest.approx([20, 20, 20], abs=0.01), out
+
+    run(tmp_path, body)

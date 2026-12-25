@@ -663,8 +663,8 @@ def test_low_memory_is_reported_with_results_and_errors(monkeypatch, tmp_path: P
         loaded()
 
 
-def test_memory_left_is_a_plausible_amount():
-    left = com.memory_left()
+def test_memory_left_is_a_plausible_amount(memory_left=com.memory_left):  # conftest.py puts another in its place
+    left = memory_left()
     assert left is None or 0 < left < 100_000
 
 

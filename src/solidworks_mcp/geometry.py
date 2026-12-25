@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -368,6 +368,13 @@ class Ref:
             raise SwError(f"Could not select {self.label}.")
 
 
+def pick_feature(doc: Any, feat: Any) -> None:
+    """Select this feature and nothing else. The cross break of a sheet does not take part in Select2, only its name does."""
+    doc.ClearSelection2(True)
+    if not feat.Select2(False, 0) and feat.GetTypeName2() == "CrossBreak":
+        doc.Extension.SelectByID2(feat.Name, "CROSSBREAK", 0, 0, 0, False, 0, None, 0)
+
+
 def feature_by_name(doc: Any, name: str) -> Any:
     kind = doc_kind(doc)
     if kind == "part":
@@ -385,6 +392,23 @@ def iter_features(doc: Any):
     while f is not None:
         yield f
         f = SW.cast(f.GetNextFeature(), "IFeature")
+
+
+def _parts_of(feature: Any) -> Iterator[Any]:
+    sub = SW.cast(feature.GetFirstSubFeature(), "IFeature")
+    while sub is not None:
+        yield sub
+        sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
+
+
+def tree_features(doc: Any) -> Iterator[Any]:
+    """iter_features with the weld beads of a part in the place of their folder: they stand two levels below it, sorted by size."""
+    for f in iter_features(doc):
+        if f.GetTypeName2() == "CosmeticWeldCutList":
+            for size in _parts_of(f):
+                yield from _parts_of(size)
+        else:
+            yield f
 
 
 def mates(doc: Any) -> list[Any]:

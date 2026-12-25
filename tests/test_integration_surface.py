@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import pytest
+import step_files as sf
 from live import Session, needs_solidworks, run
 
 pytestmark = pytest.mark.integration
@@ -269,8 +270,16 @@ def test_more_surfaces(tmp_path: Path):
     async def body(c: Session):
         await c.call("new_document", kind="part")
         try:
-            await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [40, 30]}, {"type": "circle", "center": [0, 0], "radius": 5})
-            sheet = (await c.call("surface", kind="planar"))["surfaces"][0]
+            await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [40, 30]}, {"type": "circle", "center": [0, 0], "radius": 5},
+                          {"type": "circle", "center": [12, 0], "radius": 3}, {"type": "center_rectangle", "center": [-12, 0], "size": [6, 4]})
+            await c.call("surface", kind="planar")
+            before = await tree(c)
+            assert "not on the outer rim" in await c.fails("surface", kind="untrim", edges=["edge@20,0,0"])
+            assert "edge@20,0,0 is still an edge" in await c.fails("surface", kind="untrim", edges=["edge@20,0,0", "edge@15,0,0"])
+            assert await tree(c) == before
+            await c.call("surface", kind="untrim", edges=["edge@15,0,0"])  # below, one side of a square hole stands for all four
+            assert (await c.call("surface", kind="untrim", edges=["edge@-12,0,2"]))["area_mm2"] == pytest.approx(1200 - 25 * math.pi, abs=1e-3)
+            sheet = (await c.call("list_bodies"))["surfaces"][0]["name"]
             out = await c.call("surface", kind="untrim", body=f"body:{sheet}")
             assert out["area_mm2"] == pytest.approx(1200)
             before = await tree(c)
@@ -288,6 +297,7 @@ def test_more_surfaces(tmp_path: Path):
         try:
             await block(c, 60, 40, 20)
             assert "belongs to a solid" in await c.fails("surface", kind="extend", edges=["edge@30,20,0"], distance=5)
+            assert "delete_faces takes holes out" in await c.fails("surface", kind="untrim", edges=["edge@30,20,0"])
             net = await c.call("surface", kind="boundary", profiles=["edge@0,20,20", "edge@0,20,-20"], profiles2=["edge@30,20,0", "edge@-30,20,0"])
             assert net["area_mm2"] == pytest.approx(2400)
             before = await tree(c)
@@ -302,6 +312,59 @@ def test_more_surfaces(tmp_path: Path):
             out = await c.call("replace_face", faces=["face@0,20,0"], surface=f"body:{skin}")
             under = 30 * math.sqrt(r**2 - 900) + r**2 * math.asin(30 / r) - 65 * 60  # area below the arc, 60 wide
             assert out["volume_mm3"] == pytest.approx(under * 40, rel=1e-6)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_tray_is_formed_round_a_part(tmp_path: Path):
+    """A block 30 x 20 pressed 10 mm through a sheet 2 mm thick, with a gap and a wall, to either side, and only cut through it."""
+    a, b, sheet = 30, 20, 100 * 80 * 2
+
+    def cup(gap: float, wall: float, deep: float) -> float:
+        """The volume of the sheet with a cup of that depth below it."""
+        inner, outer = (a + 2 * gap) * (b + 2 * gap), (a + 2 * gap + 2 * wall) * (b + 2 * gap + 2 * wall)
+        return sheet - inner * 2 + outer * (deep + gap + wall) - inner * (deep + gap)
+
+    sf.write(tmp_path / "sheet.step", sf.box(100, 80, 2))
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            tray = (await block(c, 100, 80, 2))["feature"]
+            on = (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=-10))["feature"]
+            await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [a, b]}, on=f"plane:{on}")
+            tool = (await c.call("extrude", depth=15, merge=False))["feature"]
+            made = {"target": tray, "tool_face": "face@0,-10,0", "clearance": 1, "thickness": 2}
+            before = await tree(c)
+            assert "to stay inside its outline" in await c.fails("indent", **made | {"thickness": 30})  # its wall reaches 41 mm from the middle, the sheet 40
+            assert "both sides of it" in await c.fails("indent", **made | {"tool_face": "face@15,-5,0"})
+            assert "belongs to" in await c.fails("indent", **made | {"tool_face": "face@40,2,0"})
+            assert "wall thickness" in await c.fails("indent", **made | {"thickness": 0})
+            assert await tree(c) == before
+            for face, deep, args in (("face@0,-10,0", 10, {}), ("face@0,5,0", 3, {}), ("face@0,-10,0", 10, {"clearance": 0, "thickness": 1.5})):
+                out = await c.call("indent", **made | {"tool_face": face} | args)
+                assert out["body_volume_mm3"] == pytest.approx(cup(args.get("clearance", 1), args.get("thickness", 2), deep)) and out["clearance_mm"] == args.get("clearance", 1)
+                await c.call("feature_action", action="delete", features=[out["feature"]])
+            out = await c.call("indent", target=tray, tool_face="face@0,-10,0", clearance=1, cut=True)
+            assert out["body_volume_mm3"] == pytest.approx(sheet - 32 * 22 * 2) and set(out["dimensions"]) == {"clearance"}
+            await c.call("feature_action", action="delete", features=[out["feature"]])
+            out = await c.call("indent", **made)
+            await c.call("set_dimensions", values={out["dimensions"]["clearance"]: 2, out["dimensions"]["thickness"]: 3})
+            now = await solids(c)
+            assert now[out["feature"]] == pytest.approx(cup(2, 3, 10)) and now[tool] == pytest.approx(a * b * 15)
+            await c.call("delete_body", bodies=[out["tool"]])
+            assert (await c.call("check_geometry"))["ok"] and list(await solids(c)) != [tool]
+        finally:
+            await c.call("close_document")
+        await c.call("import_file", path="sheet.step")  # a body from a file keeps its name when it is formed
+        try:
+            (sheet_name,) = await solids(c)
+            await outline(c, {"type": "center_rectangle", "center": [50, 40], "size": [a, b]}, on="plane:Front")
+            await c.call("extrude", depth=15, start_offset=-10, merge=False)
+            out = await c.call("indent", target=sheet_name, tool_face="face@50,40,-9.7", clearance=1, thickness=2)  # 0.3 mm inside the block
+            assert out["body"] == f"body:{sheet_name}" and out["body_volume_mm3"] == pytest.approx(cup(1, 2, 10))
         finally:
             await c.call("close_document")
 

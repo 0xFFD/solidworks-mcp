@@ -368,20 +368,18 @@ def _loops(ends: list[tuple | None]) -> list[list[int]]:
     return out
 
 
-def _span(edge: Any) -> tuple[Any, float, float]:
-    """The curve of an edge, and the parameters it lies between there. Of an edge that runs against its curve SolidWorks gives
-    them with the other sign."""
-    curve, prm = SW.cast(edge.GetCurve(), "ICurve"), SW.cast(edge.GetCurveParams3(), "ICurveParamData")
-    a, b = prm.UMinValue, prm.UMaxValue
-    at = list(curve.Evaluate2(a, 0))[:3]
-    return (curve, a, b) if min(math.dist(at, list(p)[:3]) for p in (prm.StartPoint, prm.EndPoint)) < 1e-6 else (curve, -b, -a)
+def _span(edge: Any) -> tuple[float, float]:
+    """The parameters an edge lies between, for its own Evaluate2. The curve under it can count them the other way round or from
+    another start, and then answers with points beside the edge."""
+    prm = SW.cast(edge.GetCurveParams3(), "ICurveParamData")
+    return prm.UMinValue, prm.UMaxValue
 
 
 def _edge_points(edge: Any) -> list[Vec]:
     """Points along an edge, metres: enough to say how far it spreads."""
     if edge.GetStartVertex() is None:  # closed: the edge is its whole curve
-        curve, a, b = _span(edge)
-        return [list(curve.Evaluate2(a + (b - a) * k / 16, 0))[:3] for k in range(16)]
+        a, b = _span(edge)
+        return [list(edge.Evaluate2(a + (b - a) * k / 16, 0))[:3] for k in range(16)]
     info = g.edge_info(edge, 0)
     return [[mm(c) for c in info[k]] for k in ("start", "mid", "end")]
 
@@ -923,9 +921,9 @@ def _round_heights(centre: Vec, axis: Vec, radius: float, thick: float, up: Vec)
 
 def _curve_heights(edge: Any, up: Vec) -> list[float]:
     """Where a curved edge is level (the rim of a hole in a round wall)."""
-    curve, a, b = _span(edge)
+    a, b = _span(edge)
     closed, n = edge.GetStartVertex() is None, 24
-    high = lambda t: _dot(list(curve.Evaluate2(a + (b - a) * (t % 1.0 if closed else min(max(t, 0.0), 1.0)), 0))[:3], up)  # noqa: E731
+    high = lambda t: _dot(list(edge.Evaluate2(a + (b - a) * (t % 1.0 if closed else min(max(t, 0.0), 1.0)), 0))[:3], up)  # noqa: E731
     seen = [high(k / n) for k in range(n if closed else n + 1)]
     out = []
     for k in range(n) if closed else range(1, n):
@@ -1249,7 +1247,7 @@ def _boundary(doc: Any, one: list[str], two: list[str]) -> None:
     fm.InsertNetBlend2(2, len(one), len(two), False, 0.0001, False, True, True, True, False, -1.0, -1.0, False, -1, False, False, -1.0, False, -1.0, True, False)
 
 
-def _sheet_edges(doc: Any, refs: list[str]) -> list[g.Ref]:
+def _sheet_edges(doc: Any, refs: list[str], what: str) -> list[g.Ref]:
     """Open edges of surface bodies."""
     out = []
     for r in refs:
@@ -1257,7 +1255,7 @@ def _sheet_edges(doc: Any, refs: list[str]) -> list[g.Ref]:
         if ref.kind != "edge":
             raise SwError(f"{r} is not an edge.")
         if SW.cast(ref.obj.GetBody(), "IBody2").GetType() != SW.C.swSheetBody:
-            raise SwError(f"{r} belongs to a solid; extend works on the open edges of a surface body.")
+            raise SwError(f"{r} belongs to a solid; {what} works on the open edges of a surface body." + (" delete_faces takes holes out of a solid." if what == "untrim" else ""))
         if len([f for f in ref.obj.GetTwoAdjacentFaces2() or () if f is not None]) != 1:
             raise SwError(f"{r} lies inside the surface, not on its rim.")
         out.append(ref)
@@ -1313,18 +1311,28 @@ def more_surface(doc: Any, kind: str, profiles: list[str], distance: float, reve
         raise SwError("A boundary surface needs two or more curves in profiles, and two or more in profiles2 if any.")
     if kind == "sweep" and (len(profiles) != 1 or not path):
         raise SwError("A swept surface needs one profile and a path.")
-    if kind == "untrim" and not body:
-        raise SwError("untrim needs the surface body as body='body:Name'.")
+    if kind == "untrim" and bool(body) == bool(edges):
+        raise SwError("untrim needs the surface body as body='body:Name' to close all its holes, or one edge of each hole to close as edges=['edge@x,y,z'], and not both.")
     fm = doc.FeatureManager
     areas, before = _areas(doc), _last_feature(doc).Name
     with _one_feature(doc):
         if kind == "extend":
-            rim = _sheet_edges(doc, edges)
+            rim = _sheet_edges(doc, edges, "extend")
             doc.ClearSelection2(True)
             for r in rim:
                 r.select(doc, mark=1)
             doc.InsertExtendSurface(direction != "curved", 0, mm(distance))
             hint = "The surface may not go on that far without running into itself."
+        elif kind == "untrim" and edges:
+            rim = _sheet_edges(doc, edges, "untrim")
+            if len({SW.cast(r.obj.GetBody(), "IBody2").Name for r in rim}) > 1:
+                raise SwError("The edges belong to several surface bodies; close the holes of one body at a time.")
+            at = [_marks(r.obj)[1][0] for r in rim]
+            doc.ClearSelection2(True)
+            for r in rim:
+                r.select(doc)
+            fm.InsertDeleteHoleForSurface()
+            hint = "The edges must be on the rim of a hole, not on the outer rim of the surface; fill_surface closes openings that SolidWorks does not take for a hole."
         elif kind == "untrim":
             sheet = _body(doc, body)
             if sheet.GetType() != SW.C.swSheetBody:
@@ -1352,6 +1360,10 @@ def more_surface(doc: Any, kind: str, profiles: list[str], distance: float, reve
         changed = [n for n, a in now.items() if abs(a - areas.get(n, 0.0)) > 1e-3]
         if len(changed) != 1:
             raise SwError(f"The {kind} surface did not come out as one body." if changed else f"The {kind} surface changed nothing. {hint}")
+        if kind == "untrim" and edges:  # an edge of the outer rim beside one of a hole is passed over without a word
+            left = SW.cast_all(next(b for b in g.surface_bodies(doc) if b.Name == changed[0]).GetEdges() or (), "IEdge")
+            if still := next((e for e, p in zip(edges, at) if any(_to(x, p) < 1e-7 for x in left)), None):
+                raise SwError(f"{still} is still an edge of the surface, so nothing was changed. {hint}")
         out.update(body=f"body:{changed[0]}", area_mm2=now[changed[0]], surfaces=list(now))
     return out
 
@@ -1405,15 +1417,15 @@ _KINK = 1.0  # degrees that still count as smooth
 
 
 def _to(face: Any, p: Vec) -> float:
-    """How far a point is from a face, metres."""
+    """How far a point is from a face or an edge, metres."""
     q = face.GetClosestPointOn(*p)
     return math.inf if q is None else math.dist(p, list(q)[:3])
 
 
 def _marks(edge: Any) -> list[tuple[Vec, Vec]]:
     """Three points inside an edge, with its direction there."""
-    curve, a, b = _span(edge)
-    at = [list(curve.Evaluate2(a + (b - a) * k / 4, 1)) for k in (1, 2, 3)]
+    a, b = _span(edge)
+    at = [list(edge.Evaluate2(a + (b - a) * k / 4, 1)) for k in (1, 2, 3)]
     return [(v[:3], v[3:6]) for v in at]
 
 

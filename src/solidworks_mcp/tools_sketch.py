@@ -61,11 +61,12 @@ def active_sketch(doc: Any) -> Any:
 
 def sketch_name(doc: Any, sketch: Any) -> str:
     """Feature name of an ISketch (an ISketch does not expose IFeature through QueryInterface)."""
-    feats = [f for f in g.iter_features(doc) if f.GetTypeName2() in ("ProfileFeature", "3DProfileFeature")]
-    for f in reversed(feats):
-        if SW.app.IsSame(f.GetSpecificFeature2(), sketch) == 1:
-            return f.Name
-    return feats[-1].Name if feats else "?"
+    kinds = ("ProfileFeature", "3DProfileFeature")
+    same = lambda f: SW.app.IsSame(f.GetSpecificFeature2(), sketch) == 1
+    feats = [f for f in g.iter_features(doc) if f.GetTypeName2() in kinds]
+    if (found := next((f for f in reversed(feats) if same(f)), None)) is None:  # those of a wizard hole stand only below it
+        found = next((s for f in g.iter_features(doc) for s in g._parts_of(f) if s.GetTypeName2() in kinds and same(s)), feats[-1] if feats else None)
+    return found.Name if found is not None else "?"
 
 
 def last_sketch(doc: Any) -> str:
@@ -1230,6 +1231,20 @@ def sketch(
     return {"sketch": sketch_name(doc, sk), "added": created, "status": sketch_status(sk)}
 
 
+def _fully_define(doc: Any, scheme: str = "baseline") -> bool:
+    """Add relations and dimensions to the open sketch; whether they are taken from its origin."""
+    rel = 0
+    for n in ("Coincident", "Colinear", "Concentric", "Equal", "Horizontal", "Midpoint", "Parallel", "Perpendicular", "Tangent", "Vertical"):
+        rel |= getattr(SW.C, f"swSketchFullyDefineRelationType_{n}")
+    sch = {"chain": 0, "baseline": 1, "ordinate": 2}[scheme]
+    doc.ClearSelection2(True)
+    # the sketch origin is the datum for both directions (selection mark 6)
+    datum = _select_origin(doc, False, 6)
+    doc.SketchManager.FullyDefineSketch(True, True, rel, True, sch, None, sch, None, 1, 1)
+    doc.ClearSelection2(True)
+    return datum
+
+
 @tool(WRITES)
 def finish_sketch(
     fully_define: Annotated[bool, Field(description="Add relations and dimensions so the sketch is fully defined (good practice for released parts; the dimensions also appear in drawings).")] = False,
@@ -1243,19 +1258,10 @@ def finish_sketch(
     doc = SW.active()
     sk = active_sketch(doc)
     name = sketch_name(doc, sk)
-    C = SW.C
     note = None
     is3d = bool(sk.Is3D())
     if fully_define:
-        rel = 0
-        for n in ("Coincident", "Colinear", "Concentric", "Equal", "Horizontal", "Midpoint", "Parallel", "Perpendicular", "Tangent", "Vertical"):
-            rel |= getattr(C, f"swSketchFullyDefineRelationType_{n}")
-        sch = {"chain": 0, "baseline": 1, "ordinate": 2}[scheme]
-        doc.ClearSelection2(True)
-        # the sketch origin is the datum for both directions (selection mark 6)
-        datum = _select_origin(doc, False, 6)
-        doc.SketchManager.FullyDefineSketch(True, True, rel, True, sch, None, sch, None, 1, 1)
-        doc.ClearSelection2(True)
+        datum = _fully_define(doc, scheme)
         if sketch_status(sk) != "fully_defined":
             note = ("fully_define works on 2D sketches; define a 3D sketch with modify_sketch: relations along_x/along_y/along_z and dimensions." if is3d
                     else "SolidWorks could not fully define every entity; check the sketch in SolidWorks." if datum
@@ -1277,7 +1283,7 @@ def finish_sketch(
         out["check"] = faults
     if built:
         SW.rebuild(doc)
-        if failed := {f.Name: err for f in g.iter_features(doc) if (err := feature_error(f))}:
+        if failed := {f.Name: err for f in g.tree_features(doc) if (err := feature_error(f))}:
             out["rebuild_errors"] = failed
         if doc_kind(doc) == "part" and (vol := _volume(doc)) is not None:
             out["volume_mm3"] = vol

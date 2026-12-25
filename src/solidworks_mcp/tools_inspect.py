@@ -15,7 +15,7 @@ from mcp.server.mcpserver import Image
 from pydantic import Field
 
 from . import geometry as g
-from . import shapes, tables
+from . import heal, shapes, tables
 from .com import SW, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
@@ -34,7 +34,7 @@ def rebuild_errors(doc: Any) -> list[dict]:
     """Features with rebuild errors or warnings, including the mates of an assembly: they are not in the tree itself, and
     their group only says that something in it is wrong."""
     feats = []
-    for f in g.iter_features(doc):
+    for f in g.tree_features(doc):
         if f.GetTypeName2() != "MateGroup":
             feats.append(f)
         elif feature_error(f):
@@ -49,7 +49,7 @@ def list_features(include_reference: Annotated[bool, Field(description="Include 
     doc = SW.active()
     rows = []
     errors = 0
-    for f in g.iter_features(doc):
+    for f in g.tree_features(doc):
         t = f.GetTypeName2()
         if t == "MateGroup" and feature_error(f):
             bad = [{"name": m.Name, "type": m.GetTypeName2(), "rebuild": e} for m in g.mates(doc) if (e := feature_error(m))]
@@ -367,8 +367,7 @@ def feature_action(
             if f is None:  # it went with a feature deleted before it
                 done.append(n)
                 continue
-            doc.ClearSelection2(True)
-            f.Select2(False, 0)
+            g.pick_feature(doc, f)
             if not doc.Extension.DeleteSelection2(C.swDelete_Absorbed):
                 raise failed(f"Could not delete {n}.")
         else:
@@ -552,7 +551,8 @@ def _annotation_marks(found: Any) -> dict[str, tuple]:
 def undo(steps: Annotated[int, Field(ge=1, le=50, description="How many steps to take back. A tool call can be several of them, or none: the result says what went.")] = 1) -> dict:
     """Undo the last operations in a part, or the last annotations in a drawing. SolidWorks keeps no step for a datum, a custom
     property, a new view, what is drawn in a sketch that is still open, nor for components, mates and moves in an assembly:
-    undo then takes back what came before that, or nothing. Take those back with feature_action(action='delete'), modify_sketch
+    undo then takes back what came before that, or nothing. A whole import made into features (convert_to_features) does not
+    come back either, and deleting those features leaves nothing: go back to the saved file. Take those back with feature_action(action='delete'), modify_sketch
     or edit_component."""
     doc = SW.active()
     before = _undo_marks(doc)
@@ -827,21 +827,14 @@ def _spans(bodies: list[tuple[Any, g.Placement | None]], way: list[float]) -> li
 
 @tool(READ_ONLY)
 def check_geometry() -> dict:
-    """Validate the solid bodies, hidden ones included (faults such as bad faces, gaps or self-intersections), and
-    the rebuild state. Run before release or export."""
+    """Validate the bodies, hidden ones included, and the rebuild state. Run before release or export, and after an import.
+    Faults such as bad faces or self-intersections come in words with their place ('face@x,y,z'). Surface bodies are listed
+    with their openings, as edges for fill_surface or surface(kind='untrim'). Of an import `gaps` names the edges whose faces
+    do not meet, the widest first; one that brought open surfaces and no solid is not ok, and `hint` tells of those beside a solid."""
     doc = SW.active("part")
-    bodies = g.bodies(doc, hidden=True)
-    report = []
-    for b in bodies:
-        fe = SW.cast(b.Check3, "IFaultEntity")
-        n = fe.Count if fe is not None else 0
-        row = {"body": b.Name, "faults": n, **({} if b.Visible else {"hidden": True})}
-        if n:
-            row["codes"] = [fe.ErrorCode(i) for i in range(min(n, 20))]
-        report.append(row)
+    solids, surfaces, sound, more = heal.report(doc)
     errs = rebuild_errors(doc)
-    ok = all(r["faults"] == 0 for r in report) and not errs
-    return {"ok": ok, "solid_bodies": len(bodies), "bodies": report, "rebuild_errors": errs}
+    return {"ok": sound and not errs, "solid_bodies": len(solids), "bodies": solids, **({"surfaces": surfaces} if surfaces else {}), "rebuild_errors": errs, **more}
 
 
 @tool(READ_ONLY)
@@ -1449,7 +1442,7 @@ def _model_column(doc: Any, column: tables.Column, seen: dict[str, list[str]] | 
             return tables.Column("component", part)
         if g.feature_by_name(doc, name) is None:
             mates = lambda: [m.Name for m in g.mates(doc)] if doc_kind(doc) == "assembly" else []
-            names = there("features", lambda: [f.Name for f in g.iter_features(doc) if f.GetTypeName2() not in _HIDDEN_TYPES] + mates())
+            names = there("features", lambda: [f.Name for f in g.tree_features(doc) if f.GetTypeName2() not in _HIDDEN_TYPES] + mates())
             name = next((n for n in names if n.lower() == column.name.lower()), None)
             if name is None:
                 raise named([*(re.sub(r"-(\d+)$", r"<\1>", p) for p in parts), *names], "feature")
@@ -1632,7 +1625,7 @@ def _telling_columns(doc: Any, names: list[str]) -> list[tables.Column]:
     out += [c for c in sizes if differs(c)] or sizes
     parts = _component_names(doc)
     out += [c for c in (Column("component", n) for n in parts) if differs(c)]
-    out += [c for f in g.iter_features(doc) if f.GetTypeName2() not in _HIDDEN_TYPES and f.Name not in parts and g.feature_by_name(doc, f.Name) is not None and differs(c := Column("state", f.Name))]
+    out += [c for f in g.tree_features(doc) if f.GetTypeName2() not in _HIDDEN_TYPES and f.Name not in parts and g.feature_by_name(doc, f.Name) is not None and differs(c := Column("state", f.Name))]
     for mate, idle in _idle_mates(doc).items():
         read = _cell_reader(doc, mate)
         if len({read(n) for n in names if n not in idle}) > 1:

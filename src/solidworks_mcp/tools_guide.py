@@ -363,7 +363,8 @@ FEATURES
   planes and axes. broken_later in its result names later features that the change broke.
 
 BODIES AND SURFACES
-- list_bodies, combine, move_body, split_body, delete_body; 'body:Name' names one.
+- list_bodies, combine, move_body, split_body, delete_body; 'body:Name' names one. indent presses one body into another with an even
+  clearance and wall (inserts, blisters).
 - surface (extrude, revolve, loft, boundary, sweep, offset, planar, ruled, extend, untrim), trim_surface, fill_surface, knit_surfaces
   (into a solid when closed), thicken (skins), replace_face (put a face of a solid on a surface).
 - mould_split: core and cavity blocks for moulds and layup tools: flat, along a parting surface, or parting='auto' to find the parting

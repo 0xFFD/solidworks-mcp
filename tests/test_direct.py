@@ -586,7 +586,7 @@ def imported(monkeypatch):
         monkeypatch.setattr(tc.g, "resolve", lambda doc, ref: geometry.Ref(b.faces[int(ref[5:].split(",")[0])].obj, "face", ref) if ref.startswith("face@")
                             else geometry.Ref(SimpleNamespace(GetClosestPointOn=lambda *p: p), "edge", ref))
         monkeypatch.setattr(tc.g, "feature_by_name", lambda doc, name: SimpleNamespace(
-            Name=name, GetTypeName2=lambda: "ICE" if name.startswith("Extrude") else "HoleWzd", GetDefinition=lambda: SimpleNamespace(GetEndCondition=lambda forward: ends[name])))
+            Name=name, GetTypeName2=lambda: "ICE" if name.startswith("Extrude") else "HoleWzd", GetDefinition=lambda: SimpleNamespace(GetEndCondition=lambda forward: ends[name], EndCondition=ends[name])))
         monkeypatch.setattr(tc, "_dims_of", lambda f: [{"name": f"D1@{f.Name}@Part1.Part", "value": 6.6}])  # whatever the end is
         monkeypatch.setattr(tc, "_volume", lambda doc: state["volume"])
         monkeypatch.setattr(tc, "_or_nothing", or_nothing)
@@ -598,6 +598,21 @@ def imported(monkeypatch):
         return SimpleNamespace(log=log, undone=undone, calls=lambda *names: [c for c in log if c[0] in names], tree=doc, sw=sw)
 
     return install
+
+
+@pytest.mark.parametrize("measures, dims, end, kept", [
+    ({"HoleDiameter": 0, "ThruHoleDepth": 0.012}, {"Thru Hole Dia.": 8.0, "Thru Hole Depth": 12.0}, "swEndCondThroughAll", ["Thru Hole Dia."]),
+    ({"Depth": 0.028}, {"Diameter": 6.6, "Depth": 28.0, "C-Bore Diameter": 11.0, "C-Bore Depth": 6.4}, "swEndCondThroughAll", ["Diameter", "C-Bore Diameter", "C-Bore Depth"]),
+    ({"HoleDepth": 0.01}, {"Hole Dia.": 6.0, "Hole Depth": 10.0}, "swEndCondBlind", ["Hole Dia.", "Hole Depth"]),
+])
+def test_the_depth_of_a_hole_that_goes_through_is_no_dimension_of_it(monkeypatch, measures, dims, end, kept):
+    """SolidWorks lists one, takes another value for it and changes nothing."""
+    sw = FakeSW()
+    monkeypatch.setattr(tc, "SW", sw)
+    monkeypatch.setattr(tf, "SW", sw)
+    monkeypatch.setattr(tc, "_dims_of", lambda f: [{"name": f"{n}@Sketch2@Part1.Part", "value": v} for n, v in dims.items()])
+    hole = SimpleNamespace(GetTypeName2=lambda: "HoleWzd", GetDefinition=lambda: SimpleNamespace(EndCondition=end, **measures))
+    assert [d["name"].partition("@")[0] for d in tc._dimensions(hole)] == kept
 
 
 def test_one_face_takes_all_holes_of_its_size(imported):

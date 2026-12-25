@@ -180,6 +180,228 @@ def test_fillets_and_pockets_of_an_import_become_features(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_a_whole_plate_becomes_features(tmp_path: Path):
+    """FeatureWorks reads a STEP file with the usual things in it. The part stays the same shape, with the datum on its new face,
+    and its length, a pocket and a counterbore then follow their dimensions."""
+
+    async def body(c: Session):
+        cyl = lambda d, h: math.pi / 4 * d**2 * h  # noqa: E731
+        corner = 1 - math.pi / 4  # what a round corner of radius 1 leaves out of the square
+        await c.call("new_document", kind="part")
+        await block(c, 100, 60, 20)
+        await c.call("hole", size="Ø8.0", positions=[[-40, 20, 20], [40, 20, 20]])
+        await c.call("hole", size="Ø6.0", positions=[[-40, 20, -20]], depth=10)
+        await c.call("hole", size="M6", kind="counterbore", positions=[[40, 20, -20]])
+        await outline(c, {"type": "rounded_rectangle", "corner1": [-15, 20, -10], "corner2": [15, 20, 10], "radius": 4}, on="face@0,20,0", coords="model")
+        await c.call("extrude", cut=True, depth=6)
+        await outline(c, {"type": "circle", "center": [0, 0], "radius": 8}, on="face@0,0,0")
+        await c.call("extrude", depth=8)
+        await c.call("fillet", radius=6, edges=[f"edge@{x},10,{z}" for x in (-50, 50) for z in (-30, 30)])
+        await c.call("chamfer", distance=1, edges=["edge@0,20,30"])  # it goes on round the corners
+        pocket = 30 * 20 - 4 * corner * 16
+        rim = 0.5 * (2 * 88 + 2 * 48 + 2 * math.pi * (6 - 1 / 3))
+        v = 120000 - 2 * cyl(8, 20) - drilled(6, 10) - cyl(11, 6.4) - cyl(6.6, 13.6) - 6 * pocket + cyl(16, 8) - 4 * corner * 36 * 20 - rim
+        await imported(c)
+        try:
+            await c.call("add_datum", face="face@0,20,25", label="A")
+            assert await volume(c) == pytest.approx(v, abs=0.01)
+            out = await c.call("convert_to_features")
+            assert out["after"]["volume_mm3"] == pytest.approx(v, abs=0.01) and out["after"]["size_mm"] == out["before"]["size_mm"] == [100, 28, 60]
+            assert not {"left_as_import", "not_fully_defined", "dangling"} & set(out) and "no longer follows its file (part.step<1>)" in out["note"]
+            rows = {r["feature"]: r for r in out["converted"]}
+            assert {"Ø8 Hole1", "Ø6 Hole1", "Counterbore 6.6 x 11 x 6.4 Hole1"} <= set(rows) and rows["Ø8 Hole1"]["count"] == 2
+            assert not [n for n in rows["Ø8 Hole1"]["dimensions"] if "Depth" in n] and 10 in rows["Ø6 Hole1"]["dimensions"].values()  # nothing follows the depth of a through hole
+            await c.call("rebuild", force=True)
+            assert await volume(c) == pytest.approx(v, abs=0.01)
+            assert sorted(r["type"] for r in rows.values()).count("Fillet") == 2 and [r["dimensions"] for r in rows.values() if r["type"] == "Chamfer"][0].popitem()[1] in (1, 45)
+            assert (await c.call("list_features"))["rebuild_errors"] == 0
+
+            async def change(feature: str, was: float, to: float) -> float:
+                """The first dimension of a feature with this value gets another; what the volume gains."""
+                name = next(n for n, x in rows[feature]["dimensions"].items() if x == was and "@Plane" not in n)
+                before = await volume(c)
+                await c.call("set_dimensions", values={name: to})
+                return await volume(c) - before
+
+            cut = next(n for n, r in rows.items() if r["type"] == "ICE")
+            assert await change(cut, 6, 8) == pytest.approx(-2 * pocket, abs=0.01)
+            assert await change("Counterbore 6.6 x 11 x 6.4 Hole1", 6.4, 8) == pytest.approx(-1.6 * (cyl(11, 1) - cyl(6.6, 1)), abs=0.01)
+            base = next(n for n, r in rows.items() if r["type"] == "Extrusion")
+            assert await change(base, 50, 60) == pytest.approx(10 * 60 * 20 - 2 * 10 * 0.5, abs=0.01)  # one end goes out, the edges with it
+            assert (await c.call("list_features"))["rebuild_errors"] == 0
+            assert "its features already" in await c.fails("convert_to_features")
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_a_turned_part_and_what_stays_an_import(tmp_path: Path):
+    """A shaft becomes one revolve whose diameters can be set; of a loft with a hole only the hole is read, and the rest is told."""
+
+    async def body(c: Session):
+        async def again(name: str) -> None:  # Parasolid has no link to its file
+            await c.call("export", path=name)
+            await c.call("close_document", save=False)
+            await c.call("import_file", path=name)
+
+        await c.call("new_document", kind="part")
+        points = [[0, 0], [10, 0], [10, 30], [15, 30], [15, 50], [8, 50], [8, 75], [0, 75]]
+        await outline(c, {"type": "polyline", "points": points, "closed": True}, {"type": "centerline", "from": [0, 0], "to": [0, 75]}, on="plane:Front")
+        await c.call("revolve")
+        await c.call("chamfer", distance=1, edges=["edge@0,0,10", "edge@0,75,8"])
+        v = math.pi * (10**2 * 30 + 15**2 * 20 + 8**2 * 25) - math.pi * (10 - 1 / 3 + 8 - 1 / 3)
+        await again("shaft.x_t")
+        try:
+            out = await c.call("convert_to_features")
+            assert [r["type"] for r in out["converted"]] == ["Revolution", "Chamfer"] and out["after"]["volume_mm3"] == pytest.approx(v, abs=0.01) and "note" not in out
+            name = next(n for n, x in out["converted"][0]["dimensions"].items() if x == 15)
+            await c.call("set_dimensions", values={name: 20})
+            assert await volume(c) == pytest.approx(v + math.pi * (20**2 - 15**2) * 20, abs=0.02)
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        base = await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [40, 30]})
+        plane = (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=30))["feature"]
+        top = await outline(c, {"type": "ellipse", "center": [0, 0], "radius_x": 12, "radius_y": 8}, on=f"plane:{plane}")
+        await c.call("loft", profiles=[base, top])
+        await c.call("hole", size="Ø6.0", positions=[[0, 30, 0]])
+        await again("loft.x_t")
+        try:
+            v = await volume(c)
+            out = await c.call("convert_to_features")
+            assert [r["feature"] for r in out["converted"]] == ["Ø6 Hole1"] and out["left_as_import"]["faces"] == 6 and out["left_as_import"]["surfaces"]["free-form"] == 4
+            assert await volume(c) == pytest.approx(v, abs=0.01)
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_a_shape_that_does_not_come_out_is_put_back(tmp_path: Path):
+    """An outline that is not quite square keeps its shape at the cost of its dimensions, also when everything is built again, and the
+    other outlines have theirs. Of a wing section FeatureWorks makes a much thicker one and calls that a success: the import is there
+    again, with its datum."""
+
+    async def body(c: Session):
+        async def again(name: str) -> None:
+            await c.call("export", path=name)
+            await c.call("close_document", save=False)
+            await c.call("import_file", path=name)
+
+        await c.call("new_document", kind="part")
+        await outline(c, {"type": "polyline", "points": [[0, 0], [80, 0.003], [80, 50], [0, 50]], "closed": True})
+        await c.call("extrude", depth=12)
+        await again("crooked.x_t")
+        try:
+            v = 80 * 50 * 12 - 80 * 0.003 / 2 * 12
+            out = await c.call("convert_to_features")
+            assert out["after"]["volume_mm3"] == pytest.approx(v, abs=0.01) and len(out["not_fully_defined"]) == 1 and "up to 0.003 mm off" in out["note"]
+            assert [r["type"] for r in out["converted"]] == ["RefPlane", "Extrusion"]
+            await c.call("rebuild", force=True)
+            assert await volume(c) == pytest.approx(v, abs=0.01)
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        await block(c, 120, 60, 20)
+        square = lambda x, off=0.0: {"type": "polyline", "points": [[x, -20], [x + 20, -20 + off], [x + 20, 20], [x, 20]], "closed": True}  # noqa: E731
+        await outline(c, square(-50), square(-10, 0.01), square(30), on="face@0,20,0")
+        await c.call("extrude", cut=True, depth=5)
+        await again("pockets.x_t")
+        try:
+            v = 120 * 60 * 20 - 5 * (3 * 20 * 40 - 20 * 0.01 / 2)
+            out = await c.call("convert_to_features")
+            assert out["after"]["volume_mm3"] == pytest.approx(v, abs=0.01) and len(out["not_fully_defined"]) == 1 and "up to 0.01 mm off" in out["note"]
+            pockets = [{n: x for n, x in r["dimensions"].items() if "@Sketch" in n} for r in out["converted"] if r["type"] == "ICE"]
+            assert len(pockets) == 3 and sorted(bool(p) for p in pockets) == [False, True, True] and not any(out["not_fully_defined"][0] in n for p in pockets for n in p)
+            await c.call("rebuild", force=True)
+            assert await volume(c) == pytest.approx(v, abs=0.01)
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        await outline(c, {"type": "airfoil", "naca": "2412", "chord": 80, "origin": [0, 0]})
+        await c.call("extrude", depth=30)
+        await again("wing.x_t")
+        try:
+            top = next(f for f in (await c.call("list_faces", type="plane"))["faces"] if f["normal"][1] > 0.5)
+            await c.call("add_datum", face="face@" + ",".join(str(v) for v in top["point"]), label="A")
+            v, before = await volume(c), await names(c)
+            says = await c.fails("convert_to_features")
+            assert "Nothing was converted, the part has its import back" in says and "What hangs" not in says
+            assert await names(c) == before and await volume(c) == pytest.approx(v, abs=0.01)
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_what_featureworks_is_not_given(tmp_path: Path):
+    """A part it would answer with a message box is refused with the reason, and one that an open assembly uses only on demand, as
+    its mates break."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await block(c, 40, 40, 10)
+        assert "its features already" in await c.fails("convert_to_features")
+        await block(c, 10, 10, 10, at=(60, 0), merge=False)
+        await imported(c)
+        try:
+            before = await names(c)
+            assert "it holds 2 solid and 0 surface bodies" in await c.fails("convert_to_features")
+            assert await names(c) == before  # the link to the file is still there
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        await block(c, 40, 40, 10)
+        await c.call("export", path="plate.x_t")
+        await c.call("close_document", save=False)
+        await c.call("import_file", path="plate.x_t", save_as="plate.sldprt")
+        await outline(c, {"type": "circle", "center": [0, 0], "radius": 3})
+        assert "beside the import it has Sketch1" in await c.fails("convert_to_features")
+        await c.call("feature_action", features=["Sketch1"], action="delete")
+        await c.call("dimxpert", action="auto", datums=["face@0,10,0", "face@-20,5,0", "face@0,5,-20"])
+        assert "has a DimXpert scheme" in await c.fails("convert_to_features")
+        await c.call("dimxpert", action="clear")  # as it advises; the part is converted below
+        await c.call("save_document")
+        await c.call("new_document", kind="part")
+        await block(c, 10, 10, 5)
+        await c.call("hole", size="Ø5.0", positions=[[0, 5, 0]])
+        await c.call("export", path="nut.x_t")
+        await c.call("close_document", save=False)
+        await c.call("import_file", path="nut.x_t")
+        thread = (await c.call("cosmetic_thread", edge="edge@2.5,5,0", note="M6x1", diameter=6))["feature"]
+        assert "is on the import and would go with it" in await c.fails("convert_to_features")
+        await c.call("feature_action", features=[thread], action="delete")
+        assert (await c.call("convert_to_features"))["after"]["volume_mm3"] == pytest.approx(500 - math.pi * 2.5**2 * 5, abs=0.01)
+        await c.call("close_document", save=False)
+        await c.call("new_document", kind="part")
+        await block(c, 10, 10, 5)
+        await c.call("save_document", path="pin.sldprt")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("insert_component", path="pin.sldprt", position=[0, 40, 0])
+            await c.call("add_mate", type="coincident", refs=["face@plate-1/0,10,0", "face@pin-1/0,40,0"])
+            await c.call("save_document", path="stack.sldasm")
+            await c.call("activate_document", name="plate.sldprt")
+            before = await names(c)
+            assert "stack.sldasm uses this part" in (await c.fails("convert_to_features")).replace("SLDASM", "sldasm") and await names(c) == before
+            out = await c.call("convert_to_features", break_references=True)
+            assert out["after"]["volume_mm3"] == pytest.approx(16000, abs=0.01) and "Check the mates" in out["note"]
+            await c.call("activate_document", name="stack.sldasm")
+            await c.call("rebuild")
+            assert (await c.call("list_mates"))["in_error"] == 1
+        finally:
+            for name in ("stack.sldasm", "pin.sldprt", "plate.sldprt"):
+                await c.call("close_document", name=name, save=False)
+
+    run(tmp_path, body)
+
+
 def test_offsets_end_up_where_they_were_to_go(tmp_path: Path):
     """On an imported plate a flat end, a bore, a boss and the cone of a countersink are offset along their outward normals; the
     check of where they are finds nothing wrong, and says so by saying nothing."""

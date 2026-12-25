@@ -176,9 +176,9 @@ def test_a_tank_whose_rim_can_be_anywhere_says_how_closely_it_was_looked_at(tank
 
 def test_heights_where_a_shape_turns(sw):
     line = NS(IsCircle=lambda: False, IsLine=lambda: True)
-    edge = lambda curve, a=0.0, b=1.0, closed=True, start=None: NS(
-        GetCurve=lambda: curve, GetStartVertex=lambda: None if closed else 1,
-        GetCurveParams3=lambda: NS(UMinValue=a, UMaxValue=b, StartPoint=start or curve.Evaluate2(a, 0), EndPoint=curve.Evaluate2(b, 0)))
+    edge = lambda curve, a=0.0, b=1.0, closed=True, on=lambda t: t: NS(  # on: where the curve has what the edge calls t
+        GetCurve=lambda: curve, GetStartVertex=lambda: None if closed else 1, GetCurveParams3=lambda: NS(UMinValue=a, UMaxValue=b),
+        Evaluate2=lambda t, n: curve.Evaluate2(on(t), n))
     circle = NS(IsCircle=lambda: True, CircleParams=(0.0, 0.05, 0.0, 1.0, 0.0, 0.0, 0.004))  # a bore in an upright wall
     flat = NS(IsCircle=lambda: True, CircleParams=(0.0, 0.07, 0.0, 0.0, 1.0, 0.0, 0.004))
     saddle = NS(IsCircle=lambda: False, IsLine=lambda: False, Evaluate2=lambda t, n: (0.0, 0.02 + 0.006 * math.sin(2 * math.pi * t + 0.4), 0.0, 0.0))
@@ -192,8 +192,12 @@ def test_heights_where_a_shape_turns(sw):
     assert turns(body(0.1, [NS(GetCurve=lambda c=c: c) for c in (circle, flat, line)], corners=[(0.0, 0.01, 0.0)])) == ([0.01, 0.046, 0.054, 0.07, 0.1], True)
     assert turns(body(0.1, [edge(saddle)])) == ([0.014, 0.026, 0.1], True)
     # an open edge, and one that runs against its curve: its parameters come with the other sign
-    for a, b, start in ((0.0, 1.0, None), (-1.0, 0.0, arch.Evaluate2(1.0, 0))):
-        assert turns(body(0.1, [edge(arch, a, b, False, start)])) == ([0.03125, 0.1], True)
+    for a, b, on in ((0.0, 1.0, lambda t: t), (-1.0, 0.0, lambda t: -t)):
+        assert turns(body(0.1, [edge(arch, a, b, False, on)])) == ([0.03125, 0.1], True)
+    # half a circle that runs against its curve, which has the same ends as the other half, and one that is counted from another start
+    round_ = NS(IsCircle=lambda: False, IsLine=lambda: False, Evaluate2=lambda t, n: (0.01 * math.cos(t), 0.05 + 0.01 * math.sin(t), 0.0, 0.0))
+    for a, b, on, top in ((0.0, math.pi, lambda t: t, 0.06), (0.0, math.pi, lambda t: -t, 0.04), (1.5 * math.pi, 2.5 * math.pi, lambda t: t - math.pi / 2, 0.04)):
+        assert turns(body(0.1, [edge(round_, a, b, False, on)])) == ([top, 0.1], True)
     faces = [face("Plane"), face("Cylinder", (0.0, 0.05, 0.0, 1.0, 0.0, 0.0, 0.004)), face("Cylinder", (0.0, 0.05, 0.0, 0.0, 1.0, 0.0, 0.03)),
              face("Torus", (0.0, 0.08, 0.0, 0.0, 1.0, 0.0, 0.02, 0.003)), face("Sphere", (0.0, 0.03, 0.0, 0.001))]
     assert turns(body(0.1, faces=faces)) == ([0.029, 0.031, 0.046, 0.054, 0.077, 0.083, 0.1], True)
@@ -307,7 +311,7 @@ def test_mould_split_refuses_what_does_not_go_together(args, says):
     ({"kind": "boundary", "profiles": ["a"]}, "two or more curves"),
     ({"kind": "boundary", "profiles": ["a", "b"], "profiles2": ["c"]}, "two or more curves"),
     ({"kind": "sweep", "profiles": ["a"]}, "one profile and a path"),
-    ({"kind": "untrim"}, "needs the surface body"),
+    ({"kind": "untrim"}, "needs the surface body"), ({"kind": "untrim", "body": "body:S", "edges": ["edge@0,0,0"]}, "and not both"),
 ])
 def test_surface_refuses_what_does_not_fit_the_kind(args, says, monkeypatch):
     monkeypatch.setattr(tf.SW, "active", lambda kind=None: None, raising=False)
@@ -317,7 +321,8 @@ def test_surface_refuses_what_does_not_fit_the_kind(args, says, monkeypatch):
 
 @pytest.mark.parametrize("args", [
     {"kind": "extend", "edges": ["e"], "distance": 5, "depth": 10, "angle": 360, "reverse": False, "sketch": ""}, {"kind": "ruled", "edges": ["e"], "distance": 5, "reverse": True},
-    {"kind": "boundary", "profiles": ["a", "b"], "profiles2": ["c", "d"]}, {"kind": "sweep", "profiles": ["a"], "path": "b"}, {"kind": "untrim", "body": "body:S"}])
+    {"kind": "boundary", "profiles": ["a", "b"], "profiles2": ["c", "d"]}, {"kind": "sweep", "profiles": ["a"], "path": "b"}, {"kind": "untrim", "body": "body:S"},
+    {"kind": "untrim", "edges": ["edge@1,0,0"]}])
 def test_surface_passes_on_what_the_kind_takes(args, monkeypatch):
     monkeypatch.setattr(tf.SW, "active", lambda kind=None: None, raising=False)
     got = {}

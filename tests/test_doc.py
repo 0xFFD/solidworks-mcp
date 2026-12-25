@@ -451,7 +451,7 @@ def model(sw):
     """A part whose exports write small files as SolidWorks would."""
     part = Doc(sw.ws / "motor.sldprt")
     part.ClearSelection2 = lambda all_: None
-    part.GetBodies2 = lambda kind, visible: ["body"]
+    part.GetBodies2 = lambda kind, visible: [types.SimpleNamespace(Name="Boss-Extrude1", Visible=True)]
     part.GetMBDSTEP242Data = lambda: None
     options = {75: 214, 142: 1, 786: True}  # curves, and a file for each component
     part.wrote = []
@@ -483,6 +483,35 @@ def test_an_export_says_that_it_replaced_a_file(sw, model):
         with pytest.raises(SwError, match="SolidWorks wrote no file"):
             tools_doc.export(name)
         assert (sw.ws / name).read_text() == "old"
+
+
+def test_an_export_tells_of_hidden_bodies(sw, model):
+    body = lambda name, visible: types.SimpleNamespace(Name=name, Visible=visible)  # noqa: E731
+    model.GetBodies2 = lambda kind, visible: [body("Boss-Extrude1", True), body("Tool", False), body("Old", False)]
+    assert "Hidden and so not in the file: Tool, Old. Show what belongs in it and export again." in tools_doc.export("a.step")["warning"]
+    assert "The file also has what is hidden: Tool, Old." in tools_doc.export("a.x_t")["warning"]  # only this format has them
+    model.GetBodies2 = lambda kind, visible: [body("Boss-Extrude1", True)]
+    assert "warning" not in tools_doc.export("a.step") and "warning" not in tools_doc.export("a.x_t")
+
+
+def test_envelopes_and_what_is_hidden_in_an_assembly(sw):
+    C = sw.C
+
+    def part(name, hidden=False, envelope=False, suppressed=False, bodies=(), file="p"):
+        return types.SimpleNamespace(
+            Name2=name, IsHidden=lambda s: hidden, IsEnvelope=lambda: envelope, GetSuppression2=lambda: C.swComponentSuppressed if suppressed else -1,
+            GetPathName=lambda: file, ReferencedConfiguration="Default", GetBodies2=lambda kind: [types.SimpleNamespace(Name=n, Visible=v) for n, v in bodies])
+
+    def said(*parts, sfx=".step"):
+        return tools_doc._shown_or_not(types.SimpleNamespace(GetComponents=lambda top: list(parts)), "assembly", sfx)
+
+    assert said(part("a-1")) == ([], []) and said(part("room-1", envelope=True), sfx=".png") == ([], [])  # a picture shows what it shows
+    envelopes, notes = said(part("room-1/wall-1"), part("room-1", envelope=True), part("a-1"))  # what is in it is not named again
+    assert envelopes == ["room-1"] and len(notes) == 1 and "also has room-1: an envelope" in notes[0] and "edit_component(action='hide')" in notes[0]
+    assert said(part("room-1", envelope=True, hidden=True), part("room-1/wall-1", hidden=True), part("room-2", envelope=True, suppressed=True)) == ([], [])
+    _, (note,) = said(part("sub-1", hidden=True), part("sub-1/a-1", hidden=True), part("b-1", suppressed=True), part("c-1", bodies=[("Base", True), ("Tool", False)]),
+                      part("c-2", bodies=[("Base", True), ("Tool", False)]))
+    assert note.startswith("Hidden and so not in the file: sub-1, Tool in c-1. ")  # the second of the same part is not named again
 
 
 def test_an_export_that_fails_leaves_the_older_file(sw, model):

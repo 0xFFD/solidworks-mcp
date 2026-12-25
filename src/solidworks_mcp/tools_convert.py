@@ -1,4 +1,5 @@
-"""Holes, fillets and pockets of a body without features made again as features, whose dimensions can then be changed.
+"""Holes, fillets and pockets of a body without features made again as features, whose dimensions can then be changed. The whole
+part in one go is in featureworks.
 
 The faces are deleted, which heals the body, and a feature of the same size is put in their place. The volume and the surfaces
 before and after tell whether it is the same shape; where it is not, that replacement is undone and the faces stay as they were."""
@@ -14,6 +15,7 @@ from typing import Annotated, Any, Literal
 import pywintypes
 from pydantic import Field
 
+from . import featureworks
 from . import geometry as g
 from . import tools_recognize as tr
 from .com import SW
@@ -21,7 +23,10 @@ from .errors import SwError
 from .registry import WRITES, _explain, tool
 from .tools_features import (
     _DEFINITIONS,
+    _HOLE_DEPTH,
     LeftBehind,
+    _hole_data,
+    _hole_measure,
     _made_since,
     _missing_after,
     _or_nothing,
@@ -386,9 +391,12 @@ def _made_by(f: Face) -> str | None:
 
 
 def _dimensions(f: Any) -> list[dict]:
-    """The dimensions of a feature that change it. A cut that goes through, or to the next face, still lists a depth, and nothing
-    follows that."""
+    """The dimensions of a feature that change it. A cut or a hole that goes through, or to the next face, still lists a depth, and
+    nothing follows that."""
     dims = [d for d in _dims_of(f) if not d.get("driven")]
+    if f.GetTypeName2() == "HoleWzd" and (data := _hole_data(f)).EndCondition != SW.C.swEndCondBlind:
+        deep = _hole_measure(data, ("Depth", *_HOLE_DEPTH))  # Depth: a hole whose size is in no table
+        return [d for d in dims if "Depth" not in d["name"].partition("@")[0] or deep is None or abs(d["value"] - deep) > 1e-3]
     if _DEFINITIONS.get(f.GetTypeName2()) != "IExtrudeFeatureData2":
         return dims
     if SW.cast(f.GetDefinition(), "IExtrudeFeatureData2").GetEndCondition(True) == SW.C.swEndCondBlind:
@@ -398,14 +406,28 @@ def _dimensions(f: Any) -> list[dict]:
 
 @tool(WRITES)
 def convert_to_features(
-    faces: Annotated[list[str], Field(min_length=1, description="One face of each thing to convert ('face@x,y,z'), e.g. from `faces` in recognize_features. There is no way to say 'all'.")],
-    what: Annotated[Literal["holes", "fillets", "pockets"], Field(description="What the faces belong to, one kind in a call. In a part with several take them in this order.")],
+    faces: Annotated[list[str] | None, Field(min_length=1, description="One face of each hole, fillet or pocket to convert ('face@x,y,z'), e.g. from `faces` in recognize_features; not with what='all'.")] = None,
+    what: Annotated[Literal["all", "holes", "fillets", "pockets"], Field(description="all: the whole part, by SolidWorks' FeatureWorks. The others: what the `faces` belong to, one kind in a call; in a part with several take them in this order.")] = "all",
     only_these: Annotated[bool, Field(description="Holes: only the given ones; default is all of the same size, direction and level, as one feature. Fillets: only the given faces; default is all that touch them with the same radius.")] = False,
     thread: Annotated[str | None, Field(description="Holes: make tapped holes of this thread, e.g. 'M6'. The bore must be its tap drill; the file does not say which holes are tapped.")] = None,
+    break_references: Annotated[bool, Field(description="all: convert even when an open assembly or drawing uses the part. Its mates and dimensions on the part break, as every face is a new one.")] = False,
+    max_faces: Annotated[int, Field(ge=1, description="all: refuse a part with more faces than this, as the time grows with the square of their number: about a minute for 190 faces, 10 for 600. SolidWorks does not answer meanwhile.")] = featureworks.MOST,
 ) -> dict:
-    """Turn holes, fillets and pockets of an imported part into real features of the same size, so that set_dimensions, edit_feature,
-    configurations and hole callouts work on them, e.g. convert_to_features(faces=['face@-20,5,-21.7'], what='holes') and then
-    set_dimensions with the names in `dimensions`. The faces are deleted and made again; what does not come out with the same
+    """Turn an imported part into real features of the same size, so that set_dimensions, edit_feature, configurations and hole
+    callouts work on it: the whole part, or single holes, fillets and pockets.
+
+    Whole part: convert_to_features() on a part that holds one imported solid and nothing else, also no cosmetic thread or DimXpert
+    scheme. SolidWorks' FeatureWorks (Professional and Premium) puts extrusions, cuts, revolves, wizard holes, fillets and chamfers in
+    the place of the import, and the sketches get dimensions; it takes about two seconds for each feature. Volume, outside size and
+    every face are compared, and when the shape is another one, as with wing sections, the import is put back. An outline that is not
+    quite straight or square stays as it is and gets no dimensions; `not_fully_defined` names those. Lofts and other free-form shapes
+    are not recognised and stay under `left_as_import`. Sheet metal comes out as extrusions with fillets, tapped holes as plain ones.
+    All faces are new: mates and drawing dimensions on them break, also in files that are not open (release_status(where_used=...)
+    finds those). Colours, datums and tolerances are put on the new faces. An import that follows its file (STEP, IGES) loses that
+    link. undo does not take a conversion back, so save before it.
+
+    Single things: convert_to_features(faces=['face@-20,5,-21.7'], what='holes') and then set_dimensions with the names in
+    `dimensions`. It works beside other features too. The faces are deleted and made again; what does not come out with the same
     volume (within 0.01 mm3 or 0.001 %) and the same surfaces is undone and listed in `skipped` with the reason. Taken are plain, counterbored and
     countersunk holes (through, flat or with a 118 degree point, edges broken at 45 degrees), fillets of one radius, and pockets with
     straight walls and one flat floor, with or without a fillet round it, or none. The outline of a pocket follows the edges of the
@@ -414,6 +436,14 @@ def convert_to_features(
     replacement failed and could not be undone."""
     if thread and what != "holes":
         raise SwError("thread goes with what='holes'.")
+    if what == "all":
+        if faces or only_these:
+            raise SwError("what='all' converts the whole part and takes no faces. For single ones say what they belong to: what='holes', 'fillets' or 'pockets'.")
+        return featureworks.convert(SW.active("part"), break_references, max_faces)
+    if not faces:
+        raise SwError(f"what='{what}' needs `faces`, one of each thing to convert; recognize_features gives those of holes and pockets. Without faces what='all' converts the whole part.")
+    if break_references or max_faces != featureworks.MOST:
+        raise SwError("break_references and max_faces go with what='all'.")
     doc = SW.active("part")
     picked = [g.resolve(doc, r) for r in faces]
     if stray := [r for r, x in zip(faces, picked) if x.kind != "face"]:
