@@ -7,7 +7,9 @@ output or from coordinates it already knows:
     edge:12             edge index 12 from list_edges
     face@50,0,10        the face closest to the point (50, 0, 10) mm
     edge@25,0,0         the edge closest to the point
-    face:Bracket-1/3    face 3 of assembly component Bracket-1 (same for edge:, face@ and edge@)
+    vertex@50,0,0       the corner (vertex) at the point
+    face:Bracket-1/3    face 3 of assembly component Bracket-1 (same for edge:, face@ and edge@); a component of a
+                        sub-assembly is named with its path, e.g. face@Gearbox-1/Bolt-2/10,0,5
     plane:Top           a reference plane by name; Front, Top and Right map to the default planes
     axis:Axis1, feature:Boss-Extrude1, sketch:Sketch2, point:Point1, comp:Bracket-1, body:Boss-Extrude1
     Front Plane         a bare name is looked up as a feature (planes, sketches, axes, features)
@@ -24,7 +26,7 @@ from .com import SW, doc_kind, mm, to_mm
 from .errors import SwError
 
 _POINT = r"\s*(-?[\d.]+(?:e-?\d+)?)\s*"
-_AT_RE = re.compile(rf"^(face|edge)@(?:(?P<comp>[^/]+)/)?{_POINT},{_POINT},{_POINT}$", re.I)
+_AT_RE = re.compile(rf"^(face|edge|vertex)@(?:(?P<comp>.+)/)?{_POINT},{_POINT},{_POINT}$", re.I)
 _IDX_RE = re.compile(r"^(face|edge):(?:(?P<comp>.+)/)?(?P<idx>\d+)$", re.I)
 _DEFAULT_PLANES = {"front": 0, "top": 1, "right": 2}
 
@@ -53,20 +55,25 @@ def components(doc: Any) -> list[Any]:
 def find_component(doc: Any, name: str) -> Any:
     if doc_kind(doc) != "assembly":
         raise SwError(f"Component references like '{name}/...' only work in an assembly.")
-    for c in components(doc):
-        if c.Name2 == name or c.Name2.split("/")[-1] == name:
-            return c
-    names = [c.Name2 for c in components(doc)][:30]
-    raise SwError(f"No component named '{name}'. Components: {names}")
+    named = [(c.Name2, c) for c in components(doc)]
+    if exact := next((c for n, c in named if n == name), None):
+        return exact
+    hits = [(n, c) for n, c in named if n.split("/")[-1] == name]  # inside a sub-assembly, named without its path
+    if len(hits) == 1:
+        return hits[0][1]
+    if hits:
+        raise SwError(f"'{name}' is in several sub-assemblies: {', '.join(n for n, _ in hits)}. Give the full name.")
+    raise SwError(f"No component named '{name}'. Components: {[n for n, _ in named][:30]}")
 
 
-def bodies(doc: Any, component: str | None = None) -> list[Any]:
-    """Solid bodies of the active part, or of one component when `component` is given."""
+def bodies(doc: Any, component: str | None = None, hidden: bool = False) -> list[Any]:
+    """Solid bodies of the active part, or of one component when `component` is given. Hidden bodies of a part are left
+    out unless `hidden` (they still count for mass and interference, and cannot be picked)."""
     if component:
         comp = find_component(doc, component)
         raw = comp.GetBodies2(0)
     elif doc_kind(doc) == "part":
-        raw = SW.part(doc).GetBodies2(0, True)
+        raw = SW.part(doc).GetBodies2(0, not hidden)
     else:
         raise SwError("Face and edge queries need a part, or an assembly component (component='Name-1').")
     return SW.cast_all(raw, "IBody2")
@@ -98,11 +105,11 @@ class Placement:
         return [sum(q[j] * self.R[i][j] for j in range(3)) for i in range(3)]
 
 
-def surface_bodies(doc: Any) -> list[Any]:
+def surface_bodies(doc: Any, hidden: bool = False) -> list[Any]:
     """Surface (sheet) bodies of the active part."""
     if doc_kind(doc) != "part":
         return []
-    return SW.cast_all(SW.part(doc).GetBodies2(1, True), "IBody2")
+    return SW.cast_all(SW.part(doc).GetBodies2(1, not hidden), "IBody2")
 
 
 def placement(doc: Any, component: str | None) -> Placement | None:
@@ -124,6 +131,14 @@ def edges(doc: Any, component: str | None = None) -> list[Any]:
     if not component:
         for b in surface_bodies(doc):
             out += SW.cast_all(b.GetEdges(), "IEdge")
+    return out
+
+
+def vertices(doc: Any, component: str | None = None) -> list[Any]:
+    """Corners of the solid bodies, then of a part's surface bodies."""
+    out: list[Any] = []
+    for b in bodies(doc, component) + ([] if component else surface_bodies(doc)):
+        out += SW.cast_all(b.GetVertices(), "IVertex")
     return out
 
 
@@ -230,13 +245,13 @@ def edge_info(edge: Any, index: int, xf: Placement | None = None) -> dict:
 
 @dataclass
 class Ref:
-    obj: Any  # IFace2, IEdge, IFeature, IComponent2 or IBody2
-    kind: str  # face, edge, feature, component, body
+    obj: Any  # IFace2, IEdge, IVertex, IFeature, IComponent2 or IBody2
+    kind: str  # face, edge, vertex, feature, component, body
     label: str
 
     def select(self, doc: Any, append: bool = True, mark: int = 0) -> None:
         ok = False
-        if self.kind in ("face", "edge"):
+        if self.kind in ("face", "edge", "vertex"):
             sm = SW.cast(doc.SelectionManager, "ISelectionMgr")
             data = SW.cast(sm.CreateSelectData(), "ISelectData")
             data.Mark = mark
@@ -277,10 +292,11 @@ def iter_features(doc: Any):
 
 def default_plane(doc: Any, which: str) -> Any:
     n = _DEFAULT_PLANES[which]
-    planes = [f for f in iter_features(doc) if f.GetTypeName2() == "RefPlane"]
-    if len(planes) <= n:
-        raise SwError("The document does not have the three default planes.")
-    return planes[n]
+    planes = (f for f in iter_features(doc) if f.GetTypeName2() == "RefPlane")
+    for i, f in enumerate(planes):  # they come first in the tree, so a long one is not read to its end
+        if i == n:
+            return f
+    raise SwError("The document does not have the three default planes.")
 
 
 def _nearest(items: list[Any], p: tuple[float, float, float]) -> tuple[int, float]:
@@ -314,13 +330,17 @@ def resolve(doc: Any, ref: str) -> Ref:
         p = (mm(float(m.group(3))), mm(float(m.group(4))), mm(float(m.group(5))))
         if comp:  # the point is given in assembly coordinates; component bodies are in local ones
             p = tuple(placement(doc, comp).local(p))
-        items = faces(doc, comp) if kind == "face" else edges(doc, comp)
+        items = {"face": faces, "edge": edges, "vertex": vertices}[kind](doc, comp)
         i, d = _nearest(items, p)
         if i < 0:
-            raise SwError(f"{ref}: the model has no {kind}s.")
+            raise SwError(f"{ref}: {comp or 'the model'} has no visible body with {'vertices' if kind == 'vertex' else kind + 's'}.")
         if d > 0.0005:
-            raise SwError(f"{ref}: the nearest {kind} is {to_mm(d):.3f} mm away from that point. Use list_{kind}s to get exact positions.")
+            exact = "the ends in list_edges give" if kind == "vertex" else f"list_{kind}s gives"
+            raise SwError(f"{ref}: the nearest {kind} is {to_mm(d):.3f} mm away from that point; {exact} exact positions.")
         return Ref(items[i], kind, ref)
+    if m := re.match(r"(face|edge|vertex)@", ref, re.I):
+        kind = m.group(1).lower()
+        raise SwError(f"{ref}: expected {kind}@x,y,z in mm, or {kind}@Component-1/x,y,z in an assembly.")
     prefix, _, name = ref.partition(":")
     prefix = prefix.lower()
     if prefix not in ("plane", "axis", "feature", "sketch", "point", "comp", "coord", "body") or not name:
@@ -328,7 +348,7 @@ def resolve(doc: Any, ref: str) -> Ref:
     if prefix == "comp":
         return Ref(find_component(doc, name), "component", ref)
     if prefix == "body":
-        everything = bodies(doc) + surface_bodies(doc)
+        everything = bodies(doc, hidden=True) + surface_bodies(doc, hidden=True)
         found = [b for b in everything if b.Name == name]
         if not found:
             raise SwError(f"No body named '{name}'. Bodies: {[b.Name for b in everything]}")

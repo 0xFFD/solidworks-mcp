@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+from functools import partial
+from typing import Any
+
+import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import ValidationError
 
 from . import (  # noqa: F401
     __version__,
@@ -69,7 +76,21 @@ dissolve, save_out), motion_study (motors, positions over time), list_components
 Results are proposals for an engineer to review; check every model and drawing before release.
 """
 
-mcp = MCPServer(
+
+class Server(MCPServer):
+    """Also writes the calls that never reach a tool to the audit log: an unknown tool, or arguments that do not fit."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        try:
+            return await super().call_tool(name, arguments, context)
+        except ToolError as e:
+            if isinstance(e.__cause__, ValidationError) or name not in {fn.__name__ for fn, _ in TOOLS}:
+                with contextlib.suppress(OSError):
+                    await anyio.to_thread.run_sync(partial(app().audit.record, name, arguments, False, error=str(e)))
+            raise
+
+
+mcp = Server(
     name="solidworks",
     title="SolidWorks",
     version=__version__,

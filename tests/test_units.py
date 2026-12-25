@@ -454,6 +454,6 @@ def test_solidworks_is_started_with_windir(monkeypatch):
     monkeypatch.delenv("windir", raising=False)
     thread = _ComThread()
     try:
-        assert thread.run(lambda: os.environ.get("windir"), timeout=60) == os.environ["SystemRoot"]
+        assert thread.run(lambda: os.environ.get("windir")) == os.environ["SystemRoot"]
     finally:
         thread._pool.shutdown()

@@ -98,6 +98,11 @@ def _backup(path: Path) -> None:
         shutil.copyfile(path, bak)
 
 
+def _read(path: Path) -> str:
+    """The text of a configuration file; some editors on Windows put a byte order mark in front."""
+    return path.read_text(encoding="utf-8-sig") if path.exists() else ""
+
+
 def _atomic_write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp-solidworks-mcp")
@@ -106,28 +111,39 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _load_json(path: Path) -> dict:
-    if not path.exists() or not path.read_text(encoding="utf-8").strip():
+    text = _read(path)
+    if not text.strip():
         return {}
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(text)
     except json.JSONDecodeError as e:
         raise ValueError(f"{path} is not plain JSON ({e}); add the snippet by hand") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} does not hold a JSON object; add the snippet by hand")
+    return data
 
 
 def apply(t: Target, spec: Launch, remove: bool = False) -> str:
     if t.fmt == "claude-code":
         cli = shutil.which("claude")
+        if remove and NAME not in (_load_json(t.path).get("mcpServers") or {}):
+            return "not present"
         if cli:
-            kw = {"capture_output": True, "text": True, "timeout": 60}
-            subprocess.run([cli, "mcp", "remove", "--scope", "user", NAME], **kw)
-            if remove:
+            _backup(t.path)
+            kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 60}
+            gone = subprocess.run([cli, "mcp", "remove", "--scope", "user", NAME], **kw)
+            if remove and gone.returncode == 0:
                 return "removed (claude mcp remove)"
-            r = subprocess.run([cli, "mcp", "add", "--scope", "user", NAME, "--", *spec.argv], **kw)
-            if r.returncode == 0:
-                return "added (claude mcp add --scope user)"
+            if not remove:
+                r = subprocess.run([cli, "mcp", "add", "--scope", "user", NAME, "--", *spec.argv], **kw)
+                if r.returncode == 0:
+                    return "added (claude mcp add --scope user)"
         # Fall back to editing ~/.claude.json directly.
     if t.fmt == "codex":
-        doc = tomlkit.parse(t.path.read_text(encoding="utf-8")) if t.path.exists() else tomlkit.document()
+        try:
+            doc = tomlkit.parse(_read(t.path))
+        except tomlkit.exceptions.ParseError as e:
+            raise ValueError(f"{t.path} is not valid TOML ({e}); add the snippet by hand") from None
         servers = doc.get("mcp_servers")
         if remove:
             if servers is None or NAME not in servers:
@@ -143,7 +159,12 @@ def apply(t: Target, spec: Launch, remove: bool = False) -> str:
         return "removed" if remove else "written"
 
     data = _load_json(t.path)
-    section = data.setdefault(_section_key(t.fmt), {})
+    key = _section_key(t.fmt)
+    if data.get(key) is None:
+        data[key] = {}
+    section = data[key]
+    if not isinstance(section, dict):
+        raise ValueError(f"'{key}' in {t.path} is not a JSON object; add the snippet by hand")
     if remove:
         if NAME not in section:
             return "not present"
@@ -153,7 +174,7 @@ def apply(t: Target, spec: Launch, remove: bool = False) -> str:
     if t.fmt == "opencode":
         data.setdefault("$schema", "https://opencode.ai/config.json")
     _backup(t.path)
-    _atomic_write(t.path, json.dumps(data, indent=2) + "\n")
+    _atomic_write(t.path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     return "removed" if remove else "written"
 
 
@@ -177,6 +198,9 @@ def run_install(clients: list[str] | None, server_args: list[str], dry_run: bool
     spec = launch(server_args)
     rc = 0
     for t in chosen:
+        if dry_run and remove:
+            print(f"- {t.describe()}: would remove '{NAME}' if it is there")
+            continue
         if dry_run:
             print(f"\n# {t.describe()}\n{snippet(t, spec)}")
             continue

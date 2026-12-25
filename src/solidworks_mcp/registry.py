@@ -6,10 +6,12 @@ server collects everything registered here and adds it to the MCP server.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +19,7 @@ from mcp.server.mcpserver import Image
 from mcp_types import ToolAnnotations
 
 from .audit import AuditLog
-from .com import SW, on_com
+from .com import SW, Waiting, on_com
 from .com import configure as configure_com
 from .config import Settings
 from .errors import SwError
@@ -34,27 +36,70 @@ class App:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.audit = AuditLog(settings.audit_path)
+        self._releasing = False
         configure_com(settings.launch, settings.visible)
 
-    def path(self, value: str, must_exist: bool = False, suffixes: tuple[str, ...] | None = None) -> Path:
-        """Resolve a user path: relative paths land in the workspace, absolute paths must be inside an allowed root."""
-        if not value or not value.strip():
-            raise SwError("A file path is required.")
-        p = Path(value.strip().strip('"')).expanduser()
-        if not p.is_absolute():
-            p = self.settings.workspace / p
-        p = p.resolve()
-        roots = self.settings.roots
-        if not any(p == r or r in p.parents for r in roots):
-            allowed = ", ".join(str(r) for r in roots)
-            raise SwError(f"{p} is outside the allowed folders ({allowed}). Start the server with --root to allow another folder.")
+    def path(self, value: str, must_exist: bool = False, suffixes: tuple[str, ...] | None = None, overwrite: bool = True) -> Path:
+        """Resolve a user path: relative paths land in the workspace, absolute paths must be inside an allowed root.
+
+        `must_exist` is for files to read. Otherwise the path is a file to write: its folder is created, and it may not
+        be in the releases folder (see `releasing`) nor, with overwrite=False, an existing file."""
+        p = self._inside(value)
         if suffixes and p.suffix.lower() not in suffixes:
             raise SwError(f"{p.name}: expected one of {', '.join(suffixes)}.")
-        if must_exist and not p.exists():
-            raise SwError(f"{p} does not exist.")
-        if not must_exist:
-            p.parent.mkdir(parents=True, exist_ok=True)
+        if must_exist:
+            if not p.exists():
+                raise SwError(f"{p} does not exist.")
+            return p
+        if p.is_dir():
+            raise SwError(f"{p} is a folder; give a file name.")
+        releases = self.settings.releases.resolve()
+        if not self._releasing and (p == releases or releases in p.parents):
+            raise SwError(f"{p} is in the releases folder, which only the release tool writes: what was issued stays as it was issued. Choose another folder.")
+        if not overwrite and p.exists():
+            raise SwError(f"{p} already exists. Choose another name, or pass overwrite=true to replace it.")
+        p.parent.mkdir(parents=True, exist_ok=True)
         return p
+
+    def _inside(self, value: str) -> Path:
+        text = (value or "").strip().strip('"').strip()
+        if not text:
+            raise SwError("A file path is required.")
+        p = Path(plain_path(text)).expanduser()
+        if not p.is_absolute():
+            p = self.settings.workspace / p
+        p = Path(os.path.abspath(p))
+        roots = self.settings.roots
+        given = [self.settings.workspace, *self.settings.extra_roots]  # as written: a mapped drive resolves to its share
+        within = lambda q, folders: any(q == r or r in q.parents for r in folders)
+        # Looking a network path up contacts (and signs in to) the server it names, so an unlisted one is refused unseen.
+        if not is_network_path(p) or within(p, roots + given):
+            p = p.resolve()
+            if within(p, roots):
+                return p
+        raise SwError(f"{p} is outside the allowed folders ({', '.join(str(r) for r in roots)}). Start the server with --root to allow another folder.")
+
+    @contextlib.contextmanager
+    def releasing(self) -> Iterator[None]:
+        """Lets the release tool write in the releases folder."""
+        self._releasing = True
+        try:
+            yield
+        finally:
+            self._releasing = False
+
+
+def plain_path(text: str) -> str:
+    r"""A path without the \\?\ prefix, which only switches off Windows' own path handling."""
+    for prefix, plain in (("\\\\?\\UNC\\", "\\\\"), ("\\\\?\\", "")):
+        if text.upper().startswith(prefix):
+            return plain + text[len(prefix):]
+    return text
+
+
+def is_network_path(path: str | Path) -> bool:
+    r"""Whether a path names a server (\\server\share) or a device (\\.\pipe\...)."""
+    return plain_path(str(path)).replace("/", "\\").startswith("\\\\")
 
 
 APP: App | None = None
@@ -87,7 +132,7 @@ def encode(result: Any) -> Any:
 
 def _active_title() -> str | None:
     try:
-        doc = SW.app.ActiveDoc if SW._app is not None else None
+        doc = SW._app.ActiveDoc if SW._app is not None else None  # not SW.app, which would start SolidWorks again after a crash
         if doc is None:
             return None
         doc = SW.cast(doc, "IModelDoc2")
@@ -96,14 +141,36 @@ def _active_title() -> str | None:
         return None
 
 
+# what COM reports when SolidWorks refuses a call because it is busy, and when it is gone
+_BUSY = {0x80010001, 0x8001010A}  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
+_GONE = {0x800706BA, 0x800706BE, 0x80010007, 0x80010012, 0x80010108}  # server unavailable, call failed, server died (twice), disconnected
+
+
 def _com_message(e: Exception) -> str:
     try:
         hr, msg, exc, _ = e.args
+        code = hr & 0xFFFFFFFF
+        if code in _BUSY:
+            return ("SolidWorks is busy and refused the call: a command or dialog is open in its window, or it is still "
+                    "working. Finish or close that, then call again.")
+        if code in _GONE:
+            return ("SolidWorks closed or crashed during the call. What was not saved is lost; the next call connects to "
+                    "SolidWorks again (sw_info shows what is open), then reopen the saved files with open_document.")
         if exc and exc[2]:
             msg = f"{msg}: {exc[2]}"
         return f"SolidWorks COM error {hr & 0xFFFFFFFF:#010x} ({msg}). The operation was not completed."
     except Exception:
         return f"SolidWorks COM error: {e}"
+
+
+def _explain(name: str, e: BaseException) -> str:
+    import pywintypes
+
+    if isinstance(e, SwError):
+        return str(e)
+    if isinstance(e, pywintypes.com_error):
+        return _com_message(e)
+    return f"Internal error in {name}: {type(e).__name__}: {e}"
 
 
 def _auditable(result: Any) -> Any:
@@ -114,38 +181,78 @@ def _auditable(result: Any) -> Any:
     return result
 
 
-def tool(annotations: ToolAnnotations):
-    """Register a tool. Each call runs on the COM thread, is written to the audit log, and is refused in
-    read-only mode unless the tool is annotated read-only. The undecorated function is returned."""
+def tool(annotations: ToolAnnotations, changes: Callable[[dict[str, Any]], bool] | None = None):
+    """Register a tool. Each call runs on the COM thread, is written to the audit log, and is refused in read-only mode
+    when it changes the model or files: always, unless the tool is annotated read-only, or as `changes` says from the
+    call's arguments (defaults filled in) for a tool that can both look and change. The undecorated function is returned."""
 
     def deco(fn):
         sig = inspect.signature(fn)
-        writes = not annotations.read_only_hint
+
+        def writes(*args, **kwargs) -> bool:
+            if changes is None:
+                return not annotations.read_only_hint
+            bound = sig.bind(*args, **kwargs)
+            bound.apply_defaults()
+            return changes(dict(bound.arguments))
 
         @functools.wraps(fn)
         def wrapper(*args, **kwargs):
-            import pywintypes
-
             a = app()
             call_args = dict(sig.bind_partial(*args, **kwargs).arguments)
-            if writes and a.settings.read_only:
-                err = f"{fn.__name__} changes the model or files, but the server runs in read-only mode."
-                a.audit.record(fn.__name__, call_args, False, error=err)
-                raise SwError(err)
+            seen: dict[str, str | None] = {}  # the active document when the call began, and when it ended
+
+            def record(ok: bool, **what: Any) -> None:
+                a.audit.record(fn.__name__, call_args, ok, document=seen.get("document"), document_after=seen.get("after"), **what)
+
+            def refuse(err: str) -> SwError:
+                record(False, error=err)
+                return SwError(err)
+
+            def job() -> Any:
+                with SW.batch():
+                    seen["document"] = _active_title()
+                    try:
+                        return fn(*args, **kwargs)
+                    finally:
+                        seen["after"] = _active_title()
+
+            def late(done: Any) -> None:
+                """A call that had to be given up at a dialog has ended after all: that belongs in the log too."""
+                e = done.exception()
+                note = "finished after its dialog was answered"
+                try:
+                    if e is None:
+                        record(True, result=_auditable(done.result()), note=note)
+                    else:
+                        record(False, error=_explain(fn.__name__, e), note=note)
+                except OSError:
+                    pass
+
             try:
-                result = on_com(lambda: fn(*args, **kwargs))
-            except SwError as e:
-                a.audit.record(fn.__name__, call_args, False, error=str(e), document=on_com(_active_title))
+                a.audit.check()
+            except OSError as e:
+                raise SwError(f"{fn.__name__} was not called: the audit log cannot be written ({e}).") from None
+            if a.settings.read_only and writes(*args, **kwargs):
+                how = " with these arguments" if changes is not None else ""
+                raise refuse(f"{fn.__name__} changes the model or files{how}, but the server runs in read-only mode.")
+            try:
+                result = on_com(job)
+            except Waiting as e:
+                record(False, error=str(e))
+                if e.running is not None:
+                    e.running.add_done_callback(late)
                 raise
-            except pywintypes.com_error as e:
-                msg = _com_message(e)
-                a.audit.record(fn.__name__, call_args, False, error=msg, document=on_com(_active_title))
-                raise SwError(msg) from None
             except Exception as e:  # noqa: BLE001 - report and audit unexpected failures instead of an empty error
-                msg = f"Internal error in {fn.__name__}: {type(e).__name__}: {e}"
-                a.audit.record(fn.__name__, call_args, False, error=msg, document=on_com(_active_title))
+                msg = _explain(fn.__name__, e)
+                record(False, error=msg)
+                if isinstance(e, SwError):
+                    raise
                 raise SwError(msg) from e
-            a.audit.record(fn.__name__, call_args, True, result=_auditable(result), document=on_com(_active_title))
+            try:
+                record(True, result=_auditable(result))
+            except OSError as e:
+                raise SwError(f"{fn.__name__} was carried out, but its audit record could not be written ({e}). Do not repeat it.") from None
             return encode(result)
 
         TOOLS.append((wrapper, annotations))

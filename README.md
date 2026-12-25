@@ -129,7 +129,8 @@ Features need faces, edges and planes, and the model cannot click on the screen.
 |---|---|
 | `face:12`, `edge:3` | Index from `list_faces` / `list_edges`. Indices change after every feature, so list again before reusing them |
 | `face@50,0,-10`, `edge@0,8,-22` | The face or edge passing through that point (mm). Refused if nothing is within 0.5 mm, so a guess never selects the wrong face |
-| `face:Bracket-1/7`, `face@Bracket-1/0,22,0` | The same, on an assembly component |
+| `vertex@50,8,0` | The corner at that point |
+| `face:Bracket-1/7`, `face@Bracket-1/0,22,0`, `face@Gearbox-1/Bolt-2/0,22,0` | The same, on an assembly component; one inside a sub-assembly is named with its path |
 | `plane:Front`, `plane:Top`, `plane:Right` | The default planes, whatever they are called in your template |
 | `plane:Plane1`, `axis:Axis1`, `sketch:Sketch2`, `feature:Boss-Extrude1`, `comp:Bracket-1` | Anything in the feature tree by name |
 | `body:Boss-Extrude2` | A solid body of a multibody part, by the name `list_bodies` reports |
@@ -151,21 +152,24 @@ Every feature reports its rebuild state and the new body volume, so a failed or 
 
 The server includes controls that a regulated engineering environment usually asks for. They support a compliant process, but they do not make one: AS9100, ITAR, EAR and similar obligations apply to your organisation and its procedures, and no software can certify them.
 
-**Audit trail.** Every tool call is appended to `<workspace>\audit\audit.jsonl` with the time (UTC), Windows user, host, tool, arguments, active document and outcome. Each record carries the SHA-256 hash of the one before it, so editing, deleting or reordering a record breaks the chain:
+**Audit trail.** Every tool call, refused ones included, is appended to `<workspace>\audit\audit.jsonl` with the time (UTC), Windows user, host, tool, arguments, active document (before and after the call when it changed) and outcome. A call that could not be recorded is not made. Several clients can share one workspace: their servers take turns writing. Each record carries the SHA-256 hash of the one before it, so editing or reordering records, or deleting one that others follow, breaks the chain:
 
 ```powershell
-solidworks-mcp verify-audit                 # OK: ...\audit.jsonl: 412 records, chain intact
+solidworks-mcp verify-audit                 # OK: ...\audit.jsonl: 412 records, chain intact; last record 412 at ..., hash 5e0c...
+solidworks-mcp verify-audit --expect-seq 412 --expect-hash 5e0c...    # later: is that record still there, unchanged?
 ```
 
-Copy the log to write-once storage if you need it to survive a determined administrator; the hash chain proves integrity, it does not prevent deletion of the whole file.
+The chain by itself cannot show that records were cut off the end, or that somebody wrote the whole log anew. Keep the number and hash of the last record somewhere else from time to time and check against it, as in the second line (each release manifest records them too), and copy the log to write-once storage if it has to survive a determined administrator.
 
 **Export-control markings.** `custom_properties` sets a marking property (`ExportControl` by default) like any other property, so drawing title blocks can show it. With `--require-marking`, `export` refuses to write STEP, IGES, Parasolid, STL, PDF, DXF or DWG until the document has a non-empty marking. Every export result also echoes the marking it carried. A drawing without a marking of its own carries its model's, and must show it on every exported sheet (a note, or a title block field linked to `$PRPSHEET:"ExportControl"`): exports of sheets without it are flagged, and refused under `--require-marking`. Assembly exports name the components whose marking differs from the assembly's. STEP AP242 exports include the custom properties in the file.
 
 **Data stays local.** The server uses stdio only, opens no network ports, makes no network calls and sends no telemetry. Be aware that the AI model you connect it to does receive tool results (dimensions, feature names, file names, images). If your parts are export controlled, check with your export-control officer that the model and client you use are approved for that data before you connect them.
 
-**File confinement.** Every path is resolved inside the workspace (default `%USERPROFILE%\solidworks-mcp`) or a folder added with `--root`. Absolute paths elsewhere and `..` escapes are rejected, for opening as well as saving.
+**File confinement.** Every path an agent gives is resolved inside the workspace (default `%USERPROFILE%\solidworks-mcp`) or a folder added with `--root`. Absolute paths elsewhere, `..` escapes and unlisted network shares are rejected, for opening as well as saving; the shares without contacting their server. Issued files under `releases` are written by `release` only. A document that you opened yourself in SolidWorks from another folder can still be worked on and saved in place.
 
-**Read-only mode.** `--read-only` allows only the tools that do not change models or files, for design reviews and audits.
+**Read-only mode.** `--read-only` allows only calls that do not change models or files, for design reviews and audits. Tools that can both look and change (custom properties, configurations, equations, opening a document) work as far as they look.
+
+**Dialogs.** When SolidWorks stops at a message that somebody has to answer, the agent is told what the message says instead of waiting for ever, and the outcome of the call is logged once it is answered.
 
 **No code execution.** There is no tool that runs macros, scripts or arbitrary API calls. Everything the agent can do is one of the 114 tools above.
 
@@ -229,11 +233,13 @@ npx @modelcontextprotocol/inspector uv run solidworks-mcp serve --workspace C:\t
 
 The integration tests start the server over stdio exactly as a client does, build parts in a temporary workspace, check volumes, hole positions, STEP contents, drawings and the audit chain, and close only the documents they created.
 
-Project layout: `server.py` (MCP server and instructions) · `registry.py` (tool decorator, path policy, audit hook, read-only gate) · `com.py` (COM thread, type library loading, unit conversion) · `geometry.py` (face and edge descriptors, entity references, component placement) · `shapes.py` (rounded outlines, NACA airfoils, mirroring) · `tools_guide.py` (design knowledge and recipes) · `data/aerospace materials.sldmat` (bundled materials) · `tools_doc.py`, `tools_sketch.py`, `tools_features.py`, `tools_inspect.py`, `tools_drawing.py`, `tools_assembly.py` (the tools) · `audit.py` (hash-chained log) · `install.py` (client configuration) · `cli.py`.
+Project layout: `server.py` (MCP server and instructions) · `registry.py` (tool decorator, path policy, audit hook, read-only gate) · `com.py` (COM thread, type library loading, unit conversion) · `dialogs.py` (what SolidWorks is asking when it does not answer) · `geometry.py` (face and edge descriptors, entity references, component placement) · `shapes.py` (rounded outlines, NACA airfoils, mirroring) · `tools_guide.py` (design knowledge and recipes) · `data/aerospace materials.sldmat` (bundled materials) · `tools_doc.py`, `tools_sketch.py`, `tools_features.py`, `tools_inspect.py`, `tools_drawing.py`, `tools_assembly.py` (the tools) · `audit.py` (hash-chained log) · `install.py` (client configuration) · `cli.py`.
 
 A few things about the SolidWorks API that this code handles and that are easy to trip over if you extend it:
 
 - All COM calls run on one dedicated thread, because SolidWorks objects cannot be shared between threads.
+- SolidWorks does its idle work after every single call from another process, which costs about 10 ms each time. Every tool call sets `ISldWorks.CommandInProgress` while it runs, which brings that down to 0.2 ms. The property counts: two times `True` needs two times `False`.
+- Methods with by-reference outputs return a tuple (`Save3` gives `(ok, errors, warnings)`), and a tuple is always true.
 - Interfaces are early bound from the type library, so 27-argument calls like `FeatureCut4` work directly and zero-argument methods are not mistaken for properties.
 - Constant-radius fillets need the feature definition API since SolidWorks 2020; `FeatureFillet3` silently returns nothing.
 - Hole Wizard places holes at the approximate pick point and sometimes on a neighbouring face. The `hole` tool selects the face entity, then moves every centre to its exact coordinates in the hole's position sketch and refuses positions that are not on that plane.

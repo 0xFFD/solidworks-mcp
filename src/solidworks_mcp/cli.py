@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import Settings
+from .config import Settings, full_path
 
 
 def _server_options(p: argparse.ArgumentParser) -> None:
@@ -25,9 +25,9 @@ def _server_options(p: argparse.ArgumentParser) -> None:
 def _settings(ns: argparse.Namespace) -> Settings:
     s = Settings.from_env()
     if ns.workspace:
-        s.workspace = Path(ns.workspace).expanduser().resolve()
+        s.workspace = full_path(ns.workspace)
     if ns.root:
-        s.extra_roots += [Path(r).expanduser().resolve() for r in ns.root]
+        s.extra_roots += [full_path(r) for r in ns.root]
     if ns.read_only:
         s.read_only = True
     if ns.require_marking:
@@ -35,7 +35,7 @@ def _settings(ns: argparse.Namespace) -> Settings:
     if ns.marking_property:
         s.marking_property = ns.marking_property
     if ns.audit_log:
-        s.audit_log = Path(ns.audit_log).expanduser().resolve()
+        s.audit_log = full_path(ns.audit_log)
     if ns.no_audit:
         s.audit_enabled = False
     if ns.no_launch:
@@ -47,16 +47,16 @@ def _forward(ns: argparse.Namespace) -> list[str]:
     """Server options to bake into client configs."""
     out: list[str] = []
     if ns.workspace:
-        out += ["--workspace", str(Path(ns.workspace).expanduser().resolve())]
+        out += ["--workspace", str(full_path(ns.workspace))]
     for r in ns.root:
-        out += ["--root", str(Path(r).expanduser().resolve())]
+        out += ["--root", str(full_path(r))]
     for flag in ("read_only", "require_marking", "no_audit", "no_launch"):
         if getattr(ns, flag):
             out.append("--" + flag.replace("_", "-"))
     if ns.marking_property:
         out += ["--marking-property", ns.marking_property]
     if ns.audit_log:
-        out += ["--audit-log", str(Path(ns.audit_log).expanduser().resolve())]
+        out += ["--audit-log", str(full_path(ns.audit_log))]
     return out
 
 
@@ -143,11 +143,17 @@ def cmd_verify_audit(ns: argparse.Namespace) -> int:
     from .audit import verify
 
     s = _settings(ns)
-    path = Path(ns.file).expanduser() if ns.file else s.audit_path
+    path = full_path(ns.file) if ns.file else s.audit_path
     if path is None:
         print("Audit logging is disabled; pass the log file.")
         return 2
-    ok, n, msg = verify(path)
+    if not path.is_file():
+        print(f"NO LOG: {path} does not exist. Give the log file, or the --workspace or --audit-log the server runs with.")
+        return 2
+    if (ns.expect_seq is None) != (ns.expect_hash is None):
+        print("Give --expect-seq and --expect-hash together: the number and hash of a record noted earlier.")
+        return 2
+    ok, _, msg = verify(path, (ns.expect_seq, ns.expect_hash) if ns.expect_hash else None)
     print(f"{'OK' if ok else 'TAMPERED'}: {path}: {msg}")
     return 0 if ok else 1
 
@@ -180,6 +186,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verify-audit", help="Verify the hash chain of an audit log.")
     _server_options(p)
     p.add_argument("file", nargs="?", help="Audit log file (default: the configured one).")
+    p.add_argument("--expect-seq", type=int, metavar="N", help="Number of a record noted at an earlier check; it must still be there ...")
+    p.add_argument("--expect-hash", metavar="HASH", help="... with this hash (or its first characters). This finds records cut off the end, or a log written anew.")
 
     for name, help_ in (("install", "Register the server with detected MCP clients."), ("uninstall", "Remove the server from MCP clients.")):
         p = sub.add_parser(name, help=help_)
@@ -192,9 +200,10 @@ def main(argv: list[str] | None = None) -> int:
     _server_options(p)
     p.add_argument("--client", help="Only this client.")
 
-    ns = parser.parse_args(argv)
-    if ns.command is None:
-        ns = parser.parse_args(["serve", *(argv or sys.argv[1:])])
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or (args[0].startswith("-") and args[0] not in ("-h", "--help", "--version")):
+        args.insert(0, "serve")  # the default command, also with options
+    ns = parser.parse_args(args)
     if ns.command == "serve":
         return cmd_serve(ns)
     if ns.command == "doctor":

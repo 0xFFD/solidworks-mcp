@@ -9,11 +9,14 @@ zero-argument methods are not mistaken for properties.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import math
 import threading
-from collections.abc import Callable, Mapping
+import time
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any, TypeVar
 
+from .dialogs import Watch
 from .errors import SwError
 
 T = TypeVar("T")
@@ -23,6 +26,10 @@ SWCONST_TLB = "{4687F359-55D0-4CD3-B6CF-2EB42C11F989}"
 
 MM = 0.001  # SolidWorks API lengths are metres
 DEG = math.pi / 180.0
+
+LOOK_EVERY = 5.0  # seconds between looks for a dialog while a call is running
+DIALOG_PATIENCE = 20.0  # seconds a dialog may wait for its answer before the agent is told
+STARTUP_TIMEOUT = 240.0  # seconds SolidWorks may take from its first answer until it has started
 
 
 def mm(v: float | None) -> float:
@@ -66,6 +73,15 @@ def _windows_directory() -> str:
     return buf.value if 0 < n < len(buf) else ""
 
 
+class Waiting(SwError):
+    """SolidWorks is stuck at a dialog. `running` is the call that raised it, which goes on once the dialog is
+    answered, or None when this call had not started and was withdrawn."""
+
+    def __init__(self, message: str, running: concurrent.futures.Future | None = None):
+        super().__init__(message)
+        self.running = running
+
+
 class _ComThread:
     """Single worker thread with COM initialised; all SolidWorks calls are funnelled through it."""
 
@@ -81,10 +97,22 @@ class _ComThread:
 
         pythoncom.CoInitialize()
 
-    def run(self, fn: Callable[[], T], timeout: float | None = None) -> T:
+    def run(self, fn: Callable[[], T]) -> T:
+        """Run fn on the COM thread and wait for it, but not for ever at a dialog that nobody answers."""
         if threading.current_thread().name.startswith("sw-com"):
             return fn()
-        return self._pool.submit(fn).result(timeout)
+        job = self._pool.submit(fn)
+        watch = Watch(DIALOG_PATIENCE)
+        while not concurrent.futures.wait([job], LOOK_EVERY).done:
+            dialog = watch.look()
+            if dialog is None:
+                continue
+            if job.cancel():
+                raise Waiting(f"SolidWorks is still waiting at a dialog, {dialog}, so this call was not made. "
+                              "Someone has to answer it in the SolidWorks window; then call again.")
+            raise Waiting(f"SolidWorks is waiting at a dialog: {dialog}. Someone has to answer it in the SolidWorks window. "
+                          "This call is still running and goes on after that, so check the model before repeating it.", job)
+        return job.result()
 
 
 COM = _ComThread()
@@ -100,6 +128,8 @@ class SolidWorks:
         self._mod: Any = None
         self._extra: dict[str, Any] = {}
         self._C: Any = None
+        self._batch = False  # inside batch()
+        self._quick = False  # CommandInProgress is set on the running session
 
     # ------------------------------------------------------------------ connection
 
@@ -108,11 +138,35 @@ class SolidWorks:
         if self._app is not None:
             try:
                 self._app.RevisionNumber()
-                return self._app
             except Exception:  # SolidWorks was closed; reconnect
                 self._app = None
-        self._connect()
+        if self._app is None:
+            self._quick = False
+            self._connect()
+        if self._batch and not self._quick:
+            self._app.CommandInProgress = True
+            self._quick = True
         return self._app
+
+    @contextlib.contextmanager
+    def batch(self) -> Iterator[None]:
+        """Tell SolidWorks that the API calls made inside belong together. It does its idle work after every single
+        call from another process otherwise, which costs about 10 ms a call instead of 0.2 ms (a drawing takes
+        thousands of calls). Nothing is sent, and SolidWorks is not started, until something inside uses it."""
+        if self._batch:
+            yield
+            return
+        self._batch = True
+        try:
+            yield
+        finally:
+            self._batch = False
+            if self._quick:
+                self._quick = False
+                try:
+                    self._app.CommandInProgress = False
+                except Exception:  # SolidWorks was closed or crashed meanwhile
+                    pass
 
     def _connect(self) -> None:
         import pythoncom
@@ -139,6 +193,11 @@ class SolidWorks:
         app = self.cast(raw, "ISldWorks")
         if self.visible and not app.Visible:
             app.Visible = True
+        _wait_until_started(app)
+        for _ in range(50):  # it counts: a server that was stopped during a call leaves it set, and SolidWorks without idle work
+            if not app.CommandInProgress:
+                break
+            app.CommandInProgress = False
         self._app = app
 
     @property
@@ -227,10 +286,19 @@ class SolidWorks:
             raise SwError(f"The active document '{doc.GetTitle()}' is a {doc_kind(doc)}, but this tool needs a {kind}.")
         return doc
 
-    def activate(self, doc: Any) -> None:
-        """Make a document active by its path (two open files can share a title), or by title while unsaved."""
+    def activate(self, doc: Any) -> bool:
+        """Make a document active by its path (two open files can share a title), or by title while unsaved. It is not
+        rebuilt; the answer is whether SolidWorks says it needs to be."""
         doc = self.cast(doc, "IModelDoc2")
-        self.app.ActivateDoc3(doc.GetPathName() or doc.GetTitle(), False, 0, 0)
+        name = doc.GetPathName() or doc.GetTitle()
+        res = self.app.ActivateDoc3(name, False, self.C.swDontRebuildActiveDoc, 0)  # swUserDecision could put up a question
+        err = res[1] if isinstance(res, tuple) else 0
+        now = self.cast(self.app.ActiveDoc, "IModelDoc2")
+        got = (now.GetPathName() or now.GetTitle()) if now is not None else None
+        if got is None or got.lower() != name.lower():
+            why = const_name("swActivateDocError_e", err) if err else "SolidWorks gave no reason"
+            raise SwError(f"SolidWorks did not switch to {name} ({why}); the active document is {got or 'none'}.")
+        return err == self.C.swDocNeedsRebuildWarning
 
     def rebuild(self, doc: Any) -> bool:
         """Rebuild what has changed in a document. SolidWorks can answer True and still leave the model needing a
@@ -254,6 +322,18 @@ class SolidWorks:
 
     def math(self) -> Any:
         return self.cast(self.app.GetMathUtility(), "IMathUtility")
+
+
+def _wait_until_started(app: Any) -> None:
+    """SolidWorks answers API calls while it is still starting, also when its start has stopped at a message; what is
+    done then is lost or fails later."""
+    watch, until = Watch(DIALOG_PATIENCE), time.monotonic() + STARTUP_TIMEOUT
+    while not app.StartupProcessCompleted:
+        if dialog := watch.look():
+            raise SwError(f"SolidWorks is starting and waits at a dialog: {dialog}. Someone has to answer it in the SolidWorks window; then call again.")
+        if time.monotonic() > until:
+            raise SwError(f"SolidWorks has not finished starting after {STARTUP_TIMEOUT:.0f} s. Look at its window, then call again.")
+        time.sleep(0.5)
 
 
 def _typelib_version(guid: str, wanted: int) -> int:

@@ -146,7 +146,7 @@ def release(
     if not re.fullmatch(r"[A-Z0-9-]{1,8}", rev):
         raise SwError("A revision is letters, digits or '-', e.g. 'A', 'B', '01'.")
     part_no = _prop(model, _PART_NO_KEYS) or Path(model.GetPathName()).stem
-    root = a.settings.workspace / "releases"
+    root = a.settings.releases
     log = root / "release_log.csv"
     history = _history(log, part_no)
     released = sorted({r["revision"] for r in history}, key=_rev_key)
@@ -196,7 +196,8 @@ def release(
                 activate(model)
                 target = folder / f"{safe}_{rev}_FLAT.dxf"
                 try:
-                    flat_pattern(export=str(target))
+                    with a.releasing():
+                        flat_pattern(export=str(target))
                 except SwError as err:
                     raise SwError(f"No flat blank for {part_no}: {err}") from None
                 issued.append(target)
@@ -206,7 +207,8 @@ def release(
                 raise SwError(f"A {kind} export needs a drawing; give drawing=.")
             activate(src)
             target = folder / f"{safe}_{rev}.{kind}"
-            got = export(path=str(target), step_ap=step_ap) if kind == "step" else export(path=str(target))
+            with a.releasing():
+                got = export(path=str(target), step_ap=step_ap) if kind == "step" else export(path=str(target))
             got = json.loads(got) if isinstance(got, str) else got
             if got.get("warning"):
                 warnings.append(f"{target.name}: {got['warning']}")
