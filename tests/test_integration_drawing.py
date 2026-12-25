@@ -18,15 +18,19 @@ def solidworks(read):
     return on_com(lambda: read(SW))
 
 
-def sheet_notes(SW) -> dict[str, int]:
+def note_list(SW) -> list[tuple[str, int]]:
     """Text of every note on the active sheet itself, with its owner (0 a view, 1 the sheet, 2 the sheet format)."""
     n = SW.cast(SW.drawing(SW.active("drawing")).GetFirstView(), "IView").GetFirstNote()
-    out = {}
+    out = []
     while n is not None:
         n = SW.cast(n, "INote")
-        out[n.GetText()] = SW.cast(n.GetAnnotation(), "IAnnotation").OwnerType
+        out.append((n.GetText(), SW.cast(n.GetAnnotation(), "IAnnotation").OwnerType))
         n = n.GetNext()
     return out
+
+
+def sheet_notes(SW) -> dict[str, int]:
+    return dict(note_list(SW))
 
 
 def drawing_view(SW, name: str):
@@ -368,6 +372,286 @@ def test_tables_and_components(tmp_path: Path):
             assert "shim" in bom["warning"] and "1 of 3" in bom["warning"]
         finally:
             for name in (None, "set.SLDASM"):  # the drawing, if it got that far
+                try:
+                    await c.call("close_document", **({"name": name} if name else {}))
+                except AssertionError:
+                    pass
+
+    run(tmp_path, body)
+
+
+async def drilled_plate(c: Session, name: str):
+    """A 100 x 60 x 20 plate with Ø8 holes through it at x 12 and 88, y 12 and 48 (model z is -y), saved."""
+    await block(c, 100, 60, 20)
+    await c.call("start_sketch", on="face@50,20,-30")
+    await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [x, 20, -y], "diameter": 8} for x in (12, 88) for y in (12, 48)])
+    await c.call("finish_sketch")
+    await c.call("extrude", cut=True, end="through_all")
+
+
+def centre(outline):
+    return [(outline[0] + outline[2]) / 2, (outline[1] + outline[3]) / 2]
+
+
+def test_views_edited(tmp_path: Path):
+    """A view is moved, rescaled, restyled, marked and deleted, with the views that hang on it; what cannot be is refused
+    and leaves the view as it was."""
+
+    async def body(c: Session):
+        await drilled_plate(c, "plate.sldprt")
+        await c.call("configuration_table", rows=[{"config": "-001", "dimensions": {"D1@Sketch1": 100}}, {"config": "-002", "dimensions": {"D1@Sketch1": 140}}])
+        await c.call("save_document", path="plate.sldprt")  # with -002, the last one added, active
+        try:
+            sized = await c.call("create_drawing", isometric=False, configuration="-001")  # imports the dimensions and chooses the scale
+            shown = [r for v in sized["views"] for r in (await c.call("view_dimensions", view=v["name"]))["dimensions"] if r["name"] == "D1@Sketch1"]
+            assert [r["value"] for r in shown] == pytest.approx([100]) and sized["scale"]
+            await c.call("close_document")
+            d = await c.call("create_drawing", sheet="A2", annotations=False, scale="1:1", center_marks=True, configuration="-001")
+            front, top, right, iso = [v["name"] for v in d["views"]]
+            assert d["configuration"] == "-001" and list(d["center_marks"]) == [front, top, right] and d["center_marks"][top]["center_marks"] == 4
+
+            async def views():
+                return {v["name"]: v for v in (await c.call("drawing_views"))["views"]}
+
+            was = await views()
+            assert [(v["type"], v["parent"], v["model"], v["configuration"]) for v in was.values()] == [
+                ("model", None, "plate.SLDPRT", "-001"), ("projected", front, "plate.SLDPRT", "-001"), ("projected", front, "plate.SLDPRT", "-001"),
+                ("model", None, "plate.SLDPRT", "-001")]
+
+            marks = await c.call("edit_view", view=top, center_marks=["holes"])  # they are there
+            assert marks["center_marks"] == {"added": 0, "total": 4}
+            for added in (2, 0):  # both holes of the front row's feature that lie apart in this view; and none twice
+                lines = await c.call("edit_view", view=front, centerlines=["face@12,10,-8"])
+                assert lines["centerlines"] == {"added": added, "total": 2} and ("note" in lines) is (not added)
+            assert "cylindrical" in await c.fails("edit_view", view=front, centerlines=["face@50,20,-30"])
+
+            half = await c.call("edit_view", view=front, scale="1:2", position=[200, 120], display="hidden_visible")
+            assert half["scale"] == 0.5 and half["display"] == "hidden_visible" and centre(half["outline_mm"]) == pytest.approx([200, 120], abs=0.1)
+            assert half["also_changed"] == [top, right] and "warning" not in half
+            now = await views()
+            assert centre(now[top]["outline_mm"])[0] == pytest.approx(200, abs=0.1) and now[top]["scale"] == now[right]["scale"] == 0.5
+            assert now[iso] == was[iso]
+
+            longer = await c.call("edit_view", view=front, configuration="-002")
+            widths = [v["outline_mm"][2] - v["outline_mm"][0] for v in (half, longer)]
+            assert widths[1] - widths[0] == pytest.approx(20, abs=0.1) and longer["configuration"] == "-002"  # 40 mm at 1:2
+
+            now = await views()
+            err = await c.fails("edit_view", view=top, position=[260, 300], scale="1:1")
+            assert "aligned with " + front in err and "aligned=false" in err
+            assert "Configurations: " in await c.fails("edit_view", view=iso, display="wireframe", configuration="-009")
+            assert "no parent" in await c.fails("edit_view", view=iso, aligned=True)
+            assert await views() == now
+            free = await c.call("edit_view", view=top, position=[260, 300], aligned=False)
+            assert free["aligned"] is False and centre(free["outline_mm"]) == pytest.approx([260, 300], abs=0.1)
+            back = await c.call("edit_view", view=top, aligned=True)
+            assert back["aligned"] is True and centre(back["outline_mm"]) == pytest.approx([centre(longer["outline_mm"])[0], 300], abs=0.1)
+            on = await c.call("edit_view", view=iso, position=[200, 300], display="shaded_edges")
+            assert on["overlaps"] == [top] and top in on["warning"] and on["display"] == "shaded_edges"
+            on = await c.call("add_view", orientation="front", position=centre(back["outline_mm"]))
+            assert top in on["warning"] and "edit_view" in on["warning"]
+
+            cut = (await c.call("section_view", view=top, direction="horizontal"))["section_view"]
+            gone = await c.call("edit_view", view=top, delete=True)
+            assert gone["deleted"] == [top, cut] and gone["views"] == [front, right, iso, on["view"]]
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="plate.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_callouts_ordinates_and_dimension_text(tmp_path: Path):
+    """Holes made with a plain cut get a callout with their diameter; ordinate rows hold the distances from the zero; text
+    goes around a value, which stays."""
+
+    async def body(c: Session):
+        await drilled_plate(c, "plate.sldprt")
+        await c.call("hole", kind="tapped", size="M5", depth=12, positions=[[50, 20, -30]])
+        await c.call("save_document", path="plate.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A2", annotations=False, isometric=False, scale="1:1")
+            front, top = d["views"][0]["name"], d["views"][1]["name"]
+            rim = "edge@16,20,-12"
+            call = await c.call("drawing_dimension", view=top, refs=[rim], kind="hole_callout")
+            assert call["text"] == "Ø8.00 THRU"
+            tapped = await c.call("drawing_dimension", view=top, refs=["edge@52.1,20,-30"], kind="hole_callout")
+            assert "M5" in tapped["text"] and "12.00" in tapped["text"], tapped
+
+            async def shown():
+                return {r["name"]: r["text"] for r in (await c.call("view_dimensions", view=top))["dimensions"]}
+
+            before = await shown()
+            assert before == {call["dimension"]: call["text"], tapped["dimension"]: tapped["text"]}
+            assert "end-on" in await c.fails("drawing_dimension", view=front, refs=[rim], kind="hole_callout")
+            assert "not a hole" in await c.fails("drawing_dimension", view=top, refs=["edge@50,20,0"], kind="hole_callout")
+
+            holes = ["edge@16,20,-12", "edge@92,20,-12", "edge@16,20,-48"]
+            across = await c.call("drawing_dimension", view=top, refs=["vertex@0,20,0", *holes, "edge@100,20,-30"], kind="ordinate", orientation="horizontal")
+            assert [r["value"] for r in across["dimensions"]] == pytest.approx([0, 12, 88, 100]) and across["in_line_with_another"] == holes[2:]
+            up = await c.call("drawing_dimension", view=top, refs=["edge@50,20,0", *holes], kind="ordinate", orientation="vertical")
+            assert [r["value"] for r in up["dimensions"]] == pytest.approx([0, 12, 48])
+            top_edge, side = d["views"][1]["outline_mm"][3], d["views"][1]["outline_mm"][0]
+            assert all(r["position_mm"][1] > top_edge for r in across["dimensions"]) and all(r["position_mm"][0] < side for r in up["dimensions"])
+            level = across["dimensions"][0]["position_mm"][1]
+            overall = await c.call("drawing_dimension", view=top, refs=["vertex@0,20,0", "vertex@100,20,0"], orientation="horizontal")
+            assert overall["position_mm"][1] > level + 15  # above the upright texts of the row
+            before = await shown()
+            assert len(before) == 2 + 4 + 3 + 1
+            assert "horizontal" in await c.fails("drawing_dimension", view=top, refs=["vertex@0,20,0", rim], kind="ordinate")
+            assert "square" in await c.fails("drawing_dimension", view=top, refs=["vertex@0,20,0", "edge@50,20,0"], kind="ordinate", orientation="horizontal")
+            assert "in line" in await c.fails("drawing_dimension", view=top, refs=[rim, "edge@92,20,-12"], kind="ordinate", orientation="vertical")
+
+            across_all = await c.call("drawing_dimension", view=front, refs=["vertex@0,0,0", "vertex@100,0,0"], orientation="horizontal")
+            text = {across_all["dimension"]: {"prefix": "2X ", "suffix": " TYP", "above": "SEE NOTE 1", "below": "BOTH SIDES"}}
+            row = (await c.call("view_dimensions", view=front, text=text))["dimensions"][0]
+            assert row["value"] == pytest.approx(100) and row["text"].split("\n") == ["SEE NOTE 1", "2X 100.00 TYP", "BOTH SIDES"]
+            await c.fails("view_dimensions", view=top, text={call["dimension"]: {"prefix": "4X "}, tapped["dimension"]: {"prefix": "2X "}})
+            assert await shown() == before  # the wizard's own callout has no room for it, and neither was changed
+            await c.call("view_dimensions", view=top, text={call["dimension"]: {"prefix": "4X "}})
+            assert await shown() == {**before, call["dimension"]: "4X Ø8.00 THRU"}
+            places = {r["name"]: r["position_mm"] for r in (await c.call("view_dimensions", view=top, arrange=True))["dimensions"]}
+            assert all(places[r["dimension"]] == r["position_mm"] for r in across["dimensions"] + up["dimensions"])
+            assert places[overall["dimension"]][1] > level + 15
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="plate.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_revisions_added_and_breaks_checked(tmp_path: Path):
+    """Revisions go to the block that is there, with their letters and symbols, or not at all; a view that is broken says
+    so; a break-out counts the faces cut."""
+
+    async def body(c: Session):
+        await block(c, 400, 30, 30)
+        await c.call("start_sketch", on="face@0,15,-15")
+        await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [0, 15, -15], "diameter": 16}])
+        await c.call("finish_sketch")
+        await c.call("extrude", cut=True, end="through_all")
+        await c.call("save_document", path="bar.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A2", sheet_format="iso", annotations=False, isometric=False, scale="1:2")
+            front, top = d["views"][0]["name"], d["views"][1]["name"]
+
+            def symbols(SW):
+                return sorted(t for t, owner in note_list(SW) if t in ("A", "B", "C", "D") and owner == 1)  # the border has its zone letters
+
+            made = await c.call("drawing_table", kind="revision", revisions=[{"rev": "A", "description": "INITIAL RELEASE"}])
+            assert made["revision_table"] == "created"
+            more = await c.call("drawing_table", kind="revision", revisions=[
+                {"rev": "B", "description": "BORE WAS 14", "approved": "QA", "symbols": [[60, 380], [80, 380]]}, {"rev": "C", "symbols": [[100, 380]]}])
+            assert more["revision_table"] == "added" and more["symbols"] == 3
+            assert [r[1:3] for r in more["rows"][-3:]] == [["A", "INITIAL RELEASE"], ["B", "BORE WAS 14"], ["C", ""]]
+            assert more["rows"][-2][4] == "QA" and all(r[3] for r in more["rows"][-3:])  # the dates fill in
+            assert more["box_mm"][3] - more["box_mm"][1] > made["box_mm"][3] - made["box_mm"][1]
+            assert solidworks(symbols) == ["B", "B", "C"]
+            for rows in ([{"rev": "D"}, {"rev": "b"}], [{"rev": "D"}, {"rev": "D"}]):
+                await c.fails("drawing_table", kind="revision", revisions=rows)
+            assert "position" in await c.fails("drawing_table", kind="revision", revisions=[{"rev": "D"}], position=[500, 400])
+            again = await c.call("drawing_table", kind="revision", revisions=[{"rev": "D"}])
+            assert again["rows"][:-1] == more["rows"] and again["rows"][-1][1] == "D"  # nothing of the refused ones
+
+            # the bore (y 7 to 23) lies along the bar; the cut face is what is left of it above and below the bore
+            cut = await c.call("breakout_section", view=front, center=[200, 15, 0], radius=12, depth=15)
+            assert cut["cut_faces"] == 2
+            assert (await c.call("breakout_section", view=top, center=[200, 30, -15], radius=3, depth=10))["cut_faces"] == 0  # open into the bore
+
+            whole = d["views"][1]["outline_mm"]
+            first = (await c.call("broken_view", view=top, start=[40, 30, -15], end=[140, 30, -15]))["outline_mm"]
+            second = (await c.call("broken_view", view=top, start=[260, 30, -15], end=[360, 30, -15]))["outline_mm"]
+            lengths = [o[2] - o[0] for o in (whole, first, second)]
+            assert 30 < lengths[0] - lengths[1] < 50 and 30 < lengths[1] - lengths[2] < 50, lengths  # 100 mm at 1:2, less the gap
+            assert (await c.call("drawing_views"))["views"][1]["broken"] is True
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="bar.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_assembly_sections_explosions_and_parts_lists(tmp_path: Path):
+    """Shafts and pins stay whole in a section; a drawing shows the configuration asked for and the assembly exploded;
+    a parts list counts the parts, the assembly's own components, or both levels."""
+
+    async def body(c: Session):
+        async def rod(name: str, diameter: float, length: float, **properties):
+            await c.call("new_document", kind="part")
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "circle", "center": [0, 0], "diameter": diameter}])
+            await c.call("finish_sketch")
+            await c.call("extrude", depth=length)
+            if properties:
+                await c.call("custom_properties", set=properties)
+            await c.call("save_document", path=name)
+
+        await rod("shaft.sldprt", 10, 50)
+        await rod("pin.sldprt", 6, 40, IsFastener="1")
+        await block(c, 80, 40, 30, -40, -20)
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "circle", "center": [x, 0], "diameter": dia} for x, dia in ((-25, 6), (0, 10), (25, 6))])
+        await c.call("finish_sketch")
+        await c.call("extrude", cut=True, end="through_all")
+        await c.call("save_document", path="block.sldprt")
+        await c.call("new_document", kind="assembly")
+        await c.call("insert_component", path="block.sldprt", fix=True)
+        await c.call("insert_component", path="pin.sldprt", position=[25, 0, 0])
+        await c.call("save_document", path="sub.sldasm")
+        await c.call("new_document", kind="assembly")
+        await c.call("insert_component", path="sub.sldasm", fix=True)
+        await c.call("insert_component", path="shaft.sldprt", position=[0, -5, 0])
+        await c.call("insert_component", path="pin.sldprt", position=[-25, 0, 0])
+        await c.call("exploded_view", steps=[{"components": ["shaft-1"], "direction": "y", "distance": 100}], show=False)
+        await c.call("configurations", action="add", name="Bare")
+        await c.call("feature_action", features=["shaft-1"], action="suppress", configurations=["Bare"])
+        await c.call("configurations", action="activate", name="Default")
+        await c.call("save_document", path="top.sldasm")
+        try:
+            d = await c.call("create_drawing", sheet="A1", annotations=False, scale="1:1", configuration="bare")
+            front, top, right, iso = [v["name"] for v in d["views"]]
+            assert d["configuration"] == "Bare" and {v["configuration"] for v in (await c.call("drawing_views"))["views"]} == {"Bare"}
+            cut = {"view": top, "direction": "horizontal"}
+            assert (await c.call("section_view", **cut))["cut_faces"] == 4 + 2  # the block in four pieces and both pins, without the shaft
+            assert "suppressed" in await c.fails("section_view", **cut, exclude=["shaft-1"])
+            assert "exploded_view" in await c.fails("edit_view", view=iso, exploded=True)  # this configuration has none
+
+            assert (await c.call("edit_view", view=front, configuration="Default"))["configuration"] == "Default"
+            full = await c.call("section_view", **cut)
+            assert full["cut_faces"] == 4 + 3
+            some = await c.call("section_view", **cut, exclude=["shaft-1", "sub-1/pin-1"])
+            assert some["cut_faces"] == 5 and some["cut_faces_left_out"] == 2 and sorted(some["excluded"]) == ["shaft-1", "sub-1/pin-1"]
+            rest = await c.call("section_view", **cut, exclude=["sub-1", "shaft-1"])
+            assert rest["cut_faces"] == 1 and rest["cut_faces_left_out"] == 6  # the pin beside the sub-assembly
+            pins = await c.call("section_view", **cut, exclude_fasteners=True)
+            assert pins["cut_faces"] == 5 and pins["cut_faces_left_out"] == 2 and pins["fasteners_excluded"] is True
+            behind = [await c.call("section_view", **cut, offset=-8, flip=True, **more) for more in ({}, {"depth": 2})]
+            tall, low = [v["outline_mm"][3] - v["outline_mm"][1] for v in behind]
+            assert tall - low == pytest.approx(20, abs=0.2) and behind[1]["depth"] == 2  # the shaft (-5 to 45) is 3 mm behind this cut, the block 0 to 30
+            opened = await c.call("breakout_section", view=front, center=[0, 15, 20], radius=8, depth=20)
+            assert opened["cut_faces"] == 3 and "warning" not in opened  # the block left and right of the shaft, and the shaft
+            before = (await c.call("drawing_views"))["views"]
+            assert "nut-1" in await c.fails("section_view", **cut, exclude=["nut-1"])
+            assert (await c.call("drawing_views"))["views"] == before
+
+            tall = await c.call("add_view", orientation="front", exploded=True, scale="1:2")
+            assert tall["exploded"] is True and tall["configuration"] == "Default"
+            low = await c.call("edit_view", view=tall["view"], exploded=False)
+            heights = [v["outline_mm"][3] - v["outline_mm"][1] for v in (tall, low)]
+            # shown from -5 to 145 mm instead of from -5 to 45, at 1:2
+            assert heights[0] - heights[1] == pytest.approx(50, abs=0.2) and "exploded" not in low
+
+            def names(table, columns):
+                return [[str(r[c]).strip() for c in columns] for r in table["rows"][1:]]
+
+            parts = await c.call("drawing_table", kind="bom", view=front, balloons=False)
+            assert sorted(names(parts, (1, 3))) == [["block", "1"], ["pin", "2"], ["shaft", "1"]]
+            own = await c.call("drawing_table", kind="bom", view=front, balloons=False, bom_type="top_level")
+            assert sorted(names(own, (1, 3))) == [["pin", "1"], ["shaft", "1"], ["sub", "1"]]
+            both = await c.call("drawing_table", kind="bom", view=front, balloons=False, bom_type="indented")
+            assert names(both, (0, 1, 3)) == [["1", "sub", "1"], ["1.1", "block", "1"], ["1.2", "pin", "1"], ["2", "shaft", "1"], ["3", "pin", "1"]]
+        finally:
+            for name in (None, "top.SLDASM", "sub.SLDASM", "block.SLDPRT", "pin.SLDPRT", "shaft.SLDPRT"):
                 try:
                     await c.call("close_document", **({"name": name} if name else {}))
                 except AssertionError:

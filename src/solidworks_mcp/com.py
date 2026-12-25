@@ -205,6 +205,18 @@ class SolidWorks:
                 except Exception:  # SolidWorks was closed or crashed meanwhile
                     pass
 
+    @contextlib.contextmanager
+    def unbatched(self) -> Iterator[None]:
+        """Inside batch(), for the few commands that need SolidWorks' idle work to finish."""
+        batch, self._batch = self._batch, False
+        if self._quick:
+            self._quick = False
+            self._app.CommandInProgress = False
+        try:
+            yield
+        finally:
+            self._batch = batch  # the next use of `app` goes on with the batch
+
     def _connect(self) -> None:
         import pythoncom
         import win32com.client as wc

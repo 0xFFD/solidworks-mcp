@@ -176,8 +176,13 @@ def test_view_labels():
 
 
 def test_revision_rows():
-    rows = td._revision_rows([{"Rev": "A", "DESCRIPTION": "INITIAL RELEASE"}])
-    assert rows == [{"rev": "A", "description": "INITIAL RELEASE"}] and td._revision_rows(None) == []
+    rows = td._revision_rows([{"Rev": " A ", "DESCRIPTION": "INITIAL RELEASE"}, {"rev": "B", "symbols": [[120, 85.5]]}])
+    assert rows == [{"rev": "A", "description": "INITIAL RELEASE", "symbols": []}, {"rev": "B", "symbols": [(120, 85.5)]}]
+    assert td._revision_rows(None) == []
+    with pytest.raises(SwError, match="Revision a is given twice"):
+        td._revision_rows([{"rev": "A"}, {"rev": "a"}])
+    with pytest.raises(SwError, match=r"Revision A: symbols are places on the sheet, \[\[x, y\], ...\]"):
+        td._revision_rows([{"rev": "A", "symbols": [120, 85]}])
     with pytest.raises(SwError, match="needs a 'rev'"):
         td._revision_rows([{"rev": "A"}, {"description": "x"}])
     with pytest.raises(SwError, match="rev, zone, description, date, approved, not desc, approved_by"):
@@ -191,6 +196,17 @@ def test_revision_rows():
 def test_tabulated_values(value, unit, places, text):
     """A dash number table is in the drawing's unit, and says no less than the model."""
     assert td._tabulated(value, unit, places) == text
+
+
+def test_dimensions_go_outside_ordinate_rows():
+    view = (0.1, 0.1, 0.2, 0.15)
+    # a row above whose upright texts are 16 mm long, and one on the left whose level texts are 12 mm long
+    rows = [(0.11, 0.162, 0.016, 0.003), (0.19, 0.162, 0.01, 0.003), (0.088, 0.12, 0.003, 0.012)]
+    grown = td._with_ordinates(view, rows)
+    assert grown == pytest.approx((0.076, 0.1, 0.2, 0.178)) and td._with_ordinates(view, []) == view
+    assert td._outside((0.15, 0.17), view, grown, False) == pytest.approx((0.15, 0.179))  # it was among the texts
+    assert td._outside((0.15, 0.19), view, grown, False) == (0.15, 0.19) and td._outside((0.15, 0.12), view, grown, False) == (0.15, 0.12)
+    assert td._outside((0.08, 0.12), view, grown, True) == pytest.approx((0.075, 0.12))
 
 
 def test_dimension_spots_go_outwards():
@@ -250,3 +266,84 @@ def test_long_tables_say_so():
     table.RowCount = 45
     out = td._table_rows(table)
     assert len(out["rows"]) == 45 == out["row_count"] and "rows_truncated" not in out
+
+
+class Revisions:
+    """A revision table that writes `writes` whatever it is asked for, or does nothing."""
+
+    def __init__(self, writes):
+        self.writes, self.rows = writes, ["", "REV", "A"]
+
+    RowCount = property(lambda self: len(self.rows))
+    def GetRevisionForId(self, rid): return self.rows[rid]
+    def GetRowNumberForId(self, rid): return rid
+    def DeleteRevision(self, rid, _symbols): del self.rows[rid]
+
+    def AddRevision(self, rev):
+        if self.writes is not None:
+            self.rows.append(self.writes or rev)
+        return len(self.rows) - 1
+
+
+def test_the_revision_written_is_the_one_asked_for(monkeypatch):
+    monkeypatch.setattr(SW, "cast", lambda obj, iface: obj)
+    assert td._add_revision(Revisions(""), "B") == (3, 3)
+    for writes, message in (("C", "did not add revision B to the revision table, but C"), (None, r"did not add revision B to the revision table\.")):
+        table = Revisions(writes)
+        with pytest.raises(SwError, match=message):
+            td._add_revision(table, "B")
+        assert table.rows == ["", "REV", "A"]  # the other letter is taken off again
+
+
+def test_dimension_text_as_shown():
+    """The pieces of a counterbore callout, as SolidWorks draws them, and of a dimension standing upright."""
+    pieces = [("2 x ", 0.1, 0.2, 0.0035, 0), ("<MOD-DIAM>", 0.105, 0.2, 0.0035, 0), (" 6.60 THRU ALL", 0.108, 0.2, 0.0035, 0),
+              ("<HOLE-SPOT>", 0.1, 0.194, 0.0035, 0), ("<MOD-DIAM>", 0.104, 0.194, 0.0035, 0), (" 11.00 ", 0.108, 0.194, 0.0035, 0),
+              ("<HOLE-DEPTH>", 0.12, 0.194, 0.0035, 0), (" 6.40", 0.124, 0.194, 0.0035, 0)]
+    assert td._text_lines(pieces) == "2 x Ø 6.60 THRU ALL\n⌴Ø 11.00 ↧ 6.40"
+    up = [("ABOVE", 0.1, 0.2, 0.0035, 1.5707963), (' <FONT name="Arial">100.00 ', 0.106, 0.19, 0.0035, 1.5707963), (" THRU", 0.106, 0.21, 0.0035, 1.5707963)]
+    assert td._text_lines(up) == "ABOVE\n100.00 THRU" and td._text_lines([]) == ""
+
+
+def test_dimension_text_parts():
+    assert td._text_spec("D1", {"prefix": "4X Ø", "below": "⌴⌀11 ↧6"}) == {"prefix": "4X <MOD-DIAM>", "below": "<HOLE-SPOT><MOD-DIAM>11 <HOLE-DEPTH>6"}
+    with pytest.raises(SwError, match="prefix, suffix, above, below, not after"):
+        td._text_spec("D1", {"after": "TYP"})
+    with pytest.raises(SwError, match="give prefix"):
+        td._text_spec("D1", {})
+    # SolidWorks keeps the symbol of the size in the prefix: it stays behind the text, once
+    assert td._prefixed("4X ", "<MOD-DIAM>") == "4X <MOD-DIAM>" == td._prefixed("4X ", "2X <MOD-DIAM>") == td._prefixed("4X <MOD-DIAM>", "<MOD-DIAM>")
+    assert td._prefixed("2X ", "R") == "2X R" and td._prefixed("", "3X <MOD-DIAM>") == "<MOD-DIAM>" and td._prefixed("M", "") == "M"
+
+
+class Shown:
+    """A display dimension; `takes` is what it accepts."""
+
+    def __init__(self, takes=lambda text: True):
+        self.texts, self.takes = {1: "<MOD-DIAM>", 2: ""}, takes
+
+    def GetText(self, which): return self.texts[which]
+
+    def SetText(self, which, text):
+        if self.takes(text):
+            self.texts[which] = text
+
+
+def test_a_refused_text_puts_the_others_back(monkeypatch):
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(swDimensionTextPrefix=1, swDimensionTextSuffix=2))
+    good, bad = Shown(), Shown(lambda text: text != " TYP")
+    td._set_texts([("D1", good, {"prefix": "4X ", "suffix": " THRU"})])
+    assert good.texts == {1: "4X <MOD-DIAM>", 2: " THRU"}
+    with pytest.raises(SwError, match="did not take the suffix of D2: it reads ''"):
+        td._set_texts([("D1", good, {"prefix": "6X "}), ("D2", bad, {"prefix": "2X ", "suffix": " TYP"})])
+    assert good.texts == {1: "4X <MOD-DIAM>", 2: " THRU"} and bad.texts == {1: "<MOD-DIAM>", 2: ""}
+
+
+def test_edit_view_is_known_to_delete():
+    import asyncio
+
+    from solidworks_mcp import server
+
+    tools = {t.name: t.annotations for t in asyncio.run(server.mcp.list_tools())}
+    assert tools["edit_view"].destructive_hint is True and tools["edit_view"].read_only_hint is False
+    assert tools["drawing_views"].read_only_hint is True

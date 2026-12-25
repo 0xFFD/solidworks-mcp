@@ -397,7 +397,7 @@ def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date:
     """Add the revision to the drawing's revision table, creating the table (top right of the active sheet) when there
     is none. A row that has the revision already is filled in instead of being repeated. Returns what was done, and what
     takes it back."""
-    from .tools_drawing import _revision_columns, _table_template, drawing_table
+    from .tools_drawing import _add_revision, _revision_columns, _revision_feature, _table_template, drawing_table
 
     drw = SW.drawing(doc)
     active = SW.cast(drw.GetCurrentSheet(), "ISheet")
@@ -414,9 +414,7 @@ def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date:
 
     def remove_table() -> None:
         SW.activate(doc)
-        # by its feature: SolidWorks does not select the annotation of a table
-        f = SW.cast(SW.cast(rt.RevisionTableFeature, "IRevisionTableFeature").GetFeature(), "IFeature")
-        if not (f.Select2(False, 0) and doc.Extension.DeleteSelection2(0)):
+        if not (_revision_feature(rt).Select2(False, 0) and doc.Extension.DeleteSelection2(0)):
             raise SwError("the revision table stayed")
 
     cols = _revision_columns(ta)
@@ -432,8 +430,12 @@ def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date:
 
         how = "updated"
     else:
-        rid = rt.AddRevision(rev)
-        r = rt.GetRowNumberForId(rid)
+        try:
+            rid, r = _add_revision(rt, rev)
+        except SwError:
+            if created:
+                remove_table()
+            raise
 
         def undo() -> None:
             if created:
@@ -443,11 +445,6 @@ def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date:
                 raise SwError("the revision row stayed")
 
         how = "created" if created else "added"
-        got = rt.GetRevisionForId(rid) if ta.RowCount == rows + 1 else None
-        if got != rev:  # SolidWorks can choose the next letter itself
-            if created or got:
-                undo()
-            raise SwError(f"SolidWorks did not add revision {rev} to the drawing's revision table{f', but {got}' if got else ''}.")
     for c, v in texts.items():
         ta.SetText(r, c, v)
     return how, undo

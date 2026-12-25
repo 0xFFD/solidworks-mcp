@@ -403,3 +403,16 @@ def test_low_memory_is_reported_with_results_and_errors(monkeypatch, tmp_path: P
 def test_memory_left_is_a_plausible_amount():
     left = com.memory_left()
     assert left is None or 0 < left < 100_000
+
+
+def test_a_batch_can_be_interrupted(monkeypatch):
+    sw = com.SolidWorks()
+    sw._app = types.SimpleNamespace(RevisionNumber=lambda: "34.4.1", CommandInProgress=False)
+    with sw.batch():
+        assert sw.app.CommandInProgress is True
+        with sw.unbatched():
+            assert sw.app.CommandInProgress is False
+        assert sw.app.CommandInProgress is True
+    assert sw._app.CommandInProgress is False
+    with sw.unbatched():  # nothing to interrupt
+        assert sw.app.CommandInProgress is False

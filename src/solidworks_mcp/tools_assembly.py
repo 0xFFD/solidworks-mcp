@@ -547,8 +547,8 @@ def exploded_view(
         "just show or hide the exploded view."))] = None,
     show: Annotated[bool, Field(description="Show the assembly exploded (true) or collapsed (false) afterwards.")] = True,
 ) -> dict:
-    """Exploded view of the active assembly for assembly instructions, manuals and drawings (an isometric
-    drawing view of the assembly shows it once the view is set to exploded in SolidWorks)."""
+    """Exploded view of the active assembly for assembly instructions, manuals and drawings (add_view or
+    edit_view with exploded=true shows it on a drawing)."""
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
     cfg = SW.cast(doc.ConfigurationManager.ActiveConfiguration, "IConfiguration")

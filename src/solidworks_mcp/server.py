@@ -69,9 +69,10 @@ Typical part workflow:
    complete automatic MBD scheme from chosen datum faces.
 7. Output: save_document (native files; another existing file is only replaced with overwrite=true), export (STEP AP242/AP214/AP203,
    IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF,
-   DXF, DWG, PNG), create_drawing (standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds the border and title block; ISO formats for A4 are portrait: sheet='A4V'), section_view, add_note;
-   detail_view, projected_view, auxiliary_view, broken_view, breakout_section, add_view (incl. flat_pattern), sheets, drawing_dimension, view_dimensions,
-   drawing_table (bom with balloons, revision block, hole table, weldment cut list; placed in free space unless given a position).
+   DXF, DWG, PNG), create_drawing (standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds the border and title block; ISO formats for A4 are portrait: sheet='A4V'), section_view (exclude=[shafts, bolts] leaves components uncut in an assembly), add_note;
+   detail_view, projected_view, auxiliary_view, broken_view, breakout_section, add_view (incl. flat_pattern and exploded), edit_view (move, rescale,
+   configuration, display, centre marks, delete), sheets, drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances),
+   drawing_table (bom with balloons: parts, top_level or indented; revision block, rows are added to the one there; hole table, weldment cut list; placed in free space unless given a position).
    Views take the next free letter unless label is given; a cut that meets no material is refused and leaves nothing behind.
 Weldments: structural_member (tube, bar, angle, channel along sketch lines; frames, rigs, GSE), trim_members (corner trim/extend), end_cap, gusset, cut_list,
 member_check (hand-calc bending, deflection, buckling and margins of safety of a member; no Simulation needed).
