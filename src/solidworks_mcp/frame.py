@@ -4,7 +4,9 @@ Nothing here talks to SolidWorks, so it is unit tested directly. A frame is a se
 that are rigidly joined (or hinged) where their lines meet. Each member is a chain of Euler-Bernoulli beam elements with
 twelve freedoms (Przemieniecki, Theory of Matrix Structural Analysis, chapters 5, 11 and 15: stiffness, consistent mass, geometric
 stiffness). Axial force acts at the centroid, shear and torque at the shear centre, and members whose centroid is off
-their line are attached with rigid arms. Torsion is Saint-Venant's, without the resistance to warping.
+their line are attached with rigid arms. In the frame torsion is Saint-Venant's, without the resistance to warping. How far
+an open profile twists between what holds it, with that resistance and with the bending that the twist adds, is worked out
+afterwards for each member by itself (see _turned).
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, lru_cache
 from operator import mul
 from typing import Any
 
@@ -32,6 +34,11 @@ def _add(a: Vec, b: Vec, f: float = 1.0) -> Vec:
 
 def _dot(a: Vec, b: Vec) -> float:
     return sum(map(mul, a, b))
+
+
+def _dot_row(row: dict[tuple, float] | None, u: dict[tuple, float]) -> float:
+    """A movement that is given from the frame's freedoms."""
+    return sum(v * u.get(k, 0.0) for k, v in (row or {}).items())
 
 
 def _cross(a: Vec, b: Vec) -> Vec:
@@ -279,59 +286,146 @@ _GAUSS = [(0.5 - r / 2, w / 2) for r, w in ((-0.861136311594053, 0.3478548451374
                                              (0.339981043584856, 0.652145154862546), (0.861136311594053, 0.347854845137454))]
 
 
+@lru_cache(maxsize=4)
+def _holding(give: tuple[tuple[float, ...], ...], own: tuple[float, float, float]) -> list[list[float]]:
+    """The stiffness with which the frame holds a member at its places, from how far it gives there; `own` is how far the member itself gives, by v, v' and
+    th. Kept, as it takes long for many places and is the same for every size of the load."""
+    n = len(give)
+    scale = [math.sqrt(own[i % 3]) for i in range(n)]
+    # what the frame gives has large and tiny parts (free, held), so its inverse is taken by its eigenvalues, up to 1e7 times the member's own stiffness
+    values, vectors = _jacobi([[give[i][j] / scale[i] / scale[j] for j in range(n)] for i in range(n)])
+    return [[sum(v[i] * v[j] / max(c, 1e-7) for c, v in zip(values, vectors)) / scale[i] / scale[j] for j in range(n)] for i in range(n)]
+
+
+class Twisting:
+    """The equations of a member, or a part of one, that moves sideways by v and twists by th: half the integral over the length of
+    E Iz v''^2 + G J th'^2 + E Cw th''^2 (`stiff`) and of 2 M th v'' + (M skew - press) th'^2 (`load`, for the loads as given), Trahair,
+    Flexural-Torsional Buckling of Structures. Both are cubics on every piece; v is that of the shear centre.
+
+    `pieces` are (length, moment about the strong axis at the start, at the end, load per mm across it); `places` are the points
+    between them, counted from 0, where the frame holds the member, and `give` how far it gives there (see Frame.grips). `skew` is
+    shapes.wagner, and `press` for every piece a compressive force and the same times the polar radius of gyration squared, which bow the
+    member between its places and twist it by itself. With `kinks` the twist may turn sharply between two pieces, as at a torque on a member without resistance to warping."""
+
+    def __init__(self, pieces: list[tuple[float, float, float, float]], places: list[int], give: list[list[float]], ei: float, gj: float, ecw: float,
+                 skew: float = 0.0, press: list[tuple[float, float]] | None = None, kinks: bool = False):
+        self.pieces, self.ei, self.gj, self.ecw, self.skew, self.press = pieces, ei, gj, ecw, skew, press or [(0.0, 0.0)] * len(pieces)
+        self.wide = wide = 5 if kinks else 4  # freedoms at a point: v, v', th, and th' before and after it, or one for both
+        self.size = size = wide * (len(pieces) + 1)
+        self.spots = spots = [wide * p + d for p in places for d in range(3)]
+        first = [max(0, i // wide * wide - wide) for i in range(size)]
+        for i in spots:
+            first[i] = min(first[i], spots[0])
+        self.stiff, self.load = stiff, load = Skyline(first), Skyline(first)
+        for n, ((length, m0, m1, q), (side, turn)) in enumerate(zip(pieces, self.press)):
+            v, t = self.of(n)
+            for x, w in _GAUSS:
+                f, d, c = _hermite(x, length)
+                w *= length
+                m = _along_piece(x, length, m0, m1, -q)
+                for a in range(4):
+                    for b in range(4):
+                        if b <= a:
+                            stiff.add(v[a], v[b], w * ei * c[a] * c[b])
+                            stiff.add(t[a], t[b], w * (gj * d[a] * d[b] + ecw * c[a] * c[b]))
+                            load.add(t[a], t[b], w * (m * skew - turn) * d[a] * d[b])
+                            if side:
+                                load.add(v[a], v[b], -w * side * d[a] * d[b])
+                        i, j = t[a], v[b]
+                        load.add(max(i, j), min(i, j), w * m * f[a] * c[b])
+        for a, b in zip(places, places[1:]):  # that the places move is a matter of the whole frame, so the force only acts on the bow between them
+            span = sum(p[0] for p in pieces[a:b])
+            if side := sum(p[0] * s for p, (s, _) in zip(pieces[a:b], self.press[a:b])) / span ** 2:
+                for i, j, v in ((a, a, side), (b, b, side), (b, a, -side)):
+                    load.add(wide * i, wide * j, v)
+        if kinks:  # there is no twist before the start or after the end
+            stiff.add(3, 3, 1.0)
+            stiff.add(size - 1, size - 1, 1.0)
+        self.length = length = sum(p[0] for p in pieces)
+        self.own = own = (length ** 3 / ei, length / ei, length / gj)
+        self.hold = _holding(tuple(map(tuple, give)), own)
+        for i, p in enumerate(spots):
+            for j, q in enumerate(spots[:i + 1]):
+                stiff.add(p, q, self.hold[i][j])
+
+    def of(self, n: int) -> tuple[list[int], list[int]]:
+        """The freedoms of a piece: v and v' at its start and end, and th and th'."""
+        a, b = self.wide * n, self.wide * (n + 1)
+        return [a, a + 1, b, b + 1], [a + 2, b - 1, b + 2, b + 3]
+
+    def is_held(self) -> bool:
+        """Whether something keeps it from turning as a whole."""
+        try:
+            for n in (0, len(self.pieces)):  # nothing may hold it sideways, which does not matter for the twist
+                self.stiff.add(self.wide * n, self.wide * n, 1e-6 / self.own[0])
+            return self.stiff.factor().solve([float(i == 2) for i in range(self.size)])[2] <= 100 * self.own[2]
+        except Mechanism:
+            return False
+
+    def stands(self, f: float) -> bool:
+        return self.stiff.plus(self.load, f).factor(indefinite=True).negative == 0
+
+    def moves(self, torques: list[float], even: list[Vec], f: float) -> tuple[list[float], Factors] | None:
+        """How the loaded member moves, by its freedoms, and the factors for `unwarped`; None when it does not stand f times its loads. `torques` are the
+        forces on the freedoms in `spots`, `even` for every piece the torque per mm along it, at the points of _GAUSS."""
+        force = [0.0] * self.size
+        for i, v in zip(self.spots, torques):
+            force[i] += v
+        for n, ((length, *_), load) in enumerate(zip(self.pieces, even)):
+            for (x, w), q in zip(_GAUSS, load):
+                if q:
+                    for i, c in zip(self.of(n)[1], _hermite(x, length)[0]):
+                        force[i] += w * length * q * c
+        try:
+            k = self.stiff.plus(self.load, f).factor()
+        except Mechanism:
+            return None
+        return k.solve(force), k
+
+    def unwarped(self, u: list[float], k: Factors, place: int) -> list[float]:
+        """The movements `u` when besides the section cannot warp at a point between two pieces."""
+        i = self.wide * place + 3
+        push = k.solve([float(j == i) for j in range(self.size)])
+        return _add(u, push, -u[i] / push[i])
+
+    def taken(self, u: list[float], n: int, load: Vec, f: float) -> tuple[Vec, Vec, Vec, Vec]:
+        """At the start and the end of a piece: the twist, its slope, the moment that the sideways movement brings about the weak axis of the section as it
+        was before, and the bimoment E Cw th''. The last two are what the ends take, which is closer than the curvature there."""
+        (length, m0, m1, q), (side, turn) = self.pieces[n], self.press[n]
+        v, t = ([u[i] for i in where] for where in self.of(n))
+        across, bimoment = [0.0, 0.0], [0.0, 0.0]
+        for (x, w), even in zip(_GAUSS, load):
+            h, d, c = _hermite(x, length)
+            w *= length
+            m = f * _along_piece(x, length, m0, m1, -q)
+            bow, slope = _dot(v, c), _dot(t, d)
+            for i, a, sign in ((0, 1, -w), (1, 3, w)):
+                across[i] += sign * ((self.ei * bow + m * _dot(t, h)) * c[a] - f * side * _dot(v, d) * d[a])
+                if self.ecw:
+                    bimoment[i] += sign * ((self.gj + m * self.skew - f * turn) * slope * d[a] + self.ecw * _dot(t, c) * c[a] + (m * bow - even) * h[a])
+        return [t[0], t[2]], [t[1], t[3]], across, bimoment
+
+
+def _along_piece(x: float, length: float, m0: float, m1: float, q: float) -> float:
+    """A moment at x = 0..1 of a piece, from those at its ends and an even load."""
+    return m0 * (1 - x) + m1 * x + q * length ** 2 * x * (x - 1) / 2
+
+
 def twist_buckling(pieces: list[tuple[float, float, float, float]], places: list[int], give: list[list[float]], ei: float, gj: float, ecw: float,
                    skew: float = 0.0, press: float = 0.0) -> float | None:
-    """By what factor the loads on a member may grow until it moves sideways and twists: E Iz v''^2 + G J th'^2 + E Cw th''^2 + 2 M th v'' + (M skew
-    - press) th'^2, half of it integrated over the length, is then zero (Trahair, Flexural-Torsional Buckling of Structures; the
-    twist th and the movement v of the shear centre are cubics on every piece). `pieces` are (length, moment about the
-    strong axis at the start, at the end, load per mm across it); `places` are the points between them, counted from 0, where the frame holds the
-    member, and `give` how far it gives there (see Frame.grips). `skew` is shapes.wagner, and `press` an axial stress times the polar radius of
-    gyration squared times the area, which twists the member by itself. None when nothing keeps the member from turning as a whole."""
-    size = 4 * (len(pieces) + 1)
-    first = [max(0, i // 4 * 4 - 4) for i in range(size)]
-    spots = [4 * p + d for p in places for d in range(3)]
-    for i in spots:
-        first[i] = min(first[i], spots[0])
-    stiff, load = Skyline(first), Skyline(first)
-    for n, (length, m0, m1, q) in enumerate(pieces):
-        v, t = [4 * n, 4 * n + 1, 4 * n + 4, 4 * n + 5], [4 * n + 2, 4 * n + 3, 4 * n + 6, 4 * n + 7]
-        for x, w in _GAUSS:
-            f, d, c = _hermite(x, length)
-            w *= length
-            m = m0 * (1 - x) + m1 * x - q * length ** 2 * x * (x - 1) / 2
-            for a in range(4):
-                for b in range(4):
-                    if b <= a:
-                        stiff.add(v[a], v[b], w * ei * c[a] * c[b])
-                        stiff.add(t[a], t[b], w * (gj * d[a] * d[b] + ecw * c[a] * c[b]))
-                        load.add(t[a], t[b], w * (m * skew - press) * d[a] * d[b])
-                    i, j = t[a], v[b]
-                    load.add(max(i, j), min(i, j), w * m * f[a] * c[b])
-    length = sum(p[0] for p in pieces)
-    own = (length ** 3 / ei, length / ei, length / gj)
-    scale = [math.sqrt(own[i % 3]) for i in range(len(spots))]
-    # what the frame gives has large and tiny parts (free, held), so its inverse is taken by its eigenvalues, up to 1e7 times the member's own stiffness
-    values, vectors = _jacobi([[give[i][j] / scale[i] / scale[j] for j in range(len(spots))] for i in range(len(spots))])
-    for i, p in enumerate(spots):
-        for j, q in enumerate(spots[:i + 1]):
-            stiff.add(p, q, sum(v[i] * v[j] / max(c, 1e-7) for c, v in zip(values, vectors)) / scale[i] / scale[j])
-    try:
-        for n in (0, len(pieces)):  # nothing may hold it sideways, which does not matter for the twist
-            stiff.add(4 * n, 4 * n, 1e-6 / own[0])
-        turned = stiff.factor().solve([float(i == 2) for i in range(size)])[2]
-    except Mechanism:
+    """By what factor the loads on a member may grow until it moves sideways and twists (see Twisting); `press` is an axial stress times the polar
+    radius of gyration squared times the area. None when nothing keeps the member from turning as a whole."""
+    member = Twisting(pieces, places, give, ei, gj, ecw, skew, [(0.0, press)] * len(pieces))
+    if not member.is_held():
         return None
-    if turned > 100 * own[2]:
-        return None
-    stands = lambda f: stiff.plus(load, f).factor(indefinite=True).negative == 0  # noqa: E731
     low, high = 0.0, 1.0
-    while stands(high):
+    while member.stands(high):
         low, high = high, high * 4
         if high > 1e12:
             return math.inf
     while high - low > 1e-6 * high:
         mid = (low + high) / 2
-        low, high = (mid, high) if stands(mid) else (low, mid)
+        low, high = (mid, high) if member.stands(mid) else (low, mid)
     return low
 
 
@@ -692,7 +786,7 @@ class Frame:
                     inner.append((len(self.nodes) - 1, [0.0] * 3, [0.0] * 3))
                 chain = [ends[0], *inner, ends[1]]
                 for k, (i, j) in enumerate(zip(chain, chain[1:])):
-                    s = (a.s + (b.s - a.s) * k / parts, a.s + (b.s - a.s) * (k + 1) / parts)
+                    s = (a.s + (b.s - a.s) * k / parts, b.s if k == parts - 1 else a.s + (b.s - a.s) * (k + 1) / parts)  # a station is found again by its s
                     out.append(self._element(number, s, i, j, a.hinge and k == 0, b.hinge and k == parts - 1, spins and (a is spin or b is spin)))
                 self.runs.append((number, len(out) - parts, len(out) - 1))
         return out
@@ -796,12 +890,13 @@ class Frame:
         return out
 
     def _moves(self, e: Element, u: dict[tuple, float]) -> list[float]:
-        return [sum(v * u.get(k, 0.0) for k, v in r.items()) for r in e.ends]
+        return [_dot_row(r, u) for r in e.ends]
 
     def solve(self) -> None:
         """Movements at the limit load and what follows from them: reactions, forces in the members and how far they balance."""
         self._hinges: list[int] = []
         self.pins: dict[tuple[int, int], tuple[list[tuple], list[Vec]]] = {}  # the turns of a hinged end (member, 0 or 1) and their axes
+        self._grips: dict[int, list[list[float]]] = {}
         self.bolts: dict[tuple, tuple[int, Vec, Vec]] = {}  # turns of hinged ends that are held all the same: member, place, axis
         self.elements = self._elements()
         self._number()
@@ -986,6 +1081,16 @@ class Frame:
                     queue.append(n)
         return bool(self.fixed.get(node)) or any(i != number for _, i in self.roads[node]), seen
 
+    def stiff_joints(self, number: int) -> list[int]:
+        """The stations of a member that may hold its section against warping: joints and supports that keep it from turning across its line."""
+        m = self.members[number]
+        out = []
+        for i, st in enumerate(m.stations):
+            node = self.held(st.node)[0]
+            if not st.hinge and (any(d >= 3 and abs(m.along[d - 3]) < 0.95 for d in self.fixed.get(node, ())) or any(o != number for _, o in self.roads[node])):
+                out.append(i)
+        return out
+
     def leaning(self, number: int) -> list[float]:
         """Where a member leans on something: supports, and joints but those with a part that hangs on this member alone."""
         m = self.members[number]
@@ -1030,10 +1135,28 @@ class Frame:
             row[-1] *= 1 + 1e-11
         return out, out.factor(zero=1e-13)
 
+    def ways(self, number: int) -> list[dict[tuple, float] | None]:
+        """Three movements at each of a member's stations, from the frame's freedoms: across the member at its shear centre (along the profile's strong
+        axis), the turn sideways and the twist. The bolts of a hinged end hold the twist, but not the turn (None)."""
+        m = self.members[number]
+        ex, ey, ez = next(e for e in self.elements if e.member == number).axes
+        centre = m.sec["torsion"][0] if "torsion" in m.sec else m.sec["centroid"]
+        to_centre = m.in_model((centre[0] - m.at[0], centre[1] - m.at[1]))
+        out: list[dict[tuple, float] | None] = []
+        for st in m.stations:
+            node, arm = self.held(st.node)
+            bolted = st.hinge and self._all_hinged(node)
+            turn = _cross(_add(_add(arm, st.arm), to_centre), ey)
+            out.append({(node, k): ey[k] for k in range(3)} | ({} if bolted else {(node, 3 + k): turn[k] for k in range(3)}))
+            out.append(None if st.hinge else {(node, 3 + k): ez[k] for k in range(3)})
+            out.append({} if bolted else {(node, 3 + k): ex[k] for k in range(3)})
+        return out
+
     def grips(self, number: int) -> list[list[float]]:
-        """How far the rest of the frame, without this member and without load, gives at the member's stations: three rows and columns for each,
-        the movement across the member at its shear centre (along the profile's strong axis), the turn sideways and the twist, for a unit
-        force or moment of each kind. The bolts of a hinged end hold the twist, but not the turn."""
+        """How far the rest of the frame, without this member and without load, gives at the member's stations: rows and columns are those of `ways`,
+        for a unit force or moment of each kind."""
+        if number in self._grips:
+            return self._grips[number]
         m = self.members[number]
         whole, known = self.joint_stiffness
         own = [(rows, k) for n, rows, k in self.pieces if n == number]
@@ -1043,17 +1166,7 @@ class Frame:
         for rows, k in own:
             _spread(rest, self.places, rows, k, -1.0)
         factors = rest.factor(known=known, start=start, zero=1e-13)
-        ex, ey, ez = next(e for e in self.elements if e.member == number).axes
-        centre = m.sec["torsion"][0] if "torsion" in m.sec else m.sec["centroid"]
-        to_centre = m.in_model((centre[0] - m.at[0], centre[1] - m.at[1]))
-        ways: list[dict[tuple, float] | None] = []
-        for st in m.stations:
-            node, arm = self.held(st.node)
-            bolted = st.hinge and self._all_hinged(node)
-            turn = _cross(_add(_add(arm, st.arm), to_centre), ey)
-            ways.append({(node, k): ey[k] for k in range(3)} | ({} if bolted else {(node, 3 + k): turn[k] for k in range(3)}))
-            ways.append(None if st.hinge else {(node, 3 + k): ez[k] for k in range(3)})
-            ways.append({} if bolted else {(node, 3 + k): ex[k] for k in range(3)})
+        ways = self.ways(number)
         out = [[0.0] * len(ways) for _ in ways]
         loose = 1e6 * m.length / (self.e * m.sec["imin"])
         for i, way in enumerate(ways):
@@ -1068,6 +1181,7 @@ class Frame:
             for j, other in enumerate(ways):
                 if other:
                     out[i][j] = sum(v * x[self.places[key]] for key, v in other.items() if key in self.places)
+        self._grips[number] = out
         return out
 
     # ---- stability and vibration
@@ -1080,6 +1194,7 @@ class Frame:
         """By what factor all loads together may grow until the frame buckles elastically by bending, infinite when they press on nothing."""
         self.weaken = self._weaken()
         self.geometry = self._assemble(self.weaken)
+        self._grown: dict[float, dict[tuple, float] | None] = {}
         top = largest_modes(self.factors, self.geometry, -1.0, 1)
         guess = 1 / top[0][0] if top else math.inf
         stands = lambda f: self.stiff.plus(self.geometry, f).factor(indefinite=True).negative == 0  # noqa: E731
@@ -1093,13 +1208,17 @@ class Frame:
             low, high = (mid, high) if stands(mid) else (low, mid)
         return low
 
+    def grown_moves(self, factor: float) -> dict[tuple, float] | None:
+        """Movements at `factor` times the limit load on the deflected frame (second order), None when it has buckled."""
+        if factor not in self._grown:
+            k = self.stiff.plus(self.geometry, factor).factor(indefinite=True)
+            self._grown[factor] = None if k.negative else dict(zip(self.free, k.solve([factor * v for v in self.load])))
+        return self._grown[factor]
+
     def grown(self, factor: float) -> list[Vec] | None:
-        """End forces at `factor` times the limit load on the deflected frame (second order), None when it has buckled."""
-        k = self.stiff.plus(self.geometry, factor).factor(indefinite=True)
-        if k.negative:
-            return None
-        u = {key: v for key, v in zip(self.free, k.solve([factor * v for v in self.load]))}
-        return [self._end_forces(e, u, factor, w) for e, w in zip(self.elements, self.weaken)]
+        """End forces that belong to `grown_moves`."""
+        u = self.grown_moves(factor)
+        return None if u is None else [self._end_forces(e, u, factor, w) for e, w in zip(self.elements, self.weaken)]
 
     def frequencies(self, count: int) -> list[float]:
         """Lowest natural frequencies (Hz) of the unloaded frame with its own and the lumped masses."""
@@ -1120,8 +1239,12 @@ class Frame:
 
     def grown_deflection(self, factor: float) -> float | None:
         """Largest movement of a node at `factor` times the limit load on the deflected frame."""
-        k = self.stiff.plus(self.geometry, factor).factor(indefinite=True)
-        return None if k.negative else self.largest_move(dict(zip(self.free, k.solve([factor * v for v in self.load]))))[0]
+        u = self.grown_moves(factor)
+        return None if u is None else self.largest_move(u)[0]
+
+    def most_turn(self, number: int, u: dict[tuple, float]) -> float:
+        """How far a member turns about its own line at most (rad)."""
+        return max(abs(_dot_row(e.ends[i], u)) for e in self.elements if e.member == number for i in (3, 9))
 
     def largest_move(self, u: dict[tuple, float] | None = None) -> tuple[float, Vec]:
         """(mm, place) of what moves most: the joints on the members' lines, and the middle of the section there and where the members are divided."""
@@ -1159,9 +1282,9 @@ class Frame:
 
 @dataclass
 class Stress:
-    """Stresses on a cut (MPa): at every fibre those of bending about the strong axis and about the weak one with the most that
-    warping can add, and over the cut the axial, the highest shear, and the highest direct one with the shear by von Mises, as if both
-    were at one point."""
+    """Stresses on a cut (MPa): at every fibre those of bending about the strong axis, those of bending about the weak one with the warping, and the most
+    that warping can add where it is not known, and over the cut the axial, the highest shear, and the highest direct one with the shear by
+    von Mises, as if both were at one point."""
     strong: list[float]
     weak: list[float]
     warp: list[float]
@@ -1185,18 +1308,101 @@ class Stress:
 Cut = tuple[Forces, Stress]
 
 
-def _stresses(m: Member, spots: list[tuple[float, float]], cuts: list[Forces], ratio: float) -> list[Cut]:
-    """The stresses on cuts along one member. For the warping of a channel that of the highest torque in a member whose ends cannot
-    warp is added everywhere: B = T a tanh(L / a), a = sqrt(E Cw / G J) (see shapes.twisted). `ratio` is E / G."""
-    sec = m.sec
+class Turned:
+    """How a member twists under its loads: by the middle of each of the frame's elements the pieces there, as (start, end, *Twisting.taken)."""
+
+    def __init__(self) -> None:
+        self.pieces: dict[float, list[tuple]] = {}
+
+    @property
+    def most(self) -> float:
+        return max(abs(v) for some in self.pieces.values() for p in some for v in p[2])
+
+    def at(self, f: Forces) -> Vec:
+        """Twist, slope, moment and bimoment on a cut."""
+        near = self.pieces[f.within]
+        a, b, *values = next((p for p in near if f.s <= p[1]), near[-1])
+        x = (f.s - a) / (b - a)
+        return [v[0] * (1 - x) + v[1] * x for v in values]
+
+
+def _turned(frame: Frame, number: int, ends: list[Vec], moves: dict[tuple, float], f: float) -> tuple[list[Turned], float] | None:
+    """How a member twists and moves sideways when its loads act on the twisted member (second order), on top of the frame's own movements and end
+    forces at f times the limit load, and what part of these loads it stands before it buckles sideways: 1, or less, and then the twist does not grow in
+    the result. The rest of the frame holds it as in Frame.grips, and the loads act at the shear centre. The first result leaves its section free to
+    warp. How far a joint or a support holds a channel against that is not known, so for each of them there is one more for the parts beside it, as if it
+    did so altogether. None when nothing keeps the member from turning as a whole."""
+    m, sec = frame.members[number], frame.members[number].sec
+    ei, gj = frame.e * sec["imin"], shapes.shear_modulus(frame.e, frame.poisson) * sec["twist"][0]
+    centre, _, cw = sec.get("torsion", (sec["centroid"], 0.0, 0.0))
+    ecw = frame.e * cw
+    polar = (sec["imax"] + sec["imin"]) / sec["area"] + math.dist(centre, sec["centroid"]) ** 2
+    pieces, press, even, where, places = [], [], [], [], [0]
+    torque = [0.0] * len(m.stations)  # that the rest of the frame and the loads put on the member at its stations
+    for station, (i, j) in enumerate((i, j) for n, i, j in frame.runs if n == number):
+        torque[station] += ends[i][3]
+        torque[station + 1] += ends[j][9]
+        for el, p in zip(frame.elements[i:j + 1], ends[i:j + 1]):
+            many = -(-8 // (j - i + 1)) if j > i else 1  # a part between two stations that is one element is short
+            if ecw:  # the warping fades within sqrt(E Cw / G J) of where it comes from
+                many = min(16, max(many, math.ceil(el.length / math.sqrt(ecw / gj))))
+            length, q, push = el.length / many, [f * v for v in el.q], max(0.0, (p[0] - p[6]) / 2)
+            strong = [_along_piece(k / many, el.length, -p[4], p[10], -q[2]) for k in range(many + 1)]
+            for k in range(many):
+                pieces.append((length, strong[k], strong[k + 1], q[2]))
+                press.append((push, push * polar))
+                # bent about both axes, a member twists by the moment about each and the curvature about the other
+                both = [_along_piece((k + x) / many, el.length, -p[4], p[10], -q[2]) * _along_piece((k + x) / many, el.length, -p[5], p[11], q[1]) for x, _ in _GAUSS]
+                even.append([q[3] - v * (1 / ei - 1 / (frame.e * sec["imax"])) for v in both])
+                where.append((sum(el.s) / 2, *(el.s[0] + (el.s[1] - el.s[0]) * v / many for v in (k, k + 1))))
+        places.append(len(pieces))
+    member = Twisting(pieces, places, frame.grips(number), ei, gj, ecw, sec.get("wagner", 0.0), press, kinks=not ecw)
+    if not member.is_held():
+        return None
+    there = [_dot_row(way, moves) if i % 3 == 2 else 0.0 for i, way in enumerate(frame.ways(number))]
+    push = [_dot(row, there) + (torque[i // 3] if i % 3 == 2 else 0.0) for i, row in enumerate(member.hold)]
+    part, grows = 1.0, 1.0
+    if (found := member.moves(push, even, 1.0)) is None:
+        part, high, grows = 0.0, 1.0, 0.0
+        while high - part > 1e-3:
+            mid = (part + high) / 2
+            part, high = (mid, high) if member.stands(mid) else (part, mid)
+        found = member.moves(push, even, 0.0)
+    u, k = found
+    out = []
+    held = [(u, 0, len(pieces))] + [(member.unwarped(u, k, places[i]), places[max(0, i - 1)], places[min(i + 1, len(places) - 1)]) for i in (frame.stiff_joints(number) if ecw else [])]
+    for u, first, last in held:
+        turned = Turned()
+        for n in range(first, last):
+            middle, a, b = where[n]
+            turned.pieces.setdefault(middle, []).append((a, b, *member.taken(u, n, even[n], grows)))
+        out.append(turned)
+    return out, part
+
+
+def _stresses(m: Member, spots: list[tuple[float, float]], cuts: list[Forces], e: float, g: float, turned: list[Turned] | None = None) -> list[Cut]:
+    """The stresses on cuts along one member, for every way that it may be `turned`. Where that is not known, for the warping of a channel that of the
+    highest torque in a member whose ends cannot warp is added everywhere: B = T a tanh(L / a), a = sqrt(E Cw / G J) (see shapes.twisted)."""
+    sec, gj = m.sec, g * m.sec["twist"][0]
     warp = [0.0] * len(spots)
-    if "warping" in sec:
-        cw = sec["torsion"][2]
-        a = math.sqrt(ratio * cw / sec["twist"][0])
+    cw = sec["torsion"][2] if "warping" in sec else 0.0
+    if cw and not turned:
+        a = math.sqrt(e * cw / gj)
         b = max(abs(f.t) for f in cuts) * a * math.tanh(m.length / a)
         warp = [b * abs(w) / cw for w in sec["warping"]]
-    return [(f, Stress([f.my * z / sec["imax"] for _, z in spots], [-f.mz * y / sec["imin"] for y, _ in spots], warp, f.n / sec["area"],
-                       abs(f.vx) * sec["shear"]["x"] + abs(f.vy) * sec["shear"]["y"] + abs(f.t) * sec["twist"][1])) for f in cuts]
+    out = []
+    for f in cuts:
+        shear = abs(f.vx) * sec["shear"]["x"] + abs(f.vy) * sec["shear"]["y"]
+        for t in turned or [None]:
+            if t and f.within not in t.pieces:
+                continue
+            th, slope, side, b = t.at(f) if t else (0.0, 0.0, 0.0, 0.0)
+            my, mz, torque = f.my + (f.mz + side) * th, f.mz + side - f.my * th, max(abs(f.t), gj * abs(slope))
+            strong, weak = [my * z / sec["imax"] for _, z in spots], [-mz * y / sec["imin"] for y, _ in spots]
+            if b:
+                weak = [v - b * w / cw for v, w in zip(weak, sec["warping"])]
+            out.append((f, Stress(strong, weak, warp, f.n / sec["area"], shear + torque * sec["twist"][1])))
+    return out
 
 
 def _scaled(cuts: list[Forces], f: float) -> list[Forces]:
@@ -1207,20 +1413,30 @@ def assess(frame: Frame, fty: float, ftu: float | None, yield_factor: float, ult
     """Stresses and margins of every member of a solved frame.
 
     The forces are first order; the margins use the larger of these and of the forces on the deflected frame at the factored
-    loads. Between its joints a member is checked as a column with its ends held in place (K = 1; 2 when one end is free), alone and
-    with its bending (AISC 360, chapter C: with second-order forces K is 1), and for wall buckling, as in shapes.member_check; the
-    frame as a whole by its buckling factor for bending, with Johnson's reduction for yielding or thin walls. Sideways buckling is worked out for every member
-    with the hold that the rest of the frame really gives it at its joints and supports (see Frame.grips)."""
-    ratio = 2 * (1 + frame.poisson)
+    loads. What the twist of a member does to its bending is worked out on the twisted member (see _turned). Between its joints a
+    member is checked as a column with its ends held in place (K = 1; 2 when one end is free), alone and with its bending (AISC
+    360, chapter C: with second-order forces K is 1), and for wall buckling, as in shapes.member_check; the frame as a whole by
+    its buckling factor for bending, with Johnson's reduction for yielding or thin walls. Sideways buckling is worked out for
+    every member with the hold that the rest of the frame really gives it at its joints and supports (see Frame.grips)."""
+    g, most = shapes.shear_modulus(frame.e, frame.poisson), max(yield_factor, ultimate_factor)
     critical = frame.buckling()
-    grown = {f: frame.grown(f) for f in {yield_factor, ultimate_factor}}
+    grown = {f: frame.grown(f) for f in {1.0, yield_factor, ultimate_factor}}
+    moves = {f: frame.grown_moves(f) or {k: f * v for k, v in frame.u.items()} for f in grown}
     out: dict[str, Any] = {"members": [], "critical": critical, "short": [], "loose": [], "twist_held": {}}
     for number, m in enumerate(frame.members):
         spots = frame.spots(number)
         first = frame.cuts(number, frame.ends)
-        limit = _stresses(m, spots, first, ratio)
-        cuts = {f: _stresses(m, spots, _scaled(first, f), ratio) + (_stresses(m, spots, frame.cuts(number, grown[f], f), ratio) if grown[f] else [])
-                for f in grown}
+        turned, part = {}, 1.0  # what of its loads a member stands before it buckles sideways
+        if weak := "torsion" in m.sec or shapes.may_buckle_sideways(m.sec):
+            for f in grown:
+                if t := _turned(frame, number, grown[f] or [[f * v for v in p] for p in frame.ends], moves[f], f):
+                    turned[f], stands = t
+                    if f == ultimate_factor:
+                        part = stands
+        limit = _stresses(m, spots, first, frame.e, g, turned.get(1.0))
+        cuts = {f: _stresses(m, spots, _scaled(first, f), frame.e, g, turned.get(f)) + (_stresses(m, spots, frame.cuts(number, grown[f], f), frame.e, g, turned.get(f)) if grown[f] else [])
+                for f in (yield_factor, ultimate_factor)}
+        twist = {f: max(t.most for t in turned[f]) if f in turned else frame.most_turn(number, moves[f]) for f in (1.0, most)}
         margins: dict[str, float] = {}
 
         def least(name: str, value: float, margins: dict[str, float] = margins) -> None:
@@ -1232,12 +1448,15 @@ def assess(frame: Frame, fty: float, ftu: float | None, yield_factor: float, ult
                 least(name, allowable / stress - 1 if stress > 0 else math.inf)
                 if grown[f] is None:  # buckled before that
                     least(name, critical / f - 1)
+        if part < 1:
+            least("sideways buckling", part - 1)
         _between_joints(frame, number, limit, cuts[ultimate_factor], ultimate_factor, critical, fty, least, out)
         top, stress = max(limit, key=lambda c: c[1].total)
         out["members"].append({
             "name": m.name, "number": number, "held": out["twist_held"].get(m.name, {}), "section": m.label, "length": m.length, "axial": max((f.n for f in first), key=abs), "moment": max(math.hypot(f.my, f.mz) for f in first),
             "shear": max(math.hypot(f.vx, f.vy) for f in first), "torque": max((f.t for f in first), key=abs), "stress": stress.total, "at": m.point(top.s),
-            "margins": margins})
+            "twist": twist[1.0],
+            "twist_factored": twist[most] if weak else 0.0, "margins": margins})  # a round or square profile bends the same whichever way it is turned
     return out
 
 
@@ -1307,7 +1526,8 @@ def _between_joints(frame: Frame, number: int, limit: list[Cut], cuts: list[Cut]
             continue
         allowable = shapes.johnson(grow * bent, fty)
         used = max((u for a, b, u in columns if a < part.end and part.start < b), default=0.0)
-        least("sideways buckling", 1 / (used + max(abs(p) / allowable + (abs(q) + w) / fty for _, s in here
+        # the stresses of both axes with their signs at each point (AISC 360, H2), but no less than the bending about the strong axis alone
+        least("sideways buckling", 1 / (used + max(max(abs(p) / allowable, abs(p / allowable + q / fty)) + w / fty for _, s in here
                                                    for p, q, w in zip(s.strong, s.weak, s.warp))) - 1)
         out["twist_held"].setdefault(m.name, {}).update({s: firm for s, firm in part.holds})
 

@@ -260,8 +260,10 @@ def frame_check(
     reactions, deflection, forces, stress and margins of safety of every member, buckling factor of the whole frame, natural
     frequencies. Example: frame_check(supports=[{at: [0,0,0], fix: 'fixed'}, {at: [800,0,0], fix: 'fixed'}], loads=[{at: [0,500,0],
     force: [1000,0,0]}], e_modulus=71000, yield_strength=276). Members are read from structural_member features with shape and
-    size. MS = allowable / stress at the factored loads - 1, on the deflected frame (second order); ok is null when something could not be checked. A centreline model: joints are rigid or hinged,
-    without their own give; welds, bolts, plates, gussets and local stresses at the joints are not checked (joint_check).
+    size. MS = allowable / stress at the factored loads - 1, on the deflected frame and the twisted member (second order);
+    twist_deg is how far a member turns about its line at the limit loads. ok is null when something could not be checked, or a
+    member twists too far for the formulas. A centreline model: joints are rigid or hinged, without their own give; welds,
+    bolts, plates, gussets and local stresses at the joints are not checked (joint_check).
     For sizing and cross-checking, not a substitute for a released stress analysis."""
     warnings: list[str] = []
     ignored: list[dict] = []
@@ -337,8 +339,12 @@ def frame_check(
         out["not_in_the_frame"] = ignored
     out["assumptions"] = [
         f"Straight members with their full section over the whole length and the profile where it lies beside the line; {'rigid joints' if joints == 'rigid' else 'hinged member ends'} without local give.",
-        "Linear elastic, small deflections; the margins include the growth of bending by compression (second order). Shear deformation and the stiffening of channels against warping are left out.",
-        "max_stress_MPa is von Mises with the highest shear stress counted at the most stressed point. Loads act at the point given; own weight and loads spread over a member act through its centroid.",
+        "Linear elastic, small deflections; the margins include the growth of bending by compression, and that the loads bend a twisted member about its weak axis as well and twist it further (second "
+        "order). Shear deformation is left out, in max_deflection_mm also what the twist adds.",
+        "max_stress_MPa is von Mises at the limit loads, with the highest shear stress counted at the most stressed point. Loads act at the point given; own weight and loads spread over a member act "
+        "through its centroid.",
+        "Channels: how far a joint or a fixed support keeps the section from warping is not known. The stresses are the higher ones of both cases; the frame's own movements, twist_deg and sideways "
+        "buckling are those without it.",
         "Sideways buckling: every member with the hold that the rest of the frame, unloaded, gives it at its joints and supports, and with loads at its shear centre; one that sits on top of a deep "
         "member and leans with it lowers it (member_check takes that case). twist_held_at are the points where a member is held firmly against turning about its line, twist_held_partly_at "
         "those where the frame gives; past other joints it twists freely.",
@@ -383,7 +389,7 @@ def _frame_results(model: fr.Frame, fty: float, ftu: float | None, yield_factor:
         buckling = {k: v for k, v in m["margins"].items() if k not in ("yield", "ultimate")}
         by = min(buckling, key=buckling.__getitem__, default=None)
         row = {"member": m["name"], "section": m["section"], "length_mm": round(m["length"], 2), "axial_N": _clean([m["axial"]], pull)[0], "max_moment_Nmm": _clean([m["moment"]], turn)[0],
-               "max_shear_N": _clean([m["shear"]], pull)[0], "torque_Nmm": _clean([m["torque"]], turn)[0], "max_stress_MPa": _rnd(m["stress"]), "at": _place(m["at"]), "ms_yield": _ms(m["margins"]["yield"])}
+               "max_shear_N": _clean([m["shear"]], pull)[0], "torque_Nmm": _clean([m["torque"]], turn)[0], "twist_deg": round(math.degrees(m["twist"]), 2), "max_stress_MPa": _rnd(m["stress"]), "at": _place(m["at"]), "ms_yield": _ms(m["margins"]["yield"])}
         if "ultimate" in m["margins"]:
             row["ms_ultimate"] = _ms(m["margins"]["ultimate"])
         if by:
@@ -397,9 +403,10 @@ def _frame_results(model: fr.Frame, fty: float, ftu: float | None, yield_factor:
         rows.append((min(m["margins"].values()), min(m["margins"], key=m["margins"].__getitem__), row))
     rows.sort(key=lambda t: t[0])
     low, by, worst = rows[0]
+    far = sorted((m for m in r["members"] if m["twist_factored"] > math.radians(10)), key=lambda m: -m["twist_factored"])
     ok = low >= 0 and (max_deflection is None or (grown is not None and max(moved, grown) <= max_deflection))
     out: dict[str, Any] = {
-        "ok": None if error > 1e-6 or (ok and r["loose"]) else ok,
+        "ok": None if error > 1e-6 or (ok and (r["loose"] or far)) else ok,
         "worst": {"member": worst["member"], "ms": _ms(low), "by": by},
         "max_deflection_mm": _rnd(max(moved, grown) if grown is not None else None), "deflection_at": _place(where),
         "buckling_factor": _rnd(r["critical"]),
@@ -417,11 +424,14 @@ def _frame_results(model: fr.Frame, fty: float, ftu: float | None, yield_factor:
     if error > 1e-6:
         warnings.append(f"Loads and reactions leave {error:.1e} of the loads over: do not use the result.")
     if r["loose"]:
-        warnings.append(f"{', '.join(r['loose'][:10])}: no joint or support by itself keeps it from turning about its own line, so sideways buckling is not checked. Fix that turn at a support "
-                        "(rx, ry or rz), or join the member to one that is held.")
+        warnings.append(f"{', '.join(r['loose'][:10])}: no joint or support by itself keeps it from turning about its own line, so sideways buckling is not checked, nor what "
+                        "its twist does to its bending. Fix that turn at a support (rx, ry or rz), or join the member to one that is held.")
     if low < 0 and by == "sideways buckling":
-        warnings.append(f"{worst['member']} buckles sideways. Hold it against twist at more points than its twist_held_at (a joint with a member that is itself held, or a support that fixes the "
-                        "turn about its line), or use a closed profile.")
+        warnings.append(f"{worst['member']} buckles sideways, or twists so far that its load bends it sideways too much. Hold it against twist at more points than its twist_held_at (a joint with a "
+                        "member that is itself held, or a support that fixes the turn about its line), use a closed profile, or bring the load to its shear centre.")
+    if far:
+        warnings.append(f"{', '.join(m['name'] for m in far[:10])}{' and others' if len(far) > 10 else ''}: twisted by more than 10 degrees at the factored loads (up to "
+                        f"{math.degrees(far[0]['twist_factored']):.0f}), too much for these formulas. Use a closed profile, hold it against twist at more points, or bring the loads to the shear centre.")
     if r["short"]:
         warnings.append(f"{', '.join(r['short'][:10])}: parts shorter than five times the profile's depth, which also give by shear, so the real deflection is larger there.")
     if details:

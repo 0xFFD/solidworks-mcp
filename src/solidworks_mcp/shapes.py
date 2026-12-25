@@ -1545,6 +1545,16 @@ _BEAM_CASES = {
     ("fixed_fixed", "point"): (1 / 8, 1 / 192, 1 / 2, 0.5),
     ("fixed_fixed", "distributed"): (1 / 12, 1 / 384, 1 / 2, 0.5),
 }
+# Bending about both axes twists a member, as the parts of the load move apart: G J th'' = -Mx My (1 / E Imin - 1 / E Imax). The largest twist is this
+# times L^2 / G J and the right-hand side with the moments of _BEAM_CASES: the integral of (M / cM P L)^2 x from an end to the middle, or to the tip.
+_TURN = {
+    ("cantilever", "point"): 1 / 12,
+    ("cantilever", "distributed"): 1 / 30,
+    ("simply_supported", "point"): 1 / 16,
+    ("simply_supported", "distributed"): 11 / 120,
+    ("fixed_fixed", "point"): 1 / 24,
+    ("fixed_fixed", "distributed"): 3 / 160,
+}
 # A wall whose elastic buckling stress is above this many times the yield stress yields before it buckles: the usual
 # limits on width over thickness (AISC 360: 1.40 sqrt(E/Fy) for tube walls, 0.45 sqrt(E/Fy) for legs; the Aluminum Design
 # Manual's first slenderness limits) lie at 1.9 to 2.6
@@ -1768,9 +1778,11 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     is also checked for the highest compressive stress in the member.
 
     An axial compression makes the bending grow (see `amplified`), which is not proportional to the load, so the stresses behind the
-    margins are those of the factored loads: a margin is allowable / stress at the factored loads - 1. A load off the
-    shear centre twists the member (see `twisted`): warping stress joins the bending stress, the turned section is also bent
-    about its other axis, and the shear stresses count by von Mises, as if the highest were at the most stressed point.
+    margins are those of the factored loads: a margin is allowable / stress at the factored loads - 1. Of a member that has buckled by
+    then a margin is the lower of what is left without that growth and of how much of the load it carries. A load off the
+    shear centre twists the member (see `twisted`), and so does bending about both axes unless it is `braced`: warping stress joins
+    the bending stress, the turned section is also bent about its other axis, and the shear stresses count by von Mises, as if the
+    highest were at the most stressed point.
     A flat bar, angle, channel or rectangular tube that is bent about its strong axis and not `braced` can buckle sideways."""
     cm, cd, cv, k = _BEAM_CASES[(support, load_type)]
     area, imax, imin = sec["area"], sec["imax"], sec["imin"]
@@ -1793,32 +1805,44 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     euler = math.pi ** 2 * e / slender ** 2
     torsional = _torsional_buckling(sec, k * length, e, poisson)
     sideways = None if braced else _sideways(sec, along, support, load_type, length, e, poisson)
+    both = 0.0  # what bending about both axes twists the member by; it goes with the square of the load
+    if sideways:
+        both = _TURN[(support, load_type)] * abs(along * across) * (cm * length) ** 2 * (1 / imin - 1 / imax) / e * length ** 2 / (shear_modulus(e, poisson) * sec["twist"][0])
 
-    def at(f: float) -> list[tuple[float, float, float]] | None:
+    def at(f: float, both: float = both) -> tuple[list[tuple[float, float, float]], float]:
         """Bending about the strong axis, the other direct stresses but the axial one, and what the turning of the section adds, for
-        every fibre at f times the limit load; None when the member has buckled by then."""
+        every fibre at f times the limit load, and the highest margin there can be: infinite, or when the member has buckled by then
+        how much of the load it carries, with the stresses that it would have without growth."""
         grow_strong, grow_weak = (amplified(support, load_type, f * press, length, e * i)[0] for i in (imax, imin))
-        spare = 1 - (f * press / (torsional * area) if torsional else 0.0) - (f / sideways[0] if sideways else 0.0)
+        spare, most = 1 - (f * press / (torsional * area) if torsional else 0.0) - (f / sideways[0] if sideways else 0.0), math.inf
         if math.isinf(grow_strong) or math.isinf(grow_weak) or spare <= 0:
-            return None
-        turn = f * abs(twist) / spare
+            used = f * press / (min(euler, torsional or euler) * area) + (f / sideways[0] if sideways else 0.0)
+            grow_strong = grow_weak = spare = 1.0
+            most = min(0.0, 1 / used - 1)
+        turn = f * (abs(twist) + f * both) / spare
         return [(f * grow_strong * s, f * (grow_weak * w + b / spare),
                  turn * f * (abs(grow_strong * cm * along * length * u) / imin + abs(grow_weak * cm * across * length * v) / imax))
-                for s, w, b, (u, v) in zip(strong, weak, warp, spots)]
+                for s, w, b, (u, v) in zip(strong, weak, warp, spots)], most
 
     def peak(state: list[tuple[float, float, float]]) -> float:
         """Highest direct stress without the axial one. A cantilever has its moment at the end that does not turn; in the
         middle there is at most half of it."""
         return max(max(abs(s + r), (abs(s + r) + t) / 2) if support == "cantilever" else abs(s + r) + t for s, r, t in state)
 
-    def buckled(f: float) -> float:
-        """The margin of a member that does not stand f times the limit load: how much of it it carries."""
-        used = f * press / (min(euler, torsional or euler) * area) + (f / sideways[0] if sideways else 0.0)
-        return min(0.0, 1 / used - 1)
+    def pressing(state: list[tuple[float, float, float]]) -> float:
+        """Highest compression without the axial one. The stresses are positive for tension on the side that the load points to, as in the middle
+        of a member; at a fixed end it is the other way round."""
+        if support == "cantilever":
+            return max(max(s + r, (s + r + t) / 2) for s, r, t in state)
+        if support == "simply_supported":
+            return max(t - s - r for s, r, t in state)
+        middle = 0.5 if load_type == "distributed" and not press else 1.0  # of the moment at the ends; compression makes it grow faster
+        return max(max(s + r, -middle * (s + r)) + t for s, r, t in state)
 
     bending = max(abs(s + w) for s, w in zip(strong, weak))
-    now = at(1.0)
-    direct = peak(now) + abs(axial) / area if now else math.inf
+    now, most = at(1.0)
+    stands = math.isinf(most)  # the limit load
+    direct = peak(now) + abs(axial) / area if stands else math.inf
     shear = None
     if sec.get("shear"):
         shear = cv * abs(load) * (abs(way[0]) * sec["shear"]["x"] + abs(way[1]) * sec["shear"]["y"])
@@ -1828,24 +1852,22 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
            "shear_force": cv * abs(load), "average_shear_stress": cv * abs(load) / area,
            "max_shear_stress": None if shear is None else shear + torsion_shear,
            "deflection": cd * length ** 3 / e * math.hypot(along * push[0] / imax, across * push[1] / imin) if load else 0.0}
-    if not now:  # it does not stand the limit load
+    if not stands:
         out["deflection"] = math.inf
     if press and load:
         out["amplification"] = max((g for g, part in zip((amplified(support, load_type, press, length, e * i)[0] for i in (imax, imin)), (along, across))
                                     if abs(part) > 1e-9 * abs(load)), default=1.0)
     if torque:
         spare = 1 - (press / (torsional * area) if torsional else 0.0) - (1 / sideways[0] if sideways else 0.0)
-        out.update({"torque": torque, "twist": abs(twist), "twist_growth": 1 / spare if now else math.inf, "warping_stress": max(map(abs, warp)), "torsion_shear": torsion_shear})
+        out.update({"torque": torque, "twist": abs(twist), "twist_growth": 1 / spare if stands else math.inf, "warping_stress": max(map(abs, warp)), "torsion_shear": torsion_shear})
 
     def margin(allowable: float, f: float) -> float:
         """Against yielding or breaking at f times the limit load."""
-        state = at(f)
-        if state is None:
-            return buckled(f)
+        state, most = at(f)
         stress = peak(state) + f * abs(axial) / area
         if torque:
             stress = math.sqrt(stress ** 2 + 3 * (f * out["max_shear_stress"]) ** 2)
-        return allowable / stress - 1 if stress > 0 else math.inf
+        return min(most, allowable / stress - 1 if stress > 0 else math.inf)
 
     out["ms_yield"] = margin(fty, yield_factor)
     if ftu:
@@ -1853,13 +1875,14 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     if fsu and shear is not None:
         out["ms_shear"] = fsu / (ultimate_factor * out["max_shear_stress"]) - 1 if load else math.inf
 
-    factored = at(ultimate_factor)
+    factored, most = at(ultimate_factor)
+    out["buckles_by"] = min((f for f in (1.0, yield_factor, ultimate_factor) if at(f)[1] < math.inf), default=None)
     wall = wall_limit(sec, e, poisson, fty)
-    compression = max(0.0, peak(factored) / ultimate_factor - axial / area) if factored else math.inf
+    compression = max(0.0, pressing(factored) / ultimate_factor - axial / area)
     if wall and compression > 0:
         limit = johnson(wall[2], fty)
         out.update({"wall": wall[0], "wall_ratio": wall[1], "wall_stress": limit,
-                    "ms_wall": limit / (ultimate_factor * compression) - 1 if factored else buckled(ultimate_factor)})
+                    "ms_wall": min(most, limit / (ultimate_factor * compression) - 1)})
     used = 0.0  # of what the member carries as a column
     if axial < 0:
         mode, crit = column_limit(sec, euler, torsional, wall, fty)
@@ -1868,12 +1891,14 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
         if load and ultimate_factor * press > SLIGHT_COMPRESSION * min(euler, torsional or euler, wall[2] if wall else euler) * area:
             # P / Pcr + bending stress / Fty <= 1 with the grown bending: the interaction formula of a column with side loads
             # (AISC 360, H1, with whole instead of 8/9 bending; Bruhn, Analysis and Design of Flight Vehicle Structures, C4)
-            out["ms_beam_column"] = 1 / (used + peak(factored) / fty) - 1 if factored else buckled(ultimate_factor)
+            out["ms_beam_column"] = min(most, 1 / (used + peak(factored) / fty) - 1)
     if sideways and not yields_before_sideways(sec, sideways[0] * max(map(abs, strong)), fty):
         limit = johnson(sideways[0] * max(map(abs, strong)), fty)
         out.update({"lateral_moment": sideways[0] * cm * abs(along) * length, "lateral_moment_centre": sideways[1] * cm * abs(along) * length,
                     "lateral_stress": limit})
-        out["ms_lateral"] = (1 / (used + max(abs(s) / limit + (abs(r) + t) / fty for s, r, t in factored)) - 1) if factored else buckled(ultimate_factor)
+        # the stresses of both axes with their signs at each point (AISC 360, H2), but no less than the bending about the strong axis alone;
+        # adding the two up already covers that they twist the member
+        out["ms_lateral"] = min(most, 1 / (used + peak([(s / limit, x, t / fty) for s, r, t in at(ultimate_factor, 0.0)[0] for x in (r / fty, 0.0)])) - 1)
     return out
 
 

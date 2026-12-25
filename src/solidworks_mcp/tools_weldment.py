@@ -1423,7 +1423,7 @@ def member_check(
     bent the strong way can buckle sideways unless braced (load taken on the outer edge, the worst case); thin walls are also checked for the compression
     from bending. Bending of angles is unsymmetric. Stresses are elastic and sharp-cornered. Not covered:
     stress concentrations, joints (joint_check); for frames use frame_check. With section, wall, twist and sideways
-    buckling and the peak shear are not known: they are listed in not_checked and ok is null unless something fails.
+    buckling and the peak shear are not known: they are listed in not_checked and ok is null unless something fails, as it is for a twist above 10 degrees.
     For sizing and cross-checking, not a substitute for a released stress analysis."""
     warnings: list[str] = []
     shown: dict[str, Any] = {}
@@ -1462,7 +1462,7 @@ def member_check(
         return float(f"{v:.{n}g}") if v is not None and math.isfinite(v) else None
 
     def ms(v: float) -> float | None:
-        return round(v, 3) if math.isfinite(v) else None
+        return round(v, 3) + 0.0 if math.isfinite(v) else None
 
     out: dict[str, Any] = {
         "section": {"area_mm2": rnd(sec["area"]), "centroid_mm": [round(c, 3) for c in sec["centroid"]],
@@ -1502,20 +1502,22 @@ def member_check(
                                    "stress_limit_MPa": rnd(r["lateral_stress"]), "ms": ms(r["ms_lateral"])}
     if max_deflection is not None:
         out["deflection_ok"] = r["deflection"] <= max_deflection
-    checks = [out, *(out.get(k, {}) for k in ("wall_buckling", "buckling", "beam_column", "lateral_buckling"))]
-    margins = [m for c in checks for k in ("ms", "ms_yield", "ms_ultimate", "ms_shear") if (m := c.get(k)) is not None]
-    out["ok"] = all(m >= 0 for m in margins) and out.get("deflection_ok", True)
+    # by the margins themselves, not rounded: right at the buckling load they are shown as 0
+    out["ok"] = r["buckles_by"] is None and all(v >= 0 for k, v in r.items() if k.startswith("ms_")) and out.get("deflection_ok", True)
     if load == 0 and axial == 0:
         warnings.append("No load given; only the section properties are meaningful.")
-    if not math.isfinite(r["max_stress"]):
-        warnings.append("The member buckles below the limit load, so it has no stresses or deflection there; the margins say how much of the load it stands.")
+    if r["buckles_by"] is not None:
+        warnings.append(("The member buckles below the limit load, so it has no stresses or deflection there." if not math.isfinite(r["max_stress"])
+                         else f"The member stands the limit load but buckles before {r['buckles_by']:g} times that.")
+                        + " The margins then leave out how bending and twist grow towards buckling, so they are too high to scale the load by: change the member or the load and check again.")
     if "torque" in r and r["twist"] * r["twist_growth"] > math.radians(10):
         warnings.append("The member twists by more than 10 degrees, too much for these formulas: use a closed section or bring the load to the shear centre.")
+        out["ok"] = out["ok"] and None
     if section is not None:
         if load or axial:
             out["not_checked"] = ["wall buckling, torsional buckling" + ("" if braced else ", sideways buckling") + " and the peak shear stress: a measured outline does not give the walls, the torsion "
                                   "constant or the shear centre. The load is taken to act through the shear centre; elsewhere it also twists the member."]
-            out["ok"] = None if out["ok"] else False
+            out["ok"] = out["ok"] and None
     elif load and (note := _beam_note(shape, unit, load_at)):
         out["note"] = note
     if warnings:

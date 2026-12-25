@@ -122,6 +122,10 @@ def test_channel_twisted_by_its_load():
     assert r["torsion"]["twist_deg"] == pytest.approx(math.degrees(twist), rel=1e-3) and math.degrees(twist) == pytest.approx(2.687, abs=2e-3)
     assert r["torsion"]["warping_stress_MPa"] == pytest.approx(18.76, abs=0.01) and r["torsion"]["shear_stress_MPa"] == pytest.approx(500 * 18 * 4 / j, rel=1e-3)
     assert r["bending_stress_MPa"] == pytest.approx(500 * 1000 * 50 / sec["ixx"], rel=1e-3)
+    # 100 and 120 N on a thin long one: 8.4 and 10.03 degrees, where the formulas end and no verdict but a bad one is given
+    far = [tw.member_check(shape="channel", size=[100, 50, 2], length=2000, support="cantilever", load=n, load_at="web", e_modulus=E, yield_strength=fy, braced=True)
+           for n, fy in ((100, 900), (120, 900), (120, 10))]
+    assert [x["ok"] for x in far] == [True, None, False] and far[1]["torsion"]["twist_deg"] == 10.03 and "10 degrees" in far[1]["warning"] and "warning" not in far[0]
     # sectorial coordinate on the walls' centrelines: integrals of w, w y and w^2 = Cw
     corner, tip = sec["warping"][3], sec["warping"][2]
     flange, web = 48.0, 96.0
@@ -195,6 +199,68 @@ def test_member_check_reports_the_new_modes():
                       (dict(section="face@0,0,0", size=[1]), "go with shape")):
         with pytest.raises(SwError, match=says):
             tw.member_check(length=1000, load=50, **bad, **base)
+
+
+def test_a_member_past_its_buckling_load_never_passes():
+    """A 100x4 tube, 2 m cantilever, 1200 N at the tip, buckles under pi^2 E I / 16 m^2 = 103.5 kN, 1.5 x 69.0 kN. From there on the stresses without growth
+    count besides: 1 / (1 + 1.5 x 1200 x 2000 / 47292 / 276) - 1 = -0.216, as in the frame. A round bar 39.7 mm, fixed on both ends, 4141 N and
+    261.2 kN: 211.0 + 166.0 MPa against 250."""
+    tube = {"shape": "square_tube", "size": [100, 4], "length": 2000, "support": "cantilever", "direction": "x", "e_modulus": E, "yield_strength": 276, "ultimate_strength": 310}
+    sec = shapes.section_properties("square_tube", [100, 4])
+    critical = math.pi ** 2 * E * sec["imin"] / 4000 ** 2 / 1.5
+    assert critical == pytest.approx(69010, abs=10)
+    for part in (0.9, 0.999, 1.0001, 1.001, 1.1, 1.6):
+        r = tw.member_check(**tube, load=1200, axial=-critical * part)
+        assert r["ok"] is False and r["beam_column"]["ms"] < -0.2 and ("buckles" in r.get("warning", "")) is (part > 1)
+    r, f = tw.member_check(**tube, load=1200, axial=-69030), ta.frame_check(
+        members=[{"from": O, "to": [2000, 0, 0], "shape": "square_tube", "size": [100, 4], "x_axis": [0, 0, 1]}], supports=[{"at": O, "fix": "fixed"}],
+        loads=[{"at": [2000, 0, 0], "force": [-69030, 0, 1200]}], e_modulus=E, yield_strength=276, ultimate_strength=310)
+    assert r["beam_column"]["ms"] == f["worst"]["ms"] == pytest.approx(1 / (69030 / 69010 + 1800 * 2000 * 50 / sec["imax"] / 276) - 1, abs=2e-3) == pytest.approx(-0.216, abs=1e-3)
+    assert "stands the limit load but buckles before 1.5 times" in r["warning"]
+    # next to no side load: every margin shows as 0, and the member still does not pass
+    r = tw.member_check(**tube, load=1, axial=-critical * 1.0001)
+    assert r["ok"] is False and r["ms_ultimate"] == r["buckling"]["ms"] == 0
+    r = tw.member_check(shape="round_bar", size=[39.7], length=1970, support="fixed_fixed", load=4141, axial=-261234, e_modulus=200000, yield_strength=250, poisson=0.3)
+    assert r["ms_yield"] == pytest.approx(250 / (211.03 + 166.0) - 1, abs=1e-3)
+
+
+def test_channel_cantilever_carries_its_moment_where_it_does_not_turn():
+    """Channels loaded at the web: the largest load that keeps a second-order solution of the same member (E Cw th'''' - G J th'' = M^2 th / E Iz, by Runge-Kutta
+    and shooting, stresses with their signs, the load on the upper edge) within the wall's buckling stress at 1.5 times it. The tool stays below,
+    but not by half."""
+    for size, length, stands in (([100, 50, 4], 1000, 1260), ([100, 50, 4], 2000, 527), ([80, 40, 3], 1000, 535), ([60, 40, 4], 1000, 857)):
+        case = {"shape": "channel", "size": size, "length": length, "support": "cantilever", "load_at": "web", "e_modulus": E, "yield_strength": 276}
+        for sign in (1, -1):
+            assert tw.member_check(load=0.65 * sign * stands, **case)["ok"] is True and tw.member_check(load=sign * stands, **case)["ok"] is False
+
+
+def test_the_side_that_is_pressed_decides_on_wall_buckling():
+    """An angle 50x50x2 under 150 N in the middle, with the tips of its legs pulled or pressed (0.183 and -0.162 by the solution at the end); the same in
+    frame_check for every support and both kinds of load."""
+    fix = {"simply_supported": (["x", "y", "z", "rx"], ["y", "z", "rx"]), "cantilever": (FIXED, None), "fixed_fixed": (FIXED, FIXED)}
+    sc = shapes.section_properties("angle", [50, 50, 2])["torsion"][0]
+
+    def both(support: str, spread: bool, load: float) -> tuple[float, float]:
+        case = {"e_modulus": E, "yield_strength": 276}
+        r = tw.member_check(shape="angle", size=[50, 50, 2], length=1000, support=support, load_type="distributed" if spread else "point", load=load, direction="y", **case)
+        spots = [(25 + 50 * i, load / 20) for i in range(20)] if spread else [(1000 if support == "cantilever" else 500, load)]
+        f = ta.frame_check(members=[{"from": O, "to": [1000, 0, 0], "shape": "angle", "size": [50, 50, 2], "x_axis": [0, 0, 1]}],
+                           supports=[{"at": [x, 0, 0], "fix": held} for x, held in zip((0, 1000), fix[support]) if held],
+                           loads=[{"at": [x, -sc[1], sc[0]], "force": [0, -p, 0]} for x, p in spots], **case)
+        assert f["members"][0]["buckling_by"] == "wall buckling"
+        return r["wall_buckling"]["ms"], f["members"][0]["ms_buckling"]
+
+    assert both("simply_supported", False, 150) == pytest.approx((0.183, 0.183), abs=4e-3) and both("simply_supported", False, -150) == pytest.approx((-0.162, -0.162), abs=7e-3)
+    for support in fix:
+        for spread in (False, True):
+            for load in (120, -120):
+                alone, frame = both(support, spread, load)
+                assert alone == pytest.approx(frame, abs=0.01)
+    # bent about both axes an angle twists, which presses it more: the loads that a nonlinear solution by shooting (G J th'' = -M1 M2 (1/EI2 - 1/EI1) with
+    # the moments about the turned axes) keeps within the wall's buckling stress at 1.5 times them. Without the twist 1.08 and 1.18 of them passed
+    for size, length, stands in (([50, 50, 3], 2000, 265.5), ([50, 50, 3], 2000, -203.6), ([40, 60, 5], 2000, 787.0), ([40, 60, 5], 2000, -724.3), ([60, 60, 3], 3000, 180.3)):
+        case = {"shape": "angle", "size": size, "length": length, "direction": "y", "e_modulus": E, "yield_strength": 276}
+        assert [tw.member_check(load=f * stands, **case)["ok"] for f in (0.89, 1.0)] == [True, False]
 
 
 def test_section_from_an_outline_is_that_of_the_shape():
@@ -413,6 +479,13 @@ def test_moment_that_jumps_at_a_joint():
                 assert fr.assess(f, 276, None, 1.0, 1.5)["members"][0]["margins"]["sideways buckling"] == pytest.approx(exact / 1.5 - 1, rel=2e-3)
 
 
+def test_sideways_buckling_does_not_hang_on_the_last_digit_of_a_place():
+    """A flat bar 100 x 8 on 6 m with 100 N at each of two places. Between 977.47 and 3938.68 mm the lengths of its elements add up to
+    3938.6799999999994."""
+    near, exact = (_strip(6000, ["y", "z", "rx"], loads=[([x, 0, 0], [0, -100, 0]) for x in (a, 3938.68)])["ms_buckling"] for a in (977.47, 977.48))
+    assert near == pytest.approx(exact, abs=2e-3)
+
+
 def test_a_member_without_load_does_not_fail_with_the_frame():
     """A portal pushed by 100 N at both corners, 4000 N on the left one: its beam has no force until the frame leans. The frame buckles
     at 1.92 times the load, and that is the margin."""
@@ -436,6 +509,72 @@ def test_channel_column_twists_between_what_holds_it():
         r = ta.frame_check(members=[col, *others], supports=ends, e_modulus=E, yield_strength=60, loads=[{"at": [0, 900, 0], "force": [0, -500, 0], "moment": [0, 0, -500 * c]}, {"at": O, "moment": [0, 0, 500 * c]}])
         row = next(m for m in r["members"] if m["member"] == "col")
         assert row["buckling_by"] == "torsional buckling" and row["ms_buckling"] == pytest.approx(shapes.johnson(want, 60) * sec["area"] / 750 - 1, rel=1e-3)
+
+
+def _twisted(f: fr.Frame) -> list[list[float]]:
+    """The first member's twist in degrees and its highest and lowest stress along the fibres, for every way its ends may be held against warping."""
+    out = []
+    for state in fr._turned(f, 0, f.ends, f.u, 1.0)[0]:
+        along = [a + b for _, s in fr._stresses(f.members[0], f.spots(0), f.cuts(0, f.ends), E, G, [state]) for a, b in zip(s.strong, s.weak)]
+        out.append([math.degrees(state.most), max(along), min(along)])
+    return out
+
+
+def test_open_members_bend_as_they_twist():
+    """Twist and stresses of members under loads beside the shear centre, against second-order solutions of the same beams that share nothing with
+    frame.py: E Iz v'' = Mz - My th, E Cw th'''' - G J th'' = the torque of the loads and of the bending, stresses with their signs. One load, the arm and
+    the angles by Runge-Kutta and shooting, more loads and a support that gives by collocation (solve_bvp of scipy 1.18)."""
+    left, right = ["x", "y", "z", "rx"], ["y", "z", "rx"]
+
+    def beam(size: list[float], length: float, loads: list, *others: fr.Member, more: tuple = ()) -> list[float]:
+        bar = _member("bar", O, (length, 0, 0), "channel", size, (0, 0, 1))
+        return _twisted(_solved([bar, *others], [(O, left), ([length, 0, 0], right), *more], [([x, 0, 0], [0, -down, side], O) for x, down, side in loads]))[0]
+
+    # one load in the middle, on the back of the web
+    for size, length, load, exact in (([100, 50, 4], 2500, 1500, (6.1, 49.3, -64.3)), ([100, 50, 4], 2500, 2250, (11.9, 70.3, -112.9)), ([100, 50, 4], 2500, 2700, (19.0, 121.4, -160.6)),
+                                      ([80, 40, 4], 1500, 3000, (7.3, 93.4, -129.0)), ([80, 40, 4], 1500, 4500, (16.1, 159.9, -243.9))):
+        assert beam(size, length, [(length / 2, load, 0)]) == pytest.approx(exact, rel=0.012)
+    assert beam([80, 40, 4], 2500, [(625, 900, 0), (1875, 400, 60)]) == pytest.approx((4.40, 38.96, -47.90), rel=0.02)
+    # two spans, held in the middle by a rod that gives
+    held = (([2500, 0, 300], FIXED), ([2500, 0, 0], ["y"]))
+    for load, side, exact in ((1800, 0, (5.35, 47.55, -57.44)), (1500, 120, (4.61, 41.65, -51.07))):
+        rod = _member("rod", (2500, 0, 0), (2500, 0, 300), "round_bar", [20], None)
+        assert beam([100, 50, 4], 5000, [(1250, load, side), (3750, 900, 0)], rod, more=held) == pytest.approx(exact, rel=0.015)
+    # a cantilever turned by an arm at its end: with the foot held against warping, one of the cases that count
+    for size, length, z, load, exact in (([60, 30, 3], 2500, 150, 12.457, (9.54, 12.66, -12.66)), ([100, 50, 3], 1400, -150, 135.73, (18.11, 77.1, -77.1))):
+        arm = _member("arm", (length, 0, 0), (length, 0, z), "square_tube", [40, 3], (1, 0, 0))
+        f = _solved([_member("bar", O, (length, 0, 0), "channel", size, (0, 0, 1)), arm], [(O, FIXED)], [([length, 0, z], [0, -load, 0], O)])
+        assert _twisted(f)[1] == pytest.approx(exact, rel=0.002)
+    # angles through their shear centre: bent about both axes, which twists them too
+    for size, length, load, exact in (([50, 50, 2], 1000, 225, (0.44, 53.79, -38.13)), ([50, 50, 5], 2000, -674, (1.76, 108.55, -140.62)), ([60, 40, 5], 2000, 395, (0.62, 119.06, -80.64))):
+        bar = _member("bar", O, (length, 0, 0), "angle", size, (0, 0, 1))
+        x, y = bar.sec["torsion"][0]
+        [(turn, *stresses)] = _twisted(_solved([bar], [(O, left), ([length, 0, 0], right)], [([length / 2, -y, x], [0, -load, 0], O)]))
+        assert turn == pytest.approx(exact[0], rel=0.05) and stresses == pytest.approx(exact[1:], rel=0.002)
+
+
+def test_frame_check_fails_a_channel_that_twists_too_far():
+    """Channels with a load on the back of the web, in the middle of two supports or at the end of a cantilever: the largest load that keeps the
+    second-order solution by shooting (see above) within the wall's buckling stress and yield at 1.5 times it. The frame never allows more, and here
+    at most a fourteenth less."""
+    def check(size: list[float], length: float, load: float, shape: str = "channel", cantilever: bool = False) -> dict:
+        r = ta.frame_check(members=[{"name": "bar", "from": O, "to": [length, 0, 0], "shape": shape, "size": size, "x_axis": [0, 0, 1]}], e_modulus=E, yield_strength=276,
+                           supports=[{"at": O, "fix": "fixed"}] if cantilever else [{"at": O, "fix": ["x", "y", "z", "rx"]}, {"at": [length, 0, 0], "fix": ["y", "z", "rx"]}],
+                           loads=[{"at": [length if cantilever else length / 2, 0, 0], "force": [0, -load, 0]}])
+        return r["members"][0] | {"ok": r["ok"], "warnings": " ".join(r.get("warnings", []))}
+
+    for size, length, stands, cantilever in (([100, 50, 4], 1000, 5418.4, False), ([100, 50, 4], 2500, 1844.6, False), ([80, 40, 4], 1500, 2761.3, False), ([60, 40, 4], 1500, 2081.5, False),
+                                             ([50, 40, 3], 1500, 936.7, False), ([120, 60, 4], 3500, 1383.7, False), ([100, 50, 4], 1000, 1771.3, True), ([50, 40, 3], 1500, 317.3, True)):
+        assert [check(size, length, f * stands, cantilever=cantilever)["ok"] is not False for f in (0.93, 1.001)] == [True, False]
+    # twist_deg is that of the limit load, the warning that of the factored one: 4.3 and 7.6, 6.1 and 11.9, 9.5 and 28.3 degrees
+    small, some, much = (check([100, 50, 4], 2500, load) for load in (1150, 1500, 2000))
+    assert small["twist_deg"] < 4.6 and small["ok"] and "degrees" not in small["warnings"]
+    assert some["twist_deg"] == 6.08 and some["ok"] is None and "bar: twisted by more than 10 degrees at the factored loads (up to 12)" in some["warnings"]
+    assert much["ms_buckling"] < -0.2 and "(up to 28)" in much["warnings"] and "bring the load to its shear centre" in much["warnings"]
+    # turning does a pipe no harm
+    r = ta.frame_check(members=[{"from": O, "to": [1500, 0, 0], "shape": "round_tube", "size": [20, 1]}], supports=[{"at": O, "fix": "fixed"}], e_modulus=E, yield_strength=276,
+                       loads=[{"at": [1500, 0, 0], "moment": [40000, 0, 0]}], yield_factor=1.0, ultimate_factor=1.0)
+    assert r["members"][0]["twist_deg"] == pytest.approx(math.degrees(40000 * 1500 / (G * math.pi / 2 * (10 ** 4 - 9 ** 4))), abs=0.01) and "degrees" not in " ".join(r["warnings"])
 
 
 def test_diagonals_that_meet_beside_the_line_of_a_chord():
@@ -525,7 +664,7 @@ def test_which_way_a_given_angle_faces():
     """x_axis is leg1; leg2 points along (to - from) x x_axis, so it changes sides with the order of the ends, and comes back as y_axis."""
     case = {"supports": [{"at": O, "fix": "fixed"}], "loads": [{"at": [1000, 0, 0], "force": [0, -150, 60]}], "e_modulus": E, "yield_strength": 276}
     there, back = (ta.frame_check(members=[{"from": a, "to": b, "shape": "angle", "size": [60, 40, 5], "x_axis": [0, 1, 0]}], **case)["members"][0] for a, b in ((O, [1000, 0, 0]), ([1000, 0, 0], O)))
-    assert (there["y_axis"], back["y_axis"]) == ([0, 0, 1], [0, 0, -1]) and (there["max_stress_MPa"], back["max_stress_MPa"]) == pytest.approx((33.99, 62.77), abs=0.01)
+    assert (there["y_axis"], back["y_axis"]) == ([0, 0, 1], [0, 0, -1]) and (there["max_stress_MPa"], back["max_stress_MPa"]) == pytest.approx((34.0, 62.95), abs=0.01)
 
 
 def test_spread_loads_act_through_the_centroid():
