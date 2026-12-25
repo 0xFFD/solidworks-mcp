@@ -48,6 +48,35 @@ def _straight_parts(pts: list[tuple], radii: list[float], setbacks: list[float],
     return straight
 
 
+def corner_radii(pts: list[tuple], radius: float | list[float], closed: bool) -> tuple[list[tuple], list[float], bool]:
+    """Points, one radius per point, and whether the outline is closed, for a polyline as the caller gives it.
+
+    An outline that comes back to its first point is closed, whether or not it says so. The repeated point is one
+    corner with the first, so it is dropped together with its radius; a radius list may leave that one out.
+    """
+    pts, given = list(pts), len(pts)
+    repeated = given > 2 and math.dist(pts[0], pts[-1]) < 1e-9
+    closed = closed or (repeated and given > 3)
+    if closed and repeated:
+        pts.pop()
+    if len(pts) < 2:
+        raise SwError("polyline needs at least 2 points.")
+    if closed and len(pts) < 3:
+        raise SwError("A closed polyline needs at least 3 different points.")
+    if isinstance(radius, (list, tuple)):
+        radii = [float(r or 0) for r in radius]
+        if len(pts) < given == len(radii):
+            if radii[0] != radii.pop():
+                raise SwError("polyline: the first and the last point are the same corner, so give both the same radius.")
+        if len(radii) != len(pts):
+            raise SwError(f"polyline radius list needs one value per point ({len(pts)}).")
+    else:
+        radii = [float(radius or 0)] * len(pts)
+    if min(radii) < 0:
+        raise SwError("polyline: a radius cannot be negative (0 leaves a corner sharp).")
+    return pts, radii, closed
+
+
 def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: bool, unit: float = 1.0) -> list[tuple]:
     """Lines and tangent arcs for a polyline whose corners are rounded with the given radii.
 
@@ -127,10 +156,13 @@ def naca4(code: str, n: int = 40, closed_te: bool = False) -> tuple[list[tuple[f
     return up, lo
 
 
-def airfoil_loop(code: str, chord: float, origin: tuple[float, float], angle_deg: float, n: int = 40) -> list[tuple[float, float]]:
+def airfoil_loop(code: str, chord: float, origin: tuple[float, float], angle_deg: float, n: int = 40, flip: bool = False) -> list[tuple[float, float]]:
     """Airfoil outline from the upper trailing edge round the nose to the lower trailing edge,
-    scaled to `chord`, rotated counterclockwise by `angle_deg` about the leading edge at `origin`."""
+    scaled to `chord`, rotated counterclockwise by `angle_deg` about the leading edge at `origin`.
+    `flip` turns the section upside down about its chord first, which is what a mirror image needs."""
     up, lo = naca4(code, n)
+    if flip:
+        up, lo = ([(x, -y) for x, y in side] for side in (up, lo))
     a = math.radians(angle_deg)
     ca, sa = math.cos(a), math.sin(a)
     ox, oy = origin
@@ -153,9 +185,11 @@ def mirrored(e: dict, sx: float, sy: float) -> dict:
         if out.get(k) is not None:
             out[k] = f(out[k])
     for k in LIST_KEYS:
-        if out.get(k) is not None:
+        if isinstance(out.get(k), (list, tuple)):  # an airfoil's points is a number of points
             out[k] = [f(p) for p in out[k]]
-    t = out.get("type")
+    t = (out.get("type") or "").lower()
+    if t == "circle_grid" and out.get("pitch") is not None:
+        out["pitch"] = f(out["pitch"])
     if sx * sy < 0:
         if t == "arc":
             out["direction"] = "cw" if (e.get("direction") or "ccw").lower() == "ccw" else "ccw"
@@ -164,23 +198,94 @@ def mirrored(e: dict, sx: float, sy: float) -> dict:
             default = 90 if t == "polygon" else 0
             a = out.get(key, default)
             out[key] = (180 - a) if sx < 0 else -a
+        if t == "airfoil":  # turning alone would put the camber on the wrong side
+            out["flip"] = not out.get("flip", False)
     elif sx < 0 and sy < 0 and t in ("airfoil", "ellipse", "polygon", "bolt_circle"):
         key = "start_angle" if t == "bolt_circle" else "angle"
         out[key] = out.get(key, 90 if t == "polygon" else 0) + 180
     return out
 
 
+def _marks(e: dict) -> list[tuple[float, ...]]:
+    """Points that tell an entity from its mirrored copies, which differ from it only in where they lie."""
+    t = (e.get("type") or "").lower()
+
+    def edges(pts: list, closed: bool) -> list[tuple[float, ...]]:
+        """The points and the quarter points between them: the same for a path and its reverse, and for a loop
+        from wherever it starts."""
+        pairs = zip(pts, pts[1:] + pts[:1] if closed else pts[1:])
+        return [tuple(p) for p in pts] + [tuple(a + (b - a) * k for a, b in zip(p, q)) for p, q in pairs for k in (0.25, 0.75)]
+
+    def polar(c: list[float], r: float, angles: list[float]) -> list[tuple[float, ...]]:
+        return [(c[0] + r * math.cos(a), c[1] + r * math.sin(a)) for a in angles]
+
+    if t == "polyline":
+        pts, radii, closed = corner_radii([tuple(p) for p in e["points"]], e.get("radius") or 0, bool(e.get("closed")))
+        if not closed:
+            radii[0] = radii[-1] = 0.0  # the ends have no corner to round
+        return edges([(*p, r) for p, r in zip(pts, radii)], closed)
+    if t == "spline":
+        return edges(e["points"], False)
+    if t in ("rectangle", "rounded_rectangle"):
+        a, b = e["corner1"], e["corner2"]
+        return [(x, y) for x in (a[0], b[0]) for y in (a[1], b[1])]
+    if t == "bolt_circle":
+        n, a0 = int(e.get("count", 4)), math.radians(e.get("start_angle", 0))
+        return polar(e["center"], e["pcd"] / 2, [a0 + 2 * math.pi * k / n for k in range(n)])
+    if t == "polygon":
+        n, a0 = int(e.get("sides", 6)), math.radians(e.get("angle", 90))
+        return polar(e["center"], e["radius"], [a0 + 2 * math.pi * k / n for k in range(n)])
+    if t == "circle_grid":
+        o, (nx, ny), (dx, dy) = e["origin"], e.get("count") or (1, 1), e.get("pitch") or (0, 0)
+        return [(o[0] + i * dx, o[1] + j * dy) for i in (0, nx - 1) for j in (0, ny - 1)]
+    if t == "ellipse":
+        a = math.radians(e.get("angle", 0))
+        return [p for r, q in ((e["radius_x"], a), (e["radius_y"], a + math.pi / 2)) for p in polar(e["center"], r, [q, q + math.pi])]
+    if t == "arc":
+        c, s, f = e["center"], e["start"], e["end"]
+        if (e.get("direction") or "ccw").lower() == "cw":
+            s, f = f, s
+        a = math.atan2(s[1] - c[1], s[0] - c[0])
+        sweep = (math.atan2(f[1] - c[1], f[0] - c[0]) - a) % (2 * math.pi)
+        return [tuple(s), tuple(f), *polar(c, math.dist(c, s), [a + sweep / 2])]
+    if t == "airfoil":
+        return airfoil_loop(str(e.get("naca", "0012")), e["chord"], tuple(e["origin"]), e.get("angle", 0), 6, bool(e.get("flip")))
+    return [tuple(e[k]) for k in POINT_KEYS if e.get(k) is not None]  # line, slot, circle, center_rectangle, point
+
+
+def _same_place(a: dict, b: dict) -> bool:
+    """Whether a mirrored copy lies exactly on another one (within 1e-6 mm)."""
+    try:
+        rest = _marks(b)
+        for p in _marks(a):
+            k = next((i for i, q in enumerate(rest) if math.dist(p, q) < 1e-6), None)
+            if k is None:
+                return False
+            rest.pop(k)
+        return not rest
+    except (KeyError, TypeError, ValueError, IndexError, ArithmeticError, SwError):
+        return False  # something is missing or wrong in the entity: drawing it says what
+
+
 def expand_mirror(e: dict) -> list[dict]:
-    """The entity plus mirrored copies requested with mirror='left_right' | 'up_down' | 'both'."""
+    """The entity plus mirrored copies requested with mirror='left_right' | 'up_down' | 'both' (points in mm).
+    A copy that would lie exactly on the entity or on another copy, because it is symmetric about the axis, is left out."""
     m = (e.get("mirror") or "").lower()
     if not m:
         return [e]
+    if (e.get("type") or "").lower() == "text":
+        raise SwError("text cannot be mirrored, the copy would not be readable; add a second text entity where it should stand.")
     base = dict(e)
     base.pop("mirror")
     copies = {"left_right": [(-1, 1)], "up_down": [(1, -1)], "both": [(-1, 1), (1, -1), (-1, -1)]}.get(m)
     if copies is None:
         raise SwError("mirror must be 'left_right' (about the sketch Y axis), 'up_down' (about the X axis) or 'both'.")
-    return [base] + [mirrored(base, sx, sy) for sx, sy in copies]
+    out = [base]
+    for sx, sy in copies:
+        copy = mirrored(base, sx, sy)
+        if not any(_same_place(copy, x) for x in out):
+            out.append(copy)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- picking
@@ -210,6 +315,39 @@ def dist_to_arc(p: tuple[float, float], c: tuple[float, float], r: float, start:
     return min(math.dist(p, start), math.dist(p, end))
 
 
+def wedge(a: list[list[float]], b: list[list[float]]) -> list[float] | None:
+    """A point inside the angle between two segments (their two ends each, 2D or 3D), about as far out as their middles;
+    None when they are parallel."""
+    dot = lambda u, v: sum(x * y for x, y in zip(u, v))  # noqa: E731
+    d, e, w = ([q - p for p, q in zip(*pair)] for pair in (a, b, (b[0], a[0])))
+    dd, de, ee = dot(d, d), dot(d, e), dot(e, e)
+    if dd * ee - de * de <= 1e-10 * dd * ee:
+        return None
+    t = (de * dot(e, w) - ee * dot(d, w)) / (dd * ee - de * de)
+    x = [p + t * v for p, v in zip(a[0], d)]  # where the lines meet
+    out, reach = [0.0] * len(x), []
+    for seg in (a, b):
+        far = max(seg, key=lambda p: math.dist(p, x))  # the side the segment is on
+        out = [o + (f - c) / math.dist(far, x) for o, f, c in zip(out, far, x)]
+        reach.append(max(math.dist([(p + q) / 2 for p, q in zip(*seg)], x), math.dist(*seg) / 4))
+    size = math.hypot(*out)
+    return [c + o / size * min(reach) for c, o in zip(x, out)]
+
+
+def arc_centre(c: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
+    """The point nearest to c that is equally far from a and b: the centre an arc from a to b can have."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    k = ((c[0] - (a[0] + b[0]) / 2) * dx + (c[1] - (a[1] + b[1]) / 2) * dy) / (dx * dx + dy * dy)
+    return c[0] - k * dx, c[1] - k * dy
+
+
+def arc_reach(c: tuple[float, float], r: float, start: tuple[float, float] | None = None, end: tuple[float, float] | None = None,
+              ccw: bool = True) -> list[tuple[float, float]]:
+    """Points of a circle or arc that its bounding box goes through: its ends, and where it is level or upright."""
+    quarter = [(c[0] + r * x, c[1] + r * y) for x, y in ((1, 0), (0, 1), (-1, 0), (0, -1))]
+    return [q for q in quarter if dist_to_arc(q, c, r, start, end, ccw) < 1e-9 * max(r, 1)] + [p for p in (start, end) if p is not None]
+
+
 def dist_to_polyline(p: tuple[float, float], pts: list[tuple[float, float]]) -> float:
     if len(pts) == 1:
         return math.dist(p, pts[0])
@@ -235,8 +373,8 @@ def chains(ends: list[tuple[tuple, tuple]]) -> list[list[int]]:
         while True:
             a, b = ends[seg]
             nxt = b if a == here else a
-            others = [s for s in touching[nxt] if s != seg]
-            if len(touching[nxt]) != 2 or others[0] in used:
+            others = [s for s in touching[nxt] if s != seg]  # none for a circle, which meets itself: a chain of its own
+            if len(touching[nxt]) != 2 or not others or others[0] in used:
                 return run
             seg, here = others[0], nxt
             used.add(seg)
@@ -648,7 +786,7 @@ def formula_stack(expression: str, contributors: dict[str, tuple[float, float, f
     try:
         nominal = f(nominals)
         mean_lin = f(mids)
-    except (ArithmeticError, ValueError) as err:
+    except (ArithmeticError, ValueError, TypeError) as err:
         raise SwError(f"The expression cannot be evaluated at nominal: {err}.") from None
     worst = extremes(f, limits, nominals, random.Random(seed))
     sens = {}

@@ -10,9 +10,9 @@ from pydantic import Field
 
 from . import geometry as g
 from . import shapes
-from .com import SW, const_name, mm, to_mm
+from .com import SW, const_name, doc_kind, mm, to_mm
 from .errors import SwError
-from .registry import READ_ONLY, WRITES, app, tool
+from .registry import READ_ONLY, WRITES, _explain, app, tool
 
 STATUS = {1: "unknown", 2: "under_defined", 3: "fully_defined", 4: "over_defined", 5: "no_solution", 6: "invalid_solution", 7: "autosolve_off"}
 
@@ -82,13 +82,21 @@ def sketch_status(sketch: Any) -> str:
 # ------------------------------------------------------------------------------------------ entities
 
 
+OFF_PLANE = 0.05  # mm a model point may lie off the sketch plane: rounded coordinates on an inclined face do
+
+
 def _to_sketch_mm(e: dict, frame: SketchFrame) -> dict:
-    """Convert every model-space point [x, y, z] of an entity into sketch-space [x, y] (mm)."""
+    """Convert every model-space point [x, y, z] of an entity into sketch-space [x, y] (mm). A point that is not on
+    the sketch plane is refused: its projection is rarely what was meant (a swapped axis, another face)."""
 
     def conv(p: Any, what: str) -> list[float]:
         if not isinstance(p, (list, tuple)) or len(p) != 3:
             raise SwError(f"{what}: with coords='model' points are [x, y, z] in mm.")
         q = frame.to_sketch([mm(c) for c in p])
+        if abs(to_mm(q[2])) > OFF_PLANE:
+            d = frame.describe()
+            raise SwError(f"{what}: {list(p)} is {abs(to_mm(q[2])):g} mm off the sketch plane, which goes through {d['origin_mm']} with "
+                          f"normal {d['normal']}. Give a point on the plane, or sketch coordinates [x, y] with coords='sketch'.")
         return [to_mm(q[0]), to_mm(q[1])]
 
     out = dict(e)
@@ -96,8 +104,10 @@ def _to_sketch_mm(e: dict, frame: SketchFrame) -> dict:
         if out.get(k) is not None:
             out[k] = conv(out[k], f"{e.get('type')}.{k}")
     for k in shapes.LIST_KEYS:
-        if out.get(k) is not None:
+        if isinstance(out.get(k), (list, tuple)):  # an airfoil's points is a number of points
             out[k] = [conv(p, f"{e.get('type')}.{k}") for p in out[k]]
+    if isinstance(out.get("arc"), dict) and out["arc"].get("center") is not None:  # text on an arc
+        out["arc"] = {**out["arc"], "center": conv(out["arc"]["center"], "text.arc.center")}
     return out
 
 
@@ -248,6 +258,41 @@ def _doubles(values: list[float]) -> Any:
     return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [float(v) for v in values])
 
 
+def _dispatches(objs: list[Any]) -> Any:
+    """An array of COM objects as a SolidWorks argument."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    return VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [o._oleobj_ for o in objs])
+
+
+def _corners(e: dict, pts: list[tuple]) -> tuple[list[tuple], list[float], bool]:
+    """shapes.corner_radii for a polyline entity whose points are already in metres."""
+    r = e.get("radius") or 0
+    return shapes.corner_radii(pts, [mm(v) for v in r] if isinstance(r, (list, tuple)) else mm(r), bool(e.get("closed")))
+
+
+def _rectangle(sm: Any, x1: float, y1: float, x2: float, y2: float) -> list[Any]:
+    """Four lines, held level and upright. Not SolidWorks' own rectangle calls: they are its interactive tools, which
+    draw a square while the user happens to hold Shift, and snap to what is there. The lines come in the order and
+    direction those calls give, with the same relations."""
+    if min(abs(x2 - x1), abs(y2 - y1)) < 1e-6:
+        raise SwError(f"rectangle: the corners are {to_mm(abs(x2 - x1)):g} x {to_mm(abs(y2 - y1)):g} mm apart; both sides must be above 0.")
+    sides = [(x1, y1, x2, y1), (x1, y1, x1, y2), (x1, y2, x2, y2), (x2, y1, x2, y2)]
+    lines = [sm.CreateLine(a, b, 0, c, d, 0) for a, b, c, d in sides]
+    if any(x is None for x in lines):
+        return lines
+    rm = SW.cast(SW.cast(sm.ActiveSketch, "ISketch").RelationManager, "ISketchRelationManager")
+    for k in (1, 0, 3, 2):
+        if rm.AddRelation(_dispatches([lines[k]]), SW.C.swConstraintType_VERTICAL if k % 2 else SW.C.swConstraintType_HORIZONTAL) is None:
+            raise SwError("SolidWorks could not hold a side of the rectangle level or upright.")
+    for line, want in zip(lines, sides):
+        line = SW.cast(line, "ISketchLine")
+        if math.dist(want, [*_xyz(line.GetStartPoint2())[:2], *_xyz(line.GetEndPoint2())[:2]]) > 1e-7:
+            raise SwError("SolidWorks drew a side of the rectangle somewhere else than asked.")
+    return lines
+
+
 def _circle(sm: Any, x: float, y: float, r: float) -> Any:
     return sm.CreateCircleByRadius(x, y, 0, r)
 
@@ -261,16 +306,7 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
         (x1, y1), (x2, y2) = P("from"), P("to")
         segs.append((sm.CreateCenterLine if t == "centerline" else sm.CreateLine)(x1, y1, 0, x2, y2, 0))
     elif t == "polyline":
-        pts = [(mm(p[0]), mm(p[1])) for p in e.get("points") or []]
-        if len(pts) < 2:
-            raise SwError("polyline needs at least 2 points.")
-        closed = bool(e.get("closed"))
-        if closed and len(pts) > 2 and math.dist(pts[0], pts[-1]) < 1e-9:
-            pts.pop()
-        r = e.get("radius", 0) or 0
-        radii = [mm(v) for v in r] if isinstance(r, (list, tuple)) else [mm(r)] * len(pts)
-        if len(radii) != len(pts):
-            raise SwError(f"polyline radius list needs one value per point ({len(pts)}).")
+        pts, radii, closed = _corners(e, [(mm(p[0]), mm(p[1])) for p in e.get("points") or []])
         for it in shapes.rounded_path(pts, radii, closed, unit=mm(1)):
             if it[0] == "line":
                 segs.append(sm.CreateLine(it[1], it[2], 0, it[3], it[4], 0))
@@ -278,22 +314,21 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
                 segs.append(sm.CreateArc(it[1], it[2], 0, it[3], it[4], 0, it[5], it[6], 0, it[7]))
     elif t == "rectangle":
         (x1, y1), (x2, y2) = P("corner1"), P("corner2")
-        segs += list(sm.CreateCornerRectangle(x1, y1, 0, x2, y2, 0) or [])
+        segs += _rectangle(sm, x1, y1, x2, y2)
     elif t == "center_rectangle":
         (cx, cy) = P("center")
         w, h = (mm(v) for v in e.get("size") or (0, 0))
         if w <= 0 or h <= 0:
             raise SwError("center_rectangle size must be [width, height] with both above 0.")
-        # Drawn from its corners: the construction diagonals of CreateCenterRectangle capture the corners of
-        # a second centre rectangle on the same centre and pull it to the outer one's proportions.
-        segs += list(sm.CreateCornerRectangle(cx - w / 2, cy - h / 2, 0, cx + w / 2, cy + h / 2, 0) or [])
+        segs += _rectangle(sm, cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
     elif t == "rounded_rectangle":
-        (x1, y1), (x2, y2) = e["corner1"], e["corner2"]
+        (x1, y1), (x2, y2) = ([to_mm(v) for v in P(k)] for k in ("corner1", "corner2"))
         r = float(e.get("radius", 0))
         if r <= 0 or 2 * r > min(abs(x2 - x1), abs(y2 - y1)) + 1e-9:
             raise SwError("rounded_rectangle: radius must be positive and at most half the shorter side.")
         xa, xb, ya, yb = min(x1, x2), max(x1, x2), min(y1, y2), max(y1, y2)
-        return _add(doc, sm, {"type": "polyline", "closed": True, "radius": r, "points": [[xa, ya], [xb, ya], [xb, yb], [xa, yb]]})
+        return _add(doc, sm, {"type": "polyline", "closed": True, "radius": r, "construction": e.get("construction"),
+                              "points": [[xa, ya], [xb, ya], [xb, yb], [xa, yb]]})
     elif t == "circle":
         (cx, cy) = P("center")
         r = mm(e["radius"]) if "radius" in e else mm(e.get("diameter", 0)) / 2
@@ -316,12 +351,24 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
         hd = mm(e.get("diameter", 0))
         if hd <= 0 or nx < 1 or ny < 1:
             raise SwError("circle_grid needs origin, count [nx, ny], pitch [dx, dy] and diameter.")
+        for n, d, axis in ((nx, dx, "x"), (ny, dy, "y")):
+            if n > 1 and abs(d) < hd:
+                raise SwError(f"circle_grid: with pitch {to_mm(d):g} mm in {axis} the {n} holes of {to_mm(hd):g} mm diameter overlap; "
+                              "give pitch [dx, dy] above the diameter (a negative one goes the other way).")
         for i in range(nx):
             for j in range(ny):
                 segs.append(_circle(sm, ox + i * dx, oy + j * dy, hd / 2))
     elif t == "arc":
         (cx, cy), (sx, sy), (ex, ey) = P("center"), P("start"), P("end")
         d = -1 if (e.get("direction") or "ccw").lower() == "cw" else 1
+        if math.dist((sx, sy), (ex, ey)) < 1e-9:
+            raise SwError("arc: start and end are the same point; use circle for a full circle.")
+        # SolidWorks draws nothing, and says nothing, when the end is not on the circle through the start. Rounded
+        # coordinates never quite are: the ends are kept, so that the outline closes, and the center gives way.
+        r1, r2 = (to_mm(math.dist((cx, cy), p)) for p in ((sx, sy), (ex, ey)))
+        if abs(r1 - r2) > 0.02:
+            raise SwError(f"arc: start is {r1:g} mm from the center and end is {r2:g} mm; both must be one radius away from it.")
+        cx, cy = shapes.arc_centre((cx, cy), (sx, sy), (ex, ey))
         segs.append(sm.CreateArc(cx, cy, 0, sx, sy, 0, ex, ey, 0, d))
     elif t == "ellipse":
         (cx, cy) = P("center")
@@ -357,7 +404,10 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
         chord = mm(e.get("chord", 0))
         if chord <= 0:
             raise SwError("airfoil needs a chord length.")
-        loop = shapes.airfoil_loop(str(e.get("naca", "0012")), chord, (ox, oy), float(e.get("angle", 0)), int(e.get("points", 40)))
+        n = e.get("points", 40)
+        if isinstance(n, bool) or not isinstance(n, (int, float)) or n != int(n) or n < 5:
+            raise SwError("airfoil.points is the number of points on each side of the section, a whole number of at least 5.")
+        loop = shapes.airfoil_loop(str(e.get("naca", "0012")), chord, (ox, oy), float(e.get("angle", 0)), int(n), bool(e.get("flip")))
         segs.append(sm.CreateSpline2(_doubles([c for x, y in loop for c in (x, y, 0.0)]), False))
         segs.append(sm.CreateLine(loop[-1][0], loop[-1][1], 0, loop[0][0], loop[0][1], 0))  # blunt trailing edge
     elif t == "text" and e.get("arc"):
@@ -417,12 +467,24 @@ def _add(doc: Any, sm: Any, e: dict) -> list:
     if not segs or any(s is None for s in segs):
         raise SwError(f"SolidWorks rejected the {t} {e}.")
     if e.get("construction"):
-        for s in segs:
-            try:
-                SW.cast(s, "ISketchSegment").ConstructionGeometry = True
-            except Exception:
-                pass
+        _make_construction(sm, segs, t)
     return segs
+
+
+def _make_construction(sm: Any, created: list, t: str) -> None:
+    """Mark what an entity drew as construction geometry. Points have no such flag, and a slot is not a segment
+    itself: its own segments are looked up."""
+    if t == "point":
+        return
+    if t == "slot":
+        slot = created[0]
+        created = [s for s in _segments(SW.cast(sm.ActiveSketch, "ISketch"))
+                   if (own := s.GetSketchSlot()) is not None and SW.app.IsSame(own, slot) == 1]
+    for s in created:
+        s = SW.cast(s, "ISketchSegment")
+        s.ConstructionGeometry = True
+        if not s.ConstructionGeometry:
+            raise SwError(f"SolidWorks did not make the {t} construction geometry.")
 
 
 def _add3d(sm: Any, e: dict) -> list:
@@ -443,16 +505,7 @@ def _add3d(sm: Any, e: dict) -> list:
         (a,), (b,) = pts("from"), pts("to")
         segs.append((sm.CreateCenterLine if t == "centerline" else sm.CreateLine)(*a, *b))
     elif t == "polyline":
-        ps = pts("points")
-        closed = bool(e.get("closed"))
-        if closed and len(ps) > 2 and math.dist(ps[0], ps[-1]) < 1e-9:
-            ps.pop()
-        if len(ps) < 2:
-            raise SwError("polyline needs at least 2 points.")
-        r = e.get("radius", 0) or 0
-        radii = [mm(v) for v in r] if isinstance(r, (list, tuple)) else [mm(r)] * len(ps)
-        if len(radii) != len(ps):
-            raise SwError(f"polyline radius list needs one value per point ({len(ps)}).")
+        ps, radii, closed = _corners(e, pts("points"))
         for it in shapes.rounded_path_3d(ps, radii, closed, unit=mm(1)):  # bend radii for tube and harness runs
             if it[0] == "line":
                 segs.append(sm.CreateLine(*it[1], *it[2]))
@@ -482,6 +535,30 @@ def _add3d(sm: Any, e: dict) -> list:
 # ------------------------------------------------------------------------------------------ tools
 
 
+def _flat(doc: Any, ref: g.Ref) -> list[list[float]]:
+    """Three points (metres, model space) on the plane or planar face a reference names; anything else is refused:
+    SolidWorks opens a sketch somewhere else then, or waits for a plane to be picked in its window."""
+    if ref.kind == "face":
+        surf = SW.cast(ref.obj.GetSurface(), "ISurface")
+        if not surf.IsPlane():
+            kind = next((k for k in ("Cylinder", "Cone", "Sphere", "Torus") if getattr(surf, f"Is{k}")()), "curved face").lower()
+            raise SwError(f"{ref.label} is a {kind}; a sketch needs a planar face or a plane (ref_plane makes one, tangent to a face or at a distance).")
+        n, p = list(surf.PlaneParams)[:3], list(surf.PlaneParams)[3:6]
+        xf = g.placement(doc, g.component_of(ref.label))
+        if xf:
+            n, p = xf.direction(n), xf.point(p)
+    elif ref.kind == "feature" and ref.obj.GetTypeName2() == "RefPlane":
+        arr = list(SW.cast(SW.cast(ref.obj.GetSpecificFeature2(), "IRefPlane").Transform, "IMathTransform").ArrayData)
+        n, p = arr[6:9], arr[9:12]
+    else:
+        what = ref.obj.GetTypeName2() if ref.kind == "feature" else ref.kind
+        raise SwError(f"{ref.label} is not a plane or planar face ({what}). Use 'plane:Front', a plane's name, 'face:N' or 'face@x,y,z'.")
+    k = min(range(3), key=lambda i: abs(n[i]))  # the axis least along the normal gives two directions in the plane
+    a = [n[(k + 1) % 3] * (i == (k + 2) % 3) - n[(k + 2) % 3] * (i == (k + 1) % 3) for i in range(3)]
+    b = [n[1] * a[2] - n[2] * a[1], n[2] * a[0] - n[0] * a[2], n[0] * a[1] - n[1] * a[0]]
+    return [p, [p[i] + 0.1 * a[i] for i in range(3)], [p[i] + 0.1 * b[i] for i in range(3)]]
+
+
 @tool(WRITES)
 def start_sketch(
     on: Annotated[str, Field(description="Sketch plane: 'plane:Front' (XY), 'plane:Top' (XZ), 'plane:Right' (YZ), another plane name, a planar face ('face:3' or 'face@x,y,z'), or '3d' for a 3D sketch (points [x, y, z] in model mm; for sweep paths, tubes and harness runs).")],
@@ -498,12 +575,22 @@ def start_sketch(
         if sk is None:
             raise SwError("Could not start a 3D sketch.")
         return {"sketch": sketch_name(doc, SW.cast(sk, "ISketch")), "3d": True, "note": "Points are [x, y, z] in model mm."}
-    g.select(doc, on, append=False)
+    ref = g.resolve(doc, on)
+    where = _flat(doc, ref)
+    ref.select(doc, append=False)
     doc.SketchManager.InsertSketch(True)
     sk = doc.SketchManager.ActiveSketch
     if sk is None:
+        doc.ClearSelection2(True)
+        doc.SetPickMode()  # SolidWorks may be waiting for a plane to be picked
         raise SwError(f"Could not start a sketch on {on}. Use a plane or a planar face.")
     sk = SW.cast(sk, "ISketch")
+    frame = SketchFrame(sk)
+    off = [abs(frame.to_sketch(p)[2]) for p in where]
+    if max(off) > 1e-6:
+        name = sketch_name(doc, sk)
+        doc.SketchManager.InsertSketch(True)
+        raise SwError(f"SolidWorks opened {name} on another plane than {on}. Delete {name}, then choose another plane or face.")
     out = {"sketch": sketch_name(doc, sk)}
     out.update(SketchFrame(sk).describe())
     return out
@@ -533,6 +620,50 @@ def edit_sketch(
     return out
 
 
+def _reason(err: Exception, name: str) -> str:
+    """An error as text for the agent. Arguments of the wrong shape (two numbers where three are needed, a missing
+    key, text for a number) surface as Python errors."""
+    if isinstance(err, (KeyError, TypeError, ValueError, IndexError)):
+        what = f"{err} is missing" if isinstance(err, KeyError) else str(err)
+        return f"an argument is missing or has the wrong form ({what})."
+    return _explain(name, err)
+
+
+def _copies(e: dict, frame: SketchFrame | None, is3d: bool) -> list[dict]:
+    """An entity in sketch coordinates with its mirrored copies."""
+    if not is3d:
+        return shapes.expand_mirror(_to_sketch_mm(e, frame) if frame else e)
+    if e.get("mirror"):
+        raise SwError("mirror works in 2D sketches only; in a 3D sketch add the mirrored points as an entity of their own.")
+    return [e]
+
+
+def _contents(sk: Any) -> set[tuple]:
+    """Identities of the segments and points of a sketch (an ID is only unique among entities of one type)."""
+    return {(s.GetType(), *s.GetID()) for s in _segments(sk)} | {("point", *p.GetID()) for p in _points(sk)}
+
+
+def _take_back(doc: Any, sk: Any, had: set[tuple]) -> str:
+    """Delete what a failed call added to the sketch; the answer is empty, or says what could not be deleted."""
+    try:
+        for find in (lambda: [s for s in _segments(sk) if (s.GetType(), *s.GetID()) not in had],
+                     lambda: [p for p in _points(sk) if ("point", *p.GetID()) not in had]):  # what the segments left behind
+            if new := find():
+                doc.ClearSelection2(True)
+                for x in new:
+                    x.Select4(True, None)
+                doc.Extension.DeleteSelection2(0)
+        left = len(_contents(sk) - had)
+    except Exception:  # noqa: BLE001 - SolidWorks may be gone; the error that got us here is the one to report
+        return "What it had already drawn may still be in the sketch; look with list_sketch before trying again."
+    finally:
+        try:
+            doc.ClearSelection2(True)
+        except Exception:  # noqa: BLE001
+            pass
+    return f"{left} segments and points it had already drawn could not be deleted; look with list_sketch before trying again." if left else ""
+
+
 @tool(WRITES)
 def sketch(
     entities: Annotated[list[dict[str, Any]], Field(description=(
@@ -543,38 +674,51 @@ def sketch(
         "{type:'circle', center, radius|diameter}, "
         "{type:'bolt_circle', center, pcd, count, hole_diameter, start_angle} (pcd: pitch circle diameter; a square S x S pattern is pcd S*1.4142 at start_angle 45), "
         "{type:'circle_grid', origin, count:[nx, ny], pitch:[dx, dy], diameter}, "
-        "{type:'arc', center, start, end, direction:'ccw'|'cw'}, {type:'ellipse', center, radius_x, radius_y, angle}, "
+        "{type:'arc', center, start, end, direction:'ccw'|'cw'} (start and end equally far from center), {type:'ellipse', center, radius_x, radius_y, angle}, "
         "{type:'polygon', center, sides, radius, inscribed, angle}, {type:'slot', start, end, width}, {type:'point', at}, {type:'spline', points}, "
         "{type:'airfoil', naca:'2412', chord, origin (leading edge), angle (degrees counterclockwise), points} (NACA 4-digit section as a closed profile), "
         "{type:'text', at, text, height, angle, spacing, font, bold, arc: {center:[x, y], radius, angle (deg, where the text is centred), direction:'cw'|'ccw'}} (part number marking, at = start of the baseline, characters are spaced from their measured outlines, spacing scales the gap between them, default 1.0, font a Windows font name such as 'Arial' or a stencil font; extrude-cut it about 0.3 mm). "
-        "Any entity can carry mirror:'left_right' | 'up_down' | 'both' to add copies mirrored about the sketch axes, "
-        "and construction:true to make it construction geometry. In a 3D sketch (start_sketch on='3d') points are [x, y, z] in model mm "
+        "Any entity can carry construction:true to make it construction geometry and, in a 2D sketch, any but text can carry "
+        "mirror:'left_right' | 'up_down' | 'both' to add copies mirrored about the sketch axes. In a 3D sketch (start_sketch on='3d') points are [x, y, z] in model mm "
         "and the types are line, centerline, polyline (radius bends the corners, for tube and harness runs), arc {start, mid, end}, spline and point."))],
     coords: Annotated[Literal["sketch", "model"], Field(description="Coordinate space of the points.")] = "sketch",
 ) -> dict:
-    """Add geometry to the open sketch at exact coordinates (snapping and inference are bypassed)."""
+    """Add geometry to the open sketch at exact coordinates (snapping and inference are bypassed). All or nothing: when
+    one entity is refused, none of the call stays in the sketch."""
     doc = SW.active()
     sk = active_sketch(doc)
     is3d = bool(sk.Is3D())
     frame = SketchFrame(sk) if coords == "model" and not is3d else None
     sm = doc.SketchManager
-    sm.AddToDB = True
-    sm.DisplayWhenAdded = False
-    created = []
+    created, plan = [], []
+    had = None  # what the sketch held before this call
+    at = 0
     try:
-        for i, e in enumerate(entities):
-            try:
-                if is3d:
-                    created.append({"type": e.get("type"), "segments": len(_add3d(sm, e))})
-                    continue
-                base = _to_sketch_mm(e, frame) if frame else e
-                count = sum(len(_add(doc, sm, item)) for item in shapes.expand_mirror(base))
-                created.append({"type": e.get("type"), "segments": count})
-            except SwError as err:
-                raise SwError(f"entities[{i}]: {err}") from None
-    finally:
-        sm.AddToDB = False
-        sm.DisplayWhenAdded = True
+        for e in entities:  # what this refuses is refused before anything is drawn
+            plan.append(_copies(e, frame, is3d))
+            at += 1
+        at = 0
+        had = _contents(sk)
+        sm.AddToDB = True
+        sm.DisplayWhenAdded = False
+        try:
+            for e, copies in zip(entities, plan):
+                n = sum(len(_add3d(sm, x) if is3d else _add(doc, sm, x)) for x in copies)
+                row = {"type": e.get("type"), "segments": n}
+                if e.get("mirror") and len(copies) < (4 if e["mirror"].lower() == "both" else 2):
+                    row["note"] = "symmetric about the mirror axis: a mirrored copy would lie on it, so it was not drawn twice"
+                created.append(row)
+                at += 1
+            drawn = len(_segments(sk)) - sum(1 for k in had if k[0] != "point")
+            if drawn < (want := sum(r["segments"] for r in created if r["type"].lower() != "point")):
+                raise SwError(f"SolidWorks drew only {drawn} of the {want} segments.")
+        finally:
+            sm.AddToDB = False
+            sm.DisplayWhenAdded = True
+    except Exception as err:  # noqa: BLE001 - whatever stopped it, the sketch goes back to what it was
+        left = _take_back(doc, sk, had) if had is not None else ""
+        where = f"entities[{at}] ({entities[at].get('type')}): " if at < len(entities) else ""
+        raise SwError(f"{where}{_reason(err, 'sketch')} {left or 'Nothing was added.'}") from None
     doc.GraphicsRedraw2()
     return {"sketch": sketch_name(doc, sk), "added": created, "status": sketch_status(sk)}
 
@@ -584,12 +728,16 @@ def finish_sketch(
     fully_define: Annotated[bool, Field(description="Add relations and dimensions so the sketch is fully defined (good practice for released parts; the dimensions also appear in drawings).")] = False,
     scheme: Annotated[Literal["baseline", "chain", "ordinate"], Field(description="Dimension scheme used by fully_define.")] = "baseline",
 ) -> dict:
-    """Close the open sketch and report its definition status and closed regions."""
+    """Close the open sketch and report its definition status and closed regions. When features are built on it they are
+    rebuilt, and those that fail now are listed as rebuild_errors."""
+    from .tools_features import _volume, feature_error
+
     doc = SW.active()
     sk = active_sketch(doc)
     name = sketch_name(doc, sk)
     C = SW.C
     note = None
+    is3d = bool(sk.Is3D())
     if fully_define:
         rel = 0
         for n in ("Coincident", "Colinear", "Concentric", "Equal", "Horizontal", "Midpoint", "Parallel", "Perpendicular", "Tangent", "Vertical"):
@@ -597,23 +745,30 @@ def finish_sketch(
         sch = {"chain": 0, "baseline": 1, "ordinate": 2}[scheme]
         doc.ClearSelection2(True)
         # the sketch origin is the datum for both directions (selection mark 6)
-        _select_origin(doc, False, 6)
+        datum = _select_origin(doc, False, 6)
         doc.SketchManager.FullyDefineSketch(True, True, rel, True, sch, None, sch, None, 1, 1)
         doc.ClearSelection2(True)
         if sketch_status(sk) != "fully_defined":
-            note = "SolidWorks could not fully define every entity; check the sketch in SolidWorks."
+            note = ("fully_define works on 2D sketches; define a 3D sketch with modify_sketch: relations along_x/along_y/along_z and dimensions." if is3d
+                    else "SolidWorks could not fully define every entity; check the sketch in SolidWorks." if datum
+                    else "SolidWorks could not use the origin as the datum, so the sketch may still move; tie it to the origin with modify_sketch relations and dimensions.")
     status = sketch_status(sk)
-    is3d = bool(sk.Is3D())
     regions = sk.GetSketchRegionCount()
+    feature = g.feature_by_name(doc, name)
+    built = bool(feature is not None and feature.GetChildren())  # features use it: this was an edit
     doc.SketchManager.InsertSketch(True)
     doc.ClearSelection2(True)
-    if is3d:
-        return {"sketch": name, "status": status, "3d": True}
-    out = {"sketch": name, "status": status, "closed_regions": regions}
+    out = {"sketch": name, "status": status, "3d": True} if is3d else {"sketch": name, "status": status, "closed_regions": regions}
     if note:
         out["note"] = note
-    if regions == 0:
+    if regions == 0 and not is3d:
         out["hint"] = "No closed region: extrude and revolve need a closed profile (sweep paths and guide curves do not)."
+    if built:
+        SW.rebuild(doc)
+        if failed := {f.Name: err for f in g.iter_features(doc) if (err := feature_error(f))}:
+            out["rebuild_errors"] = failed
+        if doc_kind(doc) == "part" and (vol := _volume(doc)) is not None:
+            out["volume_mm3"] = vol
     return out
 
 
@@ -628,6 +783,12 @@ RELATIONS = {
     "symmetric": "sgSYMMETRIC", "merge": "sgMERGEPOINTS",
     # 3D sketches: a line along a model axis
     "along_x": "sgALONGX3D", "along_y": "sgALONGY3D", "along_z": "sgALONGZ3D",
+}
+
+# the same for points: level with each other, one above the other
+POINT_RELATIONS = {
+    "horizontal": "sgHORIZONTALPOINTS2D", "vertical": "sgVERTICALPOINTS2D",
+    "along_x": "sgALONGXPOINTS3D", "along_y": "sgALONGYPOINTS3D", "along_z": "sgALONGZPOINTS3D",
 }
 
 
@@ -665,9 +826,12 @@ def _seg_geom(seg: Any) -> dict:
                  c[1] + ra * math.cos(u) * math.sin(ang) + rb * math.sin(u) * math.cos(ang)) for u in (2 * math.pi * k / 72 for k in range(73))]
         info.update(type="ellipse", center=[r(v) for v in c], radius_x=r(ra), radius_y=r(rb), _pick=("poly", ring))
     elif t == C.swSketchSPLINE:
-        sp = SW.cast(seg, "ISketchSpline")
-        pts = [_xy(q) for q in sp.GetPoints2() or []]
-        info.update(type="spline", start=[r(v) for v in pts[0]], end=[r(v) for v in pts[-1]], points=len(pts), _pick=("poly", pts))
+        curve = SW.cast(seg.GetCurve(), "ICurve")
+        pts = [_xy(q) for q in SW.cast(seg, "ISketchSpline").GetPoints2() or []]
+        ends = pts or [[to_mm(v) for v in q[:2]] for q in _curve_ends(curve)]  # equation curves and converted edges have no fit points
+        info.update(type="spline", start=[r(v) for v in ends[0]], end=[r(v) for v in ends[-1]], _pick=("curve", curve))
+        if pts:
+            info["points"] = len(pts)
     elif t == C.swSketchTEXT:
         info.update(type="text")
     else:
@@ -685,6 +849,8 @@ def _dist(info: dict, p: tuple[float, float]) -> float:
         return shapes.dist_to_line(p, pick[1], pick[2])
     if pick[0] == "arc":
         return shapes.dist_to_arc(p, *pick[1:])
+    if pick[0] == "curve":
+        return to_mm(_curve_dist(pick[1], [mm(p[0]), mm(p[1]), 0.0]))
     return shapes.dist_to_polyline(p, pick[1])
 
 
@@ -699,6 +865,22 @@ def _points(sk: Any) -> list[Any]:
 def _xyz(p: Any) -> list[float]:
     p = SW.cast(p, "ISketchPoint")
     return [p.X, p.Y, p.Z]
+
+
+def _curve_ends(curve: Any) -> list[list[float]]:
+    _, t0, t1, _, _ = curve.GetEndParams()
+    return [list(curve.Evaluate2(t, 0))[:3] for t in (t0, t1)]
+
+
+def _curve_dist(curve: Any, p: list[float]) -> float:
+    """Distance (metres) from a point to a spline's curve, not beyond its ends."""
+    q = curve.GetClosestPointOn(*p)
+    if q is None:
+        return float("inf")
+    _, t0, t1, _, _ = curve.GetEndParams()
+    if t0 - 1e-9 <= q[3] <= t1 + 1e-9:
+        return math.dist(p, list(q)[:3])
+    return min(math.dist(p, e) for e in _curve_ends(curve))
 
 
 def _dist3d(seg: Any, p: list[float]) -> float:
@@ -726,9 +908,7 @@ def _seg_geom3d(seg: Any) -> dict:
         ent = SW.cast(seg, "ISketchLine" if t == C.swSketchLINE else "ISketchArc")
         a, b = _xyz(ent.GetStartPoint2()), _xyz(ent.GetEndPoint2())
     else:
-        curve = SW.cast(seg.GetCurve(), "ICurve")
-        _, t0, t1, _, _ = curve.GetEndParams()
-        a, b = (list(curve.Evaluate2(u, 0))[:3] for u in (t0, t1))
+        a, b = _curve_ends(SW.cast(seg.GetCurve(), "ICurve"))
     return {"type": kind, "start": [r(v) for v in a], "end": [r(v) for v in b], "length": r(seg.GetLength())}
 
 
@@ -835,11 +1015,11 @@ def _select_items(doc: Any, sk: Any, refs: list[str], mark: int = 0) -> list[Any
     return out
 
 
-def _pick_segment(doc: Any, sk: Any, at: list[float], to_model) -> bool:
+def _pick_segment(doc: Any, sk: Any, at: list[float], ref: str, to_model) -> bool:
     """Select the segment under a sketch point the way a mouse pick does, which SketchTrim needs. The pick
     uses a screen tolerance, so when it lands on a neighbouring segment the view is zoomed in and it is
     retried. Returns True when the view was zoomed; zoom back out only after the trim."""
-    want = _sketch_item(sk, f"seg@{at[0]},{at[1]}")
+    want = _sketch_item(sk, ref)
     p = to_model(at)
     sel = SW.cast(doc.SelectionManager, "ISelectionMgr")
     for zoom in (False, True):
@@ -857,7 +1037,82 @@ def _pick_segment(doc: Any, sk: Any, at: list[float], to_model) -> bool:
 
 
 def _signature(sk: Any) -> list[str]:
-    return sorted(str({k: v for k, v in _seg_geom(s).items() if not k.startswith("_")}) for s in _segments(sk))
+    describe = _seg_geom3d if sk.Is3D() else _seg_geom
+    return sorted(str({k: v for k, v in describe(s).items() if not k.startswith("_")}) for s in _segments(sk))
+
+
+def _where(op: dict, key: str, is3d: bool, default: list[float] | None = None, what: str = "") -> list[float]:
+    """A point or direction of an operation as [x, y, z] in mm: two values in a 2D sketch, three in a 3D one."""
+    v = op.get(key)
+    v = default if v is None else v
+    ok = isinstance(v, (list, tuple)) and all(isinstance(c, (int, float)) for c in v)
+    if ok and is3d and len(v) == 3:
+        return [float(c) for c in v]
+    if ok and not is3d and (len(v) == 2 or len(v) == 3 and not v[2]):
+        return [float(v[0]), float(v[1]), 0.0]
+    raise SwError(f"{op.get('op')} needs {key}:" + ("[x, y, z] in model mm (this is a 3D sketch)" if is3d else "[x, y] in sketch mm") + (f", {what}." if what else "."))
+
+
+def _item_points(item: Any) -> list[list[float]]:
+    """The points (metres) that say where a sketch segment or point lies."""
+    seg = SW.try_cast(item, "ISketchSegment")
+    if seg is None:
+        return [_xyz(item)]
+    C, t = SW.C, seg.GetType()
+    if t == C.swSketchLINE:
+        x = SW.cast(seg, "ISketchLine")
+        return [_xyz(x.GetStartPoint2()), _xyz(x.GetEndPoint2())]
+    if t == C.swSketchARC:
+        x = SW.cast(seg, "ISketchArc")
+        return [_xyz(q) for q in ([x.GetCenterPoint2()] if x.IsCircle() else [x.GetCenterPoint2(), x.GetStartPoint2(), x.GetEndPoint2()])]
+    if t == C.swSketchELLIPSE:
+        x = SW.cast(seg, "ISketchEllipse")
+        return [_xyz(q) for q in (x.GetCenterPoint2(), x.GetMajorPoint2(), x.GetMinorPoint2())]
+    if t == C.swSketchTEXT:
+        return [list(SW.cast(seg, "ISketchText").GetCoordinates())[:3]]
+    return _curve_ends(SW.cast(seg.GetCurve(), "ICurve"))
+
+
+def _lies(got: list[list[float]], want: list[list[float]], tol: float = 1e-6) -> bool:
+    return len(got) == len(want) and all(min(math.dist(p, q) for q in got) < tol for p in want)
+
+
+def _turned(p: list[float], c: list[float], axis: list[float], a: float) -> list[float]:
+    """Point p turned by the angle a about the axis (a unit vector) through c."""
+    v = [p[i] - c[i] for i in range(3)]
+    along = sum(v[i] * axis[i] for i in range(3)) * (1 - math.cos(a))
+    cross = [axis[1] * v[2] - axis[2] * v[1], axis[2] * v[0] - axis[0] * v[2], axis[0] * v[1] - axis[1] * v[0]]
+    return [c[i] + v[i] * math.cos(a) + cross[i] * math.sin(a) + axis[i] * along for i in range(3)]
+
+
+def _own_items(doc: Any, sk: Any, kind: str, refs: list[str]) -> list[Any]:
+    """Select segments and points of the sketch itself."""
+    if odd := [r for r in refs if not _SEG_RE.match(r.strip())]:
+        raise SwError(f"{kind} takes segments and points of this sketch ('seg:N', 'seg@x,y', 'pt@x,y'), not {odd[0]}.")
+    return _select_items(doc, sk, refs)
+
+
+def _placed(doc: Any, sk: Any, kind: str, items: list[Any], steps: int, act, place) -> None:
+    """Run `act`, which moves the selected items or makes copies of them in `steps` steps, and check the result:
+    SolidWorks says nothing when relations or dimensions hold the items, and then does nothing or something else.
+    place(p, k) is where a point p of an item belongs after step k (metres)."""
+    was, had = [_item_points(x) for x in items], _contents(sk)
+    act()
+    if steps == 0:  # moved
+        off = [(p, q) for pts, x in zip(was, items) for p, q in zip([place(p, 1) for p in pts], _item_points(x)) if math.dist(p, q) > 1e-6]
+        if not off:
+            return
+        if all(math.dist(p, q) < 1e-9 for pts, x in zip(was, items) for p, q in zip(pts, _item_points(x))):
+            raise SwError(f"SolidWorks did not {kind} the items: relations or dimensions hold them. Delete those, or change a dimension instead.")
+        mm3 = lambda v: [round(to_mm(c), 4) + 0.0 for c in (v if sk.Is3D() else v[:2])]  # noqa: E731
+        raise SwError(f"SolidWorks moved the items, but not to where they should be: a point is at {mm3(off[0][1])} instead of {mm3(off[0][0])}, "
+                      "because relations or dimensions hold them. Look with list_sketch before going on.")
+    now = {True: [_item_points(x) for x in _segments(sk) if (x.GetType(), *x.GetID()) not in had], False: [_item_points(x) for x in _points(sk)]}
+    kinds = [SW.try_cast(x, "ISketchSegment") is not None for x in items]
+    missing = [k for k in range(1, steps + 1) for seg, pts in zip(kinds, was) if not any(_lies(q, [place(p, k) for p in pts]) for q in now[seg])]
+    if missing:
+        left = _take_back(doc, sk, had)
+        raise SwError(f"SolidWorks did not place copy {missing[0]} of the items where it belongs. {left or 'No copy was kept.'}")
 
 
 @tool(READ_ONLY)
@@ -906,43 +1161,54 @@ def list_sketch(
 
 
 def _no_dim_prompt(fn):
-    """Run fn with the 'enter dimension value' dialog switched off."""
-    C = SW.C
-    old = SW.app.GetUserPreferenceToggle(C.swInputDimValOnCreate)
-    SW.app.SetUserPreferenceToggle(C.swInputDimValOnCreate, False)
+    """Run fn without the dialogs SolidWorks has for a new dimension: the one that asks for its value, and the one that
+    asks whether a dimension that over-defines the sketch should be driven (it is made driven)."""
+    app_, C = SW.app, SW.C
+    want = {C.swInputDimValOnCreate: False, C.swSketchOverdefiningDimsPromptToSetState: False, C.swSketchOverdefiningDimsSetDrivenByDefault: True}
+    old = {k: app_.GetUserPreferenceToggle(k) for k in want}
     try:
+        for k, v in want.items():
+            app_.SetUserPreferenceToggle(k, v)
         return fn()
     finally:
-        SW.app.SetUserPreferenceToggle(C.swInputDimValOnCreate, old)
+        for k, v in old.items():
+            app_.SetUserPreferenceToggle(k, v)
 
 
 def _dimension(doc: Any, sk: Any, op: dict, items: list[str], to_model) -> dict:
     C = SW.C
-    if not items:
-        raise SwError("dimension needs items: one segment (length, diameter or radius) or two segments/points.")
-    _select_items(doc, sk, items)
+    value = None if op.get("value") is None else float(op["value"])
+    if value is not None and value <= 0:  # SolidWorks takes 0 and cannot solve the sketch, and a negative one turns the line round
+        raise SwError(f"dimension: value must be above 0, not {value:g}. For no distance use a relation (coincident, collinear); to turn something round, move it.")
+    picked = _select_items(doc, sk, items)
     at = op.get("at")
     is3d = bool(sk.Is3D())
     orient = (op.get("orientation") or "aligned").lower()
-    if is3d:
-        if orient != "aligned":
-            raise SwError("In a 3D sketch dimensions are aligned (true length); use relations along_x/y/z for the direction.")
-        if at is None:  # beside the first item
-            first = items[0].strip().lower()
-            base = [0.0, 0.0, 0.0] if first == "origin" else [to_mm(v) for v in _item_xyz(_sketch_item(sk, items[0]))]
-            at = [base[0] + 5, base[1] + 5, base[2] + 5]
-        if len(at) != 3:
+    if is3d and orient != "aligned":
+        raise SwError("In a 3D sketch dimensions are aligned (true length); use relations along_x/y/z for the direction.")
+    if at is not None:
+        if is3d and len(at) != 3:
             raise SwError("In a 3D sketch 'at' is [x, y, z] in model mm.")
-        p = [mm(v) for v in at]
-    else:
-        if at is None:  # beside the first item
-            info = _seg_geom(_sketch_item(sk, items[0])) if items[0].strip().lower().startswith("seg") else {}
-            base = info.get("center") or info.get("start") or [0, 0]
-            at = [base[0] + 5, base[1] + 5]
         p = to_model(at)
+    else:
+        lines = [_item_points(x) for x, r in zip(picked, items) if len(picked) == len(items) == 2 and re.match(r"\s*seg", r, re.I) and x.GetType() == C.swSketchLINE]
+        p = shapes.wedge(*lines) if len(lines) == 2 else None  # the text picks which of the angles between two lines is dimensioned
+        if p is not None:
+            p = p if is3d else SketchFrame(sk).to_model(p)
+        else:  # beside the first item
+            first = picked[0] if _SEG_RE.match(items[0].strip()) else None
+            if is3d:
+                base = [to_mm(v) for v in _item_xyz(first)] if first is not None else [0, 0, 0]
+            elif first is None or items[0].strip().lower().startswith("pt"):
+                base = [0, 0] if first is None else _xy(first)
+            else:
+                info = _seg_geom(first)
+                base = info.get("center") or info.get("start") or [0, 0]
+            p = to_model([c + 5 for c in base])
     add = {"aligned": doc.AddDimension2, "horizontal": doc.AddHorizontalDimension2, "vertical": doc.AddVerticalDimension2}.get(orient)
     if add is None:
         raise SwError("dimension orientation must be aligned, horizontal or vertical.")
+    was_over = sk.GetConstrainedStatus() in (4, 5, 6)
     dd = _no_dim_prompt(lambda: add(p[0], p[1], p[2]))
     if dd is None:
         doc.SetPickMode()  # a failed add leaves the dimension tool running, and the next dimension would fail too
@@ -950,16 +1216,161 @@ def _dimension(doc: Any, sk: Any, op: dict, items: list[str], to_model) -> dict:
     d = SW.cast(SW.cast(dd, "IDisplayDimension").GetDimension2(0), "IDimension")
     name = "@".join(d.FullName.split("@")[:2])
     angular = d.GetType() == C.swDimensionParamTypeDoubleAngular
-    if op.get("value") is not None:
-        v = float(op["value"])
-        r = d.SetSystemValue3(math.radians(v) if angular else mm(v), C.swSetValue_InAllConfigurations, None)
+    unit = "deg" if angular else "mm"
+
+    def read() -> float:
+        v = d.GetSystemValue3(C.swThisConfiguration, None)
+        v = v[0] if isinstance(v, (tuple, list)) else v
+        return round(math.degrees(v), 6) if angular else to_mm(v)
+
+    def refuse(why: str) -> None:
+        """Take the new dimension out again, so that a second try does not meet it, and say why."""
+        doc.ClearSelection2(True)
+        gone = doc.Extension.SelectByID2(name, "DIMENSION", 0, 0, 0, False, 0, None, 0) and doc.Extension.DeleteSelection2(0)
+        raise SwError(f"{why} " + ("The dimension was not kept." if gone else f"{name} is still in the sketch; delete it before trying again."))
+
+    out: dict[str, Any] = {}
+    measured = read()
+    driven = d.DrivenState == C.swDimensionDriven
+    if driven and value is not None:
+        refuse(f"The sketch is already defined there (it measures {measured:g} {unit}), so {value:g} {unit} cannot be set with another dimension. "
+               "Change the dimension that is there with set_dimensions, or delete the relation or dimension that holds it.")
+    if driven:
+        out["driven"] = True
+    if value is not None:
+        r = d.SetSystemValue3(math.radians(value) if angular else mm(value), C.swSetValue_InAllConfigurations, None)
         if r not in (0, None):
-            raise SwError(f"SolidWorks rejected {name} = {v}: it would over-define the sketch or is a driven dimension.")
-        if is3d:
-            _resolve3d(doc, sk)
-    val = d.GetSystemValue3(C.swThisConfiguration, None)
-    val = val[0] if isinstance(val, (tuple, list)) else val
-    return {"dimension": name, "value": round(math.degrees(val), 6) if angular else to_mm(val), "unit": "deg" if angular else "mm"}
+            refuse(f"SolidWorks rejected {value:g} {unit} (it measures {measured:g} {unit})" + {
+                C.swSetValue_InvalidValue: ": that is not a possible value here.", C.swSetValue_DrivenDimension: ": other dimensions or relations already define it.",
+                C.swSetValue_FrozenFeatureOwner: ": the sketch is frozen in the feature tree."}.get(r, "."))
+    if not was_over and sk.GetConstrainedStatus() in (4, 5, 6):
+        if value is not None:
+            d.SetSystemValue3(math.radians(measured) if angular else mm(measured), C.swSetValue_InAllConfigurations, None)
+        refuse(f"With {value if value is not None else measured:g} {unit} the sketch cannot be solved together with its other relations and dimensions.")
+    if value is not None and is3d:
+        _resolve3d(doc, sk)
+    out.update({"dimension": name, "value": read(), "unit": unit})
+    if value is not None:
+        out["was"] = measured
+    return out
+
+
+def _merge(doc: Any, sk: Any, refs: list[str]) -> list[float]:
+    """Join end points into one, which leaves fewer points but no relation to count. SolidWorks merges two at a time;
+    the first point given stays where it is. The answer is where the point is, in mm."""
+    points = _own_items(doc, sk, "merge", refs)
+    if len(points) < 2 or any(not r.strip().lower().startswith("pt") for r in refs):
+        raise SwError("merge needs two or more points of this sketch, items:['pt@x,y', 'pt@x,y'].")
+    for ref, p in zip(refs[1:], points[1:]):
+        n = sk.GetSketchPointsCount2()
+        doc.ClearSelection2(True)
+        points[0].Select4(True, None)
+        p.Select4(True, None)
+        doc.SketchAddConstraints(RELATIONS["merge"])
+        if sk.GetSketchPointsCount2() >= n:
+            raise SwError(f"SolidWorks did not merge {refs[0]} and {ref}; they must be end points of different segments that nothing holds apart.")
+    return [round(to_mm(c), 4) + 0.0 for c in _xyz(points[0])[:3 if sk.Is3D() else 2]]
+
+
+def _reach(item: Any) -> list[list[float]]:
+    """Points (metres) whose box is the box round a sketch segment."""
+    seg = SW.try_cast(item, "ISketchSegment")
+    t = seg.GetType() if seg is not None else None
+    if t == SW.C.swSketchARC:
+        x = SW.cast(seg, "ISketchArc")
+        c, full = _xyz(x.GetCenterPoint2()), x.IsCircle()
+        ends = [None, None] if full else [_xyz(q)[:2] for q in (x.GetStartPoint2(), x.GetEndPoint2())]
+        return [[*q, c[2]] for q in shapes.arc_reach(c[:2], x.GetRadius(), *ends, x.GetRotationDir() != -1)]
+    if t == SW.C.swSketchELLIPSE:
+        (cx, cy, z), a, b = _item_points(seg)
+        w, h = math.hypot(a[0] - cx, b[0] - cx), math.hypot(a[1] - cy, b[1] - cy)
+        return [[cx - w, cy - h, z], [cx + w, cy + h, z]]
+    if t == SW.C.swSketchSPLINE:
+        curve = SW.cast(seg.GetCurve(), "ICurve")
+        _, t0, t1, _, _ = curve.GetEndParams()
+        return [list(curve.Evaluate2(t0 + (t1 - t0) * k / 200, 0))[:3] for k in range(201)]
+    return _item_points(item)
+
+
+def _pattern(doc: Any, sk: Any, op: dict, items: list[Any]) -> str | None:
+    """Linear or circular sketch pattern of the selected items; the answer is a note when it is one."""
+    if op.get("center") is not None:  # circular, about center
+        c = [mm(v) for v in _where(op, "center", False)]
+        count = int(op.get("count", 2))
+        total = math.radians(float(op.get("angle", 360)))
+        if count < 2 or not total:
+            raise SwError("A circular pattern needs count (at least 2, the items included) and an angle other than zero.")
+        step = total / count if abs(abs(total) - 2 * math.pi) < 1e-9 else total / (count - 1)
+        place = lambda p, k: _turned(p, c, [0.0, 0.0, 1.0], k * step)  # noqa: E731
+        # SolidWorks takes the pattern's centre as a distance and a direction from the middle of the box round the items,
+        # and its spacing clockwise
+        box = [p for x in items for p in _reach(x)]
+        ref = [(min(p[i] for p in box) + max(p[i] for p in box)) / 2 for i in range(2)]
+        away = [c[i] - ref[i] for i in range(2)]
+        try:
+            _placed(doc, sk, "pattern", items, count - 1, lambda: doc.CreateCircularSketchStepAndRepeat(
+                math.hypot(*away), math.atan2(away[1], away[0]) % (2 * math.pi), count, -step, True, ""), place)
+            return None
+        except SwError:  # e.g. the middle of the items is the centre, which a pattern cannot have
+            doc.ClearSelection2(True)
+            for x in items:
+                x.Select4(True, None)
+            _placed(doc, sk, "pattern", items, count - 1, lambda: doc.Extension.RotateOrCopy(True, count - 1, False, *c, 0, 0, 1, step), place)
+            return "SolidWorks would not pattern these items about that centre, so they are plain copies: changing the originals does not change them."
+    pair = lambda v, rest: [v, rest] if isinstance(v, (int, float)) else list(v)  # noqa: E731 - one number is the first direction only
+    nx, ny = (int(v) for v in pair(op.get("count") or 2, 1))
+    dx, dy = (mm(v) for v in pair(op.get("spacing") or 0, 0))
+    if nx < 1 or ny < 1 or nx * ny < 2 or nx > 1 and not dx or ny > 1 and not dy:
+        raise SwError("A linear pattern needs count:[nx, ny] (the items included) and spacing:[dx, dy] with a distance in each direction that has more than one.")
+    ang = math.radians(float(op.get("angle", 0)))
+    # spacings must be positive; a negative one turns its direction round
+    ax, ay = ang + (math.pi if dx < 0 else 0.0), ang + math.pi / 2 + (math.pi if dy < 0 else 0.0)
+    ux, uy = (math.cos(ang), math.sin(ang)), (-math.sin(ang), math.cos(ang))
+    at = [(i * dx, j * dy) for j in range(ny) for i in range(nx)]
+    _placed(doc, sk, "pattern", items, nx * ny - 1, lambda: doc.CreateLinearSketchStepAndRepeat(nx, ny, abs(dx), abs(dy), ax, ay, ""),
+            lambda p, k: [p[0] + at[k][0] * ux[0] + at[k][1] * uy[0], p[1] + at[k][0] * ux[1] + at[k][1] * uy[1], p[2]])
+    return None
+
+
+def _tangent(sk: Any, seg: Any, h: Any, at: list[float], angle: float, weight: float | None) -> dict:
+    """Direct a spline through the fit point `at` (metres) whose handle is h; the spline is put back when SolidWorks
+    cannot do it."""
+    C, wrong = SW.C, (4, 5, 6)
+    if weight is not None and sum(math.dist([h.X, h.Y, h.Z], p) < 1e-6 for p in _curve_ends(SW.cast(seg.GetCurve(), "ICurve"))) != 1:
+        # both sides of such a point have one, each changes the other, and SolidWorks keeps neither as given
+        raise SwError("spline_tangent: weight can be set at the two ends of a spline only; between them give the angle alone.")
+    was_wrong, was_driving = sk.GetConstrainedStatus() in wrong, h.TangentDriving
+    h.TangentDriving = True
+    sides = (C.swTangentMagnitudeDirection1, C.swTangentMagnitudeDirection2)  # the end of a spline has one of them
+    was_angle, was_weight = h.TangentRadialDirection, [h.TangentMagnitude(side) for side in sides]
+    h.TangentRadialDirection = math.radians(angle)
+    out: dict[str, Any] = {}
+    fault = ""
+    if weight is not None:
+        for side in sides:
+            h.SetTangentMagnitude(side, weight)
+        out["weight"] = weight
+        if not any(abs(h.TangentMagnitude(side) - weight) < 1e-6 * weight for side in sides):
+            fault = f"SolidWorks did not take the weight {weight:g}."
+    if not was_wrong and sk.GetConstrainedStatus() in wrong:  # the next edit of such a sketch can lose the spline
+        fault = f"SolidWorks cannot solve the spline with this tangent{'' if weight is None else f' and weight {weight:g}'}."
+    if not fault:
+        curve = SW.cast(seg.GetCurve(), "ICurve")
+        d = list(curve.Evaluate2(curve.GetClosestPointOn(*at)[3], 1))[3:5]
+        got = math.degrees(math.atan2(d[1], d[0]))
+        if min(abs((got - angle + 180) % 360 - 180), abs((got - angle) % 360 - 180)) <= 0.01:
+            return {**out, "tangent_deg": round(got, 3)}
+        fault = f"SolidWorks did not set the tangent (it is {got:.2f} deg)."
+    if weight is not None:
+        for side, v in zip(sides, was_weight):
+            h.SetTangentMagnitude(side, v)
+        fault += f" The weight there is {max(was_weight):.3g} now; one of that order keeps the curve smooth, larger ones make it loop."
+    h.TangentRadialDirection = was_angle
+    h.TangentDriving = was_driving
+    raise SwError(fault + (" The spline was put back as it was." if was_wrong or sk.GetConstrainedStatus() not in wrong else " The spline could not be put back; undo it or draw it again."))
+
+
+_ON_ITEMS = ("delete", "move", "copy", "rotate", "block", "pattern", "offset", "fillet", "chamfer", "construction", "relation", "dimension")
 
 
 def _op(doc: Any, sk: Any, op: dict) -> dict:
@@ -969,8 +1380,14 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
     items = op.get("items") or []
     if isinstance(items, str):
         items = [items]
+    is3d = bool(sk.Is3D())
     frame = SketchFrame(sk)
-    to_model = lambda xy: frame.to_model([mm(xy[0]), mm(xy[1]), 0.0])  # noqa: E731
+    to_model = lambda p: [mm(c) for c in p] if is3d else frame.to_model([mm(p[0]), mm(p[1]), 0.0])  # noqa: E731
+    seg_at = lambda p: "seg@" + ",".join(f"{c:.6f}" for c in (p if is3d else p[:2]))  # noqa: E731
+    if kind in _ON_ITEMS and not items:
+        raise SwError(f"{kind} needs items, a list such as ['seg@x,y', 'pt@x,y'] (list_sketch shows them).")
+    if kind == "offset" and is3d:
+        raise SwError("offset works in 2D sketches only.")
     out: dict[str, Any] = {"op": kind}
     doc.ClearSelection2(True)
     n = len(_segments(sk))
@@ -980,9 +1397,13 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
         if not doc.Extension.DeleteSelection2(0):
             raise SwError("SolidWorks could not delete the selection.")
     elif kind in ("move", "copy"):
-        by = op.get("by") or [0, 0]
-        _select_items(doc, sk, items)
-        doc.Extension.MoveOrCopy(kind == "copy", int(op.get("count", 1)), bool(op.get("keep_relations", False)), 0, 0, 0, mm(by[0]), mm(by[1]), 0)
+        by = [mm(c) for c in _where(op, "by", is3d, what="how far to go")]
+        copies = int(op.get("count", 1)) if kind == "copy" else 0
+        if not any(by) or kind == "copy" and copies < 1:
+            raise SwError(f"{kind} needs by, a distance other than zero" + (", and count of at least 1." if kind == "copy" else "."))
+        _placed(doc, sk, kind, _own_items(doc, sk, kind, items), copies,
+                lambda: doc.Extension.MoveOrCopy(kind == "copy", max(copies, 1), bool(op.get("keep_relations", False)), 0, 0, 0, *by),
+                lambda p, k: [p[i] + k * by[i] for i in range(3)])
     elif kind == "set_point":
         to = op.get("to")
         if len(items) != 1 or not to or len(to) not in (2, 3):
@@ -1019,6 +1440,8 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
         at, angle = op.get("at"), op.get("angle")
         if len(items) != 1 or not at or angle is None:
             raise SwError("spline_tangent needs one spline (items:['seg@x,y']), at:[x, y] (one of its fit points) and angle (degrees from sketch x).")
+        if op.get("weight") is not None and float(op["weight"]) <= 0:
+            raise SwError("spline_tangent: weight must be above 0.")
         seg = SW.cast(_sketch_item(sk, items[0]), "ISketchSegment")
         if seg.GetType() != C.swSketchSPLINE:
             raise SwError(f"{items[0]} is not a spline.")
@@ -1028,17 +1451,7 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
         h = min(handles, key=lambda x: math.dist([x.X, x.Y, x.Z], q)) if handles else None
         if h is None or math.dist([h.X, h.Y, h.Z], q) > 1e-5:
             raise SwError(f"{at} is not a fit point of that spline; use list_sketch for its points.")
-        h.TangentDriving = True
-        h.TangentRadialDirection = math.radians(float(angle))
-        if op.get("weight") is not None:
-            h.SetTangentMagnitude(float(op["weight"]), 0)
-        curve = SW.cast(seg.GetCurve(), "ICurve")
-        on = curve.GetClosestPointOn(*q)
-        d = list(curve.Evaluate2(on[3], 1))[3:5]
-        got = math.degrees(math.atan2(d[1], d[0]))
-        if min(abs((got - float(angle) + 180) % 360 - 180), abs((got - float(angle)) % 360 - 180)) > 0.01:
-            raise SwError(f"SolidWorks did not set the tangent (it is {got:.2f} deg).")
-        out["tangent_deg"] = round(got, 3)
+        out.update(_tangent(sk, seg, h, q, float(angle), None if op.get("weight") is None else float(op["weight"])))
     elif kind == "picture":
         file, at, width = op.get("file"), op.get("at") or [0, 0], op.get("width")
         if not file or not width:
@@ -1092,62 +1505,45 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
                 raise SwError(f"SolidWorks could not save the block to {target}.")
             out["saved"] = str(target)
     elif kind == "rotate":
-        c = op.get("center") or [0, 0]
-        _select_items(doc, sk, items)
-        doc.Extension.RotateOrCopy(bool(op.get("copy", False)), int(op.get("count", 1)), bool(op.get("keep_relations", False)),
-                                   mm(c[0]), mm(c[1]), 0, 0, 0, 1, math.radians(float(op.get("angle", 0))))
+        c = [mm(v) for v in _where(op, "center", is3d, [0, 0, 0])]
+        axis = _where(op, "axis", True, [0, 0, 1]) if is3d else [0.0, 0.0, 1.0]
+        size = math.hypot(*axis)
+        angle = math.radians(float(op.get("angle") or 0))
+        copies = int(op.get("count", 1)) if op.get("copy") else 0
+        if not angle or not size or op.get("copy") and copies < 1:
+            raise SwError("rotate needs an angle other than zero (degrees), " + ("an axis [x, y, z] with a length, " if is3d else "") + "and with copy:true a count of at least 1.")
+        axis = [v / size for v in axis]
+        run = sm.RotateOrCopy3DAboutVector if is3d else doc.Extension.RotateOrCopy
+        _placed(doc, sk, kind, _own_items(doc, sk, kind, items), copies,
+                lambda: run(bool(copies), max(copies, 1), bool(op.get("keep_relations", False)), *c, *axis, angle),
+                lambda p, k: _turned(p, c, axis, k * angle))
     elif kind == "trim":
-        at = op.get("at")
-        if not at:
-            raise SwError("trim needs at:[x, y], a point on the piece to remove.")
+        at = _where(op, "at", is3d, what="a point on the piece to remove")
         before = _signature(sk)
-        zoomed = _pick_segment(doc, sk, at, to_model)
+        zoomed = _pick_segment(doc, sk, at, seg_at(at), to_model)
         # the pick point is in sketch coordinates here (SelectByID2 above took model coordinates);
         # SketchTrim returns False even when it trims
-        sm.SketchTrim(C.swSketchTrimClosest, mm(at[0]), mm(at[1]), 0.0)
+        sm.SketchTrim(C.swSketchTrimClosest, *[mm(v) for v in at])
         if zoomed:
             doc.ViewZoomtofit2()
         if _signature(sk) == before:
             raise SwError(f"Nothing was trimmed at {at}. The point must lie on a segment.")
     elif kind in ("extend", "split"):
-        at = op.get("at")
-        if not at:
-            raise SwError(f"{kind} needs at:[x, y], a point on the segment ({'near the end to extend' if kind == 'extend' else 'where to split it'}).")
+        at = _where(op, "at", is3d, what=f"a point on the segment, {'near the end to extend' if kind == 'extend' else 'where to split it'}")
         before = _signature(sk)
         if kind == "extend":
-            zoomed = _pick_segment(doc, sk, at, to_model)
-            sm.SketchExtend(mm(at[0]), mm(at[1]), 0.0)
+            zoomed = _pick_segment(doc, sk, at, seg_at(at), to_model)
+            sm.SketchExtend(*[mm(v) for v in at])
             if zoomed:
                 doc.ViewZoomtofit2()
         else:
-            _sketch_item(sk, f"seg@{at[0]},{at[1]}").Select4(False, None)
-            doc.SplitOpenSegment(mm(at[0]), mm(at[1]), 0.0)
+            _sketch_item(sk, seg_at(at)).Select4(False, None)
+            doc.SplitOpenSegment(*[mm(v) for v in at])
         if _signature(sk) == before:
             raise SwError(f"Nothing was {'extended' if kind == 'extend' else 'split'} at {at}." + (" The segment must reach another segment when extended." if kind == "extend" else ""))
     elif kind == "pattern":
-        _select_items(doc, sk, items)
-        if op.get("center") is not None:  # circular, about center
-            c = op["center"]
-            seed = _seg_geom(_sketch_item(sk, items[0]))
-            ref = seed.get("center") or seed.get("start")
-            if ref is None:
-                raise SwError("A circular sketch pattern needs a line, arc or circle as the first item.")
-            count = int(op.get("count", 2))
-            total = math.radians(float(op.get("angle", 360)))
-            step = total / count if abs(total - 2 * math.pi) < 1e-9 else total / max(count - 1, 1)
-            radius = math.dist(ref, c)
-            if radius < 1e-9:
-                raise SwError("The pattern centre must not be the first item's own centre.")
-            ok = doc.CreateCircularSketchStepAndRepeat(mm(radius), math.atan2(c[1] - ref[1], c[0] - ref[0]), count, step, True, "")
-        else:
-            nx, ny = (int(v) for v in (op.get("count") or [2, 1]))
-            dx, dy = (mm(v) for v in (op.get("spacing") or [0, 0]))
-            ang = math.radians(float(op.get("angle", 0)))
-            # spacings must be positive; a negative one turns its direction round
-            ax, ay = ang + (math.pi if dx < 0 else 0.0), ang + math.pi / 2 + (math.pi if dy < 0 else 0.0)
-            ok = doc.CreateLinearSketchStepAndRepeat(nx, ny, abs(dx), abs(dy), ax, ay, "")
-        if not ok or len(_segments(sk)) == n:
-            raise SwError("SolidWorks could not pattern the items.")
+        if note := _pattern(doc, sk, op, _own_items(doc, sk, kind, items)):
+            out["note"] = note
     elif kind == "offset":
         d = float(op.get("distance", 0))
         if not d:
@@ -1164,26 +1560,48 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
         if not sm.SketchUseEdge3(bool(op.get("chain", False)), bool(op.get("inner_loops", True))):
             raise SwError("SolidWorks could not convert the selected entities.")
     elif kind in ("fillet", "chamfer"):
-        _select_items(doc, sk, items)
-        if kind == "fillet":
-            r = sm.CreateFillet(mm(float(op.get("radius", 0))), C.swConstrainedCornerKeepGeometry)
-        else:
-            r = sm.CreateChamfer(C.swSketchChamfer_DistanceEqual, mm(float(op.get("distance", 0))), 0)
-        if r is None or len(_segments(sk)) == n:
-            raise SwError(f"SolidWorks could not add the sketch {kind}. Give corner points ('pt@x,y') where two segments meet.")
+        size = float(op.get("radius" if kind == "fillet" else "distance") or 0)
+        if size <= 0:
+            raise SwError(f"{kind} needs {'radius' if kind == 'fillet' else 'distance'} (mm) above 0.")
+        corners = [items]  # the two segments that meet
+        # one corner at a time: given several at once SolidWorks leaves out those that do not fit and says nothing.
+        # First where they all are, because pt:N indices change on the way
+        if all(r.strip().lower().startswith("pt") for r in items):
+            corners = [["pt@" + ",".join(f"{to_mm(c):.6f}" for c in _xyz(_sketch_item(sk, r))[:3 if is3d else 2])] for r in items]
+        for k, corner in enumerate(corners):
+            doc.ClearSelection2(True)
+            now = len(_segments(sk))
+            _select_items(doc, sk, corner)
+            if kind == "fillet":
+                r = sm.CreateFillet(mm(size), C.swConstrainedCornerKeepGeometry)
+            else:  # the second distance counts for an equal chamfer too: with 0 SolidWorks throws and leaves a side cut in two
+                r = sm.CreateChamfer(C.swSketchChamfer_DistanceEqual, mm(size), mm(size))
+            if r is None or len(_segments(sk)) == now:
+                raise SwError(f"SolidWorks could not add the sketch {kind} at {items[k] if len(corners) > 1 else ' and '.join(items)}"
+                              + (f" (done before it: {', '.join(items[:k])})" if k else "")
+                              + ". Give corner points ('pt@x,y') where two segments meet, and a size that fits their lengths.")
     elif kind == "construction":
-        for it in _select_items(doc, sk, items):
-            if it is not None:
-                SW.cast(it, "ISketchSegment").ConstructionGeometry = bool(op.get("on", True))
+        if odd := [r for r in items if not r.strip().lower().startswith("seg")]:
+            raise SwError(f"construction takes segments ('seg:N', 'seg@x,y'), not {odd[0]}.")
+        on = bool(op.get("on", True))
+        for r, it in zip(items, _select_items(doc, sk, items)):
+            it.ConstructionGeometry = on
+            if bool(it.ConstructionGeometry) != on:
+                raise SwError(f"SolidWorks did not change {r}.")
     elif kind == "relation":
         rel = (op.get("type") or "").lower()
         if rel not in RELATIONS:
             raise SwError(f"Unknown relation '{rel}'. Use one of {', '.join(RELATIONS)}.")
+        if rel == "merge":
+            out["at"] = _merge(doc, sk, items)
+            doc.ClearSelection2(True)
+            return out
         _select_items(doc, sk, items)
         rm = SW.cast(sk.RelationManager, "ISketchRelationManager")
         before = rm.GetRelationsCount(C.swAll)
         was_over = sk.GetConstrainedStatus() in (4, 5, 6)
-        doc.SketchAddConstraints(RELATIONS[rel])
+        on_points = all(re.match(r"\s*(pt[:@]|origin\s*$|vertex@|point:)", r, re.I) for r in items)
+        doc.SketchAddConstraints(POINT_RELATIONS.get(rel, RELATIONS[rel]) if on_points else RELATIONS[rel])
         if rm.GetRelationsCount(C.swAll) == before:
             raise SwError(f"SolidWorks did not add the {rel} relation; check that the items suit it and that it does not exist already.")
         if not was_over and sk.GetConstrainedStatus() in (4, 5, 6):
@@ -1211,29 +1629,30 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
 def modify_sketch(
     operations: Annotated[list[dict[str, Any]], Field(description=(
         "Edits to the open sketch, applied in order. Items are 'seg:N' / 'pt:N' (indices from list_sketch, which change after "
-        "every edit) or 'seg@x,y' / 'pt@x,y' (the segment or point nearest that sketch point, mm; in a 3D sketch 'seg@x,y,z', "
-        "model mm), plus 'origin'. Operations: "
+        "every edit) or 'seg@x,y' / 'pt@x,y' (the segment or point nearest that sketch point, mm), plus 'origin'. In a 3D sketch every "
+        "point and distance has three values, in model mm: 'seg@x,y,z', by:[dx, dy, dz], at:[x, y, z]. Operations: "
         "{op:'delete', items}, {op:'move', items, by:[dx, dy]}, {op:'copy', items, by, count}, "
-        "{op:'rotate', items, center:[x, y], angle (deg, counterclockwise), copy}, "
+        "{op:'rotate', items, center:[x, y], angle (deg, counterclockwise), copy, count} (in a 3D sketch about axis:[x, y, z], default Z), "
         "{op:'trim', at:[x, y]} (removes the piece of the segment under the point, up to the nearest intersections), "
         "{op:'extend', at:[x, y]} (extends the segment from its end nearest the point to the next segment), "
         "{op:'split', at:[x, y]} (splits an open segment at the point), "
         "{op:'pattern', items, count:[nx, ny], spacing:[dx, dy], angle} (linear sketch pattern) or "
-        "{op:'pattern', items, center:[x, y], count, angle (total, default 360)} (circular, first item a circle, arc or line), "
+        "{op:'pattern', items, center:[x, y], count, angle (total, default 360, counterclockwise)} (circular; count includes the items), "
         "{op:'offset', items (sketch segments or model edges/faces), distance (mm; the sign picks the side), both_sides, chain}, "
         "{op:'convert', refs:['edge@x,y,z' | 'face:N', ...]} (project model edges into the sketch), "
         "{op:'fillet', items:['pt@x,y'], radius}, {op:'chamfer', items:['pt@x,y'], distance}, "
         "{op:'block', items, base:[x, y], copies:[[x, y], ...], angle, save_as:'name.sldblk'} (make a sketch block and place copies "
         "with their base point at each point, rotated by angle; optionally save it as a block file), "
         "{op:'insert_block', file:'name.sldblk', at:[x, y], angle, scale, linked} (place a saved block), "
-        "{op:'spline_tangent', items:['seg@x,y'], at:[x, y] (a fit point), angle (deg from sketch x), weight}, "
+        "{op:'spline_tangent', items:['seg@x,y'], at:[x, y] (a fit point), angle (deg from sketch x), weight (at the ends of the spline: how long the curve keeps to the tangent; SolidWorks' own is about 0.1, above 0.5 it bulges)}, "
         "{op:'picture', file, at:[x, y] (lower-left), width (mm)} (a reference image to trace, e.g. a legacy drawing), {op:'set_point', items:['pt@x,y'], to:[x, y]} (put a point at exact coordinates; a spline fit point reshapes the spline "
         "through it), {op:'spline_insert', items:['seg@x,y'], at:[x, y]} (add a fit point on a spline), "
         "{op:'construction', items, on}, "
-        "{op:'relation', type, items} (types: " + ", ".join(RELATIONS) + "), "
+        "{op:'relation', type, items} (types: " + ", ".join(RELATIONS) + "; horizontal, vertical and along_x/y/z take lines, or points to line up "
+        "with each other or 'origin'), "
         "{op:'dimension', items, value, orientation:'aligned'|'horizontal'|'vertical', at:[x, y]} "
         "(one line: length; circle: diameter; arc: radius; two items: distance, or the angle between two lines in degrees; "
-        "in a 3D sketch true lengths and distances, at:[x, y, z] model mm)."))],
+        "in a 3D sketch true lengths and distances, at:[x, y, z] model mm; at is where the text goes, 'was' in the answer what it measured before)."))],
 ) -> dict:
     """Edit the open sketch: delete, move, copy, rotate, trim, extend, split, pattern, offset, convert model edges, sketch fillets and
     chamfers, construction geometry, relations and driving dimensions (their names work with set_dimensions)."""
@@ -1243,8 +1662,11 @@ def modify_sketch(
     for i, op in enumerate(operations):
         try:
             done.append(_op(doc, sk, op))
-        except SwError as err:
-            doc.ClearSelection2(True)
-            raise SwError(f"operations[{i}] ({op.get('op')}): {err}" + (f" Already applied: {done}" if done else "")) from None
+        except Exception as err:  # noqa: BLE001 - whatever stopped it, the agent must know what was done before
+            try:
+                doc.ClearSelection2(True)
+            except Exception:  # noqa: BLE001 - SolidWorks may be gone; the first error is the one to report
+                pass
+            raise SwError(f"operations[{i}] ({op.get('op')}): {_reason(err, 'modify_sketch')}" + (f" Already applied: {done}" if done else " No earlier operation was applied.")) from None
     doc.GraphicsRedraw2()
     return {"sketch": sketch_name(doc, sk), "done": done, "status": sketch_status(sk), "segments": len(_segments(sk))}
