@@ -21,9 +21,12 @@ from .errors import SwError
 from .registry import WRITES, _explain, tool
 from .tools_features import (
     _DEFINITIONS,
+    LeftBehind,
+    _made_since,
     _missing_after,
     _or_nothing,
     _surface_of,
+    _tree_end,
     _volume,
     chamfer,
     delete_faces,
@@ -32,11 +35,12 @@ from .tools_features import (
     hole,
 )
 from .tools_inspect import _dims_of
-from .tools_recognize import TOL, Edge, Face, Vec, _along, _dot, _off_axis, _parallel, _sub, _unit
+from .tools_recognize import TOL, Edge, Face, Vec, _along, _cross, _dot, _off_axis, _parallel, _sub, _unit
 from .tools_select import numbers
 from .tools_sketch import finish_sketch, modify_sketch, sketch, start_sketch
+from .tools_surface import _LIFT, _hits
 
-Way = Callable[[], dict]  # makes a feature and answers what the tool that makes it answers
+Way = Callable[[], dict]  # makes a feature and answers what the tool that makes it answers; what the user has to know of it is under "told"
 
 
 @dataclass
@@ -47,8 +51,9 @@ class _Job:
     faces: list[int]  # those that go away
     ways: list[Way]  # to make it again, the one that says most about it first; the next is tried when one gives another shape
     count: int = 1
-    before: Way | None = None  # what has to be there before the faces go
+    before: Way | None = None  # what has to be there before the faces go; undoing a way takes it along
     after: Way | None = None  # what follows when it is made
+    note: str = ""  # what the user has to know of the feature, whichever way made it
 
 
 def _clean(v: float) -> float:
@@ -104,12 +109,30 @@ def _broken_edges(h: dict) -> Iterator[tuple[float, float, float]]:
         yield size, h["depth"] + size, h["diameter"] / 2
 
 
-def _hole_job(group: list[dict], thread: str | None) -> _Job:
-    """Holes of one size, direction and level as one feature."""
+def _goes_on(doc: Any, h: dict) -> bool:
+    """Whether a through hole, drilled on, comes to more of the part: the other lug of a clevis, the far wall of a box or tube.
+    Looked for along its axis and just outside its wall, as there may be a hole of the same size already."""
+    c = h.get("far_chamfer")
+    wide = (c or h)["diameter"] / 2
+    into = h["direction"]
+    end = _along(h["at"], into, h["depth"] + wide - h["diameter"] / 2 + _LIFT * 1000)
+    side = _across(into)
+    round_ = [_along([(wide + 0.05) * math.cos(t) * c for c in side], _cross(into, side), (wide + 0.05) * math.sin(t)) for t in (math.pi * n / 4 for n in range(8))]
+    base = [[(a + b) / 1000 for a, b in zip(end, off)] for off in ([0.0] * 3, *round_)]
+    met: dict[int, list[Vec]] = {}
+    for n, p in _hits(doc, g.bodies(doc), base, [into] * len(base)):
+        met.setdefault(n, []).append(p)
+    # one place alone is no wall behind: beside a slanted exit a ray begins in the wall of the hole itself and only leaves that
+    return any(math.dist(ps[0], q) > 1e-6 for ps in met.values() for q in ps)
+
+
+def _hole_job(group: list[dict], thread: str | None, goes_on: bool = False) -> _Job:
+    """Holes of one size, direction and level as one feature; `goes_on` when there is more of the part behind one of them."""
     h = group[0]
     at = [[_clean(c) for c in x["at"]] for x in group]
     d = _clean(h["diameter"])
-    deep: dict[str, float] = {} if h["through"] else {"depth": _clean(h["depth"])}
+    deep: dict[str, Any] = {} if h["through"] else {"depth": _clean(h["depth"])}
+    stop = {"end": "up_to_next"} if goes_on else deep  # through its own wall only
 
     def circles() -> dict:
         start_sketch(on=_at("face", at[0]))
@@ -119,18 +142,24 @@ def _hole_job(group: list[dict], thread: str | None) -> _Job:
 
     what = f"{h['kind']} hole Ø{_size(d)}"
     if h["kind"] == "plain":
-        ways: list[Way] = [lambda: hole(f"Ø{d:g}", at, **deep), lambda: hole("Ø8", at, diameter=d, **deep), circles][2 * (h.get("bottom") == "flat"):]
+        made = [lambda **end: hole(f"Ø{d:g}", at, **end), lambda **end: hole("Ø8", at, diameter=d, **end)] if h.get("bottom") != "flat" else []
+        last = [circles]
     else:
         third, unit = ("head_depth", "deep") if h["kind"] == "counterbore" else ("head_angle", "deg")
         own = {"diameter": d, "head_diameter": _clean(h["head_diameter"]), third: _clean(h[third])}
         what += f", head Ø{_size(h['head_diameter'])} x {_size(h[third])} {unit}"
         screw = min(tr._SCREWS, key=lambda s: abs(tr._SCREWS[s][1] - d))  # by its clearance hole
-        ways = [lambda: hole(screw, at, kind=h["kind"], **own, **deep)]
+        made, last = [lambda **end: hole(screw, at, kind=h["kind"], **own, **end)], []
         if abs(tr._SCREWS[screw][1] - d) < 1e-3:  # it may be the hole of the table, which then bears its name
-            ways.insert(0, lambda: hole(screw, at, kind=h["kind"], **deep))
+            made.insert(0, lambda **end: hole(screw, at, kind=h["kind"], **end))
     if thread:
         what = f"{thread} tapped hole"
-        ways = [lambda: hole(thread, at, kind="tapped", standard="ansi_inch" if re.search(r"[#/-]", thread) else "iso", **deep)]
+        made, last = [lambda **end: hole(thread, at, kind="tapped", standard="ansi_inch" if re.search(r"[#/-]", thread) else "iso", **end)], []
+    ways: list[Way] = [*(lambda make=make: make(**stop) for make in made), *last]
+    if goes_on:  # better than none, where an opening behind lets it through
+        told = ("It is cut through all, so it runs on through the opening behind it in the same line: made wider, it widens that as well. "
+                "hole(end='up_to_next') or extrude(cut=true, end='up_to_next') make one that stops.")
+        ways += [lambda make=make: make() | {"told": told} for make in made]
     broken = list(_broken_edges(h))
 
     def breaks() -> dict:
@@ -265,7 +294,8 @@ def _pocket_job(p: dict, faces: list[Face], edges: dict[Any, Edge], ref: Callabl
         name = finish_sketch()["sketch"]
         return {}
 
-    ends = [{"end": "through_all"}, {"end": "up_to_next"}] if p.get("through") else [{"depth": depth}]
+    # to the next face first: it goes through one wall of a box, and stays right when the wall behind it changes
+    ends = [{"end": "up_to_next"}, {"end": "through_all"}] if p.get("through") else [{"depth": depth}]
     after = None
     if r := p.get("floor_radius"):
         floor = ref(p["end_face"])
@@ -273,41 +303,70 @@ def _pocket_job(p: dict, faces: list[Face], edges: dict[Any, Edge], ref: Callabl
     what = "pocket " + (" x ".join(_size(v) for v in p["size"]) if "size" in p else f"Ø{_size(p['diameter'])}")
     what += f" R{_size(p['corner_radius'])}" if p.get("corner_radius") else ""
     return _Job(what + (", through" if p.get("through") else f", {_size(depth)} deep"), p["faces"],
-                [lambda end=end: extrude(sketch=name, cut=True, **end) for end in ends], before=drawn, after=after)
+                [lambda end=end: extrude(sketch=name, cut=True, **end) for end in ends], before=drawn, after=after,
+                note=("Its outline follows the edges of the import and has no dimensions of its own" + ("" if p.get("through") else ", only its depth has")
+                      + ": to change its length or width move its walls with move_faces."))
 
 
 # ---------------------------------------------------------------------------------------------- one after the other
 
 
-def _replace(doc: Any, job: _Job, away: list[str], surfaces: list[tuple]) -> list[str]:
-    """Delete the faces of a job and make a feature in their place; the names of the features. It raises, with the part as it was,
-    when none of the ways gives the same volume and the same surfaces."""
+def _replace(doc: Any, job: _Job, away: list[str], surfaces: list[tuple]) -> list[dict]:
+    """Delete the faces of a job and make a feature in their place; what the tools that made it answered. It raises when none of
+    the ways gives the same volume and the same surfaces: with the part as it was, or LeftBehind when it is not."""
     before = _volume(doc)
     if before is None:
         raise SwError("SolidWorks gives no volume for this part, so it cannot be told whether a feature is the same shape")
     solids = len(g.bodies(doc))
-    with _or_nothing(doc):
-        if job.before:
-            job.before()
-        removed = abs(delete_faces(away).get("volume_change_mm3") or 0.0)
-        why = ""
-        for make in job.ways:
-            try:
-                with _or_nothing(doc):
-                    made = [make(), *([job.after()] if job.after else [])]
-                    off = (_volume(doc) or 0.0) - before
-                    if abs(off) > max(0.01, 1e-5 * removed, 1e-9 * before):
-                        raise SwError(f"as a feature it would change the volume by {off:.3f} mm3")
-                    if missing := _missing_after(doc, surfaces):
-                        raise SwError(f"{missing} of its {len(surfaces)} faces would not be where they were")
-                    if bad := next((str(m["rebuild"]) for m in made if "error" in str(m.get("rebuild", ""))), None):
-                        raise SwError(f"the feature has a rebuild error ({bad})")
-                    if len(g.bodies(doc)) != solids:
-                        raise SwError("the part would fall into another number of bodies")
-                    return [n for m in made for n in m.get("features") or [m["feature"]]]
-            except SwError as e:
-                why = str(e)
-        raise SwError(why.rstrip("."))
+
+    def same(make: Way, removed: float) -> list[dict]:
+        made = [make(), *([job.after()] if job.after else [])]
+        off = (_volume(doc) or 0.0) - before
+        if abs(off) > max(0.01, 1e-5 * removed, 1e-9 * before):
+            raise SwError(f"as a feature it would change the volume by {off:.3f} mm3")
+        if missing := _missing_after(doc, surfaces):
+            raise SwError(f"{missing} of its {len(surfaces)} faces would not be where they were")
+        if bad := next((str(m["rebuild"]) for m in made if "error" in str(m.get("rebuild", ""))), None):
+            raise SwError(f"the feature has a rebuild error ({bad})")
+        if len(g.bodies(doc)) != solids:
+            raise SwError("the part would fall into another number of bodies")
+        return made
+
+    why = ""
+    # A cut that is undone takes its sketch along, and with the faces gone it cannot be drawn again: then each way begins anew.
+    for ways in [[w] for w in job.ways] if job.before else [job.ways]:
+        try:
+            with _or_nothing(doc):
+                if job.before:
+                    job.before()
+                removed = abs(delete_faces(away).get("volume_change_mm3") or 0.0)
+                for make in ways:
+                    try:
+                        with _or_nothing(doc):
+                            return same(make, removed)
+                    except LeftBehind:
+                        raise
+                    except SwError as e:
+                        why = str(e)
+                raise SwError(why)
+        except LeftBehind:
+            raise
+        except SwError as e:
+            why = str(e)
+    raise SwError(why.rstrip("."))
+
+
+def _not_undone(doc: Any, mark: tuple[str, int], volume: float | None, e: Exception) -> str:
+    """What is other than it was before a replacement that failed with `e`; empty when nothing is."""
+    try:
+        there, now = _made_since(doc, mark), _volume(doc)
+    except pywintypes.com_error:  # it still refuses; then it is known whether the undoing went through
+        there, now = [e.left] if isinstance(e, LeftBehind) else [], None
+    if there:
+        return f"{', '.join(there)} {'is' if len(there) == 1 else 'are'} still in the tree"
+    if None not in (now, volume) and abs(now - volume) > max(0.01, 1e-9 * volume):
+        return f"its volume is {now:.6g} mm3 instead of {volume:.6g}"
+    return ""
 
 
 def _made_by(f: Face) -> str | None:
@@ -330,8 +389,10 @@ def convert_to_features(
     set_dimensions with the names in `dimensions`. The faces are deleted and made again; what does not come out with the same
     volume (within 0.01 mm3 or 0.001 %) and the same surfaces is undone and listed in `skipped` with the reason. Taken are plain, counterbored and
     countersunk holes (through, flat or with a 118 degree point, edges broken at 45 degrees), fillets of one radius, and pockets with
-    straight walls and one flat floor, with or without a fillet round it, or none. All else stays without features: `not_converted`
-    counts what recognize_features still finds of the kind."""
+    straight walls and one flat floor, with or without a fillet round it, or none. The outline of a pocket follows the edges of the
+    import: only its depth gets a dimension, a window none; move_faces changes length and width. All else stays without features:
+    `not_converted` counts what recognize_features still finds of the kind. Read `note` of a row, and `warning`: it says when a
+    replacement failed and could not be undone."""
     if thread and what != "holes":
         raise SwError("thread goes with what='holes'.")
     doc = SW.active("part")
@@ -362,8 +423,11 @@ def convert_to_features(
             group = [o for o in level if not only_these or not set(indices).isdisjoint(o["own"])]
             group = [o for o in group if o is h or taken.isdisjoint(o["own"]) and not _made_by(read[o["face"]])]
             taken.update(*(o["own"] for o in group))
-            return _hole_job(group, thread)
+            return _hole_job(group, thread, h["through"] and any(_goes_on(doc, o) for o in group))
         if what == "fillets":
+            if i in in_holes and read[i].kind == "torus" and _sharp_edge(i, read, edges):
+                return ("it is the rounded edge or floor of a hole, which is no feature yet: take the rounding away with delete_faces, convert the hole "
+                        "(what='holes'), then put it back with fillet")
             if i in in_holes or read[i].kind != "sphere" and _sharp_edge(i, read, edges) is None:
                 return "it is no fillet: a face of one radius that runs smoothly into the faces on both sides"
             chain = {i} if only_these else {j for j in _fillet_chain(i, read, edges, in_holes) if not _made_by(read[j])}
@@ -389,22 +453,40 @@ def convert_to_features(
             jobs.append((name, j, [ref(m) for m in j.faces], [_surface_of(read[m].obj) for m in whole]))
     before = _volume(doc)
     done: list[dict] = []
-    for name, j, away, surfaces in jobs:
+    stayed = ""
+    for n, (name, j, away, surfaces) in enumerate(jobs):
+        mark = None
         try:
-            made = _replace(doc, j, away, surfaces)
+            mark, was = _tree_end(doc), _volume(doc)
+            answers = _replace(doc, j, away, surfaces)
         except (SwError, pywintypes.com_error) as e:  # an error of SolidWorks itself must not hide what was converted before it
+            if SW.session() is None:  # but when it is gone, so is that
+                raise
             skipped.append({"face": name, "why": f"{j.what}: {_explain('convert_to_features', e)}"})
+            if mark and (stayed := _not_undone(doc, mark, was, e)):
+                skipped += [{"face": f, "why": f"{k.what}: not tried, as the part is not as it was"} for f, k, *_ in jobs[n + 1:]]
+                break
             continue
-        dims = [d for n in made for d in _dims_of(g.feature_by_name(doc, n)) if not d.get("driven")]
-        done.append({"was": j.what, "count": j.count, "features": made, "dimensions": {d["name"].rsplit("@", 1)[0]: tr._rounded(float(d["value"])) for d in dims}})
+        made = [f for m in answers for f in m.get("features") or [m["feature"]]]
+        dims = [d for f in made for d in _dims_of(g.feature_by_name(doc, f)) if not d.get("driven")]
+        row = {"was": j.what, "count": j.count, "features": made, "dimensions": {d["name"].rsplit("@", 1)[0]: tr._rounded(float(d["value"])) for d in dims}}
+        if told := [t for t in (j.note, *(m.get("told") for m in answers)) if t]:
+            row["note"] = " ".join(told)
+        done.append(row)
+    whys = " ".join(f"{s['face']}: {s['why'].rstrip('.')}." for s in skipped[:8])
+    if stayed:
+        stayed = (f"The part is not as it was: a replacement failed and could not be undone, {stayed}. Take that away with "
+                  "feature_action(action='delete') or undo, and check the volume and list_features before anything else.")
     if not done:
-        raise SwError("Nothing was converted, the part is as it was. " + " ".join(f"{s['face']}: {s['why']}." for s in skipped[:8]))
+        raise SwError(f"Nothing was converted. {stayed} {whys}" if stayed else f"Nothing was converted, the part is as it was. {whys}")
     now = _volume(doc)
-    out: dict[str, Any] = {"converted": done, "volume_mm3": now}
+    out: dict[str, Any] = {**({"warning": stayed} if stayed else {}), "converted": done, "volume_mm3": now}
     if now is not None and before is not None:
         out["volume_change_mm3"] = round(now - before, 3)
     if skipped:
         out["skipped"] = skipped
+    if stayed:  # what is left of the kind says nothing now, and SolidWorks may still refuse to be asked
+        return out
     if what == "fillets":
         out["note"] = "Any other fillets are as they were; recognize_features does not list them."
         return out

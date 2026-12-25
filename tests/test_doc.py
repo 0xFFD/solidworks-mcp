@@ -509,6 +509,30 @@ def test_an_export_tells_of_the_users_own_output_frame(sw, model, monkeypatch):
         assert ("name CNC zero as the output coordinate system" in tools_doc.export("a.step").get("warning", "")) == told
 
 
+def test_ap242_and_the_users_own_output_frame(sw, model, monkeypatch):
+    """Whether publishing follows that option is read from the corners in the file."""
+    monkeypatch.setattr(tools_doc.g, "feature_by_name", lambda doc, n: types.SimpleNamespace(Name=n, GetTypeName2=lambda: "CoordSys") if n == "CS1" else None)
+    monkeypatch.setattr(tools_doc.g, "vertices", lambda doc: [types.SimpleNamespace(GetPoint=lambda p=p: p) for p in ((0, 0, 0), (0.0254, 0, 0), (0, 0.0508, 0.01))])
+    monkeypatch.setattr(tools_inspect, "_frame", lambda doc, n: ((0, 0, 0.1), ((0, 1, 0), (1, 0, 0), (0, 0, -1))))
+    model.frame, data = "CS1", types.SimpleNamespace()
+    model.GetMBDSTEP242Data = lambda: data
+    model.PublishSTEP242File2 = lambda d: Path(d.PublishFileName).write_text(model.step) * 0
+    as_modelled, in_cs1 = ("0.,0.,0.", "25.4,0.,0.", "0.,50.8,10."), ("0.,0.,100.", "0.,25.4,100.", "50.8,0.,90.")
+    mm = "SI_UNIT(.MILLI.,.METRE.)"
+    own, follows, unknown = "AP242 publishing did not follow that: the file has the origin and axes of the model", "so the file has its origin and axes and not the model's", "could not be read back"
+    for unit, points, said in ((mm, as_modelled, own), (mm, in_cs1, follows), (mm, ("1.,2.,3.",), unknown), (f"{mm} MAPPED_ITEM", as_modelled, unknown),
+                               ("SI_UNIT($,.METRE.) CONVERSION_BASED_UNIT('INCH',#1)", ("0.,0.,0.", "1.,0.,0.", "0.,2.,0.393701"), own)):
+        model.step = f"FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF')); MANIFOLD_SOLID_BREP {unit} " + " ".join(f"CARTESIAN_POINT('',({p}))" for p in points)
+        out = tools_doc.export("a.step", step_ap="242")
+        assert out["step_protocol"] == "AP242" and said in out["warning"] and out["warning"].count("CS1") == (3 if said == own else 1)
+    model.kind = 2  # the parts of an assembly have frames of their own
+    assert unknown in tools_doc.export("a.step", step_ap="242")["warning"]
+    model.frame = ""
+    assert "warning" not in tools_doc.export("a.step", step_ap="242")
+    with pytest.raises(SwError, match="no coordinate system setting for publishing STEP AP242.*use step_ap='214'"):
+        tools_doc.export("a.step", step_ap="242", coordinate_system="CS1")
+
+
 def test_a_mesh_is_only_told_to_have_moved_when_nobody_asked_for_it(sw, model, monkeypatch):
     monkeypatch.setattr(tools_doc.g, "feature_by_name", lambda doc, n: types.SimpleNamespace(Name=n, GetTypeName2=lambda: "CoordSys") if n == "CS1" else None)
     monkeypatch.setattr(tools_inspect, "bounding_box", lambda: {"min": [0, 0, 0], "size": [10, 20, 5]})
@@ -1016,7 +1040,7 @@ def shop(sw, monkeypatch):
     for d in (part, drawing):
         Path(d.path).write_text("native")
     sw.docs = [drawing, part]
-    shop = types.SimpleNamespace(part=part, drawing=drawing, rows=[], fail=None, says={}, exported=[], releases=sw.ws / "releases")
+    shop = types.SimpleNamespace(part=part, drawing=drawing, rows=[], fail=None, says={}, exported=[], made=[], releases=sw.ws / "releases")
 
     def row(doc, rev, *_, undo):
         undo.append(("the row", shop.rows.pop))
@@ -1028,6 +1052,7 @@ def shop(sw, monkeypatch):
         if shop.fail == kind:
             raise SwError("Export blocked: no licence.")
         shop.exported.append((kind, part.active, mesh))
+        shop.made.append((Path(path).name, sw.activated[-1].title))  # an export is made of the active document
         Path(path).write_text("issued")
         return {"file": path, **shop.says.get(kind, {})}
 
@@ -1135,6 +1160,7 @@ def test_the_files_are_those_of_the_configuration_on_the_drawing(sw, family):
     assert out["ready"] and (out["part_no"], out["configuration"]) == ("BRK-1-002", "-002") and family.part.active == "-001"
     done = family.release("A", exports=["step", "pdf"])
     assert done["configuration"] == "-002" and [e[:2] for e in family.exported] == [(".step", "-002"), (".pdf", "-002")]
+    assert family.made == [("BRK-1-002_A.step", "brk.sldprt"), ("BRK-1-002_A.pdf", "brk.slddrw")]
     assert family.part.active == "-001" and json.loads((Path(done["folder"]) / "manifest.json").read_text(encoding="utf-8"))["configuration"] == "-002"
     family.fail = ".step"
     with pytest.raises(SwError, match="no licence"):

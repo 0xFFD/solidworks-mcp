@@ -44,7 +44,7 @@ then the matching one (multirotor, fixed_wing, structures, sheet_metal, fastener
 does what, with the details left out here. Choose missing numbers yourself, state them as assumptions, and build part by part.
 
 1. Start: sw_info, new_document, open_document, import_file (STEP, IGES, Parasolid, STL). recognize_features reads the holes,
-   pockets and bosses of an imported part.
+   pockets and bosses of an imported part, convert_to_features makes them features with dimensions.
 2. Sketch: start_sketch(on='plane:Top' | 'face@x,y,z' | '3d') tells how the sketch axes lie in the model, sketch(entities=[...])
    draws (polyline with radius for rounded outlines, mirror for symmetry, bolt circles, airfoils, text, DXF outlines),
    finish_sketch(fully_define=true) closes it. edit_sketch, list_sketch and modify_sketch change one; list_sketch(check=true)

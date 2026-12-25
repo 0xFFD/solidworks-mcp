@@ -460,6 +460,37 @@ def test_a_release_lies_on_the_models_origin(tmp_path: Path):
         raw(lambda sw: option(sw, was))
 
 
+def test_ap242_and_the_users_output_frame(tmp_path: Path):
+    """The user's export options name CS1, at (100, 0, 0) from the origin, and the block is at x 0 to 20. Whether publishing AP242 follows
+    that is not documented: the file, read in again, has to lie where the warning says. Needs an MBD licence."""
+    key = lambda sw: sw.C.swExportOutputCoordinateSystem
+    failed = []
+
+    async def body(c: Session):
+        await block(c, 20, 20, 10)
+        try:
+            await c.call("coordinate_system", origin=[100, 0, 0], name="CS1")
+            raw(lambda sw: sw.app.SetUserPreferenceStringValue(key(sw), "CS1"))
+            try:
+                said = (await c.call("export", path="a.step", step_ap="242"))["warning"]
+            except AssertionError as e:
+                failed.append(str(e))
+                return
+        finally:
+            await c.call("close_document", save=False)
+        at = (await imported_box(c, "a.step"))["min"][0]
+        assert "could not be read back" not in said and at == pytest.approx(0 if "did not follow that" in said else -100, abs=1e-3), (at, said)
+
+    was = raw(lambda sw: sw.app.GetUserPreferenceStringValue(key(sw)))
+    try:
+        run(tmp_path, body)
+    finally:
+        raw(lambda sw: sw.app.SetUserPreferenceStringValue(key(sw), was))
+    if failed:
+        assert "needs the SOLIDWORKS MBD licence" in failed[0], failed[0]
+        pytest.skip(failed[0])
+
+
 def test_reading_properties_leaves_the_configuration(tmp_path: Path):
     """Of a file as it is opened, whose other configuration was not active yet. One part number in two configurations, both on the drawing
     and both stamped: the files are those of the active one, 10 high and not 30."""

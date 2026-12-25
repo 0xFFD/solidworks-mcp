@@ -7,10 +7,13 @@ talks to SolidWorks: whoever calls gives a reader.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Callable, Collection, Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
+
+from .registry import is_network_path
 
 KINDS = {".sldasm": "assembly", ".slddrw": "drawing", ".sldprt": "part"}  # in the order they are read in when not all can be
 
@@ -28,6 +31,44 @@ Cache = dict[str, tuple[tuple[int, int], References | None]]
 
 def key(path: str | Path) -> str:
     return os.path.normcase(str(path)).casefold()
+
+
+class Disk:
+    """Where the paths in the files lead, asked of Windows once for each folder. A document that was saved through a mapped drive
+    or a junction names files by that, while the allowed folders are those it stands for. To look a network path up is to
+    sign in to its server, so one that is not in an allowed folder (as written, or as it is) is left alone."""
+
+    def __init__(self, allowed: Iterable[Path] = ()):
+        self.allowed = tuple(allowed)
+        self._folders: dict[str, Path | None] = {}
+        self._names: dict[str, set[str]] = {}
+
+    def asks(self, path: Path) -> bool:
+        return path.is_absolute() and (not is_network_path(path) or any(r == path or r in path.parents for r in self.allowed))
+
+    def real(self, path: str | Path) -> Path:
+        """The path of a file in the folder that its own one stands for."""
+        path = Path(path)
+        k = key(path.parent)
+        if k not in self._folders:
+            self._folders[k] = None
+            if self.asks(path.parent):
+                with contextlib.suppress(OSError, RuntimeError):  # a drive that is gone, links in a circle
+                    self._folders[k] = path.parent.resolve()
+        folder = self._folders[k]
+        return path if folder is None else folder / path.name
+
+    def there(self, path: Path) -> bool | None:
+        """Whether a file is there, None when that is not to be asked."""
+        if not self.asks(path):
+            return None
+        k = key(path.parent)
+        if k not in self._names:
+            try:
+                self._names[k] = {n.casefold() for n in os.listdir(path.parent)}
+            except OSError:  # no such folder, or its server is gone, which can take long to find out
+                self._names[k] = set()
+        return path.name.casefold() in self._names[k]
 
 
 def find(folders: Iterable[Path], skip: Collection[Path] = ()) -> list[Path]:
@@ -68,32 +109,43 @@ def read(files: Iterable[Path], reader: Callable[[Path], References | None], cac
     return out, left
 
 
-def located(parent: Path, stored: Path) -> tuple[Path, bool]:
-    """Where a file is that another one refers to, and whether it was found by its name only: files that were moved
-    together still hold the old paths, and SolidWorks then takes the one beside the parent."""
-    beside = parent.parent / stored.name
-    if key(beside) != key(stored) and not stored.exists() and beside.exists():
-        return beside, True
-    return stored, False
+def located(parent: Path, stored: Path, disk: Disk, loaded: Collection[str] = ()) -> list[tuple[Path, str]]:
+    """Where a file may be that another one refers to, and how sure that is: '' for the place it names; 'by_name' for the one
+    beside the parent when nothing is at that place, because files that were moved together still hold the old paths and
+    SolidWorks then takes that one; 'ambiguous' for both when both are there, as in a folder that was copied. Which of them
+    SolidWorks takes depends on how the parent is opened, and is settled when both are among the `loaded` files."""
+    beside, named = parent.parent / stored.name, disk.real(stored)
+    if key(disk.real(beside)) == key(named) or not disk.there(beside):
+        return [(named, "")]
+    if disk.there(stored) is False:
+        return [(disk.real(beside), "by_name")]
+    return [(named, "")] if key(parent) in loaded and key(named) in loaded else [(named, "ambiguous"), (disk.real(beside), "ambiguous")]
 
 
-def users(target: Path, references: dict[Path, References | None]) -> list[dict[str, Any]]:
+def users(target: Path, references: dict[Path, References | None], disk: Disk, loaded: Collection[str] = ()) -> list[dict[str, Any]]:
     """The files that use one, directly or through others: {file, kind, direct, via}. `via` are the files (or the
-    sub-assemblies kept inside the file) through which it is used."""
+    sub-assemblies kept inside the file) through which it is used. by_name and ambiguous: see `located`; a file that is used
+    through an ambiguous reference only is as ambiguous."""
     used_by: dict[str, dict[Path, dict[str, Any]]] = {}
     for f, refs in references.items():
         if refs is None:
             continue
         for stored in [*refs.files, *refs.inside]:
-            where, by_name = located(f, stored)
-            use = used_by.setdefault(key(where), {}).setdefault(f, {"direct": False, "via": []})
-            if stored in refs.files:
-                use["direct"] = True
-            else:
-                use["via"] = [f"{n} (kept inside {f.name})" for n in refs.kept]
-            if by_name:
-                use["by_name"] = True
+            for where, how in located(f, stored, disk, loaded):
+                use = used_by.setdefault(key(where), {}).setdefault(f, {"direct": False, "via": []})
+                if stored in refs.files:
+                    use["direct"] = True
+                else:
+                    use["via"] = [f"{n} (kept inside {f.name})" for n in refs.kept]
+                if how:
+                    use[how] = True
     out: dict[str, dict[str, Any]] = {}
+    sure, todo = {key(target)}, [target]  # what uses it for certain
+    while todo:
+        for f, use in used_by.get(key(todo.pop()), {}).items():
+            if "ambiguous" not in use and key(f) not in sure:
+                sure.add(key(f))
+                todo.append(f)
     seen, todo = {key(target)}, [target]
     while todo:
         used = todo.pop(0)
@@ -101,10 +153,11 @@ def users(target: Path, references: dict[Path, References | None]) -> list[dict[
             row = out.setdefault(key(f), {"file": f, "kind": KINDS[f.suffix.lower()], "direct": False, "via": []})
             if used is target:
                 row.update(direct=use["direct"], via=list(use["via"]))
-                if "by_name" in use:
-                    row["by_name"] = True
+                row.update({k: True for k in ("by_name", "ambiguous") if k in use})
             elif used.name not in row["via"]:
                 row["via"].append(used.name)
+            if key(f) not in sure:
+                row["ambiguous"] = True
             if key(f) not in seen:
                 seen.add(key(f))
                 todo.append(f)

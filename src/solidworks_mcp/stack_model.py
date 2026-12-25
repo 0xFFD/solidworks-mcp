@@ -11,9 +11,11 @@ from typing import Any
 
 from . import geometry as g
 from . import shapes
+from . import tools_assembly as ta
 from . import tools_inspect as ti
 from .com import SW, doc_kind, mm, rad
 from .errors import SwError
+from .tools_motion import put_back
 
 Vec = list[float]
 
@@ -215,6 +217,7 @@ class Dial:
         _, plus, minus, self.unit = ti._toleranced(self.dim, self.name, not given)
         if self.unit == "count":
             raise SwError(f"{where}: {self.name} is a count, which has no tolerance; leave it out.")
+        ti.check_unit(spec, self.name, self.unit, where)
         if given:
             plus, minus = ti._given_limits(spec, where)
         if plus < -minus:
@@ -317,7 +320,10 @@ def dials(doc: Any, contributors: list[dict[str, Any]]) -> list[Dial]:
 
 
 class Trial:
-    """The model with its dimensions moved about; `restore` puts it back."""
+    """The model with its dimensions moved about; `restore` puts it back.
+
+    A dimension can also push along a component that the mates leave some freedom, and as the place it is pushed to satisfies
+    them as well, it stays there when the dimension goes back."""
 
     def __init__(self, doc: Any, varied: list[Dial], measure: Callable[[], float]):
         self.doc, self.varied, self.measure = doc, varied, measure
@@ -325,6 +331,9 @@ class Trial:
         self.errors = self._errors()
         self.seen: dict[tuple[float, ...], float] = {}
         self.rebuilds, self.base = 0, None
+        self.comps = {c.Name2: c for c in g.components(doc) if not g.is_suppressed(c)} if doc_kind(doc) == "assembly" else {}
+        self.home: dict[str, tuple[list[Vec], Vec]] = {}  # where they are with every dimension at nominal
+        self.pushed: list[str] = []  # those that were pushed along and took the gap with them
 
     def _errors(self) -> set[tuple[str, str]]:
         return {(e["feature"], str(e["rebuild"])) for m in self.docs.values() for e in ti.rebuild_errors(m)}
@@ -350,13 +359,24 @@ class Trial:
             self.seen[key] = self.measure()
         except SwError as e:
             raise SwError(f"With {said}: {e}") from None
-        if not any(key):
-            self.base = self.seen[key]
+        if not any(key):  # and not before this rebuild: one that was pending can have moved something
+            self.base, self.home = self.seen[key], self._places()
         return self.seen[key]
 
-    def restore(self) -> str:
-        """Every dimension back at its value, checked on the model; what is not is returned in words."""
-        wrong = []
+    def _places(self) -> dict[str, tuple[list[Vec], Vec]]:
+        """Where the mates hold each component, also while an exploded view is shown."""
+        return {n: ((p := g.Placement(c, assembled=True)).R, p.T) for n, c in self.comps.items()}
+
+    def _away(self) -> list[str]:
+        """The components that are not where they were at nominal."""
+        now = self._places() if self.home else {}
+        return [n for n, (rows, at) in now.items() if any(math.dist(u, v) > 1e-6 for u, v in zip([*rows, at], [*self.home[n][0], self.home[n][1]]))]
+
+    def restore(self) -> tuple[str, list[str]]:
+        """Every dimension back at its value and every component at its place, checked on the model. What is wrong with the
+        dimensions and the gap is returned in words, then the components that did not go back."""
+        wrong: list[str] = []
+        away: list[str] = []
         for d in self.varied:
             try:
                 d.put(0.0)
@@ -367,11 +387,18 @@ class Trial:
             wrong += [f"{d.name} is not at {d.nominal:g}" for d in self.varied if d.off()]
             if new := self._errors() - self.errors:
                 wrong.append(f"rebuild errors that were not there before: {', '.join(sorted(f for f, _ in new))}")
-            if self.base is not None and abs((now := self.measure()) - self.base) > _BACK:
+            now = self.measure() if self.base is not None else 0.0
+            if away := self._away():
+                if abs(now - self.base) > _BACK:
+                    self.pushed = away
+                with ta._collapsed(self.doc):  # what is set is the place where a component is shown
+                    put_back(self.doc, self.comps, self.home)
+                self.rebuilds, away, now = self.rebuilds + 1, self._away(), self.measure()
+            if self.base is not None and not away and abs(now - self.base) > _BACK:
                 wrong.append(f"the gap is {now:.6f} and was {self.base:.6f}")
         except Exception as e:  # noqa: BLE001
             wrong.append(str(e))
-        return "; ".join(wrong)
+        return "; ".join(wrong), away
 
 
 @dataclass
@@ -419,10 +446,14 @@ def analyse(trial: Trial, others: list[tuple[float, float, float, float, str]], 
     return {**found, "bends": bends, "corners": corners, "names": names, "more": more}
 
 
-def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, dict[str, Any]], tuple[dict[str, Any], tuple]], result: dict[str, Any],
+def _not_back(names: list[str]) -> str:
+    return f"{g.some(names)} did not go back to where {'it' if len(names) == 1 else 'they'} stood: undo it, or close the assembly without saving."
+
+
+def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, dict[str, Any], str], tuple[dict[str, Any], tuple]], result: dict[str, Any],
           limits: tuple[float, float] | None, samples: int) -> dict[str, Any]:
-    """tolerance_stack(result=...). `given` reads a contributor that is no dimension of the model: its row of the answer, and
-    nominal, plus, minus and sensitivity."""
+    """tolerance_stack(result=...). `given` reads a contributor that is no dimension of the model, for a result in a unit: its
+    row of the answer, and nominal, plus, minus and sensitivity."""
     if extra := sorted(set(result) - {"between", "value"}):
         raise SwError(f"result has no {', '.join(extra)}; it takes between (two references) and value ({', '.join(VALUES)}).")
     refs, value = result.get("between"), str(result.get("value") or "distance").lower()
@@ -435,10 +466,11 @@ def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, di
     if doc.SketchManager.ActiveSketch is not None:
         raise SwError("A sketch is open; close it with finish_sketch first: the model has to rebuild.")
     varied = dials(doc, contributors)
+    unit = "deg" if value == "angle" else "mm"
     rows, others = [], []
     for i, spec in enumerate(contributors):
         if "dimension" not in spec:
-            row, (nominal, plus, minus, sens) = given(i, spec)
+            row, (nominal, plus, minus, sens) = given(i, spec, unit)
             rows.append({**row, "source": "given"})
             others.append((nominal, plus, minus, sens, str(spec.get("distribution", "normal")).lower()))
         else:
@@ -450,22 +482,30 @@ def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, di
     try:
         found = analyse(trial, others, limits, samples)
     except BaseException as e:
-        if left := trial.restore():
-            raise SwError(f"{e} The model could not be put back completely: {left}. Set it right with set_dimensions, or undo.") from e
+        left, away = trial.restore()
+        lost = f" {_not_back(away)}" if away else ""
+        if left:
+            raise SwError(f"{e} The model could not be put back completely: {left}. Set it right with set_dimensions, or undo.{lost}") from e
         if isinstance(e, SwError):
-            raise SwError(f"{e} Every dimension is back at its value.") from None
+            raise SwError(f"{e} Every dimension is back at its value.{lost}") from None
         raise
-    if left := trial.restore():
-        raise SwError(f"The stack was measured, but the model could not be put back completely: {left}. Set it right with set_dimensions, or undo.")
-    return _report(rows, varied, found, limits, {"between": list(refs), "value": value, "unit": "deg" if value == "angle" else "mm"}, gap,
-                   {"rebuilds": trial.rebuilds, "seconds": round(time.monotonic() - began, 1), "restored": True})
+    left, away = trial.restore()
+    lost = f" {_not_back(away)}" if away else ""
+    if left:
+        raise SwError(f"The stack was measured, but the model could not be put back completely: {left}. Set it right with set_dimensions, or undo.{lost}")
+    if trial.pushed:
+        raise SwError(f"The gap depends on where {g.some(trial.pushed)} stands, and the mates leave that open: moved to its limits a dimension pushed it along, and it stayed there, so there "
+                      f"is no one result. Hold it with a mate where you mean it to be, and measure again. Every dimension is back at its value.{lost}")
+    return _report(rows, varied, found, limits, {"between": list(refs), "value": value, "unit": unit}, gap,
+                   {"rebuilds": trial.rebuilds, "seconds": round(time.monotonic() - began, 1), "restored": not away}, [lost.strip()] if away else [])
 
 
-def _report(rows: list[Any], varied: list[Dial], found: dict[str, Any], limits: tuple[float, float] | None, what: dict[str, Any], gap: Gap, work: dict[str, Any]) -> dict[str, Any]:
+def _report(rows: list[Any], varied: list[Dial], found: dict[str, Any], limits: tuple[float, float] | None, what: dict[str, Any], gap: Gap, work: dict[str, Any],
+            warnings: list[str]) -> dict[str, Any]:
     def band(v: Any) -> list[float]:
         return [round(x, 4) + 0.0 for x in v]
 
-    moved, still, warnings = iter(zip(varied, found["names"], found["bends"])), iter(found["more"]), []
+    moved, still = iter(zip(varied, found["names"], found["bends"])), iter(found["more"])
     shares = {}
     total = found["rss"][1] - found["rss"][0]
     for i, row in enumerate(rows):
@@ -476,7 +516,7 @@ def _report(rows: list[Any], varied: list[Dial], found: dict[str, Any], limits: 
                 row["dimension"] = d.name
             if d.plus < 0 or d.minus < 0:
                 row["lower"], row["upper"] = -row["minus"], row["plus"]
-            if d.unit != "mm":
+            if d.unit != "mm" or what["unit"] != "mm":
                 row["unit"] = d.unit
             row |= {"source": d.source, "sensitivity": round(found["sensitivity"][n], 6)}
             if abs(b.b) * max(abs(v) for v in d.limits) ** 2 > 5e-5:

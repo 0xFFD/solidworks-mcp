@@ -23,6 +23,7 @@ _MOST = 200  # positions in one call: each takes a rebuild, about a second
 _BACK = 1e-6  # m, and as good as rad: closer than this a component is where it was
 _EDGE = 0.02  # deg or mm: how closely the end of the travel is looked for
 _LOOKS = 10  # positions tried between two others to find the smallest clearance, or where contact begins
+_FIRST = {"deg": (0.2, 0.5), "mm": (0.02, 0.05)}  # the first two steps of all: short enough to see how fast geared parts and screws turn
 
 
 def _dot(a: Vec, b: Vec) -> float:
@@ -47,6 +48,20 @@ def _shift(a: Pose, b: Pose) -> tuple[float, float]:
     return to_mm(math.dist(a[1], b[1])), ta._relative_rotation(a[0], b[0])[0]
 
 
+def _own(poses: dict[str, Pose], name: str) -> Pose:
+    """The pose of a component; of one inside a sub-assembly as that sees it, so what is carried along stands still."""
+    parent = poses.get(name.rpartition("/")[0])
+    if parent is None:
+        return poses[name]
+    rows, origin = poses[name]
+    return [_local(parent, row, True) for row in rows], _local(parent, origin)
+
+
+def _went(before: dict[str, Pose], after: dict[str, Pose]) -> dict[str, tuple[float, float]]:
+    """How far every component went (mm) and turned (deg) by itself from one position to the next."""
+    return {n: _shift(_own(before, n), _own(after, n)) for n in after}
+
+
 def _world(pose: Pose, p: Vec, direction: bool = False) -> Vec:
     rows, origin = pose
     return [sum(p[j] * rows[j][i] for j in range(3)) + (0.0 if direction else origin[i]) for i in range(3)]
@@ -56,6 +71,19 @@ def _local(pose: Pose, p: Vec, direction: bool = False) -> Vec:
     rows, origin = pose
     q = p if direction else [a - b for a, b in zip(p, origin)]
     return [_dot(q, row) for row in rows]
+
+
+def put_back(doc: Any, comps: dict[str, Any], poses: dict[str, Pose]) -> list[str]:
+    """Put the components of an assembly in poses that satisfy the mates; the names of those that are not there afterwards."""
+    for _ in range(2):  # the first rebuild can bring a mate's value back and take the components the other way round
+        for n, c in comps.items():
+            if "/" not in n and not _same(ta._pose(c), poses[n]):
+                rows, at = poses[n]
+                c.Transform2 = ta._transform([*rows[0], *rows[1], *rows[2], *at, 1, 0, 0, 0])
+        SW.rebuild(doc)
+        if not (off := [n for n, c in comps.items() if not _same(ta._pose(c), poses[n])]):
+            break
+    return off
 
 
 # ---------------------------------------------------------------------------------------------- leading a mechanism
@@ -75,7 +103,6 @@ class Drive:
     def __init__(self, doc: Any, value: float):
         self.doc = doc
         self.comps = {c.Name2: c for c in g.components(doc) if not g.is_suppressed(c)}
-        self.top = [n for n in self.comps if "/" not in n]
         self.errors = ta._broken_mates(doc)
         self.trail: list[tuple[float, dict[str, Pose], dict[str, tuple[float, float]]]] = [(value, self.poses(), {})]
         self.jumps: list[dict[str, Any]] = []
@@ -109,34 +136,47 @@ class Drive:
             return f"{', '.join(broken)} cannot be met there"
         if why := self.missed(value, poses):
             return why
-        before = self.trail[-1][1]
-        self.trail.append((value, poses, {n: _shift(before[n], poses[n]) for n in self.top}))
+        self.trail.append((value, poses, _went(self.trail[-1][1], poses)))
         return ""
+
+    def steps(self) -> list[int]:
+        """The places on the trail that were reached by a step, and not by staying where it was."""
+        return [k for k in range(1, len(self.trail)) if abs(self.trail[k][0] - self.trail[k - 1][0]) > 1e-9]
+
+    def way_to(self, value: float) -> list[float]:
+        """The positions to solve on the way to another one: parts that are not too long. A leap stands out only against steps
+        before it, so with less than three of them the first part is made in eight, after two very short ones."""
+        start, way, done = self.at, value - self.at, len(self.steps())
+        n = max(1, math.ceil(abs(way) / self.longest - 1e-9))
+        out = [start + way * k / n for k in range(1, n)] + [value]
+        if done < 3 and abs(first := out[0] - start) > 1e-9:
+            m = min(8, math.ceil(abs(first) / _FIRST[self.unit][1] - 1e-9))
+            short = [start + math.copysign(v, first) for v in _FIRST[self.unit] if not done and v < abs(first) / m]
+            out[:1] = [*short, *(start + first * k / m for k in range(1, m)), out[0]]
+        return out
 
     def go(self, value: float) -> str:
         """Lead the mechanism to a position in steps that are not too long. Where it cannot go on it stays at the last one it
         reached; the answer says why."""
-        start = self.at
-        n = max(1, math.ceil(abs(value - start) / self.longest - 1e-9))
-        for k in range(1, n + 1):
-            v = value if k == n else start + (value - start) * k / n
+        for v in self.way_to(value):
             mark = len(self.trail)
             if why := self.solve(v):
                 self.back_to(mark)
                 self.failed = v
                 return why
             self.look_for_jump(mark)
+            if len(steps := self.steps()) == 2 and (names := self.sudden(steps[0], steps[1:])):
+                self.note_jumps(names, steps[0] - 1, self.trail[steps[0]:steps[0] + 1])  # the first step of all, seen only by the second
         return ""
 
-    def sudden(self, mark: int) -> list[str]:
-        """The components that went much farther in the step `mark` than in those before it."""
+    def sudden(self, mark: int, others: list[int] | None = None) -> list[str]:
+        """The components that went much farther in the step `mark` than in those before it (or in the others named)."""
         value, _, went = self.trail[mark]
         size = abs(value - self.trail[mark - 1][0])
-        past = [(abs(b[0] - a[0]), b[2]) for a, b in zip(self.trail[max(0, mark - 11):mark - 1], self.trail[max(1, mark - 10):mark]) if abs(b[0] - a[0]) > 1e-9]
+        past = [(abs(self.trail[k][0] - self.trail[k - 1][0]), self.trail[k][2]) for k in others or [k for k in self.steps() if mark - 11 < k < mark]]
         out = []
-        for n in self.top:
-            far, turned = went[n]
-            if len(past) < 3:
+        for n, (far, turned) in went.items():
+            if not past:
                 if turned > 90:
                     out.append(n)
                 continue
@@ -162,27 +202,21 @@ class Drive:
                 if why := self.solve(b):
                     raise SwError(f"SolidWorks reached {b:g} {self.unit} once and not again: {why}.")
                 break
-        parts = self.trail[mark:]
+        self.note_jumps(names, mark - 1, self.trail[mark:])
+
+    def note_jumps(self, names: list[str], before: int, parts: list[tuple]) -> None:
+        """Note which of the components went most of the way in one of the steps that follow a place on the trail."""
         for n in names:
             for i, least in ((0, 1.0), (1, 5.0)):
                 whole = sum(p[2][n][i] for p in parts)
                 k = max(range(len(parts)), key=lambda j: parts[j][2][n][i])
                 if parts[k][2][n][i] > max(least, 0.5 * whole):
-                    u = parts[k - 1][0] if k else a
+                    u = parts[k - 1][0] if k else self.trail[before][0]
                     self.jumps.append({"component": n, "between": [round(u, 4) + 0.0, round(parts[k][0], 4) + 0.0], "moved_mm": round(parts[k][2][n][0], 3), "turned_deg": round(parts[k][2][n][1], 3)})
                     break
 
     def put(self, poses: dict[str, Pose]) -> list[str]:
-        """Put the components in poses that satisfy the mates; the names of those that are not there afterwards."""
-        for _ in range(2):  # the first rebuild can bring a mate's value back and take the components the other way round
-            for n in self.top:
-                if not _same(ta._pose(c := self.comps[n]), poses[n]):
-                    rows, at = poses[n]
-                    c.Transform2 = ta._transform([*rows[0], *rows[1], *rows[2], *at, 1, 0, 0, 0])
-            SW.rebuild(self.doc)
-            if not (off := [n for n, c in self.comps.items() if not _same(ta._pose(c), poses[n])]):
-                break
-        return off
+        return put_back(self.doc, self.comps, poses)
 
     def back_to(self, mark: int) -> None:
         """Forget the trail from an entry on, and go back to the one before it."""
@@ -236,6 +270,7 @@ class MateDrive(Drive):
         super().__init__(doc, self.start)
         self.ends = [self._entity(i) for i in range(self.mate.GetMateEntityCount())][:2]
         self.names = [n for n, *_ in self.ends]
+        self.beside: tuple[float, float, bool] | None = None  # see _off
         self.supplement: bool | None = None  # whether the two normals make 180 deg less the value: known once a position tells
         self.sense: tuple[Vec, float] | None = None
         self.checked = len(self.ends) == 2 and (self.limited or not self._off(self.start, self.trail[0][1]))
@@ -246,9 +281,9 @@ class MateDrive(Drive):
             self.start += 360 * round((first - self.start) / 360)
             self.trail[0] = (self.start, *self.trail[0][1:])
 
-    def _entity(self, i: int) -> tuple[str | None, str, Vec, Vec]:
-        """What one side of the mate holds: its component, whether it is a plane, line or point, and a point and a direction
-        in the component's coordinates."""
+    def _entity(self, i: int) -> tuple[str | None, str, Vec, Vec, float]:
+        """What one side of the mate holds: its component, whether it is a plane, line or point, a point and a direction in
+        the component's coordinates, and the radius of a round face."""
         C = SW.C
         e = SW.cast(self.mate.MateEntity(i), "IMateEntity2")
         p = [float(v) for v in e.EntityParams or []] + [0.0] * 6
@@ -256,13 +291,14 @@ class MateDrive(Drive):
         name = None if comp is None or comp.IsRoot() or comp.Name2 not in self.comps else comp.Name2
         kind = {C.swMateEntity2ReferenceType_Plane: "plane", C.swMateEntity2ReferenceType_Line: "line", C.swMateEntity2ReferenceType_Cylinder: "line",
                 C.swMateEntity2ReferenceType_Point: "point"}.get(e.ReferenceType, "other")
+        radius = p[6] if e.ReferenceType == C.swMateEntity2ReferenceType_Cylinder else 0.0
         if name is None:
-            return None, kind, p[:3], p[3:6]
+            return None, kind, p[:3], p[3:6], radius
         pose = self.trail[0][1][name]
-        return name, kind, _local(pose, p[:3]), _local(pose, p[3:6], True)
+        return name, kind, _local(pose, p[:3]), _local(pose, p[3:6], True), radius
 
     def _placed(self, poses: dict[str, Pose]) -> list[tuple[str, Vec, Vec]]:
-        return [(kind, p, d) if n is None else (kind, _world(poses[n], p), _world(poses[n], d, True)) for n, kind, p, d in self.ends]
+        return [(kind, p, d) if n is None else (kind, _world(poses[n], p), _world(poses[n], d, True)) for n, kind, p, d, _ in self.ends]
 
     def _off(self, value: float, poses: dict[str, Pose]) -> str:
         """Measures the mate's value from where its two entities are; '' when it is the one asked for."""
@@ -282,7 +318,15 @@ class MateDrive(Drive):
             got = math.hypot(*_cross(way, da if ka == "line" else db))
         else:
             got = math.hypot(*way)
-        return "" if abs(got - mm(abs(value))) < _BACK else f"{self.name} stands at {to_mm(got):.4f} mm instead"
+        # round faces can be mated at their axes, where they are closest or where they are farthest apart: the axes are then that
+        # many radii farther apart than the value. Which it is shows at a position that fits one of them, and once another value
+        # fits it as well it has to stay that one, or a mechanism that is held would pass
+        (one, two), known = (e[4] for e in self.ends), self.beside
+        for beside in [known[0]] if known and known[2] else [0.0, *(a * one + b * two for a in (1, 0, -1) for b in (1, 0, -1))]:
+            if abs(got - mm(abs(value)) - beside) < _BACK:
+                self.beside = (known[0], known[1], value != known[1]) if known and known[0] == beside else (beside, value, False)
+                return ""
+        return f"{self.name} stands at {to_mm(got - (known[0] if known else 0.0)):.4f} mm instead{' (from axis to axis)' if (one or two) and not (known and known[0]) else ''}"
 
     def _system(self, value: float) -> float:
         # SolidWorks takes 0 to 360 deg only; a limit mate takes what lies between its limits
@@ -310,15 +354,16 @@ class MateDrive(Drive):
         if self.unit == "deg" and self.checked and self._turned_back(value, poses):
             # an angle of 0 or 180 deg opens either way: go past it from a position that knows its way
             before = next((t for t in reversed(self.trail) if min(_fold(t[0]), 180 - _fold(t[0])) > 1 and abs(t[0] - value) < 90), None)
+            why = f"SolidWorks turns {self.name} back at {180 * round(value / 180):g} deg instead of on"
             if before is None:
-                return f"SolidWorks turns {self.name} back instead of on"
+                return f"{why}; it can go on from a position more than 1 deg before that, so begin the travel there"
             self.restore(before[0])
             self.put(before[1])
-            if why := self.ask(value):
-                return why
+            if refused := self.ask(value):
+                return refused
             poses.update(self.poses())
             if self._turned_back(value, poses) or self._off(value, poses):
-                return f"SolidWorks turns {self.name} back instead of on"
+                return why
         return ""
 
     def _turned_back(self, value: float, poses: dict[str, Pose]) -> bool:
@@ -329,15 +374,22 @@ class MateDrive(Drive):
             a, b = (at[n][0] if n else still for n in self.names)
             return [[_dot(u, v) for v in b] for u in a]
 
-        went = value - self.at
-        turned, axis = ta._relative_rotation(seen(self.trail[-1][1]), seen(poses))
-        if abs(went) < 0.1 or abs(turned - abs(went)) > 0.1:
-            return False  # it moves in another way as well, and the turn says nothing
-        sign = math.copysign(1.0, went)
-        if self.sense is None:
-            self.sense = (axis, sign)
-            return False
-        return _dot(axis, self.sense[0]) * sign * self.sense[1] < -0.9
+        # the turn since a position some way back, as one of a small step says little: it is that of the value, or that of the
+        # value mirrored at the dead centre beside it
+        back = next((t for t in reversed(self.trail) if abs(value - t[0]) >= 1), None) or max(self.trail, key=lambda t: abs(value - t[0]))
+        centre = 180 * round(value / 180)
+        went, mirrored = value - back[0], 2 * centre - value - back[0]
+        turned, axis = ta._relative_rotation(seen(back[1]), seen(poses))
+        if self.sense is None:  # its size alone tells the two apart, except from the dead centre itself: there either way is right
+            on, off = abs(turned - abs(went)), abs(turned - abs(mirrored))
+            if turned > 0.05 and on < 0.1 and on <= off:
+                self.sense = (axis, math.copysign(1.0, went))
+        else:
+            along = _dot(axis, self.sense[0]) * self.sense[1]
+            if turned > 0.05 and abs(along) < 0.9:
+                return False  # it moves in another way as well, and the turn says nothing
+            on, off = (abs(math.copysign(turned, along) - v) for v in (went, mirrored))
+        return min(back[0], value) <= centre <= max(back[0], value) and off < 0.1 and off < on / 3 and on > 1e-3
 
     def restore(self, value: float) -> None:
         self.dim.SetSystemValue3(self.was if value == self.start else self._system(value), SW.C.swSetValue_InThisConfiguration, None)
@@ -398,14 +450,16 @@ class DragDrive(Drive):
 
     def missed(self, value: float, poses: dict[str, Pose]) -> str:
         a, b, by = self.trail[-1][1][self.name], poses[self.name], value - self.at
+        slack = max(1e-4, min(0.01 if self.unit == "deg" else 1e-3, 0.2 * abs(by)))  # a part that stands still fails a short step too
         if self.unit == "deg":
             turned, axis = ta._relative_rotation(a[0], b[0])
             got = turned * _dot(axis, self.direction)
-            near = abs(got - by) < 0.01 and abs(turned - abs(by)) < 0.01
+            near = abs(got - by) < slack and abs(turned - abs(by)) < slack
         else:
             got = to_mm(_dot([v - u for u, v in zip(a[1], b[1])], self.direction))
-            near = abs(got - by) < 1e-3
-        return "" if near else f"{self.name} went {got:.3f} {self.unit} instead of {by:.3f}"
+            near = abs(got - by) < slack
+        digits = 3 if abs(by) > 0.05 else 5
+        return "" if near else f"{self.name} went {got:.{digits}f} {self.unit} instead of {by:.{digits}f}"
 
 
 def _line_of(doc: Any, ref: str) -> tuple[Vec | None, Vec]:
@@ -544,30 +598,35 @@ def sweep(mv: Drive, values: list[float], look: Callable[[], dict]) -> tuple[lis
 def _refined(mv: Drive, rows: list[dict], i: int, gap: Callable[[], tuple[float, dict]]) -> dict:
     """The smallest distance of pair i over the travel, looked for more closely between the positions beside the smallest one
     seen; where the two meet, where that begins."""
-    seen = sorted(((r["value"], r["gaps"][i]) for r in rows), key=lambda t: t[0])
-    best = min(range(len(seen)), key=lambda k: seen[k][1])
-    found = {"mm": seen[best][1], "at": seen[best][0]}
-    if found["mm"] <= 0:
-        order = [(r["value"], r["gaps"][i]) for r in rows]
-        k = next(j for j, (_, d) in enumerate(order) if d <= 0)
-        found["at"] = order[k][0]
-        if k:  # contact begins between this position and the one before it
-            free, met = order[k - 1][0], order[k][0]
-            if not mv.go(free):
-                for _ in range(_LOOKS):
-                    if mv.go(middle := (free + met) / 2) or gap()[0] <= 0:
-                        met = middle
-                    else:
-                        free = middle
-                found["at"] = met
-        return found
-    if len({d for _, d in seen}) == 1 or not 0 < best < len(seen) - 1:
-        return found
+    order = [(r["value"], r["gaps"][i]) for r in rows]
 
     def at(v: float) -> float:
         return math.inf if mv.go(v) else gap()[0]
 
-    v, d = smallest(at, seen[best - 1][0], seen[best + 1][0])
+    def contact(free: float, met: float) -> float:
+        """Where contact begins between a position and one where the two meet."""
+        if mv.go(free):
+            return met
+        for _ in range(_LOOKS):
+            if mv.go(middle := (free + met) / 2) or gap()[0] <= 0:
+                met = middle
+            else:
+                free = middle
+        return met
+
+    if (k := next((j for j, (_, d) in enumerate(order) if d <= 0), None)) is not None:
+        return {"mm": order[k][1], "at": contact(order[k - 1][0], order[k][0]) if k else order[k][0]}
+    seen = sorted(dict(order).items())
+    best = min(range(len(seen)), key=lambda k: seen[k][1])
+    found = {"mm": seen[best][1], "at": seen[best][0]}
+    if len({d for _, d in seen}) == 1:
+        return found
+    lo, hi = seen[max(0, best - 1)][0], seen[min(len(seen) - 1, best + 1)][0]
+    if best in (0, len(seen) - 1) and at(found["at"] + 0.02 * (hi - lo) * (-1 if best else 1)) >= found["mm"]:
+        return found  # it grows from the end of the travel on
+    v, d = smallest(at, lo, hi)
+    if d <= 0:  # from the one of the two that came first
+        return {"mm": d, "at": contact(next(u for u, _ in order if u in (lo, hi)), v)}
     if d < found["mm"] and not mv.go(v):
         found = {"mm": d, "at": v}
     return found
@@ -579,22 +638,32 @@ def _upright(axis: Vec, about: Vec | None) -> bool:
     return along > 0 if abs(along) > 0.1 else max(axis, key=abs) > 0
 
 
+def _beside(values: list[float], k: int) -> tuple[int, int]:
+    """The two positions between which the ratio at position k is taken: those before and after it, or, where the drive turned
+    round there, k itself and the nearer of them that has another value."""
+    near = sorted((j for j in (k - 1, k + 1) if 0 <= j < len(values) and abs(values[j] - values[k]) > 1e-9), key=lambda j: abs(values[j] - values[k]))
+    if len(near) == 2 and (values[near[0]] - values[k]) * (values[near[1]] - values[k]) < 0:
+        return k - 1, k + 1
+    return (k, near[0]) if near else (k, k)
+
+
 def _motion(mv: Drive, rows: list[dict], names: list[str]) -> tuple[list[dict], dict[str, dict], list[str]]:
     """Of each named component: at every position its origin, how far it has turned since the start and how much it goes per deg
-    or mm of the drive; over the travel its stroke and turns; and the names of those that turned too far in a step to count."""
+    or mm of the drive; over the travel its stroke and turns; and the names of those whose whole turns are not sure."""
     steps: list[dict] = [{} for _ in rows]
     travel, unsure = {}, []
     last = max(r["place"] for r in rows)
+    beside = [_beside([r["value"] for r in rows], k) for k in range(len(rows))]
     for n in names:
-        turns, axis, largest = ta._swing([t[1][n][0] for t in mv.trail[:last + 1]])
-        if largest > 120:
+        turns, axis, off = ta._swing([t[1][n][0] for t in mv.trail[:last + 1]], [t[0] for t in mv.trail[:last + 1]])
+        if off > 120:
             unsure.append(n)
         if axis and not _upright(axis, mv.about):
             axis, turns = [-c + 0.0 for c in axis], [-v for v in turns]
         at = [[to_mm(c) for c in mv.trail[r["place"]][1][n][1]] for r in rows]
         deg = [turns[r["place"]] for r in rows]
         for k in range(len(rows)):
-            a, b = max(0, k - 1), min(len(rows) - 1, k + 1)
+            a, b = beside[k]
             row: dict[str, Any] = {"origin_mm": [round(c, 4) + 0.0 for c in at[k]], "turned_deg": round(deg[k], 4) + 0.0}
             if abs(d := rows[b]["value"] - rows[a]["value"]) > 1e-9:
                 row[f"per_{mv.unit}"] = {"mm": [round((q - p) / d, 6) + 0.0 for p, q in zip(at[a], at[b])], "deg": round((deg[b] - deg[a]) / d, 6) + 0.0}
@@ -611,7 +680,25 @@ def _not_back(names: list[str]) -> str:
 
 
 def _clashes(items: list[dict]) -> dict[tuple[str, ...], float]:
-    return {tuple(sorted(i["components"])): i["volume_mm3"] for i in items if i["volume_mm3"] > 0}
+    """The volume in which each pair of components overlaps, all the places where it does together."""
+    out: dict[tuple[str, ...], float] = {}
+    for i in items:
+        pair = tuple(sorted(i["components"]))
+        if i["volume_mm3"] > 0:
+            out[pair] = round(out.get(pair, 0.0) + i["volume_mm3"], 4)
+    return out
+
+
+def _worst(rows: list[dict], what: str) -> dict[tuple[str, ...], dict]:
+    """Of each pair that overlaps somewhere on the travel, where that is first seen and where it is worst."""
+    out: dict[tuple[str, ...], dict] = {}
+    for r in rows:
+        at = round(r["value"], 4) + 0.0
+        for p, v in r[what].items():
+            row = out.setdefault(p, {"components": list(p), "volume_mm3": v, "at": at, "from": at})
+            if v > row["volume_mm3"]:
+                row.update(volume_mm3=v, at=at)
+    return out
 
 
 @tool(WRITES)
@@ -622,7 +709,7 @@ def motion_range(
         "'face@Pin-1/5,0,2' (a round face, round or straight edge, or axis), to: 360, steps: 72}; or by pushing one: {component: 'Slide-1', "
         "along: 'x' (or an edge, axis, flat face), to: 40}. Degrees or mm; from defaults to where it stands (0 for a component), steps to 12; "
         "or values: [0, 5, 10] instead of from, to and steps."))],
-    report: Annotated[list[str] | None, Field(description="Components to give at every position (also 'Kit-1/Pin-2'); default everything that moves.")] = None,
+    report: Annotated[list[str] | None, Field(description="Components to give at every position (also 'Kit-1/Pin-2'); default everything that moves, in a flexible sub-assembly part by part.")] = None,
     clearances: Annotated[list[list[str]] | None, Field(description="Pairs of components to keep apart, e.g. [['Rod-1', 'Frame-1']]: their distances at every position (clearances_mm, in this order), and the smallest one over the travel.")] = None,
     minimum_clearance: Annotated[float | None, Field(ge=0, description="clearances: the distance in mm to check them against.")] = None,
     measure: Annotated[list[list[str]] | None, Field(description="Pairs of references to measure at every position, e.g. [['face@Flap-1/10,2,5', 'plane:Top']]: distance and angle. Points are given where the parts are now and go along with them.")] = None,
@@ -632,7 +719,7 @@ def motion_range(
     gear. Exact kinematics with all mates active, limit mates included: positions, turns, ratio (per_deg, per_mm: the mean
     between the neighbouring positions), clearances, where the travel ends (blocked_at) and where a part jumps to another
     solution (jumps). Geometry only, no time, speed or forces (motion_study shows a motion over time). Everything is put back and
-    nothing stays in the tree, but the assembly counts as changed. About 1 s per position."""
+    nothing stays in the tree, but the assembly counts as changed. About 1 s per position, and 10 to 20 s more to begin with."""
     kind = _check_drive(drive)
     for what, pairs in (("clearances", clearances), ("measure", measure)):
         if bad := [p for p in pairs or [] if len(p) != 2]:
@@ -659,6 +746,10 @@ def motion_range(
     if mv.unit == "mm":  # led in parts of the whole way
         mv.longest = max(abs(b - a) for a in (mv.at, *values) for b in values) / 12 or math.inf
     named = [g.find_component(doc, n.removeprefix("comp:").strip()).Name2 for n in report or []]
+    if absent := [n for n in named if n not in mv.trail[0][1]]:
+        lost = any(g.is_missing(g.find_component(doc, n)) for n in absent)
+        raise SwError(f"report: no position to give for {g.some(absent)}: {'its file is missing' if lost else 'suppressed'}. Leave it out, or "
+                      f"{'put the file back' if lost else 'bring it back first with feature_action(action=' + repr('unsuppress') + ')'}.")
     pairs = [[g.find_component(doc, n.removeprefix("comp:").strip()).Name2 for n in p] for p in clearances or []]
     rides = [(p, [_riding(doc, r) for r in p]) for p in measure or []]
     keep = ("distance_mm", "center_distance_mm", "normal_distance_mm", "angle_deg")
@@ -668,7 +759,8 @@ def motion_range(
         if rides:
             got["measured"] = [{k: v for k, v in measure_refs(refs=[r() for r in ride]).items() if k in keep} for _, ride in rides]
         if interference:
-            got["clashes"] = _clashes(ta.interference_check()["items"])
+            found = ta.interference_check()
+            got["clashes"], got["ignored"] = _clashes(found["items"]), _clashes(found.get("ignored", []))
         return got
 
     start = look()  # what cannot be measured is said before anything moves
@@ -678,7 +770,8 @@ def motion_range(
         for i, p in enumerate(pairs):
             found = _refined(mv, rows, i, lambda p=p: _gap(doc, p))
             nearest.append({"components": p, "minimum_mm": round(found["mm"], 4) + 0.0, "at": round(found["at"], 4) + 0.0})
-        moving = [n for n in mv.top if any(not _same(mv.trail[0][1][n], t[1][n]) for t in mv.trail)]
+        stood = {n: _own(mv.trail[0][1], n) for n in mv.trail[0][1]}
+        moving = [n for n in stood if any(not _same(stood[n], _own(t[1], n)) for t in mv.trail)]
         steps, travel, unsure = _motion(mv, rows, named or moving)
     except Exception as e:
         try:
@@ -718,16 +811,16 @@ def motion_range(
         notes.append("The smallest distance is looked for between the positions beside the smallest one measured; a narrower approach elsewhere between two positions "
                      "is not seen: more steps find it.")
     if interference:
-        worst: dict[tuple[str, ...], dict] = {}
-        for r in rows:
-            for p, v in r["clashes"].items():
-                row = worst.setdefault(p, {"components": list(p), "volume_mm3": v, "at": round(r["value"], 4) + 0.0, "from": round(r["value"], 4) + 0.0})
-                if v > row["volume_mm3"]:
-                    row.update(volume_mm3=v, at=round(r["value"], 4) + 0.0)
+        worst = _worst(rows, "clashes")
         for p in start["clashes"]:
             if p in worst:
                 worst[p]["also_at_the_start"] = True
         out["interferences"] = sorted(worst.values(), key=lambda r: -r["volume_mm3"])
+        if accepted := _worst(rows, "ignored"):
+            out["ignored"] = sorted(accepted.values(), key=lambda r: -r["volume_mm3"])
+            warnings.append(f"{'; '.join(' and '.join(p) for p in accepted)} overlap where somebody marked it as ignored in SolidWorks (listed in ignored, not in interferences): "
+                            "see that it is meant over the whole travel.")
+    warnings += g.note_missing(g.components(doc), out, "it was neither moved nor measured nor checked for clearance or interference.")
     if stops:
         out["blocked_at"] = [{"value": round(s["at"], 2) + 0.0, "why": s["why"]} for s in stops]
         out["positions_left_out"] = left_out
@@ -739,7 +832,8 @@ def motion_range(
     if not moving and not stops:
         warnings.append("Nothing moved over the whole travel: the mechanism does not depend on this drive.")
     if unsure:
-        warnings.append(f"{', '.join(unsure)} turns more than 120 deg from one solved position to the next, so whole turns may be missing in its turned_deg and ratio; give more steps.")
+        warnings.append(f"{', '.join(unsure)} turns so far from one solved position to the next, and at a rate that changes so much, that whole turns may be missing in its turned_deg "
+                        "and ratio; give more steps.")
     if not named and len(rows) * len(moving) > 150:
         notes.append(f"{len(moving)} components move; name some in report for their place at every position.")
     if isinstance(mv, MateDrive) and not mv.checked:

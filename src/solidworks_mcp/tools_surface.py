@@ -26,15 +26,23 @@ Vec = list[float]
 def _one_feature(doc: Any) -> Iterator[None]:
     """For a command that makes one feature from sketches and curves that are there already: when something inside fails,
     the feature is deleted again and they stay."""
-    from .tools_features import _discard_keeping_sketch, _last_feature
+    from .tools_features import LeftBehind, _discard_keeping_sketch, _last_feature
 
     last = _last_feature(doc).Name
     try:
         yield
-    except BaseException:
-        with contextlib.suppress(Exception):  # what went wrong first says more
+    except Exception as e:
+        left = None
+        try:
             if (f := _last_feature(doc)) is not None and f.Name != last:
+                left = f.Name
                 _discard_keeping_sketch(doc, f)
+                left = None
+        except Exception:
+            if SW.session() is None:  # gone, and the tree with it
+                left = None
+        if left:
+            raise LeftBehind(e, left) from e
         raise
 
 

@@ -19,6 +19,7 @@ from .errors import SwError
 from .registry import READ_ONLY, WRITES, _explain, app, tool
 from .tools_doc import _active_configuration, _parent_configuration, checked_marking
 from .tools_features import (
+    LeftBehind,
     _along,
     _curve_pieces,
     _discard,
@@ -174,8 +175,17 @@ def _all_or_nothing(doc: Any) -> Iterator[None]:
     try:
         yield
     except Exception as e:
-        if left := _take_back(doc, before):
-            raise SwError(f"{e} These features could not be removed again: {', '.join(left)}.") from e
+        first = e.first if isinstance(e, LeftBehind) else e  # what a step inside could not remove may go now
+        try:
+            left = ", ".join(_take_back(doc, before))
+        except Exception as refused:
+            if SW.session() is None:  # gone, and the tree with it: only an error of SolidWorks says so
+                raise (refused if isinstance(first, SwError) else first) from None
+            left = "part of it"
+        if left:
+            raise LeftBehind(first, left) from e
+        if first is not e:
+            raise first from None
         raise
 
 

@@ -28,7 +28,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from . import geometry as g
-from . import whereused
+from . import pmi, whereused
 from .com import SW, const_name, doc_kind
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, _explain, app, tool
@@ -39,12 +39,14 @@ from .tools_doc import (
     _export_step,
     _listed,
     _loaded,
+    _missing_note,
     _parent_configuration,
     export,
     export_marking,
     marking,
     model_frame,
     open_document,
+    outside_note,
     resolve_components,
     save_in_place,
     uses,
@@ -242,9 +244,11 @@ def _check_folded(model: Any) -> None:
         raise SwError(left)
 
 
-def _check_drawing_given(ddoc: Any) -> None:
+def _check_drawing_given(ddoc: Any, model: Any) -> None:
     if ddoc is None:
-        raise SwError("pdf and dxf are made from the drawing; give drawing= (or release from the drawing), or leave them out.")
+        beside = _drawings_beside(model.GetPathName(), _part_number(model))[0] if model.GetPathName() else []
+        raise SwError("pdf and dxf are made from the drawing; give drawing= (or release from the drawing), or leave them out." + (
+            f" {beside[0].name} beside {_name(model)} shows it: open it (open_document), make {_name(model)} active again and pass drawing='{beside[0]}'." if beside else ""))
 
 
 def _native_markings(files: list[Path], model: Any) -> list[str]:
@@ -783,7 +787,8 @@ def release_status(
     into the folder later, 'log_differs' columns of the log that no longer say what the manifest says.
     where_used lists the assemblies, drawings and derived parts in the allowed folders that use a file (used_in, directly
     or through others), and the released assemblies that hold a revision of it (released_in). Files are read as they were
-    saved, without opening them; what could not be told is said."""
+    saved, without opening them; what could not be told is said. by_name: the file it names is gone and one of the same
+    name lies beside it. ambiguous: both are there, as in a copied folder."""
     root = app().settings.releases
     rows = _log_rows(root / "release_log.csv")
     if where_used:
@@ -822,11 +827,20 @@ _REFERENCES: whereused.Cache = {}  # what was read of the files, while they do n
 _MOST = 3000  # files read in one call, at about 4 ms each
 
 
-def _references(path: Path) -> whereused.References | None:
+def _disk() -> whereused.Disk:
+    s = app().settings
+    return whereused.Disk([*s.roots, s.workspace, *s.extra_roots])
+
+
+def _references(path: Path, docs: dict[str, Any]) -> whereused.References | None:
     """The files that a document file refers to, None when SolidWorks lists none for an assembly or a drawing: it is
     empty, or cannot be read. The list does not say what a sub-assembly kept inside the file uses; that is looked for in
-    the list of all levels, and in the tree when the assembly is open."""
+    the list of all levels, and in the tree when the assembly is open. `docs` are the loaded documents by their file."""
     files = [f for f in uses(path, all_levels=False)]
+    doc = docs.get(whereused.key(path))
+    if doc is not None:  # it uses what is loaded, and SolidWorks holds one document of a file name
+        here = {Path(p).name.casefold(): Path(p) for d in docs.values() if (p := d.GetPathName())}
+        files = [here.get(f.name.casefold(), f) for f in files]
     kept = [f for f in files if "^" in f.name and f.suffix.lower() == ".sldasm"]
     own = tuple(f for f in files if "^" not in f.name)
     if not files:
@@ -834,7 +848,6 @@ def _references(path: Path) -> whereused.References | None:
     if not kept:
         return whereused.References(own)
     names = tuple(f.stem.partition("^")[0] for f in kept)
-    doc = _loaded().get(str(path).lower())
     if doc is not None:
         tree = SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2")
         inside = {Path(c.GetPathName()) for c in tree if not c.IsVirtual and "^" in c.Name2.rpartition("/")[0]}
@@ -845,16 +858,17 @@ def _references(path: Path) -> whereused.References | None:
 
 
 def _where_used(what: str, rows: list[dict]) -> dict:
-    a = app()
+    a, disk = app(), _disk()
     issued = a.settings.releases.resolve()
-    files = whereused.find(a.settings.roots, skip=[issued])
-    target, numbers = _file_meant(what, files, rows)
-    loaded = {whereused.key(p) for p in _loaded()}
-    known, left = whereused.read(files, _references, _REFERENCES, loaded, _MOST)
+    # a folder that is there twice, by a link inside the workspace, is looked at once
+    files = list({whereused.key(p): p for p in map(disk.real, whereused.find(a.settings.roots, skip=[issued]))}.values())
+    docs = {whereused.key(disk.real(p)): d for p, d in _loaded().items()}
+    target, numbers = _file_meant(what, files, rows, docs)
+    known, left = whereused.read(files, lambda f: _references(f, docs), _REFERENCES, docs, _MOST)
     here = a.settings.workspace.resolve()
     short = lambda p: str(p.relative_to(here)) if here in p.parents else str(p)
-    out: dict[str, Any] = {"file": short(target), "used_in": [{**u, "file": short(u["file"])} for u in whereused.users(target, known)],
-                           "released_in": _released_in(target, numbers, rows), "scanned": len(known)}
+    out: dict[str, Any] = {"file": short(target), "used_in": [{**u, "file": short(u["file"])} for u in whereused.users(target, known, disk, docs)],
+                           "released_in": _released_in(target, numbers, rows, disk), "scanned": len(known)}
     if silent := [short(f) for f, refs in known.items() if refs is None]:
         out["without_references"] = silent
     if unsure := {short(f): list(refs.kept) for f, refs in known.items() if refs is not None and not refs.told}:
@@ -864,6 +878,9 @@ def _where_used(what: str, rows: list[dict]) -> dict:
     if other := _without_list(issued):
         out["released_without_component_list"] = other
     notes = []
+    if any(u.get("ambiguous") for u in out["used_in"]):
+        notes.append("ambiguous: these name a file elsewhere, while their own folder has one of the same name, as after a folder was copied. Which of the two SolidWorks takes "
+                     "depends on how they are opened. Open them (open_document) and ask again: of what is open it is known.")
     if silent:
         notes.append("without_references: assemblies and drawings for which SolidWorks lists no file. They are empty or cannot be read, so whether they use this file is not known.")
     if unsure:
@@ -877,8 +894,9 @@ def _where_used(what: str, rows: list[dict]) -> dict:
     return {**out, "notes": notes}
 
 
-def _file_meant(what: str, files: list[Path], rows: list[dict]) -> tuple[Path, set[str]]:
-    """The file that a path, a file name or a part number means, and the part numbers it was released under."""
+def _file_meant(what: str, files: list[Path], rows: list[dict], docs: dict[str, Any]) -> tuple[Path, set[str]]:
+    """The file that a path, a file name or a part number means, and the part numbers it was released under. `docs` are the
+    loaded documents by their file."""
     text = what.strip().strip('"').strip()
     given = Path(text)
     names = lambda f: {_filed_as(r["part_no"]).casefold() for r in rows if Path(r["file"]).name.casefold() == f.name.casefold() and Path(r["file"]).parent.name != _PACK}
@@ -889,9 +907,10 @@ def _file_meant(what: str, files: list[Path], rows: list[dict]) -> tuple[Path, s
             return path, names(path)
     else:
         key = _filed_as(text).casefold()
-        issued = {Path(r["file"]).name.casefold() for r in _rows_of(rows, text) if Path(r["file"]).suffix.lower() in (".sldprt", ".sldasm")}
-        numbered = {d.GetPathName().lower() for d in _loaded().values() if d.GetPathName() and doc_kind(d) != "drawing" and _filed_as(_part_number(d)).casefold() == key}
-        hits = [f for f in files if f.name.casefold() in issued or str(f).lower() in numbered] or [
+        # the copies in a packed set are filed under the number of the assembly
+        issued = {p.name.casefold() for r in _rows_of(rows, text) if (p := Path(r["file"])).suffix.lower() in (".sldprt", ".sldasm") and p.parent.name != _PACK}
+        numbered = {k for k, d in docs.items() if d.GetPathName() and doc_kind(d) != "drawing" and _filed_as(_part_number(d)).casefold() == key}
+        hits = [f for f in files if f.name.casefold() in issued or whereused.key(f) in numbered] or [
             f for f in files if f.suffix.lower() != ".slddrw" and _filed_as(f.stem).casefold() == key]
         if not hits:
             raise SwError(f"No file for '{text}' was found: it is not in the release log, no open document has that part number, and no model in the allowed folders has "
@@ -901,17 +920,18 @@ def _file_meant(what: str, files: list[Path], rows: list[dict]) -> tuple[Path, s
     return hits[0], names(hits[0]) | ({_filed_as(text).casefold()} if given.suffix.lower() not in whereused.KINDS else set())
 
 
-def _released_in(target: Path, numbers: set[str], rows: list[dict]) -> list[dict]:
-    """The released assemblies whose manifest names a file: the last release of each that holds it, and the earlier ones.
-    One that holds several dash numbers of the file has a row for each."""
+def _released_in(target: Path, numbers: set[str], rows: list[dict], disk: whereused.Disk) -> list[dict]:
+    """The released assemblies whose manifest names a file, by one of its part numbers (its name may have changed since) or
+    by its place: the last release of each that holds it, and the earlier ones. One that holds several dash numbers of the
+    file has a row for each. A drawing is filed under the number of its part too, but no assembly holds it."""
     out: dict[tuple[str, str], dict] = {}
     last = lambda part_no: next((r["revision"] for r in reversed(_rows_of(rows, part_no))), None)
     for data in sorted(map(_manifest, _manifests(app().settings.releases)), key=lambda m: _released_at(m, rows)):
         for c in data.get("components") or []:
-            if not isinstance(c, dict) or Path(c.get("file") or "").name.casefold() != target.name.casefold():
+            if not isinstance(c, dict) or Path(c.get("file") or "").suffix.lower() != target.suffix.lower():
                 continue
             held, part_no, rev = _filed_as(c.get("part_no")).casefold(), data.get("part_no") or "", data.get("revision")
-            if held not in numbers and whereused.key(c["file"]) != whereused.key(target):
+            if held not in numbers and whereused.key(disk.real(c["file"])) != whereused.key(target):
                 continue
             row = {"part_no": part_no, "revision": rev, "holds": " ".join(filter(None, (c.get("part_no"), c.get("revision"))))}
             if c.get("state") != "as released":
@@ -947,13 +967,14 @@ def _without_list(root: Path) -> list[str]:
 def _files_used(documents: list[str]) -> list[Path]:
     """The documents and every file they use, once each, provided that they can be issued as a set."""
     out: dict[str, Path] = {}
+    disk = _disk()
     for f in [Path(d) for d in documents] + [f for d in documents for f in uses(d)]:
         if "^" in f.name:
             if f.suffix.lower() == ".sldasm":  # what it says about its parts cannot be changed from outside: they would be opened from where they are now
                 name, _, parent = f.stem.partition("^")
                 raise SwError(f"The sub-assembly {name} is kept inside {parent}, so its parts cannot be issued as a set. "
                               f"Save it to its own file first with subassembly(action='save_out', name='{name}').")
-        elif (other := out.setdefault(f.name.lower(), f)) != f:
+        elif (other := out.setdefault(f.name.lower(), f)) != f and disk.real(other) != disk.real(f):
             raise SwError(f"{other} and {f} have the same name, so they cannot be issued in one folder; rename one of them.")
     if gone := [str(f) for f in out.values() if not f.is_file()]:
         raise SwError(f"The set would not be complete: {', '.join(gone)} cannot be found.")
@@ -995,7 +1016,7 @@ def _components_used(asm: Any) -> dict[tuple[str, str], _Used]:
         key = path.lower()
         used = seen.get((key, cfg))
         if used is None:
-            # one that is suppressed does not go out, one without its file is reported with the rebuild errors
+            # one that is suppressed does not go out; of one without its file _files_gone tells, or the rebuild errors when it is not loaded
             if c.IsVirtual or c.GetSuppression2() == SW.C.swComponentSuppressed or not Path(path).is_file():
                 continue
             m = SW.cast(c.GetModelDoc2(), "IModelDoc2")
@@ -1003,6 +1024,20 @@ def _components_used(asm: Any) -> dict[tuple[str, str], _Used]:
             used = seen[key, cfg] = out.setdefault((key, part_no), _Used(path, part_no, m, cfg))
         used.level = max(used.level, level)
     return out
+
+
+def _files_gone(asm: Any) -> str | None:
+    """What to say of components that SolidWorks still has in memory although their file was moved, renamed or deleted
+    meanwhile: nothing can be compared with what was released. One that is not loaded counts as a rebuild error."""
+    gone: dict[str, list[str]] = {}
+    for c in SW.cast_all(SW.assembly(asm).GetComponents(False) or [], "IComponent2"):
+        path = c.GetPathName()
+        if not c.IsVirtual and c.GetSuppression2() != SW.C.swComponentSuppressed and (path in gone or not Path(path).is_file() and c.GetModelDoc2() is not None):
+            gone.setdefault(path, []).append(c.Name2)
+    if not gone:
+        return None
+    return (f"{_missing_note(gone)}: the file is not there any more; it was moved, renamed or deleted while SolidWorks had it loaded. Put it back, or give a component "
+            "whose file was renamed the new one with edit_component(action='replace').")
 
 
 def _component_status(asm: Any, rows: list[dict], standard: Iterable[str] = (), unsaved: Collection[str] | None = None) -> list[dict]:
@@ -1057,12 +1092,15 @@ def _is_settled(part: dict) -> bool:
     return part["state"] in ("as released", _STANDARD) or part["state"].startswith("changed") and bool(part.get("file_released_as"))
 
 
-def _check_components(parts: list[dict]) -> None:
+def _check_components(parts: list[dict], gone: str | None) -> None:
     wrong = [f"{Path(p['file']).name} ({p['part_no']}) " + (f"was saved again after its release {p['revision']}" if p["state"].startswith("changed") else "is not released")
              for p in parts if not _is_settled(p)]
+    said = [gone] if gone else []
     if wrong:
-        raise SwError(f"Not every component is as it was released: {'; '.join(wrong)}. Release them first, or use components='pack' "
-                      "to issue the files as they are with the assembly.")
+        said.append(f"Not every component is as it was released: {'; '.join(wrong)}. Release them first, or use components='pack' "
+                    "to issue the files as they are with the assembly.")
+    if said:
+        raise SwError(" ".join(said))
 
 
 def _component_notes(parts: list[dict]) -> list[str]:
@@ -1118,7 +1156,8 @@ def release(
     A release that fails is taken back, so it can be repeated. dry_run=true returns {ready, problems: [...]} without
     touching anything. An assembly with its parts: components='release' with dry_run=true lists the plan (for each file its state, drawing,
     exports and problems); then call it with component_revisions. Every one gets the description and approver given here, the exports
-    asked for that suit it (pdf and dxf from a drawing of its name beside it), and flat_dxf if it is sheet metal. Everything is checked before the first
+    asked for that suit it (pdf and dxf from the drawing of its part number or file name beside it), and flat_dxf if it is sheet metal; an
+    assembly that has no drawing goes out without pdf and dxf then. A drawing can show several dash numbers. Everything is checked before the first
     release; when one still fails, those before it stay released and repeating the call goes on from there."""
     if component_revisions and components != "release":
         raise SwError("component_revisions goes with components='release'.")
@@ -1189,23 +1228,30 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
     if "flat_dxf" in exports:
         need(_check_flat, model)
     if {"pdf", "dxf"} & {*exports}:
-        need(_check_drawing_given, ddoc)
+        need(_check_drawing_given, ddoc, model)
     # The native files are issued whatever the exports are, and what holds for them holds for every export of the document.
     marked = [note for d in docs for note in (need(export_marking, d, Path(d.GetPathName()).suffix.lower()) or ("", []))[1]]
     files = (need(_files_used, [d.GetPathName() for d in docs]) or [] if components == "pack" else [Path(model.GetPathName())]) if have_files else []
     marked += need(_native_markings, files, model) or []
     exportable = len(problems) == asked
     parts = _component_status(model, rows, standard, unsaved) if components != "ignore" and doc_kind(model) == "assembly" and rows is not None else []
+    gone = _files_gone(model) if doc_kind(model) == "assembly" and components != "pack" else None  # a set that is not complete is refused above
     if components in ("check", "release"):
-        need(_check_components, [p for p in parts if _key(p["file"], p["part_no"]) not in coming])
+        need(_check_components, [p for p in parts if _key(p["file"], p["part_no"]) not in coming], gone)
     for d in docs:
         need(_check_rebuild, d, not dry_run)
     need(_check_folded, model)
     notes = [*_renumbered(model, part_no, rows or []), *_component_notes(parts)]
+    if components == "check":
+        notes += _outdated(parts, [], rows or [])
+    if components == "ignore" and gone:
+        notes.append(gone)
     if dry_run:
         notes = [*marked, *notes, *(_revision_notes(ddoc, added=False) if ddoc is not None else [])]
         if stale := [_name(d) for d in docs if SW.cast(d.Extension, "IModelDocExtension").NeedsRebuild2]:
             notes.append(f"{', '.join(stale)} needs a rebuild, which a release makes: call rebuild first, because errors may show only then.")
+        notes += [f"{p} is outside the server's allowed folders; a release stamps it and saves it there, because it is open from there."
+                  for d in docs if (p := d.GetPathName()) and Path(p).is_file() and outside_note(p)]
         if step_ap == "242" and "step" in exports and exportable:
             if a.settings.read_only:
                 notes.append("Whether STEP AP242 can be published was not tried: the server runs in read-only mode.")
@@ -1266,8 +1312,8 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
                     SW.activate(ddoc if kind in ("pdf", "dxf") else model)
                     # an STL is not moved into positive coordinates, whatever the user's option is
                     got, made_files = export(path=str(target), step_ap=step_ap, mesh={"keep_position": True} if kind == "stl" else None), [target]
-            told = ("warning", "note", "pmi_note") if {"eprt", "pdf", "dxf"} & {*exports} else ("warning", "note", "pmi_warning")  # with one of these the tolerances go out as well
-            warnings += [f"{target.name}: {got[k]}" for k in told if got.get(k)]
+            lost = _tolerances_lost(got["pmi_warning"], exports, model, ddoc, components) if got.get("pmi_warning") else None
+            warnings += [f"{target.name}: {note}" for note in (*(got.get(k) for k in ("warning", "note", "pmi_note")), lost) if note]
             about[target] = {k: got[k] for k in ("step_protocol", "solids", "pmi") if k in got}
             issued += made_files
         put_back()
@@ -1333,6 +1379,22 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
     return out
 
 
+def _tolerances_lost(said: str, exports: list[str], model: Any, ddoc: Any, components: str) -> str | None:
+    """What is left to say of the tolerances that a STEP file does not have, when other files go out with it."""
+    if "eprt" in exports:  # which says itself whether it has them
+        return None
+    if not {"pdf", "dxf"} & {*exports}:
+        return said
+    try:
+        if pmi.on_drawing(ddoc):
+            return None
+        if doc_kind(model) == "assembly" and components in ("check", "release") and not pmi.annotations(model):  # those of its parts belong to the releases of these
+            return None
+    except Exception:  # noqa: BLE001 - the file is written; a look at the drawing that fails does not change that
+        return f"{said} Whether the drawing shows them could not be read."
+    return f"{said} The drawing that goes out shows no datum, tolerance or finish: put them on it, or add 'eprt' to exports."
+
+
 def _key(path: str, part_no: str) -> tuple[str, str]:
     """A file under one of its part numbers."""
     return path.lower(), _filed_as(part_no).casefold()
@@ -1347,6 +1409,8 @@ class _Step:
     revision: str | None  # as given, None until it is
     suggested: str | None
     drawing: Path | None = None
+    others: list[Path] = field(default_factory=list)  # drawings to look at when that one shows another dash number
+    outside: bool = False  # not a file that this server may change
     exports: list[str] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -1388,8 +1452,19 @@ def _release_with_parts(model: Any, ddoc: Any, configuration: str, put_back: Cal
     for s in steps:
         _check_step(s, what, coming, standard, unsaved)
         coming.add(_key(s.used.path, s.used.part_no))
+    notes += _shared_drawings(steps, settled, rows)
     SW.activate(active)
-    whole = _release(model, ddoc, configuration, put_back, problems, rev, **what, after=after, components="release", dry_run=True, standard=standard,
+    # an assembly has no flat blank, and its parts have theirs
+    own = what | {"exports": [k for k in what["exports"] if k != "flat_dxf"]}
+    if "flat_dxf" in what["exports"] and not any("flat_dxf" in s.exports for s in steps):
+        notes.append("There is no flat_dxf: none of the parts that are released is sheet metal.")
+    drawn = {"pdf", "dxf"} & {*what["exports"]}
+    if drawn and ddoc is None and any(drawn & {*s.exports} for s in steps):
+        beside, said = _drawings_beside(model.GetPathName(), _part_number(model, configuration)) if model.GetPathName() else ([], [])
+        if not beside:
+            own["exports"] = [k for k in own["exports"] if k not in drawn]
+            notes.append(f"{_name(model)}: {' '.join(said) or 'it has no drawing beside it.'} The parts that have a drawing go out with {' and '.join(sorted(drawn))}, the assembly without.")
+    whole = _release(model, ddoc, configuration, put_back, problems, rev, **own, after=after, components="release", dry_run=True, standard=standard,
                      coming=coming, unsaved=unsaved)
     found = list(dict.fromkeys([*(f"{s.name} ({s.used.part_no}): {p}" for s in steps for p in s.problems), *whole["problems"]]))
     notes += [f"{s.name}: {n}" for s in steps for n in s.notes]
@@ -1410,6 +1485,8 @@ def _release_with_parts(model: Any, ddoc: Any, configuration: str, put_back: Cal
         if done:
             before = ", ".join(f"{d['part_no']} {d['revision']}" for d in done)
             said += f" Released before it, and they stay released: {before}. Put this right and repeat the call: what is as it was released is left alone."
+            if (gone := {*what["exports"]} & drawn - {*own["exports"]}) and not any(gone & {*s.exports} for s in steps[len(done):]):
+                said += f" Take {' and '.join(sorted(gone))} out of exports: the parts that have a drawing are out."
         return SwError(said)
 
     for s in steps:
@@ -1425,7 +1502,7 @@ def _release_with_parts(model: Any, ddoc: Any, configuration: str, put_back: Cal
         unsaved.discard(s.used.path.lower())
     try:
         SW.activate(active)
-        out = _release(model, ddoc, configuration, put_back, [], rev, **what, after=after, components="release", dry_run=False, standard=standard, unsaved=unsaved)
+        out = _release(model, ddoc, configuration, put_back, [], rev, **own, after=after, components="release", dry_run=False, standard=standard, unsaved=unsaved)
     except Exception as e:  # noqa: BLE001
         raise stopped(f"The assembly {_name(model)}", e if isinstance(e, SwError) else SwError(_explain("release", e))) from e
     out["released"] = done
@@ -1453,7 +1530,7 @@ def _component_plan(asm: Any, parts: dict[tuple[str, str], _Used], rows: list[di
     depth: dict[str, int] = {}
     for (key, _), u in parts.items():
         depth[key] = max(depth.get(key, 0), u.level)
-    steps, settled, used_names = [], [], set()
+    steps, settled, notes, used_names = [], [], [], set()
     status = {_key(r["file"], r["part_no"]): r for r in _component_status(asm, rows, standard)}
     for (key, part_no), u in sorted(parts.items(), key=lambda i: (-depth[i[0][0]], i[0])):  # what sits in a sub-assembly sits deeper than it does
         # its row can have the number of another part whose file is the same, byte for byte
@@ -1465,13 +1542,17 @@ def _component_plan(asm: Any, parts: dict[tuple[str, str], _Used], rows: list[di
             continue
         history = list(dict.fromkeys(r["revision"] for r in _rows_of(rows, part_no)))
         last = history[-1] if history else None
-        drawing, said = _drawing_beside(u.path, part_no)
-        changed = drawing is not None and _drawing_changed(drawing, part_no, rows)
-        if _is_settled(row) and not changed and (ask is None or ask[1] == row.get("revision")):
+        # nobody here releases the drawings of what is bought in
+        drawings, said = _drawings_beside(u.path, part_no) if row["state"] != _STANDARD or ask else ([], [])
+        changed, news = _drawing_news(u, drawings, rows)
+        if _is_settled(row) and changed is None and (ask is None or ask[1] == row.get("revision")):
             settled.append(row)
+            notes += [f"{Path(u.path).name}: {n}" for n in said + news]
             continue
         state = "its drawing changed since its release" if _is_settled(row) and changed else row["state"]
-        s = _Step(u, state, last, ask[1] if ask else None, _next_rev(last) if last else _first_rev(rev), drawing, notes=said)
+        drawings.sort(key=lambda d: d != changed)
+        drawing = drawings[0] if drawings else None
+        s = _Step(u, state, last, ask[1] if ask else None, _next_rev(last) if last else _first_rev(rev), drawing, drawings[1:], notes=said)
         if u.model is None:
             s.problems.append("SolidWorks has not loaded it; open it with open_document, then call again.")
         elif s.revision is None:
@@ -1482,6 +1563,12 @@ def _component_plan(asm: Any, parts: dict[tuple[str, str], _Used], rows: list[di
             s.problems.append(f"revision {s.revision} is already released ({', '.join(history)}); give it a new one.")
         elif last and _rev_key(s.revision) <= _rev_key(last):
             s.problems.append(f"revision {s.revision} does not come after its last release {last}. For a new revision scheme release it by itself, with after='{last}'.")
+        try:
+            app().path(u.path, must_exist=True)
+        except SwError as refused:
+            if u.model is None or not u.model.Visible:  # what somebody has opened may be changed where it is, what an assembly brings along may not
+                s.outside = True
+                s.problems.append(f"{refused} A part whose revisions are kept elsewhere is named in standard_parts instead.")
         s.exports = [k for k in exports if k != "flat_dxf" and (drawing is not None or k not in ("pdf", "dxf"))]
         if u.model is not None and doc_kind(u.model) == "part" and not _refused(_check_flat, u.model):
             s.exports.append("flat_dxf")
@@ -1494,7 +1581,35 @@ def _component_plan(asm: Any, parts: dict[tuple[str, str], _Used], rows: list[di
     for s in steps:
         if other := [Path(p).name for p in owners[_filed_as(s.used.part_no).casefold()] if p.lower() != s.used.path.lower()]:
             s.problems.append(f"its part number {s.used.part_no} is that of {', '.join(dict.fromkeys(other))} as well; give each its own (custom_properties).")
-    return steps, settled, _outdated(settled, steps, rows)
+    return _originals_first(steps), settled, [*notes, *_outdated(settled, steps, rows)]
+
+
+def _originals_first(steps: list[_Step]) -> list[_Step]:
+    """The same order, but a part after the parts it refers to, such as the original of a mirrored one: released, and saved
+    with its new revision, after what was made from it, the original would look like changed since."""
+    disk, out, done = _disk(), [], set()
+    at: dict[str, list[_Step]] = {}
+    for s in steps:
+        at.setdefault(whereused.key(disk.real(s.used.path)), []).append(s)
+
+    def put(s: _Step) -> None:
+        if id(s) not in done:
+            done.add(id(s))
+            for f in _parts_referred_to(s.used.path):
+                for original in at.get(whereused.key(disk.real(f)), ()):
+                    put(original)
+            out.append(s)
+
+    for s in steps:
+        put(s)
+    return out
+
+
+def _parts_referred_to(path: str) -> list[Path]:
+    """The part files that a part refers to: the original of a mirrored or derived one, and those it was drawn to in an assembly."""
+    if Path(path).suffix.lower() != ".sldprt":
+        return []
+    return [f for f in uses(path, all_levels=False) if f.suffix.lower() == ".sldprt" and "^" not in f.name and whereused.key(f) != whereused.key(path)]
 
 
 def _refused(check: Callable[[Any], Any], doc: Any) -> bool:
@@ -1506,35 +1621,97 @@ def _refused(check: Callable[[Any], Any], doc: Any) -> bool:
 
 
 def _outdated(settled: list[dict], steps: list[_Step], rows: list[dict]) -> list[str]:
-    """Sub-assemblies that stay as they were released, with parts that have moved on since: their issued files show the old ones."""
-    now = {_filed_as(r["part_no"]).casefold(): r["revision"] for r in rows} | {_filed_as(s.used.part_no).casefold(): s.revision or s.suggested or "a new revision" for s in steps}
+    """What stays as it was released, although something it is made of has moved on since: a sub-assembly whose issued files show
+    older parts, and a part that refers to another one."""
+    disk, number = _disk(), lambda n: _filed_as(n).casefold()
+    now = {number(r["part_no"]): r["revision"] for r in rows} | {number(s.used.part_no): s.revision or s.suggested or "a new revision" for s in steps}
+    coming = {whereused.key(disk.real(s.used.path)): f"{s.used.part_no} {now[number(s.used.part_no)]}" for s in steps}
+    stands = {(number(r["part_no"]), r["revision"]): i for i, r in enumerate(rows)}  # where in the log, which is in the order of the releases
+    last = {Path(r["file"]).name.casefold(): (i, r) for i, r in enumerate(rows) if Path(r["file"]).parent.name != _PACK}
+
+    def newer(f: Path, than: int) -> str | None:
+        """What a file is at now, if it was released later than that or is about to be."""
+        i, r = last.get(f.name.casefold(), (-1, None))
+        return coming.get(whereused.key(disk.real(f))) or (f"{r['part_no']} {r['revision']}" if i > than else None)
+
     out = []
     for r in settled:
-        if r.get("revision") and r["file"].lower().endswith(".sldasm"):
-            noted = _manifest(app().settings.releases / _filed_as(r["part_no"]) / r["revision"] / "manifest.json").get("components") or []
-            old = [f"{c['part_no']} {c['revision']} (now {now[k]})" for c in noted
-                   if c.get("revision") and (k := _filed_as(c.get("part_no")).casefold()) in now and now[k] != c["revision"]]
-            if old:
-                out.append(f"{r['part_no']} {r['revision']} was issued with {', '.join(old)}, so its issued files show the older part. Its own file is unchanged and it is not "
-                           "released again unless component_revisions names it.")
+        if not r.get("revision"):
+            continue
+        at, issued = stands.get((number(r["part_no"]), r["revision"]), len(rows)), f"{r['part_no']} {r['revision']}"
+        if r["file"].lower().endswith(".sldasm"):
+            noted = _manifest(app().settings.releases / _filed_as(r["part_no"]) / r["revision"] / "manifest.json").get("components")
+            stays = "Its own file is unchanged and it is not released again unless component_revisions names it."
+            if noted:
+                if old := [f"{c['part_no']} {c['revision']} (now {now[k]})" for c in noted if c.get("revision") and (k := number(c.get("part_no"))) in now and now[k] != c["revision"]]:
+                    out.append(f"{issued} was issued with {', '.join(old)}, so its issued files show the older part. {stays}")
+            elif old := {f.name: n for f in uses(r["file"]) if "^" not in f.name and (n := newer(f, at))}:
+                out.append(f"{issued} may show an older part in its issued files: its release does not record what it holds, and it uses "
+                           f"{', '.join(f'{name} (now {n})' for name, n in old.items())}. {stays}")
+            continue
+        old = {}
+        for f in _parts_referred_to(r["file"]):
+            if n := newer(f, at):
+                old[f.name] = f"{f.name} (now {n})"
+            elif (was := last.get(f.name.casefold())) and disk.there(f) and _sha256(f) != was[1]["sha256"]:
+                old[f.name] = f"{f.name} (saved again after its release {was[1]['part_no']} {was[1]['revision']})"
+        if old:
+            out.append(f"{issued} refers to {', '.join(old.values())}. If its shape comes from there, as that of a mirrored or derived part does, its issued files show the older "
+                       "one: open it, rebuild it, check it, and name it in component_revisions. A reference that is locked or broken changes nothing.")
     return out
 
 
-def _drawing_beside(path: str, part_no: str) -> tuple[Path | None, list[str]]:
-    """The drawing of a component: the one of its name, or of its part number, in its folder, provided that it shows it."""
-    file, said = Path(path), []
-    for name in dict.fromkeys((file.stem.lower(), part_no.lower())):
+def _drawings_beside(path: str, part_no: str) -> tuple[list[Path], list[str]]:
+    """The drawings of a component: that of its part number and that of its name, in its folder, provided that they refer to
+    it. The one of the number goes first: the other can show another dash number of the file."""
+    file, disk, found, said = Path(path), _disk(), [], []
+    at = whereused.key(disk.real(file))
+    for name in dict.fromkeys((part_no.lower(), file.stem.lower())):
         for d in (f for f in file.parent.glob("*.slddrw") if f.stem.lower() == name):
-            if str(file).lower() in {str(whereused.located(d, f)[0]).lower() for f in uses(d, all_levels=False)}:
-                return d, said
-            said.append(f"{d.name} beside it does not show it and is left out.")
+            if any(whereused.key(where) == at for f in uses(d, all_levels=False) for where, _ in whereused.located(d, f, disk)):
+                found.append(d)
+            else:
+                said.append(f"{d.name} beside it does not show it and is left out.")
+    return found, [] if found else said
+
+
+def _drawing_releases(drawing: Path, part_no: str, rows: list[dict]) -> list[dict]:
+    """The rows of the log for a drawing from its last release with this part number on, [] when it had none. One that shows
+    several dash numbers is released with each of them, and gets another checksum every time."""
+    named = [r for r in rows if Path(r["file"]).name.casefold() == drawing.name.casefold() and Path(r["file"]).parent.name != _PACK]
+    own = [i for i, r in enumerate(named) if _filed_as(r["part_no"]).casefold() == _filed_as(part_no).casefold()]
+    return named[own[-1]:] if own else []
+
+
+def _drawing_news(used: _Used, drawings: list[Path], rows: list[dict]) -> tuple[Path | None, list[str]]:
+    """The drawing that was released with a part and has been saved since, and what is to be said of the others."""
+    said = []
+    for d in drawings:
+        since, digest = _drawing_releases(d, used.part_no, rows), _sha256(d)
+        this = next((r for r in since if r["sha256"] == digest), None)
+        if since and this is None:
+            return d, []
+        # in one go they get the same revision on the same day
+        if this is not None and (this["revision"], this["date"]) != (since[0]["revision"], since[0]["date"]):
+            said.append(f"{d.name} was released again with {this['part_no']} {this['revision']} after {since[0]['part_no']} {since[0]['revision']}. Whether that changed what it "
+                        f"shows of {used.part_no} the checksum of the file cannot show: compare it with the issued drawing if in doubt.")
+    if drawings and not any(Path(r["file"]).name.casefold() == drawings[0].name.casefold() and Path(r["file"]).parent.name != _PACK for r in rows):
+        several = used.model is not None and _family(used.model, used.part_no)
+        said.append(f"{drawings[0].name} beside it has not been released. {f'If it shows {used.part_no}, name' if several else 'Name'} {used.part_no} in component_revisions to issue it.")
     return None, said
 
 
-def _drawing_changed(drawing: Path, part_no: str, rows: list[dict]) -> bool:
-    """Whether the drawing was released with the part, and has been saved since."""
-    was = [r["sha256"] for r in _rows_of(rows, part_no) if Path(r["file"]).name.casefold() == drawing.name.casefold() and Path(r["file"]).parent.name != _PACK]
-    return bool(was) and was[-1] != _sha256(drawing)
+def _shared_drawings(steps: list[_Step], settled: list[dict], rows: list[dict]) -> list[str]:
+    """Drawings of several dash numbers that would not be at one revision, while they have one revision block for all."""
+    out = []
+    for d in dict.fromkeys(s.drawing for s in steps if s.drawing is not None):
+        with_it = [s for s in steps if s.drawing == d]
+        at = {r["part_no"]: r["revision"] for r in settled if r.get("revision") and r["file"].lower() == with_it[0].used.path.lower() and _drawing_releases(d, r["part_no"], rows)}
+        at |= {s.used.part_no: s.revision for s in with_it}
+        if None not in at.values() and len(set(at.values())) > 1:
+            out.append(f"{d.name} belongs to {', '.join(f'{n} {rev}' for n, rev in at.items())}, but a drawing has one Revision property and one revision block, which will say "
+                       f"{with_it[-1].revision}. Release them at the same revision if it is to be right for each.")
+    return out
 
 
 @contextlib.contextmanager
@@ -1561,18 +1738,24 @@ def _window(path: str) -> Iterator[Any]:
 
 
 class _OtherNumber(SwError):
-    """A drawing shows another dash number of the part."""
+    """A drawing shows another dash number of the part, or another file."""
 
 
 def _with_documents(s: _Step, do: Callable[[Any, Any, str, Callable[[], None]], dict]) -> dict:
-    """Do something with a component and its drawing open, and the configuration active that is to be issued: the one the
-    drawing shows, or without a drawing the one that the assembly uses."""
+    """Do something with a component and its drawing open, and the configuration active that is to be issued: the one with its
+    part number that the drawing shows, or without a drawing the one that the assembly uses."""
     with _window(s.used.path) as model, contextlib.nullcontext() if s.drawing is None else _window(str(s.drawing)) as ddoc:
-        configuration = _configuration_to_issue(model, ddoc) if ddoc is not None else _parent_configuration(model, s.used.configuration or _active_configuration(model))
-        if ddoc is not None and s.used.part_no not in _numbers_shown(ddoc):
-            raise _OtherNumber(f"{s.drawing.name} shows {', '.join(_numbers_shown(ddoc))} and not {s.used.part_no}")
-        if (number := _part_number(model, configuration)) != s.used.part_no:
-            raise SwError(f"Its configuration {configuration} has the part number {number}. Activate the configuration of {s.used.part_no} in {s.name}, or release it by itself.")
+        active = _parent_configuration(model, _active_configuration(model))
+        configuration = _parent_configuration(model, s.used.configuration or active)
+        if ddoc is not None:
+            files = _drawing_models(ddoc)
+            if not any(_same(m, model) for m in files):  # it was found by the file it names, and SolidWorks can take another one of that name
+                raise _OtherNumber(f"{s.drawing.name} shows {', '.join(m.GetPathName() for m in files) or 'no model'} and not {s.used.path}")
+            shown = [_parent_configuration(model, c) for c in _views_show(ddoc, model) or [active]]
+            shown = [c for c in shown if _part_number(model, c) == s.used.part_no]
+            if not shown:
+                raise _OtherNumber(f"{s.drawing.name} shows {', '.join(_numbers_shown(ddoc))} and not {s.used.part_no}")
+            configuration = next((c for c in (active, configuration) if c in shown), shown[0])
         with _showing(model, configuration) as put_back:
             SW.activate(model)
             return do(model, ddoc, configuration, put_back)
@@ -1580,15 +1763,17 @@ def _with_documents(s: _Step, do: Callable[[Any, Any, str, Callable[[], None]], 
 
 def _check_step(s: _Step, what: dict, coming: Collection[tuple[str, str]], standard: list[str], unsaved: Collection[str]) -> None:
     """The dry run of a component's release; what it finds goes into the step."""
-    if s.used.model is None:
+    if s.used.model is None or s.outside:
         return
     try:
         out = _with_documents(s, lambda model, ddoc, configuration, put_back: _release(
             model, ddoc, configuration, put_back, [], s.revision or s.suggested or "A", **(what | {"exports": s.exports}), after=None, components="release",
             dry_run=True, standard=standard, coming=coming, unsaved=unsaved))
     except _OtherNumber as e:
-        s.notes.append(f"{e}, which goes out without a drawing.")
-        s.drawing, s.exports = None, [k for k in s.exports if k not in ("pdf", "dxf")]
+        s.drawing = s.others.pop(0) if s.others else None
+        if s.drawing is None:
+            s.notes.append(f"{e}, which goes out without a drawing.")
+            s.exports = [k for k in s.exports if k not in ("pdf", "dxf")]
         return _check_step(s, what, coming, standard, unsaved)
     except SwError as e:
         s.problems.append(str(e))

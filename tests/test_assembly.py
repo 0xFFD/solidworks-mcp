@@ -902,12 +902,29 @@ def test_turns_are_counted_whole():
     assert ta._turned(wobble)[0] == pytest.approx(ta._relative_rotation(wobble[0], wobble[2])[0])
 
 
+def test_turns_of_a_drive_are_counted_by_its_rate():
+    z = (0, 0, 1)
+
+    def count(at, turn): return ta._swing([turned_about(z, turn(v)) for v in at], list(at))
+
+    at = [0, 0.2, 0.5, 3.75, 7.5, *range(30, 361, 30)]
+    for ratio in (1 / 40, -0.5, 4, 9, 10, -12, 24, 160):  # 30 deg a step: 12 and 24 look as if they stood still
+        turns, axis, off = count(at, lambda v, r=ratio: r * v)
+        assert turns == pytest.approx([ratio * v for v in at], abs=1e-6) or turns == pytest.approx([-ratio * v for v in at], abs=1e-6) and axis == [0, 0, -1]
+        assert off < 40  # the very first step, which nothing foretells
+    # there and back, and a leap of a slow part, which is none of its rate
+    assert count([*at, 180, 0], lambda v: 10 * v)[0][-2:] == pytest.approx([1800, 0], abs=1e-6)
+    assert count(at, lambda v: 0.3 * v + (70 if v > 100 else 0))[0][-1] == pytest.approx(178, abs=1e-6)
+    # so fast that the first steps hide a turn, and a rate that changes too much between two positions: not sure
+    assert count(at, lambda v: 1000 * v)[2] > 120 and count(at, lambda v: v * v / 20)[2] > 120
+
+
 def test_motion_study_looks_often_enough():
     assert len(ta._frames([{"rpm": 60}], 1.0)) == 36 and ta._frames([{"rpm": 60}], 2.0)[-1] == 2.0
     assert len(ta._frames([{"speed": 5, "kind": "linear"}, {"rpm": -600}], 1.0)) == 72 and len(ta._frames([{"rpm": 9000}], 10)) == 400 and len(ta._frames([{"speed": 5}], 1.0)) == 24
 
 
-def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, face="face@flap-1/0,0,0", **args):
+def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, face="face@flap-1/0,0,0", gears=(), **args):
     """motion_study of parts that turn about z by given angles (deg) at the time t, with a limit angle mate between two of them."""
     clock = SimpleNamespace(t=0.0)
 
@@ -934,7 +951,10 @@ def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, f
     for n, c in comps.items():
         c.fixed = n == "wing-1" or "/" in n  # the first part of a sub-assembly is fixed in it
     stop = mate("LimitAngle1", "MateLimitPlanarAngleDim", 6, *((comps[n], 2) for n in ties), value=math.radians(start), limits=[math.radians(v - start) for v in limits], angle=True)
-    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[stop])], comps=list(comps.values())))
+    tied = [mate(f"Gear{i}", "MateGearDim", 10, (comps[a], 2), (comps[b], 2)) for i, (a, b, _) in enumerate(gears)]
+    for f, (*_, ratio) in zip(tied, gears):
+        f.GetDefinition = lambda ratio=ratio: SimpleNamespace(GearRatioDenominator=ratio, GearRatioNumerator=1.0, Reverse=False)
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[stop, *tied])], comps=list(comps.values())))
     doc.GraphicsRedraw2 = lambda: None
     doc.Extension = SimpleNamespace(GetMotionStudyManager=lambda: SimpleNamespace(CreateMotionStudy=Study, ActivateMotionStudy=lambda label: True))
     monkeypatch.setattr(g, "resolve", lambda d, ref: SimpleNamespace(obj=ref))
@@ -970,8 +990,53 @@ def test_angle_limits_of_parts_in_sub_assemblies(sw, monkeypatch):
     assert stop["components"] == ["Kit-1/skin-1", "wing-1"] and stop["exceeded_at_s"] == pytest.approx(13 / 36, abs=1e-4)
     assert [list(r["components"]) for r in out["results"]] == [["Kit-1"]] * 2 and out["results"][1]["components"]["Kit-1"]["turned_deg"] == 30
     assert "motors[0] turned Kit-1/skin-1 by 30.0 deg in 0.5 s, not by the 180.0 deg" in out["motor_note"]
+    assert "turned_note" not in out
     with pytest.raises(SwError, match="motors.0. has no reversed"):
         ta.motion_study(motors=[{"face": "face@skin-1/0,0,0", "rpm": 60, "reversed": True}])
+
+
+def test_study_of_a_partner_geared_up(sw, monkeypatch):
+    """At 60 rpm a wheel goes 22.5 deg on in the 1/16 s between two poses, its partner a whole turn at 1:16."""
+    shown = lambda ratio: lambda t: 360 * ratio * math.ceil(t * 16 - 1e-9) / 16
+    for ratio, named in ((3, False), (14, True), (16, True)):
+        out, _ = study(sw, monkeypatch, {"wing-1": lambda t: 0, "flap-1": shown(1), "rib-1": shown(-ratio)}, (-999, 999), gears=[("flap-1", "rib-1", ratio)])
+        turns = {n: r["turned_deg"] for n, r in out["results"][0]["components"].items()}
+        assert turns["flap-1"] == pytest.approx(360) and "motor_note" not in out, out
+        if named:
+            assert out["turned_note"].startswith(f"rib-1 (about {22.5 * ratio:.0f} deg from one to the next) turns too fast to count") and "motion_range" in out["turned_note"]
+        else:
+            assert "turned_note" not in out and turns["rib-1"] == pytest.approx(1080), out
+
+
+def test_study_names_what_turns_too_fast_to_count(sw):
+    """Basic Motion shows a pose every 1/16 s: at 60 rpm a partner geared 1:16 looks as if it stood still, and one at 1:14 as if it went back."""
+    a, b, c, far = (Located(n) for n in ("a-1", "b-1", "Kit-1/c-1", "off-1"))
+
+    def gear(name, one, two, *teeth, **more):
+        f = mate(name, "MateGearDim", 10, (one, 2), (two, 2), **more)
+        f.GetDefinition = lambda: SimpleNamespace(GearRatioDenominator=teeth[0], GearRatioNumerator=teeth[1], Reverse=False)
+        return f
+
+    screw, rack = mate("Screw1", "MateScrew", 17, (a, 2), (b, 2), value=0.004), mate("Rack1", "MateRackPinionDim", 13, (a, 1), (b, 2), value=0.020)
+    screw.GetDefinition, rack.GetDefinition = lambda: SimpleNamespace(RevolutionType=1), lambda: SimpleNamespace(DiameterType=0)
+    sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[gear("Gear1", a, b, 40, 10), gear("Gear2", b, c, 28, 8), gear("Gear3", a, far, 9, 1, suppressed=True),
+                                                            mate("Lock1", "MateLock", 16, (a, 0), (b, 0)), mate("Coincident1", "MateCoincident", 0, (a, 2), (b, 2)), screw, rack])]))
+    SW._C.swRevolutionsPerUnitLength, SW._C.swPinionPitchDiameter = 0, 0
+    links = ta._couplings(ta.SW.active())
+    assert links == [("a-1", "b-1", "gear", 4), ("b-1", "Kit-1/c-1", "gear", 3.5), ("a-1", "b-1", "gear", 1), ("a-1", "b-1", "screw", 4), ("a-1", "b-1", "rack", pytest.approx(20 * math.pi))]
+
+    def path(**laws):  # turned (deg) about z and moved (mm) along it, or along x, per frame
+        spin = lambda deg, z=0.0, x=0.0: (turned_about((0, 0, 1), deg), [x / 1000, 0.0, z / 1000])
+        return [{n.replace("_", "-"): spin(*(k * v for v in law)) for n, law in laws.items()} for k in range(5)]
+
+    turns = ta._step_turns(path(a_1=(22.5,), b_1=(90,), Kit_1=(315,)), links[:2], {})  # the train by what its first wheels show
+    assert turns == pytest.approx({"a-1": 22.5, "b-1": 90, "Kit-1": 315}, abs=1e-6)
+    assert ta._step_turns(path(a_1=(0,), b_1=(0,)), links[:1], {"a-1": 360}) == {"a-1": 360, "b-1": 1440}  # frames a second apart, by the motor
+    # a nut pushed 4 mm a frame on a lead of 4 mm: the screw seems to stand still; one at 90 deg a frame does not
+    assert ta._step_turns(path(a_1=(0, 4.0), b_1=(0,)), links[3:4], {})["b-1"] == pytest.approx(360)
+    assert ta._step_turns(path(a_1=(0, 1.0), b_1=(90,)), links[3:4], {}) == pytest.approx({"a-1": 0, "b-1": 90}, abs=1e-6)
+    assert ta._step_turns(path(a_1=(0, 0, 62.8318530718), b_1=(0,)), links[4:], {})["b-1"] == pytest.approx(360)
+    assert ta._step_turns(path(b_1=(0, 5.0)), links[3:4], {}) == {"b-1": pytest.approx(450)}  # a screw that travels in a fixed nut
 
 
 def test_failed_motion_study_is_taken_out(sw):

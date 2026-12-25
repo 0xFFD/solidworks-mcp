@@ -115,7 +115,7 @@ def test_crank_slider_positions_ratio_and_stroke():
 def test_long_steps_are_made_in_parts_and_whole_turns_counted():
     mv = CrankSlider()
     rows, _, _ = tm.sweep(mv, [0, 360, 720], dict)
-    assert mv.solved == 1 + 12 + 12 and max(b[0] - a[0] for a, b in zip(mv.trail, mv.trail[1:])) == 30
+    assert mv.solved == 1 + (2 + 8 + 11) + 12 and max(b[0] - a[0] for a, b in zip(mv.trail, mv.trail[1:])) == 30  # the first part in two short ones and eight
     assert [s["crank"]["turned_deg"] for s in tm._motion(mv, rows, ["crank"])[0]] == pytest.approx([0, 360, 720])
 
 
@@ -142,6 +142,249 @@ def test_jump_to_another_solution():
     assert jump["component"] == "slider" and jump["between"] == [51.25, 52.5] and jump["moved_mm"] > 100
 
 
+@pytest.mark.parametrize("leap", [0.1, 2, 20, 40, 70, 100])
+def test_jump_in_the_first_steps(leap):
+    """Nothing has been seen of the motion yet, and still a leap is avoided or named: 360 deg in the twelve steps of the default."""
+    mv = CrankSlider(leap=leap, fine=5)
+    rows, _, _ = tm.sweep(mv, [30 * k for k in range(13)], dict)
+    assert not mv.jumps and [mv.trail[r["place"]][1]["slider"][1][0] * 1000 for r in rows] == pytest.approx([slider(30 * k) for k in range(13)])
+    mv = CrankSlider(leap=leap, fine=0)
+    tm.sweep(mv, [30 * k for k in range(13)], dict)
+    (jump,) = mv.jumps
+    assert jump["component"] == "slider" and jump["between"][0] < leap <= jump["between"][1] and jump["between"][1] - jump["between"][0] <= 3.75 and mv.solved <= 30
+
+
+def test_first_steps_are_as_short_as_the_travel():
+    mv = CrankSlider()
+    assert mv.way_to(0) == [0] and mv.way_to(0.05) == [0.05] and mv.way_to(-0.3) == pytest.approx([-0.2, -0.3])
+    assert mv.way_to(2) == pytest.approx([0.2, 0.5, 1, 1.5, 2]) and mv.way_to(60) == pytest.approx([0.2, 0.5, *(3.75 * k for k in range(1, 9)), 60])
+    mv.unit, mv.longest = "mm", math.inf
+    assert mv.way_to(40) == pytest.approx([0.02, 0.05, *(5 * k for k in range(1, 9))])
+    tm.sweep(mv, [1, 2, 3], dict)
+    assert mv.way_to(4) == [4]
+
+
+class Led(tm.Drive):
+    """Stands for a component that is dragged: the parts are where exact mates put them, a function of the position. `stop` is
+    how far it goes."""
+
+    law, stop, about = staticmethod(lambda v: {}), math.inf, None
+
+    def __init__(self, doc, name, line, unit):
+        self.name, self.unit, self.about, self.corrected, self.now = name, unit, line[1] if unit == "deg" else None, [], 0.0
+        self.longest = 30.0 if unit == "deg" else math.inf
+        self.doc, self.errors, self.trail, self.jumps, self.failed = doc, {}, [(0.0, self.poses(), {})], [], 0.0
+
+    def poses(self): return type(self).law(self.now)
+
+    def ask(self, value):
+        if value > self.stop:
+            return "LimitDistance1 cannot be met there"
+        self.now = value
+        return ""
+
+    def missed(self, value, poses): return ""
+
+    def put(self, poses):
+        self.now = self.at
+        return []
+
+    def home(self): self.now = 0.0; return []  # noqa: E702
+
+
+@pytest.fixture
+def ranged(sw, monkeypatch):  # noqa: F811
+    """motion_range of parts that follow a law of the position."""
+    def run(law, comps=(), clashes=None, **args):
+        doc = sw(Doc("assembly", [Feature("Mates", "MateGroup")], comps=[*(Located(n) for n in law(0.0)), *comps]))
+        monkeypatch.setattr(tm, "DragDrive", type("Law", (Led,), {"law": staticmethod(law)}))
+        monkeypatch.setattr(tm, "_line_of", lambda d, ref: ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]))
+        monkeypatch.setattr(ta, "interference_check", lambda: clashes(doc))
+        return tm.motion_range(**args)
+
+    return run
+
+
+O = [0.0, 0.0, 0.0]  # noqa: E741
+TURN = {"component": "slow-1", "about": "axis:A", "to": 360}
+
+
+@pytest.mark.parametrize("ratio", [-0.3, 4, 8.5, 10, 12, -13, 24, 100])
+def test_geared_parts_count_right_however_fast_they_turn(ranged, ratio):
+    out = ranged(lambda v: {"slow-1": (turned(v), O), "fast-1": (turned(ratio * v), O)}, drive=TURN)
+    assert sorted(out["travel"]["fast-1"]["turned_deg"]) == pytest.approx(sorted([0, 360 * ratio]), abs=1e-3) and "warning" not in out
+    assert [s["components"]["fast-1"]["per_deg"]["deg"] for s in out["steps"]] == pytest.approx([ratio] * 13)
+
+
+@pytest.mark.parametrize("lead", [0.5, 2, 4, 5, 20])
+def test_screw_of_a_nut_that_is_pushed(ranged, lead):
+    out = ranged(lambda v: {"nut-1": (turned(0), [0.0, 0.0, v / 1000]), "screw-1": (turned(360 * v / lead), O)}, drive={"component": "nut-1", "along": "z", "to": 40})
+    assert out["travel"]["screw-1"]["turned_deg"] == pytest.approx([0, 14400 / lead], abs=1e-2) and out["steps"][5]["components"]["screw-1"]["per_mm"]["deg"] == pytest.approx(360 / lead)
+    assert "warning" not in out and out["travel"]["nut-1"]["stroke_mm"] == [0, 0, 40]
+
+
+def test_whole_turns_that_are_not_sure_are_said(ranged):
+    # a rate that rises from nothing to 40 deg per deg; and one so high that the first steps hide a turn
+    for law in (lambda v: v * v / 18, lambda v: 4000 * v):
+        out = ranged(lambda v, law=law: {"slow-1": (turned(v), O), "fast-1": (turned(law(v)), O)}, drive=TURN)
+        assert "fast-1 turns so far" in out["warning"] and "slow-1" not in out["warning"]
+    # one that follows a crank to either side is sure, also in long steps
+    assert "warning" not in ranged(lambda v: {"slow-1": (turned(v), O), "rod-1": (turned(-math.degrees(math.asin(math.sin(math.radians(v)) / 1.2))), O)}, drive=TURN)
+
+
+def test_parts_that_move_inside_a_sub_assembly(ranged):
+    """A flexible sub-assembly that stands still while its rod goes out, and a rigid one that is carried along."""
+    push = {"component": "slide-1", "along": "x", "to": 40, "steps": 2}
+    rod = lambda v: {"frame-1": (turned(0), O), "Act-1": (turned(30), [0.1, 0.0, 0.0]), "Act-1/Rod-1": (turned(30), [0.1 + v / 1000, 0.0, 0.0]), "Act-1/Tube-1": (turned(30), [0.1, 0.0, 0.0])}
+    out = ranged(rod, drive=push)
+    assert list(out["travel"]) == ["Act-1/Rod-1"] and out["travel"]["Act-1/Rod-1"]["stroke_mm"] == [40, 0, 0] and "warning" not in out
+    assert [s["components"]["Act-1/Rod-1"]["origin_mm"] for s in out["steps"]] == [[100, 0, 0], [120, 0, 0], [140, 0, 0]]
+    carried = lambda v: {"Kit-1": (turned(v), [v / 1000, 0.0, 0.0]), "Kit-1/Sub-1": (turned(v + 20), [v / 1000, 0.0, 0.0]), "Kit-1/Sub-1/Pin-1": (turned(v), [v / 1000, 0.0, 0.0])}
+    assert list(ranged(carried, drive=push)["travel"]) == ["Kit-1"]
+    assert list(ranged(carried, drive=push, report=["Kit-1/Sub-1/Pin-1"])["travel"]) == ["Kit-1/Sub-1/Pin-1"]
+    # what leaps inside is named; what carries nothing is said to
+    leaps = lambda v: rod(v) | {"Act-1/Rod-1": (turned(30), [0.1 + v / 1000 + (0.05 if v > 31 else 0), 0.0, 0.0])}
+    assert [j["component"] for j in ranged(leaps, drive=push)["jumps"]] == ["Act-1/Rod-1"]
+    assert "Nothing moved" in ranged(lambda v: rod(0), drive=push)["warning"]
+
+
+def test_report_of_a_component_without_a_place(ranged, tmp_path):
+    solved = []
+    law = lambda v: solved.append(v) or {"slow-1": (turned(v), O)}
+    for comp, why in ((Located("cover-1", __file__, state=0), "no position to give for cover-1: suppressed.*unsuppress"), (Located("cover-1", str(tmp_path / "gone.sldprt"), state=0), "its file is missing.*put the file back")):
+        with pytest.raises(SwError, match=why):
+            ranged(law, comps=[comp], drive=TURN, report=["slow-1", "cover-1"])
+    assert set(solved) == {0.0}  # before anything moved
+
+
+def test_ignored_overlaps_and_missing_files_are_named(ranged, tmp_path):
+    seen = []
+
+    def clashes(doc):  # two lugs of the arm in the frame, and a press fit that somebody accepted
+        seen.append(1)
+        return {"items": [{"components": ["frame-1", "arm-1"], "volume_mm3": 900.0}, {"components": ["arm-1", "frame-1"], "volume_mm3": 0.4}],
+                "ignored": [{"components": ["arm-1", "pin-1"], "volume_mm3": 10.0 * len(seen)}]}
+
+    law = lambda v: {"slow-1": (turned(v), O)}
+    out = ranged(law, clashes=clashes, drive={**TURN, "steps": 2}, interference=True, comps=[Located("gone-1", str(tmp_path / "gone.sldprt"), state=0)])
+    assert out["interferences"] == [{"components": ["arm-1", "frame-1"], "volume_mm3": 900.4, "at": 0, "from": 0, "also_at_the_start": True}]
+    assert out["ignored"] == [{"components": ["arm-1", "pin-1"], "volume_mm3": 40, "at": 360, "from": 0}] and out["file_missing"] == ["gone-1"]
+    assert "arm-1 and pin-1 overlap where somebody marked it as ignored" in out["warning"] and "gone-1 is missing" in out["warning"]
+    out = ranged(law, clashes=lambda doc: {"items": []}, drive={**TURN, "steps": 2}, interference=True)
+    assert out["interferences"] == [] and not {"ignored", "file_missing", "warning"} & out.keys()
+
+
+def test_ratio_where_the_drive_turns_round():
+    assert [tm._beside([0, 30, 60, 20, 20, 40], k) for k in range(6)] == [(0, 1), (0, 2), (2, 1), (3, 2), (4, 5), (5, 4)]
+    assert tm._beside([5], 0) == (0, 0) and tm._beside([0, 80, 0], 1) == (1, 0)
+    mv = CrankSlider()
+    rows, _, _ = tm.sweep(mv, [0, 80, 10], dict)
+    ratio = tm._motion(mv, rows, ["slider"])[0][1]["slider"]["per_deg"]["mm"][0]
+    assert ratio == pytest.approx((slider(80) - slider(10)) / 70, abs=1e-5)  # and not the slope between 0 and 10 deg
+
+
+class Hinge(tm.MateDrive):
+    """An angle mate as SolidWorks was seen to solve it: exact, but from a dead centre (0 or 180 deg) it can open back to where
+    it came from, and its value does not show that."""
+
+    def __init__(self, at):
+        self.name, self.unit, self.limited, self.doc = "Angle1", "deg", False, None
+        self.errors, self.jumps, self.failed, self.sense, self.supplement = {}, [], at, None, None
+        self.angle, self.value, self.way, self.start, self.was = at, at, 1, at, at
+        self.trail = [(at, self.poses(), {})]
+        self.ends, self.names, self.checked = [(None, "plane", O, [0.0, 1.0, 0.0], 0.0), ("arm", "plane", O, [0.0, 1.0, 0.0], 0.0)], [None, "arm"], True
+
+    def poses(self): return {"arm": (turned(self.angle), O)}
+
+    def ask(self, value):
+        if not self.value % 180 and value != self.value:  # past it in one step it goes on
+            self.way = -self.way
+        self.angle += self.way * (value - self.value)
+        self.value = value
+        return ""
+
+    def restore(self, value): self.value = value
+
+    def put(self, poses):
+        rows = poses["arm"][0]
+        self.angle = math.degrees(math.atan2(rows[0][1], rows[0][0])) % 360
+        self.way = 1 if abs(tm._fold(self.angle - self.value)) < 1e-6 else -1
+        return []
+
+
+@pytest.mark.parametrize("a, b, n", [(170, 190, 20), (178, 182, 16), (178, 182, 80), (175, 185, 190), (182, 178, 80), (3, -3, 120), (357, 363, 60)])
+def test_past_a_dead_centre_in_small_steps(sw, monkeypatch, a, b, n):  # noqa: F811
+    monkeypatch.setattr(ta, "_broken_mates", lambda doc: {})
+    mv = Hinge(a)
+    rows, stops, _ = tm.sweep(mv, tm._positions({"from": a, "to": b, "steps": n}, a), dict)
+    turns = ta._swing([mv.trail[r["place"]][1]["arm"][0] for r in rows], [r["value"] for r in rows])[0]
+    assert not stops and [r["value"] for r in rows][-1] == b and [abs(v) for v in turns] == pytest.approx([abs(r["value"] - a) for r in rows], abs=2e-3)
+
+
+def test_dead_centre_that_cannot_be_passed_is_said(sw, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(ta, "_broken_mates", lambda doc: {})
+    mv = Hinge(179.5)  # nothing on the way is far enough from it to start again
+    rows, stops, left_out = tm.sweep(mv, tm._positions({"from": 179.5, "to": 181, "steps": 30}, 179.5), dict)
+    assert stops[0]["at"] == pytest.approx(180, abs=tm._EDGE) and "turns Angle1 back at 180 deg instead of on; it can go on from a position more than 1 deg before that" in stops[0]["why"]
+    assert left_out == 20 and mv.angle <= 180 + tm._EDGE
+
+
+class Slide(tm.MateDrive):
+    """A distance mate of two round faces (radii 5 and 3 mm) whose axes stand `beside` mm farther apart than its value; `held`
+    is a distance of the axes it cannot leave."""
+
+    def __init__(self, beside, limited, held=None):
+        self.name, self.unit, self.limited, self.doc, self.longest = "Distance1", "mm", limited, None, math.inf
+        self.errors, self.jumps, self.failed, self.beside, self.apart, self.held, self.value = {}, [], 20.0, None, beside, held, 20.0
+        self.trail = [(20.0, self.poses(), {})]
+        self.ends, self.names = [(None, "line", O, [0.0, 0.0, 1.0], 0.005), ("b", "line", O, [0.0, 0.0, 1.0], 0.003)], [None, "b"]
+        self.checked = self.limited or not self._off(20.0, self.trail[0][1])
+
+    def poses(self): return {"b": (turned(0), [(self.held or self.value + self.apart) / 1000, 0.0, 0.0])}
+    def ask(self, value): self.value = value; return ""  # noqa: E702
+    def restore(self, value): self.value = value
+    def put(self, poses): return []
+
+
+@pytest.mark.parametrize("limited", [False, True])
+def test_distances_of_round_faces(sw, monkeypatch, limited):  # noqa: F811
+    """From axis to axis, where they are closest (8 mm less), farthest apart, or closest on the one and farthest on the other."""
+    monkeypatch.setattr(ta, "_broken_mates", lambda doc: {})
+    for beside in (0, 8, -8, 5, -2):
+        mv = Slide(beside, limited)
+        rows, stops, _ = tm.sweep(mv, [20, 25, 30, 40], dict)
+        assert [r["value"] for r in rows] == [20, 25, 30, 40] and not stops and mv.checked and mv.beside[0] == pytest.approx(beside / 1000)
+        # from then on it has to be that one: a mechanism that stops is seen, also where another one would fit
+        mv.held = 40 + beside
+        assert mv.go(43).startswith("Distance1 stands at 40.0000 mm instead")
+    for stands in (28.0, 23.0, 31.0):  # held from the start on, where the first position happens to fit or not
+        _, stops, left_out = tm.sweep(Slide(0, True, held=stands), [20, 25, 28, 30], dict)
+        assert stops and "stands at" in stops[0]["why"] and left_out >= 3
+    assert Slide(1.5, False).checked is False  # any other distance: what the mate holds is not known
+
+
+def test_part_that_does_not_move_in_short_steps():
+    """Turned or pushed against its stop, however short the steps are; one that follows passes, also where it is asked to stay."""
+    def drive(unit, follows):
+        mv = object.__new__(tm.DragDrive)
+        mv.name, mv.unit, mv.direction, now = "flap-1", unit, [0.0, 0.0, 1.0], [0.0]
+        mv.trail = [(0.0, {"flap-1": (turned(0), O)}, {})]
+
+        def step(value):
+            now[0] += (value - mv.at) * follows
+            poses = {"flap-1": (turned(now[0]), O) if unit == "deg" else (turned(0), [0.0, 0.0, now[0] / 1000])}
+            why = mv.missed(value, poses)
+            mv.trail.append((value, poses, {}))
+            return why
+
+        return step
+
+    for unit, steps in (("deg", (0.2, 0.05, 0.008, 0.001)), ("mm", (0.02, 0.002, 0.0008))):
+        for by in steps:
+            assert drive(unit, 0)(by).startswith("flap-1 went 0.000") and drive(unit, 0.5)(by) and not drive(unit, 1)(by) and not drive(unit, 1)(0.0)
+    assert drive("deg", 0)(0.008) == "flap-1 went 0.00000 deg instead of 0.00800"
+
+
 # ------------------------------------------------------------------------------------------------ clearances
 
 
@@ -164,8 +407,18 @@ def test_smallest_clearance_between_positions():
     wall = lambda v: 40 - 30 * math.cos(math.radians(v - 100)) - 3
     found = gaps_over(CrankSlider(), [30 * k for k in range(7)], wall)
     assert found["mm"] == pytest.approx(7, abs=0.01) and found["at"] == pytest.approx(100, abs=1.5)
-    # smallest at the end of the travel: nothing to look for beyond it
-    assert gaps_over(CrankSlider(), [0, 30, 60], wall) == {"mm": pytest.approx(wall(60)), "at": 60}
+    # smallest at the end of the travel: nothing to look for beyond it, and one look tells
+    mv = CrankSlider()
+    assert gaps_over(mv, [0, 30, 60], wall) == {"mm": pytest.approx(wall(60)), "at": 60} and mv.solved == 1 + 10 + 1 + 1
+    # smallest at the first or last position seen, and smaller still between that and the next one: 7 at 14 deg
+    close = lambda v: 37 - 30 * math.cos(math.radians(v - 14))
+    for values in ([0, 30, 60, 90], [90, 60, 30, 0], [0, 30, 0]):
+        found = gaps_over(CrankSlider(), values, close)
+        assert found["mm"] == pytest.approx(7, abs=0.01) and found["at"] == pytest.approx(14, abs=1.5)
+    # with the wall 7.5 mm nearer they meet there, from acos(29.5 / 30) = 10.48 deg before 14 deg on, whichever way it comes
+    for values, at in (([0, 30, 60, 90], 3.52), ([90, 60, 30, 0], 24.48)):
+        found = gaps_over(CrankSlider(), values, lambda v: max(0.0, close(v) - 7.5))
+        assert found["mm"] == 0 and found["at"] == pytest.approx(at, abs=0.05)
     # they meet at 45 deg: 0 is all that SolidWorks says from there on
     found = gaps_over(CrankSlider(), [0, 30, 60, 90], lambda v: max(0.0, 45 - v))
     assert found["mm"] == 0 and found["at"] == pytest.approx(45, abs=0.05)
@@ -173,8 +426,8 @@ def test_smallest_clearance_between_positions():
 
 
 def test_clashes_by_pair():
-    items = [{"components": ["B-1", "A-1"], "volume_mm3": 2.5}, {"components": ["A-1", "C-1"], "volume_mm3": 0}]
-    assert tm._clashes(items) == {("A-1", "B-1"): 2.5}
+    items = [{"components": ["B-1", "A-1"], "volume_mm3": 900.0}, {"components": ["A-1", "C-1"], "volume_mm3": 0}, {"components": ["A-1", "B-1"], "volume_mm3": 0.4}]
+    assert tm._clashes(items) == {("A-1", "B-1"): 900.4}  # a lever with two lugs in one plate
 
 
 # ------------------------------------------------------------------------------------------------ stacks measured in the model
@@ -348,7 +601,8 @@ def test_measured_stack_of_a_component(sw, monkeypatch):  # noqa: F811
     size.SetSystemValue3 = lambda value, where, names: asked.append((where, names)) or setattr(size, "value", value) or 0
     model = Doc("part")
     model.GetTitle = lambda: "plate"
-    comp = lambda name, **more: SimpleNamespace(**{"Name2": name, "ReferencedConfiguration": "Long", "GetSuppression2": lambda: 2, "GetPathName": lambda: "C:\\w\\plate.SLDPRT",
+    stands = SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+    comp = lambda name, **more: SimpleNamespace(**{"Name2": name, "GetSpecificTransform": lambda assembled: stands, "ReferencedConfiguration": "Long", "GetSuppression2": lambda: 2, "GetPathName": lambda: "C:\\w\\plate.SLDPRT",
                                                    "GetModelDoc2": lambda: model, "FeatureByName": lambda n: SimpleNamespace(Parameter=lambda d: size if (n, d) == ("Boss", "D1") else None)} | more)
     doc = sw(Doc("assembly", comps=[comp("plate-1"), comp("plate-2"), comp("lid-1", GetModelDoc2=lambda: None, GetPathName=lambda: "C:\\w\\lid.SLDPRT")]))
     monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [0, 0, 0 if ref == "floor" else 20.5 - 2000 * size.value], [0, 0, 1.0])))
@@ -359,6 +613,93 @@ def test_measured_stack_of_a_component(sw, monkeypatch):  # noqa: F811
                       ("D1@Boss@plate.Part", "'D1@Boss@plate-1'"), ("D1@Boss@cap-1", "named with its component")):
         with pytest.raises(SwError, match=why):
             ti.tolerance_stack(contributors=[{"dimension": name}], result={"between": ["floor", "top"]})
+
+
+@pytest.mark.parametrize("exploded", [False, True])
+def test_measured_stack_puts_pushed_parts_back(sw, monkeypatch, exploded):  # noqa: F811
+    """A limit mate that is moved to its upper limit pushes a slide along, and leaves it there when it goes back: both places satisfy it."""
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swDimensionDriven=1))
+    monkeypatch.setattr(ta, "_transform", lambda values: SimpleNamespace(ArrayData=list(values)))
+    monkeypatch.setattr(SW, "assembly", lambda d: d)
+    size, sticks = Size("D1@Distance1@Kit", 0.010, 0.0002), []
+
+    def gone(ref): raise SwError(f"{ref} is gone.")
+
+    class Sliding(Located):
+        """What is set is the place where it is shown, 50 mm further out while the assembly is exploded."""
+        x = 0.0
+        def GetSpecificTransform(self, assembled): return SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, self.x, 0, 0, 1, 0, 0, 0])
+
+        @property
+        def Transform2(self): return SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, self.x + 0.05 * doc.exploded, 0, 0, 1, 0, 0, 0])
+        @Transform2.setter
+        def Transform2(self, t):
+            if self.x and not sticks:  # nothing to put back while it is made
+                self.x = t.ArrayData[9] - 0.05 * doc.exploded
+
+    slide, plate = Sliding("slide-1"), Sliding("plate-1")
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup")], dims={"D1@Distance1": size}, comps=[slide, plate, Located("off-1", state=0)]))
+    doc.exploded, doc.GetExplodedViewNames, doc.ShowExploded2 = exploded, lambda: ["View1"], lambda on, name: setattr(doc, "exploded", on)
+    slide.x = 0.0095  # behind the mate: the first rebuild, which was pending, puts it at 10
+
+    def rebuild(d):
+        d.rebuilt.append(1)
+        slide.x, plate.x = max(slide.x, size.value), 0.1 + size.value
+
+    monkeypatch.setattr(SW, "rebuild", rebuild)
+    monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [{"floor": 0, "slide": 1000 * slide.x, "plate": 1000 * plate.x}[ref], 0, 0], [1.0, 0, 0])))
+
+    def measured(to): return ti.tolerance_stack(contributors=[{"dimension": "D1@Distance1"}], result={"between": ["floor", to]}, samples=1000)
+
+    r = measured("plate")
+    assert r["worst_case_measured"] == [109.8, 110.2] and r["restored"] is True and "warning" not in r and doc.exploded is exploded
+    assert slide.x == pytest.approx(0.010, abs=1e-9) and size.value == 0.010
+    # the gap itself hangs on it: 10 at nominal, and 10.2 from then on
+    with pytest.raises(SwError, match="depends on where slide-1 stands, and the mates leave that open.*Hold it with a mate.*Every dimension is back at its value.$"):
+        measured("slide")
+    assert slide.x == pytest.approx(0.010, abs=1e-9)
+    # one that does not go back is named, and the stack is not lost
+    sticks.append(1)
+    r = measured("plate")
+    assert r["restored"] is False and r["worst_case"] == [109.8, 110.2] and "slide-1 did not go back to where it stood: undo it" in r["warning"]
+    slide.x = 0.010
+    monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [size.value * 1000, 0, 0], [1.0, 0, 0]) if size.value < 0.0101 or ref == "floor" else gone(ref)))
+    with pytest.raises(SwError, match="= 10.2: plate is gone. Every dimension is back at its value. slide-1 did not go back"):
+        measured("plate")
+
+
+def test_units_of_a_measured_angle(plate, monkeypatch):
+    """The leaning axis of the hole against the plate: 30 deg, 0.5 to either side, and what is not a dimension in degrees as well."""
+    tilt = lambda ref: SimpleNamespace(shape=lambda: sm.Shape("plane", O, turned(0 if ref == "top" else math.degrees(plate.sizes["T"].value))[0]))
+    monkeypatch.setattr(sm, "End", lambda d, ref: tilt(ref))
+    angle = {"result": BETWEEN | {"value": "angle"}, "samples": 1000}
+    lean = {"dimension": "T"}
+    r = ti.tolerance_stack(contributors=[lean, {"nominal": 0, "plus": 0.1, "unit": "deg", "name": "play"}], **angle)
+    assert r["worst_case"] == [29.4, 30.6] and [row["unit"] for row in r["contributors"]] == ["deg", "deg"] and r["result"]["unit"] == "deg"
+    # 0.2 mm of zone over 100 mm of face: 0.1 to either side is 0.0573 deg
+    zone = {"gdt": "parallelism", "tolerance": 0.2}
+    r = ti.tolerance_stack(contributors=[lean, {**zone, "sensitivity": math.degrees(1) / 100}], **angle)
+    assert r["worst_case"] == [29.4427, 30.5573] and r["contributors"][1]["unit"] == "mm"
+    for more, why in ((zone, r"parallelism 0.2 is a length, not an angle: give its sensitivity \(deg of result per mm; for a zone on a face L mm long that is 57.3 / L\)\.$"),
+                      ({"nominal": 0, "plus": 0.1}, r"#2 is a length, not an angle: give unit: 'deg' if it is an angle, or its sensitivity \(deg of result per mm\)\.$"),
+                      ({"nominal": 0, "plus": 0.1, "unit": "mm"}, "#2 is a length, not an angle: give its sensitivity")):
+        with pytest.raises(SwError, match=why):
+            ti.tolerance_stack(contributors=[lean, more], **angle)
+    # a length goes on taking lengths, and a formula takes what it is given
+    with pytest.raises(SwError, match=r"play is an angle, not a length: give its sensitivity \(mm of result per deg\)\.$"):
+        ti.tolerance_stack(contributors=[{"dimension": "H"}, {"nominal": 0, "plus": 0.1, "unit": "deg", "name": "play"}], result=BETWEEN)
+    with pytest.raises(SwError, match="per deg., or an expression that uses it"):
+        ti.tolerance_stack(contributors=[{"nominal": 0, "plus": 0.1, "unit": "deg"}])
+
+
+def test_unit_of_a_dimension_that_is_moved(plate):
+    inch = [{"dimension": "L", "plus": 0.005, "minus": 0.005, "unit": "in"}]
+    for more in ({"result": BETWEEN}, {}):
+        with pytest.raises(SwError, match="L counts in mm, not 'in'; give its values in mm and leave unit out"):
+            ti.tolerance_stack(contributors=inch, **more)
+    assert not plate.rebuilt
+    same = [{"dimension": "L", "unit": " MM"}, {"dimension": "T", "unit": "deg"}]
+    assert ti.tolerance_stack(contributors=same, result=BETWEEN, samples=1000)["nominal"] == 25
 
 
 def test_bonus_that_grows_with_the_hole():

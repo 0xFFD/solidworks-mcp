@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import math
+import shutil
 from pathlib import Path
 
 import pytest
@@ -40,9 +41,11 @@ def test_an_assembly_is_released_with_its_parts(tmp_path: Path):
     what = dict(description="FIRST", approved_by="QA", exports=["step", "pdf"], step_ap="214", components="release")
 
     async def body(c: Session):
+        volume = {}
         try:
             for name, size in (("pin", 10), ("block", 40)):
                 await block(c, size, size, 5)
+                volume[name] = (await c.call("mass_properties"))["volume_mm3"]
                 await c.call("custom_properties", set={"PartNo": f"{name.upper()}-1"})
                 await c.call("save_document", path=f"{name}.sldprt")
                 if name == "pin":
@@ -64,6 +67,11 @@ def test_an_assembly_is_released_with_its_parts(tmp_path: Path):
             assert {p.name for p in (tmp_path / "releases" / "PIN-1" / "A").iterdir()} >= {"PIN-1_A.step", "PIN-1_A.pdf", "manifest.json"}
             assert (await c.call("release_status", part_no="*"))["ok"] is True
             assert (await c.call("release_status"))["active"]["part_no"] == "TOP-1"  # the assembly is the active document again
+            for name in ("pin", "block"):  # the files hold the part they are named after
+                await c.call("import_file", path=str(tmp_path / "releases" / f"{name.upper()}-1" / "A" / f"{name.upper()}-1_A.step"))
+                assert (await c.call("mass_properties"))["volume_mm3"] == pytest.approx(volume[name], rel=1e-4), name
+                await c.call("close_document")
+            await c.call("activate_document", name="top.sldasm")
 
             # the components are as they were released; a part that changes is the only one to go out again
             again = await c.call("release", revision="B", dry_run=True, **(what | {"exports": ["step"]}))
@@ -152,6 +160,53 @@ def test_tolerances_and_the_files_that_go_out(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_a_drawing_that_shows_no_tolerances(tmp_path: Path):
+    """The STEP file of a release has no tolerances. That is no loss when the drawing that goes out with it shows them, and is told when it does not."""
+
+    async def body(c: Session):
+        await plate(c, HOLES)
+        try:
+            await c.call("dimxpert", datums=DATUMS)
+            await c.call("custom_properties", set={"PartNo": "PLATE-1"})
+            await c.call("save_document", path="plate.sldprt")
+            for rev, shown in (("A", False), ("B", True)):
+                await c.call("activate_document", name="plate.sldprt")
+                await c.call("create_drawing", sheet="A3", isometric=False, annotations=shown, save_as=f"{rev}.slddrw")
+                done = await c.call("release", revision=rev, description="x", approved_by="QA", exports=["step", "pdf"], step_ap="214")
+                assert bool([w for w in done.get("warnings", []) if "shows no datum, tolerance or finish" in w]) != shown, done
+                assert not [w for w in done.get("warnings", []) if "could not be read" in w], done
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def test_a_copied_project_folder(tmp_path: Path):
+    """v2 is a copy of v1, and its assembly still names the part of v1. Which of the two parts SolidWorks takes is told once it is open."""
+
+    async def body(c: Session):
+        try:
+            await block(c, 10, 10, 5)
+            await c.call("save_document", path="v1/pin.sldprt")
+            await c.call("close_document")
+            await assembly(c, "v1/top.sldasm", ("v1/pin.sldprt", [0, 0, 0]))
+            close_all(tmp_path)
+            shutil.copytree(tmp_path / "v1", tmp_path / "v2", ignore=shutil.ignore_patterns("~$*"))
+
+            async def of_v2() -> list[bool | None]:
+                """Whether the assembly in v2 uses the pin of v1 and that of v2: None no, False yes, True maybe."""
+                rows = [(await c.call("release_status", where_used=f"{v}/pin.sldprt"))["used_in"] for v in ("v1", "v2")]
+                return [next((u.get("ambiguous", False) for u in r if Path(u["file"]).parent.name == "v2"), None) for r in rows]
+
+            assert await of_v2() == [True, True]
+            await c.call("open_document", path="v2/top.sldasm")
+            assert sorted(map(str, await of_v2())) == ["False", "None"]
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
 def test_holes_in_an_iges_file(tmp_path: Path):
     """A 100 x 60 x 20 plate with an M6 counterbore (6.6 and 11): it comes back with its cylinders, and the hole can be
     taken out as a whole, which leaves 120000 mm3."""
@@ -219,3 +274,45 @@ def test_a_new_revision_behind_an_import(tmp_path: Path):
         assert raw(link) is True
     finally:
         raw(lambda sw: link(sw, was))
+
+
+def test_a_datum_on_a_face_that_the_new_file_does_not_have(tmp_path: Path):
+    """A is a 120 x 80 x 20 plate with a bore 8 x 15 in its end, B the same without it. Datum A of our own is on the bore, datum B on top.
+    SolidWorks can leave datum A without a face or drop it: either is told, and only the first is a reason to take B back."""
+    key = lambda sw: sw.C.swMultiCAD_Enable3DInterconnect
+
+    async def body(c: Session):
+        for name in ("A", "B"):
+            await block(c, 120, 80, 20)
+            if name == "A":
+                await c.call("start_sketch", on="face@0,10,-40")
+                await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [0, 10, -40], "radius": 4}])
+                await c.call("finish_sketch")
+                await c.call("extrude", cut=True, depth=15)
+            await c.call("export", path=f"{name}.step", step_ap="214")
+            await c.call("close_document")
+        await c.call("import_file", path="A.step", save_as="motor.sldprt")
+        try:
+            await c.call("add_datum", face="face@5,14,-40", label="A")
+            await c.call("add_datum", face="face@60,20,-40", label="B")
+            await c.call("save_document")
+            name = next(f["name"] for f in (await c.call("list_features"))["features"] if f["type"] == "MBimport")
+            out = await c.call("import_file", path="B.step", replace=name, keep_broken=True)
+            lost = [b for b in out.get("broken", []) if b.startswith("datum A ")]
+            assert lost or "No longer in the part: datum A " in out["note"], out
+            assert "datum B" not in str(out) and "could not be read" not in out["note"], out
+            await c.call("close_document", save=False)
+            await c.call("open_document", path="motor.sldprt")
+            if lost:
+                assert "these annotations lose the face they were put on: datum A " in await c.fails("import_file", path="B.step", replace=name)
+            else:
+                assert "broken" not in await c.call("import_file", path="B.step", replace=name)
+        finally:
+            close_all(tmp_path)
+
+    was = raw(lambda sw: sw.app.GetUserPreferenceToggle(key(sw)))
+    try:
+        raw(lambda sw: sw.app.SetUserPreferenceToggle(key(sw), True))
+        run(tmp_path, body)
+    finally:
+        raw(lambda sw: sw.app.SetUserPreferenceToggle(key(sw), was))

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
+import math
 import os
 import re
 import shutil
@@ -14,6 +15,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import pywintypes
 from pydantic import Field
 
 from . import __version__, pmi, relink
@@ -594,7 +596,7 @@ def import_file(
     replace: Annotated[str | None, Field(description=(
         "Do not make a new part: put this file (STEP, IGES, SAT) behind an import in the active part, named as list_features shows it, e.g. 'motor.step<1>'. For a "
         "supplier's new revision: holes and features of your own stay. The part has to be saved."))] = None,
-    keep_broken: Annotated[bool, Field(description="replace: keep the new file even when features of your own lose the faces they were built on. Otherwise the part is put back.")] = False,
+    keep_broken: Annotated[bool, Field(description="replace: keep the new file even when features, datums or tolerances of your own lose their faces. Otherwise the part is put back.")] = False,
 ) -> dict:
     """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data), or with replace as
     the new revision of one. Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry on the result before
@@ -709,7 +711,7 @@ def save_in_place(doc: Any) -> tuple[int, str | None]:
     """Save a document over its own file. Returns SolidWorks' warnings code, and a note when the file is outside the
     allowed folders: a document that somebody has open there may be saved, but not without a word."""
     path = doc.GetPathName()
-    if app().settings.releases.resolve() in Path(path).parents:
+    if app().settings.releases.resolve() in Path(path).resolve().parents:  # also when it was opened through a mapped drive or a junction
         raise SwError(f"{path} is an issued file in the releases folder, which stays as it was issued. Save it under another name with save_document(path=...).")
     ok, err, warn = doc.Save3(SW.C.swSaveAsOptions_Silent, 0, 0)
     if not ok:
@@ -819,8 +821,7 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
     if sfx not in IMAGES and (left := _left_unfolded(doc)):  # a picture shows what it shows
         warnings.append(left)
     ext = SW.cast(doc.Extension, "IModelDocExtension")
-    if sfx in _FRAMED and not framed and (frame := _users_frame(doc)):
-        warnings.append(f"SolidWorks' own export options name {frame} as the output coordinate system, so the file has its origin and axes and not the model's.")
+    frame = _users_frame(doc) if sfx in _FRAMED and not framed else None
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
     with _as_assembled(doc, kind, sfx) as exploded, _replacing(p) as old:
         out = _write_export(doc, kind, ext, p, sfx, step_ap, all_sheets, fineness)
@@ -830,6 +831,8 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
         out["note"] = " ".join(filter(None, [out.get("note"), "The assembly is shown exploded; the file has it as assembled. It was collapsed for the export and " + (
             "exploded again, which SolidWorks can count as an unsaved change." if doc.IsExploded() else "SolidWorks did not explode it again; exploded_view(show=true) does.")]))
     out = {"file": str(p), "bytes": p.stat().st_size, **({"replaced": True} if old else {}), **out}
+    if frame:
+        warnings.append(_frame_note(frame, frame if out.get("step_protocol") != "AP242" else _step_frame(doc, p, frame)))
     if mark:
         out["marking"] = mark
     if warnings:
@@ -925,6 +928,17 @@ def _users_frame(doc: Any) -> str | None:
     return f.Name if f is not None and f.GetTypeName2() == "CoordSys" else None
 
 
+def _frame_note(frame: str, written: str | None) -> str:
+    """What to say of the output coordinate system in the user's export options, and the frame that the file was `written` in:
+    that one, the model's own (''), or None when it is not known."""
+    says = f"SolidWorks' own export options name {frame} as the output coordinate system"
+    if written:
+        return f"{says}, so the file has its origin and axes and not the model's."
+    if written is None:
+        return f"{says}. Whether AP242 publishing follows that could not be read back from this file: check its origin before it goes out, or use step_ap='214', which does."
+    return f"{says}, but AP242 publishing did not follow that: the file has the origin and axes of the model. For those of {frame} use step_ap='214' with coordinate_system='{frame}'."
+
+
 @contextlib.contextmanager
 def model_frame(doc: Any) -> Iterator[None]:
     """For exports that have to lie on the model's own origin and axes, whatever coordinate system the user's export options name."""
@@ -966,7 +980,7 @@ def _export_in_frame(doc: Any, name: str, path: str, sfx: str, step_ap: str, mes
     if sfx not in _FRAMED:
         raise SwError(f"coordinate_system applies to {', '.join(_FRAMED)}, not to {sfx}.")
     if step_ap == "242":
-        raise SwError("SolidWorks has no coordinate system setting for STEP AP242; use step_ap='214' with coordinate_system.")
+        raise SwError("SolidWorks has no coordinate system setting for publishing STEP AP242, so the file could keep the origin of the model; use step_ap='214' with coordinate_system.")
     if (mesh or {}).get("keep_position") is False:
         raise SwError("keep_position=false moves the mesh away from the origin of its coordinate system; leave one of them out.")
     f = g.feature_by_name(doc, name.removeprefix("coord:"))
@@ -1074,6 +1088,31 @@ def verify_step(p: Path) -> dict:
     ap = next((v for k, v in _STEP_SCHEMAS.items() if schema.startswith(k)), schema)
     return {"step_protocol": ap, "solids": text.count("MANIFOLD_SOLID_BREP") + text.count("BREP_WITH_VOIDS"), "faces": text.count("ADVANCED_FACE"),
             **({"pmi": "present"} if pmi.in_step(text) else {})}
+
+
+def _step_frame(doc: Any, p: Path, name: str) -> str | None:
+    """The frame that a STEP file of a part was written in, by its corners: '' when they lie where the model has them, `name`
+    when they are measured in that coordinate system of the part. None when that cannot be told: in an assembly every part
+    has a frame of its own, and a ball or a turned part can be without a corner."""
+    from .tools_inspect import _frame
+
+    try:
+        text = p.read_text(encoding="latin-1")
+        inch, metre = re.search(r"CONVERSION_BASED_UNIT\s*\(\s*'INCH'", text), re.search(r"SI_UNIT\s*\(\s*(\$|\.\w+\.)\s*,\s*\.METRE\.", text)
+        unit = 25.4 if inch else {"$": 1000.0, ".CENTI.": 10.0, ".MILLI.": 1.0}.get(metre[1]) if metre else None
+        corners = [[to_mm(c) for c in v.GetPoint()[:3]] for v in g.vertices(doc)[:500]] if doc_kind(doc) == "part" else []
+        if not corners or unit is None or re.search(r"\b(?:MAPPED_ITEM|ITEM_DEFINED_TRANSFORMATION)\b", text):  # these put the shape elsewhere
+            return None
+        points = re.findall(r"CARTESIAN_POINT\s*\(\s*'[^']*'\s*,\s*\(([^()]*,[^()]*,[^()]*)\)", text)
+        there = {tuple(round(float(c) * unit / 0.02) for c in q.split(",")) for q in points}
+        # a corner and its point in the file differ in the last digits, which can round them to neighbouring cells
+        held = lambda at: all(any(cell in there for cell in itertools.product(*({math.floor(c / 0.02), math.ceil(c / 0.02)} for c in q))) for q in at)
+        if held(corners):
+            return ""
+        origin, axes = _frame(doc, name)
+        return name if held([[sum(a * (c - to_mm(o)) for a, c, o in zip(axis, q, origin)) for axis in axes] for q in corners]) else None
+    except (SwError, pywintypes.com_error, AttributeError, ValueError, OSError):  # the file is written; it is only not known then
+        return None
 
 
 @contextlib.contextmanager

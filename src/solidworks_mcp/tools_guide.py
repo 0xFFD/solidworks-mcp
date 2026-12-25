@@ -313,8 +313,9 @@ BEFORE CALLING A PART DONE
 - create_drawing with the right projection (third angle for ASME, first angle for ISO); check the
   views with screenshot, add a section through holes or pockets, and general notes (material,
   finish, edge breaks, unspecified tolerances).
-- release(dry_run=true) lists what is still in the way. Fold sheet metal first (flat_pattern(action='fold')): a flat part is not
-  released. For an assembly release the parts first, then the assembly with components='check'.
+- release(dry_run=true) lists what is still in the way. Fold sheet metal first (flat_pattern(action='fold')): a flat part is not released.
+  An assembly goes out with its new and changed parts in one call, components='release' (ask the user for their revisions), or
+  release the parts first and then the assembly with components='check'.
 - export STEP for suppliers and PDF of the drawing; save everything.
 - Tell the user what an engineer still has to verify.
 """
@@ -344,7 +345,8 @@ SKETCHES
 FEATURES
 - extrude: boss or cut (normal_to_sheet=true: walls square to a bent sheet); up_to a face or plane (also with an offset), a body or a
   corner; thin= for walls from open profiles. revolve, sweep (also hollow, with thin), loft.
-- hole: plain, counterbore, countersink, tapped, at exact positions. cosmetic_thread; helix for springs and modelled threads.
+- hole: plain, counterbore, countersink, tapped, at exact positions; end='up_to_next' drills through one wall or lug only.
+  cosmetic_thread; helix for springs and modelled threads.
 - fillet (constant, asymmetric, conic, variable with control points, face, full round), chamfer, shell, draft (volume_change_mm3 tells
   which way it leaned), rib (stiffeners between walls, or a grid in a tray), dome, wrap (text and outlines round a shaft or cone).
 - linear_pattern, circular_pattern (skip= leaves instances out), driven_pattern (table, sketch, curve), mirror. A note in a pattern's
@@ -437,7 +439,7 @@ OUTPUT
   'pack' for assemblies, 'release' for an assembly with its new and changed parts (ask the user for component_revisions); it issues the
   configuration that the drawing shows, and a dash number under the PartNo of its configuration. One that fails is taken back, so fix the
   cause and call it again. release_status: what is released, and whether files changed since; where_used='part.sldprt' before a shared
-  part is changed.
+  part is changed (ambiguous: a copied folder has a file of the same name; open the assembly and ask again).
 """
 
 TOPICS = ("workflow", "tools", "multirotor", "fixed_wing", "fasteners", "structures", "sheet_metal", "materials", "release")

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import pywintypes
 
 from solidworks_mcp import geometry, tools_doc, tools_inspect, tools_weldment
 from solidworks_mcp import tools_features as tf
@@ -31,6 +32,9 @@ class FakeSW:
 
     def active(self, kind=None):
         return self.doc
+
+    def session(self):
+        return self.app
 
     def cast(self, obj, iface):
         return obj
@@ -594,6 +598,9 @@ def test_a_hole_is_asked_for_the_depth_it_never_had(edit_f1, monkeypatch):
     assert edit_f1("HoleWzd", drilled("swEndCondThroughAll"), end="blind", depth=6)["changed"] == ["end", "depth"]
     assert edit_f1("HoleWzd", drilled("swEndCondBlind"), end="blind")["changed"] == ["end"]
     assert edit_f1("HoleWzd", drilled("swEndCondBlind"), size="1/4", standard="ansi_inch", fastener="clearance")["changed"] == ["size"]
+    through_one = drilled("swEndCondUpToNext")  # a new size out of the table may come with the end of the table
+    through_one.ChangeStandard = lambda *a: setattr(through_one, "EndCondition", "swEndCondThroughAll") or True
+    assert edit_f1("HoleWzd", through_one, size="M8", standard="iso", fastener="clearance")["changed"] == ["size"] and through_one.EndCondition == "swEndCondUpToNext"
 
 
 def test_an_edited_fillet_warns_like_a_new_one(edit_f1, monkeypatch):
@@ -684,6 +691,77 @@ def test_a_failure_says_what_would_not_go(fake):
             doc.names += ["Fillet1", "Fillet2"]
             raise SwError("no good")
     assert doc.names == ["Origin", "Fillet1"]
+
+
+def refuses(code):
+    """What SolidWorks answers when it does not do what it is asked."""
+    def call(*args):
+        raise pywintypes.com_error(code, "refused", None, None)
+    return call
+
+
+def test_every_kind_of_failure_says_what_would_not_go(fake):
+    fake()
+    doc = Tree("Origin", stuck=("Fillet1",))
+    with pytest.raises(tf.LeftBehind, match="0x80020009.*Fillet1 is still in the tree") as e:
+        with tf._or_nothing(doc):
+            doc.names += ["Fillet1", "Fillet2"]
+            refuses(-2147352567)()
+    assert e.value.left == "Fillet1" and isinstance(e.value.first, pywintypes.com_error)
+    with pytest.raises(SwError, match="^no good$"):  # what a step inside leaves behind goes with the whole after all
+        with tf._or_nothing(doc):
+            doc.stuck = ("Fillet3",)
+            try:
+                with tf._or_nothing(doc):
+                    doc.names.append("Fillet3")
+                    raise SwError("no good")
+            finally:
+                doc.stuck = ()
+    assert doc.names == ["Origin", "Fillet1"]
+    with pytest.raises(tf.LeftBehind, match="no good .*part of it is still in the tree"):  # it does not even say what is there
+        with tf._or_nothing(doc):
+            doc.names.append("Fillet4")
+            doc.GetFeatureCount = refuses(-2147417846)
+            raise SwError("no good")
+
+
+def test_sheet_metal_and_surfaces_say_what_would_not_go(fake, monkeypatch):
+    from solidworks_mcp import tools_sheetmetal, tools_surface
+
+    sw = fake()
+    monkeypatch.setattr(tools_surface, "SW", sw)
+    monkeypatch.setattr(tools_sheetmetal, "SW", sw)
+    monkeypatch.setattr(geometry, "iter_features", lambda doc: [doc.FeatureByPositionReverse(i) for i in reversed(range(len(doc.names)))])
+    monkeypatch.setattr(geometry, "feature_by_name", lambda doc, name: name if name in doc.names else None)
+    for undoing in (tools_sheetmetal._all_or_nothing, tools_surface._one_feature):
+        for stuck in ((), ("Made1",)):
+            doc = Tree("Origin", "Sketch1", stuck=stuck)
+            with pytest.raises(SwError, match="no good.*Made1 is still in the tree" if stuck else "^no good$") as e:
+                with undoing(doc):
+                    doc.names.append("Made1")
+                    raise SwError("no good")
+            assert isinstance(e.value, tf.LeftBehind) == bool(stuck) and doc.names == ["Origin", "Sketch1", *stuck]
+
+
+def test_a_solidworks_that_is_gone_left_nothing_behind(fake):
+    sw = fake()
+    for first in (SwError("no good"), pywintypes.com_error(-2147023174, "gone", None, None)):
+        doc = Tree("Origin")
+        with pytest.raises(pywintypes.com_error) as e:  # by which the caller learns that it crashed
+            with tf._or_nothing(doc):
+                doc.names.append("Fillet1")
+                doc.GetFeatureCount, sw.session = refuses(-2147023174), lambda: None
+                raise first
+        assert e.value.args[0] == -2147023174
+
+
+def test_what_was_made_since_is_named_in_order(fake):
+    fake()
+    doc = Tree("Origin", "a#FlatPattern")
+    mark = tf._tree_end(doc)
+    assert tf._made_since(doc, mark) == []
+    doc.names[1:1] = ["Boss1", "Hole1"]
+    assert tf._made_since(doc, mark) == ["Boss1", "Hole1"]
 
 
 def test_a_refused_edit_gives_up_the_access_to_the_definition(fake):

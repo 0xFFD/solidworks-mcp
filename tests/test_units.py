@@ -204,6 +204,7 @@ def test_tools_registered_with_annotations():
     assert not (left_out := sorted(set(tools) - named)), f"say in design_guide('tools') what {left_out} are for"
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     assert f"{len(tools)} tools and one prompt" in readme
+    assert not (left_out := sorted(set(tools) - set(re.findall(r"\w+", readme)))), f"name {left_out} in the tool table of the README"
 
 
 def test_member_check_tool_needs_no_solidworks():

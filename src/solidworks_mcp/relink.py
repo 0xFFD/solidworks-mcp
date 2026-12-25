@@ -13,6 +13,7 @@ from typing import Any
 import pywintypes
 
 from . import geometry as g
+from . import pmi
 from .com import SW, doc_kind
 from .errors import SwError
 
@@ -53,6 +54,15 @@ def _wrong(doc: Any) -> dict[str, str]:
     return {f.Name: e for f in g.iter_features(doc) if (e := feature_error(f))}
 
 
+def _annotated(doc: Any) -> dict[str, tuple[str, bool]] | None:
+    """The datums, tolerances and finishes of the part by name: what each is, and whether it has lost what it was put on,
+    which the tree need not show. None when they cannot be read."""
+    try:
+        return {a.GetName(): (pmi.label(a), bool(a.IsDangling())) for a in pmi.annotations(doc)}
+    except (pywintypes.com_error, AttributeError):
+        return None
+
+
 def _exchange(doc: Any, feature: Any, path: Path) -> Any:
     """Give the import another file and read it. Returns the import, which can have a new name then."""
     data, number = _data(feature), feature.GetID()
@@ -89,7 +99,7 @@ def replace_file_of(name: str, path: Path, keep_broken: bool) -> dict:
         raise SwError(f"{' and '.join(users)} uses this part and is open. Close it first (close_document): the part has to be closed and opened again when the new file does not fit.")
     C = SW.C
     toggles = {C.swMultiCAD_Enable3DInterconnect: True, C.swImportNeutralAnalyticalConversion: True}
-    volume, wrong = _volume(doc), _wrong(doc)
+    volume, wrong, annotated = _volume(doc), _wrong(doc), _annotated(doc)
 
     def take_back(why: str) -> SwError:
         said = "The part was opened again as it was saved."
@@ -112,15 +122,25 @@ def replace_file_of(name: str, path: Path, keep_broken: bool) -> dict:
     if failed:
         raise take_back(failed)
     broken = [f"{n} ({e})" for n, e in _wrong(doc).items() if wrong.get(n) != e]
-    if broken and not keep_broken:
-        raise take_back(f"these features lose what they were built on, or fail: {', '.join(broken)}. keep_broken=true leaves the new file in place, for them to be repaired.")
+    now = _annotated(doc)
+    looked = annotated is not None and now is not None
+    loose = [what for n, (what, lost) in now.items() if lost and n in annotated and not annotated[n][1]] if looked else []
+    if (broken or loose) and not keep_broken:
+        why = [f"these features lose what they were built on, or fail: {', '.join(broken)}."] if broken else []
+        why += [f"these annotations lose the face they were put on: {', '.join(loose)}."] if loose else []
+        raise take_back(f"{' '.join(why)} keep_broken=true leaves the new file in place, for them to be repaired.")
     after = _volume(doc)
     out: dict[str, Any] = {"feature": feature.Name, "was_file": str(was), "file": str(path), "volume_before_mm3": volume, "volume_after_mm3": after}
     with contextlib.suppress(SwError):
         out["size_mm"] = bounding_box()["size"]
-    if broken:
-        out["broken"] = broken
-    notes = ["The part is not saved yet. Features that found their faces again can still sit elsewhere than meant: look at it, then save it, or close it without saving to go back."]
+    if broken or loose:
+        out["broken"] = broken + [f"{what}: lost its face" for what in loose]
+    notes = ["The part is not saved yet. Features, datums and tolerances that found their faces again can still sit elsewhere than meant: look at it, then save it, or close it "
+             "without saving to go back."]
+    if not looked:
+        notes.append("Whether its datums and tolerances still have their faces could not be read: look at each.")
+    elif gone := [what for n, (what, _) in annotated.items() if n not in now]:  # no fault by itself: a file can bring annotations of its own, and its next revision others
+        notes.append(f"No longer in the part: {', '.join(gone)}. Put those that were yours on their faces again (add_datum, add_geometric_tolerance, add_surface_finish).")
     if after == volume:
         notes.insert(0, "The volume is the same as before, so check that the new file differs at all.")
     if len(names := doc.GetConfigurationNames() or ()) > 1:

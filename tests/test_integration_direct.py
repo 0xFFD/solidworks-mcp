@@ -177,6 +177,142 @@ def test_fillets_and_pockets_of_an_import_become_features(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_offsets_end_up_where_they_were_to_go(tmp_path: Path):
+    """On an imported plate a flat end, a bore, a boss and the cone of a countersink are offset along their outward normals; the
+    check of where they are finds nothing wrong, and says so by saying nothing."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await block(c, 120, 80, 20)
+        await c.call("hole", size="Ø6.6", fastener="drill", positions=[[-40, 20, -20]])
+        await c.call("hole", size="M5", kind="countersink", positions=[[0, 20, -20]], diameter=6, head_diameter=12, head_angle=90)
+        await outline(c, {"type": "circle", "center": [30, 20, 10], "radius": 8}, on="face@30,20,0", coords="model")
+        await c.call("extrude", depth=10)
+        await imported(c)
+        try:
+            v = await volume(c)
+            for face, by, more in (("face@60,10,0", 2, 2 * 80 * 20), ("face@-36.7,10,-20", -0.5, cyl(6.6, 20) - cyl(7.6, 20)), ("face@38,25,10", 1, cyl(18, 10) - cyl(16, 10))):
+                out = await c.call("move_faces", faces=[face], distance=by)
+                assert out["volume_mm3"] - v == pytest.approx(more, abs=0.02) and "note" not in out and out["dimensions"] == [f"D1@{out['feature']}"], face
+                v = out["volume_mm3"]
+            # the cone goes 0.5 into the material: with 45 degrees Ø12 becomes 12 + 2 * 0.5 * sqrt 2, down to the same bore
+            wide = 12 + math.sqrt(2)
+            cone = lambda d: math.pi / 12 * (d * d + 6 * d + 36) * (d - 6) / 2 - cyl(6, (d - 6) / 2)  # noqa: E731
+            out = await c.call("move_faces", faces=["face@4.5,18.5,-20"], distance=-0.5)
+            assert out["volume_mm3"] - v == pytest.approx(cone(12) - cone(wide), abs=0.02) and "note" not in out
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_holes_and_windows_of_one_wall_stay_in_it(tmp_path: Path):
+    """Holes with end='up_to_next' go through one wall of an open box only. Back from a STEP file they and a window become features
+    that do so too, and the holes in line through two lugs become one feature for each lug, which widens that lug alone."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await block(c, 80, 60, 30)
+        await outline(c, {"type": "rectangle", "corner1": [-30, 30, -20], "corner2": [30, 30, 20]}, on="face@0,30,0", coords="model")
+        v = (await c.call("extrude", cut=True, depth=25))["volume_mm3"]
+        wall = {"cone": math.pi / 12 * (144 + 72 + 36) * 3 + cyl(6, 7), "head": cyl(11, 6.4) + cyl(6.6, 3.6), "drill": cyl(6.6, 10), "tap": cyl(5, 10)}
+        for less, x, args in (("head", 0, {"size": "M6", "kind": "counterbore"}), ("drill", -20, {"size": "Ø6.6", "fastener": "drill"}), ("tap", 12, {"size": "M6", "kind": "tapped"}),
+                              ("cone", 24, {"size": "M5", "kind": "countersink", "diameter": 6, "head_diameter": 12, "head_angle": 90})):
+            out = await c.call("hole", positions=[[x, 18, 30]], end="up_to_next", **args)
+            assert out["volume_mm3"] - v == pytest.approx(-wall[less], abs=0.02), less  # through the far wall as well it would be more
+            v = out["volume_mm3"]
+        await outline(c, {"type": "rectangle", "corner1": [40, 10, -8], "corner2": [40, 20, 8]}, on="face@40,15,0", coords="model")
+        out = await c.call("extrude", cut=True, end="up_to_next")
+        assert out["volume_mm3"] - v == pytest.approx(-16 * 10 * 10, abs=0.02)
+        await imported(c)
+        try:
+            v = await volume(c)
+            out = await c.call("convert_to_features", faces=["face@35,15,8"], what="pockets")
+            (row,) = out["converted"]
+            assert "through" in row["was"] and row["dimensions"] == {} and "no dimensions of its own" in row["note"] and "move_faces" in row["note"]
+            out = await c.call("convert_to_features", faces=["face@3.3,18,22", "face@-16.7,18,25", "face@27,18,22"], what="holes")
+            assert [r["was"].split(" hole")[0] for r in out["converted"]] == ["counterbore", "plain", "countersink"] and "skipped" not in out and not [r for r in out["converted"] if "note" in r]
+            out = await c.call("convert_to_features", faces=["face@14.5,18,25"], what="holes", thread="M6")
+            assert "note" not in out["converted"][0] and await volume(c) == pytest.approx(v, abs=0.05)
+            hole = await c.call("hole", size="Ø6.6", fastener="drill", positions=[[-20, 10, 30]], end="up_to_next")
+            wider = await c.call("edit_feature", feature=hole["feature"], size="Ø8", standard="iso", fastener="drill")  # still through this wall only
+            assert wider["volume_mm3"] - hole["volume_mm3"] == pytest.approx(cyl(6.6, 10) - cyl(8, 10), abs=0.02)
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        await block(c, 40, 40, 40)
+        await outline(c, {"type": "rectangle", "corner1": [-10, 40, -20], "corner2": [10, 40, 20]}, on="face@15,40,0", coords="model")
+        await c.call("extrude", cut=True, depth=30)
+        await outline(c, {"type": "circle", "center": [20, 25, 0], "radius": 4}, on="face@20,35,0", coords="model")
+        await c.call("extrude", cut=True, end="through_all")
+        await imported(c)
+        try:
+            v = await volume(c)
+            out = await c.call("convert_to_features", faces=["face@15,29,0", "face@-15,29,0"], what="holes")
+            assert [r["count"] for r in out["converted"]] == [1, 1] and await volume(c) == pytest.approx(v, abs=0.02)
+            for n, row in enumerate(out["converted"], 1):
+                assert "note" not in row
+                await c.call("set_dimensions", values={next(k for k, d in row["dimensions"].items() if d == 8): 10})
+                assert await volume(c) - v == pytest.approx(-n * (cyl(10, 10) - cyl(8, 10)), abs=0.02)
+            assert not [f for f in (await c.call("list_features"))["features"] if f.get("error")]
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
+def test_floors_under_points_and_grooves(tmp_path: Path):
+    """What is left under the point of a drill, a V groove and the corners of a square pocket in a round bar, before and after a STEP
+    file, in which the cones come in halves."""
+
+    async def body(c: Session):
+        only = {"corner_depth_r": 1000, "hole_depth_d": 1000}
+
+        async def thin(limit: float) -> list[tuple[float, str]]:
+            machined = await c.call("dfm_check", process="machined", limits={**only, "wall": limit})
+            printed = await c.call("dfm_check", process="printed", limits={"overhang_deg": 0, "wall": limit})
+            rows = [sorted((f["value"], f["at"]) for f in out["findings"] if f["rule"] == "wall") for out in (machined, printed)]
+            assert rows[0] == rows[1] and "wall" not in machined.get("incomplete", []) and printed["ok"] is (rows[1] == [])
+            return rows[0]
+
+        await c.call("new_document", kind="part")
+        await block(c, 60, 40, 20)
+        await c.call("hole", size="Ø10", fastener="drill", positions=[[0, 20, 0]], depth=16.6)
+        left = 20 - 16.6 - 5 / math.tan(math.radians(59))
+        try:
+            for from_step in (False, True):
+                if from_step:
+                    await imported(c)
+                ((value, at),) = await thin(1.0)
+                assert value == pytest.approx(left, abs=2e-3) and [float(x) for x in at.removeprefix("face@").split(",")] == pytest.approx([0, left, 0], abs=2e-3)
+                assert await thin(0.3) == []
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 60, 40, 20)
+            await outline(c, {"type": "polyline", "closed": True, "points": [[-19.6, 20, 20], [19.6, 20, 20], [0, 0.4, 20]]}, on="face@0,10,20", coords="model")
+            await c.call("extrude", cut=True, end="through_all")
+            ((value, at),) = await thin(1.0)
+            assert value == pytest.approx(0.4, abs=2e-3) and at.startswith("edge@0,0.4,")
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "circle", "center": [0, 0], "radius": 10})
+            await c.call("extrude", depth=20)
+            await outline(c, {"type": "rectangle", "corner1": [-6.5, 20, -6.5], "corner2": [6.5, 20, 6.5]}, on="face@0,20,0", coords="model")
+            await c.call("extrude", cut=True, depth=10)
+            assert [value for value, _ in await thin(1.0)] == pytest.approx([10 - 6.5 * math.sqrt(2)] * 4, abs=2e-3)
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
 def test_thin_walls_and_what_no_tool_reaches(tmp_path: Path):
     """Walls of 1.5 and 10 and a floor of 2 round a pocket, measured by rays; the undercut of a closed T-slot; a hole square to a
     slope, which takes a set-up of its own."""

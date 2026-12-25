@@ -916,6 +916,8 @@ def _print_readings(body: Any, up: Vec, limit: float) -> tuple[list[Reading], fl
 
 _MOST_RAYS = 20000  # in one check: SolidWorks takes about half a millisecond for each
 _FACING = math.cos(math.radians(30))  # how squarely the far side of a wall has to look back; less is an edge or a corner
+_AHEAD = math.cos(math.radians(60))  # the same, seen from the bottom of a groove; less is where the groove runs out over an outer edge
+_SAME = 1 - 1e-6  # cosine: one direction
 
 
 class _Skin:
@@ -947,6 +949,30 @@ class _Skin:
                 return i, n
         return None
 
+    def normal(self, i: int, p: Vec) -> Vec:
+        """The outward normal of a face at a point on it."""
+        f, surf, _, plane, _ = self.rows[i]
+        return plane[0] if plane else [(-c if f.FaceInSurfaceSense() else c) for c in list(surf.EvaluateAtPoint(*p))[:3]]
+
+    def into(self, i: int, p: Vec, along: Vec) -> Vec | None:
+        """The direction from a point of an edge into a face beside it, square to the edge; None when that cannot be told."""
+        d = _unit(_cross(self.normal(i, p), along))
+        lies = [math.dist(q := _on(p, d, s), list(self.rows[i][0].GetClosestPointOn(*q))[:3]) < 2e-6 for s in (1e-5, -1e-5)]
+        return None if lies[0] == lies[1] else d if lies[0] else [-c for c in d]
+
+
+@dataclass
+class Root:
+    """A place where the outside reaches furthest into the material, which the spots beside it miss: the point of a drilled hole, or
+    one along an inside edge (the bottom of a groove, the corner of a pocket)."""
+
+    of: int  # which point or edge
+    at: Vec  # metres
+    way: Vec  # on into the material
+    flanks: dict[int, Vec]  # the faces that meet there and their normals; none is told for the cone of a drill
+    ref: Face | Edge
+    what: str
+
 
 @dataclass
 class Wall:
@@ -956,21 +982,153 @@ class Wall:
     spot: Spot
     far: int  # the face on the other side
     out: Vec  # where the ray came out, metres
+    root: Root | None = None  # it was measured from there
+
+
+def _exits(doc: Any, body: Any, skin: _Skin, base: list[Vec], ways: list[Vec]) -> dict[int, tuple[float, Vec, int, Vec]]:
+    """Where rays into the material come out of it first: how far on (m), the point, the face there and its normal."""
+    first: dict[int, tuple[float, Vec]] = {}
+    for n, p in _hits(doc, [body], [_on(b, w, _LIFT) for b, w in zip(base, ways)], ways):
+        t = _dot(_sub(p, base[n]), ways[n])
+        if t > _LIFT and (n not in first or t < first[n][0]):
+            first[n] = t, p
+    return {n: (t, p, *there) for n, (t, p) in sorted(first.items()) if (there := skin.at(p, ways[n]))}
 
 
 def _behind(doc: Any, body: Any, skin: _Skin, spots: list[Spot]) -> list[Wall]:
     ways = [[-c for c in s.normal] for s in spots]
-    first: dict[int, tuple[float, Vec]] = {}
-    for n, p in _hits(doc, [body], [_on(s.at, w, _LIFT) for s, w in zip(spots, ways)], ways):
-        t = _dot(_sub(p, spots[n].at), ways[n])
-        if t > _LIFT and (n not in first or t < first[n][0]):
-            first[n] = t, p
-    return [Wall(t * 1000, spots[n], there[0], p) for n, (t, p) in sorted(first.items())
-            if (there := skin.at(p, ways[n])) and _dot(there[1], ways[n]) > _FACING]
+    return [Wall(t * 1000, spots[n], far, p) for n, (t, p, far, normal) in _exits(doc, body, skin, [s.at for s in spots], ways).items() if _dot(normal, ways[n]) > _FACING]
+
+
+def _tips(skin: _Skin) -> list[Root]:
+    """The points of drilled holes. A countersink, or a point that has come through, ends in a circle and has none."""
+    out: list[Root] = []
+    for i, (f, surf, box, plane, axis) in enumerate(skin.rows):
+        if plane or axis or not surf.IsCone() or not f.FaceInSurfaceSense():
+            continue
+        p = list(surf.ConeParams)  # a point of the axis, its direction, the radius there and half the angle
+        ends = (_on(p[:3], p[3:6], s * p[6] / math.tan(p[7])) for s in (1, -1))
+        tip = next((q for q in ends if math.dist(q, list(f.GetClosestPointOn(*q))[:3]) < 1e-6), None)
+        if tip is None or any(math.dist(tip, r.at) < 1e-6 for r in out):  # an import has its cones in halves
+            continue
+        wall = list(f.GetClosestPointOn(*((a + b) / 2 for a, b in zip(box, box[3:]))))[:3]
+        way = p[3:6] if _dot(_sub(tip, wall), p[3:6]) > 0 else [-c for c in p[3:6]]
+        out.append(Root(len(out), tip, way, {i: [0.0, 0.0, 0.0]}, Face("other", [], point=_mm(tip)), "wall under the point of a hole"))
+    return out
+
+
+def _along_edge(e: Edge, apart: float) -> list[tuple[Vec, Vec]]:
+    """Points of an edge (mm) not much more than so far apart, with its direction there; also close to both ends, as a groove can run out."""
+    long = sum(math.dist(a, b) for a, b in itertools.pairwise(e.points))
+    n = min(24, max(1, math.ceil(long / apart)))
+    if long < _NEAR:
+        return []
+    if e.kind == "line":
+        a, way = e.points[0], _unit(_sub(e.points[-1], e.points[0]))
+        inset = min(0.05, long / 4)
+        return [(_on(a, way, inset + (long - 2 * inset) * k / n), way) for k in range(n + 1)]
+    inner = range(1, len(e.points) - 1)  # between them a curved edge is not where its chords are
+    return [(e.points[k], _unit(_sub(e.points[k + 1], e.points[k - 1]))) for k in _some(list(inner), n + 1)]
+
+
+def _some(items: list, most: int) -> list:
+    """At most so many of them, spread evenly from the first to the last; the middle one when it is one."""
+    if len(items) <= most:
+        return items
+    return [items[len(items) // 2]] if most == 1 else [items[round(k * (len(items) - 1) / (most - 1))] for k in range(most)]
+
+
+def _met(skin: _Skin, e: Edge, sides: tuple[int, int], normals: tuple[Vec, Vec], way: Vec) -> bool:
+    """Whether anything can lie behind a straight inside edge that the two flat faces beside it do not measure themselves, as a face
+    square behind one of them is. So there are no rays from the inside edges of a part whose faces are all square to each other."""
+    a, along = e.points[0], _unit(_sub(e.points[-1], e.points[0]))
+    long, beside = math.dist(e.points[0], e.points[-1]), _cross(along, way)
+    for k, (_, _, box, plane, _) in enumerate(skin.rows):
+        if k in sides or plane and (_dot(plane[0], way) <= _AHEAD or any(-_dot(n, plane[0]) > _SAME for n in normals)):
+            continue
+        middle = _sub([(lo + hi) * 500 for lo, hi in zip(box, box[3:])], a)
+        half = [(hi - lo) * 500 for lo, hi in zip(box, box[3:])]
+        at = lambda d, middle=middle, half=half: (_dot(middle, d), sum(h * abs(c) for h, c in zip(half, d)))
+        (t, dt), (s, ds), (w, dw) = at(along), at(beside), at(way)
+        if t + dt > 0 and t - dt < long and abs(s) < ds + _NEAR and w + dw > 0:
+            return True
+    return False
+
+
+def _inside_edges(skin: _Skin, faces: list[Face], apart: float) -> list[tuple[tuple[int, int], list[tuple[Vec, Vec]]]]:
+    """The edges where two flat or conical faces meet in an inside corner with something behind it that neither of them measures: the
+    faces, and points along the edge with its direction (mm). The longest first."""
+    found = []
+    for i, f in enumerate(faces):
+        for e in f.edges():
+            if e.sides[0] != i or (j := e.beside(i)) is None or {f.kind, faces[j].kind} - {"plane", "cone"} or not (places := _along_edge(e, apart)):
+                continue
+            p, along = places[len(places) // 2]
+            p = [c / 1000 for c in p]
+            n, m = skin.normal(i, p), skin.normal(j, p)
+            if not -_SAME < _dot(n, m) < 0.985:  # a cut without width, or nearly one face
+                continue
+            way = _unit([-a - b for a, b in zip(n, m)])
+            if e.kind == "line" and f.kind == faces[j].kind == "plane" and not _met(skin, e, (i, j), (n, m), way):
+                continue
+            if (d := skin.into(i, p, along)) is not None and _dot(d, m) > 0:  # along one face away from the other: an inside corner
+                found.append(((i, j), places))
+    return sorted(found, key=lambda x: -len(x[1]))
+
+
+def _roots(skin: _Skin, faces: list[Face], apart: float, most: int) -> tuple[list[Root], int]:
+    """At most so many roots of a body, and how many points of holes and inside edges have none then."""
+    tips, edges = _tips(skin), _inside_edges(skin, faces, apart)
+    out = tips[:most]
+    kept = edges[:most - len(out)]
+    for n, ((i, j), places) in enumerate(kept, len(out)):
+        for p, _ in _some(places, (most - len(tips)) // len(kept)):
+            at = [c / 1000 for c in p]
+            flanks = {k: skin.normal(k, at) for k in (i, j)}
+            out.append(Root(n, at, _unit([-sum(c) for c in zip(*flanks.values())]), flanks, Edge("line", [p, p]), "wall behind an inside edge"))
+    return out, len(tips) + len(edges) - min(most, len(tips)) - len(kept)
+
+
+def _behind_roots(doc: Any, body: Any, skin: _Skin, roots: list[Root]) -> tuple[list[Wall], list[Root], int]:
+    """The material behind each root, one root of every point or edge where no ray came out at all, and the rays that took."""
+    found = _exits(doc, body, skin, [r.at for r in roots], [r.way for r in roots])
+    aslant = [n for n, (_, _, _, normal) in found.items() if _dot(normal, roots[n].way) < _SAME]
+    for k, there in _exits(doc, body, skin, [roots[n].at for n in aslant], [found[n][3] for n in aslant]).items():
+        if there[0] < found[aslant[k]][0]:  # a far side that leans is nearer square across to it
+            found[aslant[k]] = there
+    walls = []
+    for n, (t, p, far, normal) in found.items():
+        r = roots[n]
+        back = {i: -_dot(m, normal) for i, m in r.flanks.items()}
+        if isinstance(r.ref, Edge) and (_dot(normal, r.way) <= _AHEAD or max(back.values()) > _SAME):  # no wall, or as thick all along that flank
+            continue
+        # one wall is one finding: with the readings of the flank that faces it, or of the cone; what none faces is a wall of its own
+        side = max(back, key=back.__getitem__)
+        own = isinstance(r.ref, Edge) and back[side] <= _FACING
+        walls.append(Wall(t * 1000, Spot(-1 - r.of if own else side, r.at, [-c for c in r.way], 0.0), far, p, r))
+    out = {roots[n].of for n in found}
+    lost = {r.of: r for r in roots if r.of not in out}
+    return walls, list(lost.values()), len(roots) + len(aslant)
+
+
+def _at_roots(doc: Any, body: Any, skin: _Skin, spots: list[Spot], faces: list[Face] | None, most: int, gaps: list[tuple[str, tuple[str, ...]]], rules: tuple[str, ...]) -> tuple[list[Wall], int]:
+    """The walls that are thinnest under the point of a hole or behind an inside edge, by at most two rays from `most` places."""
+    if faces is None:  # reading the edges takes time; with faces that are all flat and along the axes there is nothing to find
+        flat = list({tuple(round(abs(c), 9) for c in plane[0]) for *_, plane, _ in skin.rows if plane})
+        square = all(plane for *_, plane, _ in skin.rows) and all(max(n) > _SAME for n in flat)
+        faces = [] if square else _read(body)
+    apart = 1000 * math.sqrt(sum(s.area for s in spots) / max(1, len(spots)))
+    roots, dark = _roots(skin, faces, apart, most)
+    walls, lost, used = _behind_roots(doc, body, skin, roots) if roots else ([], [], 0)
+    if lost:
+        gaps.append((f"{body.Name}: what is left behind {len(lost)} point(s) of holes or inside edges, 0.01 mm or less if anything: {_places([r.ref for r in lost])}", rules))
+    if dark:
+        gaps.append((f"{body.Name}: walls behind {dark} points of holes and inside edges, because the check stops at {_MOST_RAYS} rays; check bodies one by one", rules))
+    return walls, used
 
 
 def _wall_readings(walls: list[Wall], limit: float) -> list[Reading]:
-    """The thinnest place between each two faces."""
+    """The thinnest place between each two faces, and behind each inside edge that has a wall of its own."""
     thinnest: dict[tuple[int, int], Wall] = {}
     for w in walls:
         pair = (min(w.spot.face, w.far), max(w.spot.face, w.far))
@@ -979,7 +1137,8 @@ def _wall_readings(walls: list[Wall], limit: float) -> list[Reading]:
     out = []
     for w in thinnest.values():
         a, b = _mm(w.spot.at), _mm(w.out)
-        out.append(Reading("wall", w.thick, limit, [(x + y) / 2 for x, y in zip(a, b)], Face("other", [], point=a), f"wall, through to {_point(Face('other', [], point=b))}"))
+        ref, what = (w.root.ref, w.root.what) if w.root else (Face("other", [], point=a), "wall")
+        out.append(Reading("wall", w.thick, limit, [(x + y) / 2 for x, y in zip(a, b)], ref, f"{what}, through to {_point(Face('other', [], point=b))}"))
     return out
 
 
@@ -1117,21 +1276,24 @@ def _looked_at(doc: Any, body: Any, rays: _Rays, most: int, each: int, gaps: lis
     return _Skin(faces), spots
 
 
-def _by_rays(doc: Any, bodies: list[Any], wall: float | None, reach: bool, gaps: list[tuple[str, tuple[str, ...]]]) -> tuple[list[Reading], dict[str, Any], list[tuple[str, float, float]]]:
+def _by_rays(doc: Any, bodies: list[Any], wall: float | None, reach: bool, gaps: list[tuple[str, tuple[str, ...]]],
+             read: list[list[Face]] | None = None) -> tuple[list[Reading], dict[str, Any], list[tuple[str, float, float]]]:
     """Walls and reach of machined and printed bodies: the readings, what goes into the result, and the faces that no tool gets to
-    as (reference, mm2, share of the face)."""
+    as (reference, mm2, share of the face). `read` are the faces and edges of the bodies where they have been read already."""
     rays, found, shut, out = _Rays(), [], [], {}
     rules = (*(("wall",) if wall is not None else ()), *(("reach",) if reach else ()))
     for n, b in enumerate(bodies):
         most = rays.left // (len(bodies) - n)
+        kept = most // 20 if wall is not None else 0  # for the points of holes and the inside edges
         # a spot asks in five of the six directions along the axes at most; one more is for the slanted ones
-        skin, spots = _looked_at(doc, b, rays, most, (wall is not None) + 6 * reach, gaps, rules)
+        skin, spots = _looked_at(doc, b, rays, most - kept, (wall is not None) + 6 * reach, gaps, rules)
         spent = 0
         if wall is not None:
             walls = _behind(doc, b, skin, spots)
-            spent = len(spots)
             rays.faced += sum(w.spot.area for w in walls) * 1e6
-            found += _wall_readings(walls, wall)
+            more, took = _at_roots(doc, b, skin, spots, read[n] if read else None, kept // 2, gaps, ("wall",))
+            spent = len(spots) + took
+            found += _wall_readings(walls + more, wall)
         if reach:
             views, took, whole = _views(doc, b, skin, spots, most - spent)
             spent += took
@@ -1278,8 +1440,8 @@ def dfm_check(
     """Check a part for manufacture against limits you can set: sheet metal (holes near bends and edges, small holes, short
     flanges, tight bend radii, blank size), machined (inside corners too tight for their depth, deep holes; with limits={'wall': 1.0} thin
     walls and floors, with reach=true undercuts), 3D printed (overhangs, thin walls) or moulded (undercuts and draft as draft_check
-    finds them, thin and thick walls). Walls and reach are looked at from points spread over the faces, which takes up to some 20 s: `sampled` says how far
-    apart they are, and something smaller can be missed. Every finding gives the rule and its source, the measured value, the limit and a face or edge to go to;
+    finds them, thin and thick walls). Walls and reach are looked at from points spread over the faces, and walls from the points of drilled holes and the
+    bottoms of grooves as well, which takes up to some 20 s: `sampled` says how far apart they are, and something smaller can be missed. Every finding gives the rule and its source, the measured value, the limit and a face or edge to go to;
     'not_checked' says what was not looked at. The model is not changed (stock and gauge_table flatten a sheet metal part and
     fold it again). 'ok' is true only when nothing fails and every rule could be applied wherever it belongs: 'incomplete' names
     the rules that could not, and 'not_checked' begins with the places and the reasons."""
@@ -1421,14 +1583,16 @@ def _check_machined(doc: Any, bodies: list[Any], wanted: dict, given: dict | Non
     found: list[Reading] = []
     missed: Missed = []
     gaps: list[tuple[str, tuple[str, ...]]] = []
+    read = []
     for b in bodies:
         faces = _read(b)
+        read.append(faces)
         corners = list(_corner_readings(faces, wanted["corner_depth_r"], missed))
         holes = list(_drill_readings(faces, _face_area, wanted["hole_depth_d"], missed))
         missed += _shut_in(faces, [r.ref for r in corners + holes], wanted["corner_depth_r"])
         found += corners + holes
         gaps += _alone(faces, b.Name, {k: v for k, v in wanted.items() if k != "wall"})
-    walled, rayed, shut = _by_rays(doc, bodies, wanted["wall"], reach, gaps) if reach or wanted["wall"] is not None else ([], {}, [])
+    walled, rayed, shut = _by_rays(doc, bodies, wanted["wall"], reach, gaps, read) if reach or wanted["wall"] is not None else ([], {}, [])
     out = _report("machined", found + walled, wanted, given, {}) | rayed
     if reach:
         out["checked"]["reach"] = {"measured": out["sampled"]["points"], "limit": 0, "source": "geometry"}
@@ -1459,8 +1623,12 @@ def _check_machined(doc: Any, bodies: list[Any], wanted: dict, given: dict | Non
 
 
 def _seen_from(sampled: dict[str, Any]) -> str:
-    return (f" Walls and reach were looked at from {sampled['points']} points about {sampled['points_apart_mm']:g} mm apart: something smaller can be missed, and a wall that "
+    text = (f" Walls and reach were looked at from {sampled['points']} points about {sampled['points_apart_mm']:g} mm apart: something smaller can be missed, and a wall that "
             "tapers can be a little thinner between them.")
+    if "share_with_a_wall_behind" in sampled:
+        text += (" The points of drilled holes and sharp inside edges (bottoms of grooves, corners of pockets) were looked at besides. Elsewhere a far side that leans "
+                 "more than 30 degrees counts as an edge, not as a wall.")
+    return text
 
 
 def _check_moulded(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, pull: str | None) -> dict[str, Any]:
@@ -1473,7 +1641,9 @@ def _check_moulded(doc: Any, bodies: list[Any], wanted: dict, given: dict | None
     walls = _behind(doc, b, skin, spots)
     rays.took(len(spots))
     rays.faced = sum(w.spot.area for w in walls) * 1e6
-    found = _wall_readings(walls, wanted["wall"] or 0.0)
+    more, used = _at_roots(doc, b, skin, spots, None, 100, gaps, ("wall",) if wanted["wall"] else ())  # few, as the thickest wall takes 800 at a time
+    rays.took(used)
+    found = _wall_readings(walls + more, wanted["wall"] or 0.0)
     if usual := _usual(walls):
         thick, used = _thickest(doc, b, walls, usual * wanted["wall_ratio"], rays.left)
         rays.took(used)

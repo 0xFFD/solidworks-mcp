@@ -133,6 +133,96 @@ def test_motion_range_clearance_gears_and_a_push(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_motion_range_counts_whole_turns(tmp_path: Path):
+    """A partner geared 1:12 makes a whole turn in each of the twelve default steps, as does nearly a screw with a lead of 4 mm whose
+    nut goes 40 mm; the study of a partner geared 1:16, a whole turn between two poses, says that it cannot tell."""
+
+    async def body(c: Session):
+        await part(c, "shaft.sldprt", [circle(10)], 20)
+        await part(c, "rotor.sldprt", [circle(40), circle(10)], 5)
+        await part(c, "nut.sldprt", [rectangle((-15, -15), (15, 15)), circle(8)], 10, "plane:Top")
+        await part(c, "jackscrew.sldprt", [circle(8)], 60, "plane:Top")
+        await c.call("new_document", kind="assembly")
+        try:
+            for i, x in ((1, 100), (2, 160)):
+                await c.call("insert_component", path="shaft.sldprt", position=[x, 0, 0], fix=True)
+                await c.call("insert_component", path="rotor.sldprt", position=[x, 0, 0])
+                await c.call("add_mate", type="concentric", refs=[f"face@rotor-{i}/{x + 5},0,2.5", f"face@shaft-{i}/{x + 5},0,10"])
+                await c.call("add_mate", type="coincident", refs=[f"plane:rotor-{i}/Front", "plane:Front"])
+            wheels = ["face@rotor-1/120,0,2.5", "face@rotor-2/180,0,2.5"]
+            gear = (await c.call("add_mate", type="gear", refs=wheels, ratio=[48, 4]))["mate"]
+            await c.call("insert_component", path="nut.sldprt", position=[0, 0, 0])
+            await c.call("insert_component", path="jackscrew.sldprt", position=[0, 0, 0])
+            for plane in ("Front", "Right"):
+                await c.call("add_mate", type="coincident", refs=[f"plane:nut-1/{plane}", f"plane:{plane}"])
+            thread = ["face@nut-1/0,5,4", "face@jackscrew-1/0,30,-4"]
+            await c.call("add_mate", type="concentric", refs=thread)
+            await c.call("add_mate", type="coincident", refs=["plane:jackscrew-1/Top", "plane:Top"])
+            await c.call("add_mate", type="screw", refs=thread, distance=4)
+            start = await places(c)
+            geared = await c.call("motion_range", drive={"component": "rotor-1", "about": "face@shaft-1/105,0,15", "to": 360})
+            assert max(map(abs, geared["travel"]["rotor-2"]["turned_deg"])) == pytest.approx(4320, abs=0.5), geared
+            assert [abs(s["components"]["rotor-2"]["per_deg"]["deg"]) for s in geared["steps"]] == pytest.approx([12] * 13, abs=0.01) and not {"warning", "jumps", "blocked_at"} & geared.keys(), geared
+            lifted = await c.call("motion_range", drive={"component": "nut-1", "along": "y", "to": 40})
+            assert max(map(abs, lifted["travel"]["jackscrew-1"]["turned_deg"])) == pytest.approx(3600, abs=0.5), lifted
+            assert [abs(s["components"]["jackscrew-1"]["per_mm"]["deg"]) for s in lifted["steps"]] == pytest.approx([90] * 13, abs=0.05) and not {"warning", "jumps", "blocked_at"} & lifted.keys(), lifted
+            assert same_places(start, await places(c))
+            await c.call("feature_action", features=[gear], action="delete")
+            await c.call("add_mate", type="gear", refs=wheels, ratio=[64, 4])
+            study = await c.call("motion_study", motors=[{"face": wheels[0], "rpm": 60}])
+            assert study["turned_note"].startswith("rotor-2 (about 360 deg from one to the next) turns too fast to count") and "motor_note" not in study, study
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_motion_range_past_a_dead_centre_in_small_steps(tmp_path: Path):
+    """From exactly 180 or 0 deg an angle mate opens either way: the arm goes on, however short the steps are, or it is said that it does not."""
+
+    async def body(c: Session):
+        await part(c, "arm.sldprt", [{"type": "slot", "start": [0, 0], "end": [30, 0], "width": 6}], 5)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="arm.sldprt")
+            await c.call("add_mate", type="coincident", refs=["point:arm-1/Origin", "point:Origin"])
+            await c.call("add_mate", type="coincident", refs=["plane:arm-1/Front", "plane:Front"])
+            lead = (await c.call("add_mate", type="angle", refs=["plane:arm-1/Top", "plane:Top"], angle=175))["mate"]
+            start = await places(c)
+            for values in ([175, 178, 179.9, 179.95, 180, 180.05, 180.1, 180.2, 182, 185], [5, 2, 0.05, 0, -0.05, -0.1, -0.2, -2, -5]):
+                out = await c.call("motion_range", drive={"mate": lead, "values": values})
+                turned = [s["components"]["arm-1"]["turned_deg"] for s in out["steps"]]
+                assert [abs(t) for t in turned] == pytest.approx([abs(v - 175) for v in values], abs=0.01), out
+                assert not {"blocked_at", "jumps", "warning"} & out.keys() and same_places(start, await places(c)), out
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_motion_range_adds_up_the_overlaps_of_a_pair(tmp_path: Path):
+    """A bar 2 mm deep in both lugs of a bracket, 10 x 10 mm each: 400 mm3 for the pair, in one item of SolidWorks or in two."""
+
+    async def body(c: Session):
+        await part(c, "bracket.sldprt", [{"type": "polyline", "closed": True, "points": [[0, 0], [60, 0], [60, 20], [50, 20], [50, 10], [10, 10], [10, 20], [0, 20]]}], 10)
+        await part(c, "bar.sldprt", [rectangle((0, 0), (60, 5))], 10)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="bracket.sldprt", fix=True)
+            await c.call("insert_component", path="bar.sldprt", position=[0, 18, 0])
+            for plane in ("Front", "Right"):
+                await c.call("add_mate", type="coincident", refs=[f"plane:bar-1/{plane}", f"plane:{plane}"])
+            items = (await c.call("interference_check"))["items"]
+            assert sum(i["volume_mm3"] for i in items) == pytest.approx(400, abs=0.1) and len(items) in (1, 2), items
+            out = await c.call("motion_range", drive={"component": "bar-1", "along": "y", "to": 12, "steps": 3}, interference=True)
+            assert [(r["components"], r["at"], r["from"], r["also_at_the_start"]) for r in out["interferences"]] == [(["bar-1", "bracket-1"], 0, 0, True)], (items, out)
+            assert out["interferences"][0]["volume_mm3"] == pytest.approx(400, abs=0.1) and ["interferences" in s for s in out["steps"]] == [True, False, False, False], (items, out)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
 async def on_origin(c: Session) -> None:
     """Tie what the open sketch has at 0,0 to the origin, a point at a time: indices change with every edit."""
     here = lambda points: [p["i"] for p in points if math.hypot(*p["at"][:2]) < 1e-6]
@@ -221,6 +311,34 @@ def test_stack_measured_in_an_assembly(tmp_path: Path):
         for name, depth, size in (("a.sldprt", thick, 12), ("b.sldprt", thin, 8)):
             await c.call("open_document", path=name)
             assert size in [d["value"] for f in (await c.call("dimensions"))["dimensions"].values() for d in f if d["name"].startswith(depth)]
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_stack_puts_a_part_back_that_was_pushed_along(tmp_path: Path):
+    """A slide kept 1 to 5 mm above a plate that moves by 0.2 mm: at the upper limit the plate pushes it along, and both places
+    satisfy the mates when the plate is back."""
+
+    async def body(c: Session):
+        await part(c, "floor.sldprt", [rectangle((0, 0), (40, 40))], 5)
+        await c.call("new_document", kind="assembly")
+        try:
+            for i, z in ((1, 0), (2, 15), (3, 21)):
+                await c.call("insert_component", path="floor.sldprt", position=[0, 0, z], fix=i == 1)
+                for plane in ("Top", "Right") if i > 1 else ():
+                    await c.call("add_mate", type="coincident", refs=[f"plane:floor-{i}/{plane}", f"plane:{plane}"])
+            height = f"D1@{(await c.call('add_mate', type='distance', refs=['face@floor-2/20,20,15', 'face@floor-1/20,20,5'], distance=10))['mate']}"
+            await c.call("add_mate", type="limit_distance", refs=["face@floor-3/20,20,21", "face@floor-2/20,20,20"], distance=1, minimum=1, maximum=5)
+            start = await places(c)
+            assert start["floor-3"][0][2] == pytest.approx(21, abs=1e-6), start
+            moved = [{"dimension": height, "plus": 0.2, "minus": 0.2}]
+            out = await c.call("tolerance_stack", contributors=moved, result={"between": ["face@floor-1/20,20,5", "face@floor-2/20,20,15"]})
+            assert out["nominal"] == 10 and out["worst_case_measured"] == pytest.approx([9.8, 10.2], abs=1e-5) and out["restored"] is True and "warning" not in out, out
+            assert same_places(start, await places(c)), (start, await places(c))
+            why = await c.fails("tolerance_stack", contributors=moved, result={"between": ["face@floor-1/20,20,5", "face@floor-3/20,20,21"]})
+            assert "depends on where floor-3 stands" in why and "Hold it with a mate" in why and same_places(start, await places(c)), why
+        finally:
             await c.call("close_document")
 
     run(tmp_path, body)

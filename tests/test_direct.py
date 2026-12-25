@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import pywintypes
-from test_features import FakeSW
+from test_features import FakeSW, Tree, refuses
 from test_recognize import Block, polygon, rounded
 
 from solidworks_mcp import geometry
@@ -57,14 +57,30 @@ def test_turning_goes_by_the_right_hand_rule():
     assert tf._same_surface(BORE, tf._swung(BORE, [0.01, 0, 0], [0, 1, 0], 1.0))  # a bore about its own axis
 
 
+def test_an_offset_goes_along_the_outward_normal(monkeypatch):
+    monkeypatch.setattr(tf, "SW", FakeSW())
+    to = lambda surface, by, face=None: tf._offset(face, surface, by)
+    assert to(PLANE, 0.003)[1] == [pytest.approx([0, 0.023, 0])]
+    assert to(BORE, 0.0005)[3] == pytest.approx([0.0025, 1]) and to(BORE, -0.001)[3] == pytest.approx([0.004, 1])  # out of the material is into the hole
+    assert to(("cylinder", *BORE[1:3], [0.005, 0.0]), 0.002)[3] == pytest.approx([0.007, 0]) and to(("cylinder", *BORE[1:3], [0.005, 0.0]), -0.005) is None
+    assert to(("torus", [[0.0, 0.0, 0.0]], [0.0, 1.0, 0.0], [0.01, 0.002, 0.0]), 0.001)[3] == pytest.approx([0.01, 0.003, 0])
+    for hollow, y in ((0.0, 0.002), (1.0, -0.002)):  # its angle stays, so the tip of one of 60 degrees moves by 1 / sin 30
+        kind, (tip,), d, sizes = to(("cone", [[0.0, 0.0, 0.0]], [0.0, 1.0, 0.0], [math.radians(30), hollow]), 0.001)
+        assert tip == pytest.approx([0, y, 0]) and sizes == [math.radians(30), hollow]
+    free = lambda flipped, n: SimpleNamespace(GetSurface=lambda: SimpleNamespace(EvaluateAtPoint=lambda *p: n), FaceInSurfaceSense=lambda: flipped)
+    skin = ("other", [[0.01, 0.0, 0.0]], [], [])
+    assert to(skin, 0.002, free(False, [1.0, 0.0, 0.0, 0, 0]))[1] == [pytest.approx([0.012, 0, 0])] and to(skin, 0.002, free(True, [1.0, 0.0, 0.0]))[1] == [pytest.approx([0.008, 0, 0])]
+    assert to(skin, 0.002, free(False, None)) is None
+
+
 class Wall:
     """A flat end face at x = 60 that stands on the edge at its foot."""
 
     def __init__(self, tilt=0.0):
-        self.tilt = tilt
+        self.tilt, self.out = tilt, 0.0
 
     def GetSurface(self):
-        return SimpleNamespace(IsPlane=lambda: True, PlaneParams=[0, 0, 0, 0.06, 0.0, 0.0])
+        return SimpleNamespace(IsPlane=lambda: True, PlaneParams=[0, 0, 0, 0.06 + self.out, 0.0, 0.0])
 
     @property
     def Normal(self):
@@ -73,14 +89,15 @@ class Wall:
 
 @pytest.fixture
 def plate(monkeypatch):
-    """A part of one wall and a SolidWorks that turns it by `way(reverse, angle)`; what was made and undone is counted."""
+    """A part of one wall and a SolidWorks that turns it by `way(reverse, angle)` and offsets it by `offset(distance)`; what was
+    made and undone is counted."""
 
-    def install(way, bodies=(1, 1)):
+    def install(way=lambda reverse, angle: 0.0, bodies=(1, 1), offset=lambda by: 0.0, rebuild="ok"):
         wall, log = Wall(), SimpleNamespace(made=[], undone=0)
 
-        def insert(kind, reverse, angle, distance, translation, rotation, end, offset):
+        def insert(kind, reverse, angle, distance, translation, rotation, end, _):
             log.made.append((kind, reverse, translation))
-            wall.tilt = way(reverse, angle)
+            wall.tilt, wall.out = way(reverse, angle), offset(-distance if reverse else distance)
             return "feature"
 
         doc = SimpleNamespace(ClearSelection2=lambda all_: None, FeatureManager=SimpleNamespace(InsertMoveFace3=insert))
@@ -96,7 +113,7 @@ def plate(monkeypatch):
 
             def __exit__(self, kind, *rest):
                 if kind:
-                    wall.tilt, log.undone = 0.0, log.undone + 1
+                    wall.tilt, wall.out, log.undone = 0.0, 0.0, log.undone + 1
 
         monkeypatch.setattr(tf, "_or_nothing", OrNothing)
         monkeypatch.setattr(tf, "_faces_from", lambda doc, refs: [wall])
@@ -105,7 +122,7 @@ def plate(monkeypatch):
         monkeypatch.setattr(tf, "_volume", lambda doc: 100.0)
         monkeypatch.setattr(tf, "_axis_line", lambda doc, ref: (None, [0.06, 0.0, 0.0], [0.0, 0.0, 1.0]))
         monkeypatch.setattr(tf, "_doubles", list)
-        monkeypatch.setattr(tf, "result", lambda doc, feat, what, hint="": {"ok": True, "feature": "Move Face1", "rebuild": "ok", "volume_mm3": 90.0})
+        monkeypatch.setattr(tf, "result", lambda doc, feat, what, hint="": {"ok": True, "feature": "Move Face1", "rebuild": rebuild, "volume_mm3": 90.0})
         monkeypatch.setattr(geometry, "faces", lambda doc: [wall])
         monkeypatch.setattr(geometry, "bodies", lambda doc, *a: [None] * bodies[bool(log.made)])
         monkeypatch.setattr(geometry, "select", lambda doc, ref, mark=0: None)
@@ -141,6 +158,20 @@ def test_a_move_that_did_not_happen_is_no_success(plate):
         tf.move_faces(["face@60,10,0"], about="edge@60,0,0", angle=5)
 
 
+def test_an_offset_is_checked_like_any_other_move(plate):
+    log = plate(offset=lambda by: by)
+    out = tf.move_faces(["face@60,10,0"], distance=-2)
+    assert log.made == [("swMoveFaceTypeOffset", True, None)] and log.undone == 0
+    assert out["moved_faces"] == 1 and out["dimensions"] == ["D1@Move Face1"] and "note" not in out
+    for says, broken in (("1 of the 1 faces did not end up where they were to go", {"offset": lambda by: 0.0}), ("the feature has an error 48", {"offset": lambda by: by, "rebuild": "error 48"})):
+        log = plate(**broken)
+        with pytest.raises(SwError, match=f"made the offset, but {says}, so it was removed again"):
+            tf.move_faces(["face@60,10,0"], distance=-2)
+        assert log.undone == 1
+    log = plate(offset=lambda by: by, bodies=(1, 2))  # a slot widened until it parts the plate can be meant
+    assert "in 2 solid bodies now instead of 1; delete Move Face1" in tf.move_faces(["face@60,10,0"], distance=-2)["note"] and log.undone == 0
+
+
 def test_faces_that_slide_within_themselves_are_refused(plate):
     log = plate(lambda reverse, angle: angle)
     with pytest.raises(SwError, match="slide within themselves"):
@@ -159,11 +190,65 @@ def test_faces_that_slide_within_themselves_are_refused(plate):
     ({"size": "M6", "diameter": 7.3, "fit": "loose"}, "does not go with fit"),
     ({"size": "M6", "kind": "counterbore", "diameter": 7, "head_diameter": 7}, "must be wider"),
     ({"size": "M6", "kind": "counterbore", "depth": 6, "head_depth": 6}, "as deep as the hole"),
+    ({"size": "M6", "depth": 6, "end": "up_to_next"}, "depth says where the hole ends"),
 ])
 def test_hole_refuses_sizes_that_do_not_go_together(monkeypatch, args, says):
     monkeypatch.setattr(tf, "SW", FakeSW())
     with pytest.raises(SwError, match=says):
         tf.hole(positions=[[0, 0, 0]], **args)
+
+
+@pytest.fixture
+def wizard(monkeypatch):
+    """A Hole Wizard that drills with a wall of this diameter, to this end instead of the one asked for, and `tells` the diameter
+    beforehand or not."""
+
+    def install(wall=6.6, end=None, tells=True):
+        doc = Tree("Boss1")
+        data = SimpleNamespace(EndCondition=None)
+        bore = SimpleNamespace(IsCylinder=lambda: True, IsCone=lambda: False, CylinderParams=[0.0] * 6 + [wall / 2000])
+        feat = SimpleNamespace(Name="Hole1", GetDefinition=lambda: data, GetFaces=lambda: [SimpleNamespace(GetSurface=lambda: bore)])
+
+        def initialize(kind, standard, fastener, size, asked):
+            data.EndCondition = end or asked
+            if tells:
+                data.HoleDiameter = float(size[1:]) / 1000
+
+        def created(*args):
+            doc.names.append("Hole1")
+            if len(args) > 1:
+                data.EndCondition, data.thread = end or args[4], args[15]
+            return feat
+
+        data.InitializeHole = initialize
+        doc.FeatureManager = SimpleNamespace(CreateDefinition=lambda kind: data, CreateFeature=created, HoleWizard5=created)
+        face = SimpleNamespace(GetClosestPointOn=lambda *p: p, GetSurface=lambda: SimpleNamespace(IsPlane=lambda: True))
+        monkeypatch.setattr(tf, "SW", FakeSW(doc))
+        monkeypatch.setattr(geometry, "resolve", lambda doc, ref: SimpleNamespace(kind="face", obj=face, select=lambda *a, **k: None))
+        monkeypatch.setattr(tf, "_placement_sketch", lambda feat: (None, SimpleNamespace(Is3D=lambda: False)))
+        monkeypatch.setattr(tf, "_place_on_plane", lambda *a: None)
+        monkeypatch.setattr(tf, "const_name", lambda prefix, value: value)
+        monkeypatch.setattr(tf, "result", lambda doc, feat, what: {"feature": feat.Name})
+        return SimpleNamespace(doc=doc, data=data)
+
+    return install
+
+
+def test_a_hole_that_is_to_stop_at_the_next_face_does(wizard):
+    for tells in (True, False):  # SolidWorks need not know the size of a hole with this end before it is made
+        w = wizard(tells=tells)
+        assert tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")["feature"] == "Hole1" and w.data.EndCondition == "swEndCondUpToNext"
+    w = wizard()
+    tf.hole("Ø6.6", [[0, 0, 0]])
+    assert w.data.EndCondition == "swEndCondThroughAll"
+    w = wizard(wall=5)
+    tf.hole("M6", [[0, 0, 0]], kind="tapped", end="up_to_next")
+    assert (w.data.EndCondition, w.data.thread) == ("swEndCondUpToNext", "swEndThreadTypeTHROUGH_NEXT")
+    for says, other in (("another end .swEndCondThroughAll. than the next face", {"end": "swEndCondThroughAll"}), ("made walls of Ø6.5 instead of Ø6.6", {"wall": 6.5, "tells": False})):
+        w = wizard(**other)
+        with pytest.raises(SwError, match=says):
+            tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")
+        assert w.doc.names == ["Boss1"]
 
 
 def test_a_hole_is_measured_by_its_walls(monkeypatch):
@@ -183,10 +268,11 @@ def test_a_hole_is_measured_by_its_walls(monkeypatch):
 @pytest.fixture
 def imported(monkeypatch):
     """A block whose faces belong to no feature, with a SolidWorks that writes down what it is told. `volumes` are those of the
-    part after each feature that is made, 1000 when nothing is said; face i is found at face@i,0,0."""
+    part after each feature that is made, 1000 when nothing is said; face i is found at face@i,0,0. Features in `stuck` cannot be
+    deleted. `behind` are the places (m) where the rays from the far end of a through hole meet the part again."""
 
-    def install(b, volumes=(), native=()):
-        log, left, undone = [], list(volumes), []
+    def install(b, volumes=(), native=(), stuck=(), behind=()):
+        log, left, undone, doc = [], list(volumes), [], Tree("Imported1", stuck=stuck)
         for i, f in enumerate(b.faces):
             owner = SimpleNamespace(Name="Hole1", GetTypeName2=lambda: "HoleWzd") if i in native else None
             f.obj = SimpleNamespace(i=i, GetFeature=lambda owner=owner: owner)
@@ -195,21 +281,33 @@ def imported(monkeypatch):
         def tool(name, **answer):
             def call(*args, **more):
                 log.append((name, *args, more))
-                if name in ("hole", "extrude", "fillet", "chamfer"):
-                    state["volume"] = left.pop(0) if left else 1000.0
+                if name == "finish_sketch":
+                    doc.names.append(answer["sketch"])
+                if name in ("hole", "extrude", "fillet", "chamfer", "delete_faces"):
+                    if "sketch" in more:  # the cut takes its sketch in, and along when it is deleted
+                        if more["sketch"] not in doc.names:
+                            raise SwError(f"No feature named '{more['sketch']}'.")
+                        doc.names.remove(more["sketch"])
+                    if name != "delete_faces":
+                        state["volume"] = left.pop(0) if left else 1000.0
+                    doc.names.append(f"{name.capitalize()}{len(log)}")
                 return {"feature": f"{name.capitalize()}{len(log)}", **answer}
             return call
 
         @contextlib.contextmanager
         def or_nothing(doc):
             try:
-                yield
-            except SwError:
+                with tf._or_nothing(doc):
+                    yield
+            except Exception:
                 undone.append(len(log))
                 state["volume"] = 1000.0
                 raise
 
-        monkeypatch.setattr(tc, "SW", FakeSW(SimpleNamespace()))
+        sw = FakeSW(doc)
+        monkeypatch.setattr(tc, "SW", sw)
+        monkeypatch.setattr(tf, "SW", sw)
+        monkeypatch.setattr(tc, "_hits", lambda doc, bodies, base, ways: iter(behind))
         monkeypatch.setattr(tc.tr, "_read", lambda bodies, xf: (b.faces, b.edges))
         monkeypatch.setattr(tc.g, "bodies", lambda doc: [1])
         monkeypatch.setattr(tc.g, "face_info", lambda obj, i: {"point": [float(obj.i), 0.0, 0.0]})
@@ -224,7 +322,7 @@ def imported(monkeypatch):
         for name, answer in {"hole": {}, "extrude": {}, "fillet": {}, "chamfer": {}, "delete_faces": {"volume_change_mm3": 700.0}, "start_sketch": {}, "sketch": {},
                              "modify_sketch": {}, "finish_sketch": {"sketch": "Sketch9"}}.items():
             monkeypatch.setattr(tc, name, tool(name, **answer))
-        return SimpleNamespace(log=log, undone=undone, calls=lambda *names: [c for c in log if c[0] in names])
+        return SimpleNamespace(log=log, undone=undone, calls=lambda *names: [c for c in log if c[0] in names], tree=doc, sw=sw)
 
     return install
 
@@ -277,6 +375,71 @@ def test_an_error_of_solidworks_does_not_hide_what_was_converted_before_it(impor
     out = tc.convert_to_features([f"face@{one[0]},0,0", f"face@{two[0]},0,0"], "holes")
     assert [r["was"] for r in out["converted"]] == ["plain hole Ø6.6, through"] and len(sw.calls("delete_faces")) == 2
     assert out["skipped"][0]["why"].startswith("plain hole Ø8, through: SolidWorks COM error 0x80020009")
+
+
+def two_bores():
+    b = Block()
+    return b, [f"face@{b.hole(x, 0, (20, r), (0, r))[0]},0,0" for x, r in ((0, 3.3), (40, 4), (-40, 5))]
+
+
+def test_what_cannot_be_undone_stops_the_conversion_and_is_named(imported, monkeypatch):
+    b, refs = two_bores()
+    sw = imported(b, [990] * 9, stuck=("Delete_faces1",))
+    with pytest.raises(SwError, match=r"^Nothing was converted\. The part is not as it was: .*Delete_faces1 is still in the tree\. Take that away with feature_action") as e:
+        tc.convert_to_features(refs, "holes")
+    assert "the part is as it was" not in str(e.value) and str(e.value).count("not tried, as the part is not as it was") == 2
+    assert len(sw.calls("delete_faces")) == 1 and sw.tree.names == ["Imported1", "Delete_faces1"]
+    # one is converted already: that is told, and the trouble before it; an error of SolidWorks itself is no different
+    sw = imported(b, stuck=("Delete_faces3",))
+    good = tc.hole
+    monkeypatch.setattr(tc, "hole", lambda size, *args, **more: good(size, *args, **more) if size == "Ø6.6" else refuses(-2147352567)())
+    out = tc.convert_to_features(refs, "holes")
+    assert next(iter(out)) == "warning" and "Delete_faces3 is still in the tree" in out["warning"] and "not_converted" not in out
+    assert [r["features"] for r in out["converted"]] == [["Hole2"]] and [s["face"] for s in out["skipped"]] == refs[1:] and len(sw.calls("delete_faces")) == 2
+
+
+def test_a_solidworks_that_is_gone_is_no_skipped_hole(imported, monkeypatch):
+    b, refs = two_bores()
+    sw = imported(b)
+    monkeypatch.setattr(tc, "delete_faces", refuses(-2147023174))
+    sw.sw.session = lambda: None
+    with pytest.raises(pywintypes.com_error):
+        tc.convert_to_features(refs, "holes")
+
+
+def test_a_changed_volume_is_not_as_it_was(imported):
+    sw = imported(Block())
+    mark = tf._tree_end(sw.tree)
+    assert tc._not_undone(sw.tree, mark, 1000.005, SwError("")) == "" and tc._not_undone(sw.tree, mark, 1300.0, SwError("")) == "its volume is 1000 mm3 instead of 1300"
+    sw.tree.GetFeatureCount = refuses(-2147417846)
+    assert tc._not_undone(sw.tree, mark, 1000.0, tf.LeftBehind(SwError("no."), "part of it")) == "part of it is still in the tree"
+
+
+def test_a_hole_with_more_of_the_part_behind_it_stops_at_the_next_face(imported):
+    b = Block()
+    bore, m6 = b.hole(0, 0, (20, 3.3), (0, 3.3)), b.hole(40, 0, (20, 5.5), (13.6, 5.5), (13.6, 3.3), (0, 3.3))
+    lug = [(0, [0.0, -0.01, 0.0]), (0, [0.0, -0.02, 0.0])]
+    sw = imported(b, behind=lug)
+    out = tc.convert_to_features([f"face@{bore[0]},0,0", f"face@{m6[0]},0,0"], "holes")
+    assert [c[-1] for c in sw.calls("hole")] == [{"end": "up_to_next"}, {"kind": "counterbore", "end": "up_to_next"}] and not any("note" in r for r in out["converted"])
+    # where no way stops there, through all is right in shape when the lug behind has its opening already; that is said
+    sw = imported(b, [990, 990, 990, 1000], behind=lug)
+    (row,) = tc.convert_to_features([f"face@{bore[0]},0,0"], "holes")["converted"]
+    assert [c[-1].get("end") for c in sw.calls("hole", "extrude")] == ["up_to_next"] * 3 + [None] and "runs on through the opening behind it" in row["note"]
+    sw = imported(b, behind=lug[:1])  # beside a slanted exit a ray leaves the wall of the hole itself
+    tc.convert_to_features([f"face@{bore[0]},0,0"], "holes")
+    assert sw.calls("hole")[0][-1] == {}
+
+
+def test_what_lies_behind_a_hole_is_found_by_rays(monkeypatch):
+    # two lugs of 10, 20 apart, and an opening of 6 x 6 through both
+    clevis = lambda x, y, z: (x < 10 or x > 30) and not (abs(y) < 3 and abs(z) < 3)
+    for solid, more in ((clevis, True), (lambda x, y, z: x < 10 and clevis(x, y, z), False)):
+        body = Cells((0, 10, 30, 40), (-20, -3, 3, 20), (-20, -3, 3, 20), solid)
+        for name, stand_in in (("_doubles", list), ("_dispatches", list)):
+            monkeypatch.setattr(ts, name, stand_in)
+        monkeypatch.setattr(tc.g, "bodies", lambda doc, body=body: [body])
+        assert tc._goes_on(body, {"at": [0.0, 0.0, 0.0], "direction": [1.0, 0.0, 0.0], "depth": 10.0, "diameter": 6.0}) is more
 
 
 def test_flat_bottoms_broken_edges_and_threads(imported):
@@ -360,6 +523,8 @@ def test_fillets_round_a_mouth_and_a_floor(imported, halves):
     sw = imported(b)
     assert "its edge is rounded" in str(pytest.raises(SwError, tc.convert_to_features, [f"face@{w[0]},0,0"], "holes").value)
     assert "it is no fillet" in str(pytest.raises(SwError, tc.convert_to_features, [f"face@{w[0]},0,0"], "fillets").value) and sw.log == []
+    for faces in (mouth, foot):
+        assert "rounded edge or floor of a hole" in str(pytest.raises(SwError, tc.convert_to_features, [f"face@{faces[0]},0,0"], "fillets").value) and sw.log == []
 
 
 def test_a_fillet_is_tried_without_what_it_runs_on_to(imported):
@@ -382,7 +547,10 @@ def test_a_pocket_is_sketched_before_its_faces_go(imported):
     (op,) = sw.calls("modify_sketch")[0][-1]["operations"]
     assert op["op"] == "convert" and len(op["refs"]) == 8 and "edge@-40.000000,20.000000,-10.000000" in op["refs"]
     assert len(sw.calls("delete_faces")[0][1]) == 9
-    assert [c[-1] for c in sw.calls("extrude")] == [{"sketch": "Sketch9", "cut": True, **end} for end in ({"depth": 8}, {"end": "through_all"}, {"end": "up_to_next"})]
+    assert [c[-1] for c in sw.calls("extrude")] == [{"sketch": "Sketch9", "cut": True, **end} for end in ({"depth": 8}, {"end": "up_to_next"}, {"end": "through_all"})]
+    # the undone cut took its sketch along: it is drawn again on the edges that are back, before the faces go once more
+    assert [c[0] for c in sw.log[5:]] == ["start_sketch", "modify_sketch", "finish_sketch", "delete_faces", "extrude"] * 2 and len(sw.tree.names) == 5
+    assert ["only its depth has" in r["note"] and "move_faces" in r["note"] for r in out["converted"]] == [True, False] and "no dimensions of its own" in out["converted"][1]["note"]
     assert [r["was"] for r in out["converted"]] == ["pocket 40 x 20 R3, 8 deep", "pocket 24 x 14, through"] and out["not_converted"] == {"pockets": 2}  # nothing changes in this block
     with pytest.raises(SwError, match="belongs to no pocket"):
         tc.convert_to_features([f"face@{b.top},0,0"], "pockets")
@@ -412,16 +580,24 @@ class Cells:
                     corner = lambda a, b, c=c, k=k, s=s, u=u, v=v: [self.grid[n][c[n] + {k: s, u: a, v: b}[n]] / 1000 for n in range(3)]
                     p, q, r, t = corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)
                     sides.setdefault((k, s, p[k]), []).extend([[p, q, r], [p, r, t]])
-        self.faces = [self.face(k, s, at, tris) for (k, s, at), tris in sides.items()]
+        self.faces = [self.face("Plane", tris, [(2 * s - 1.0) * (n == k) for n in range(3)]) for (k, s, _), tris in sides.items()]
 
     @staticmethod
-    def face(k, s, at, tris):
+    def face(kind, tris, normal=None, closest=None, params=None, **surface):
+        """A face of these triangles (m); a hollow one when it is round."""
         points = [p for t in tris for p in t]
-        normal = [(2 * s - 1.0) * (n == k) for n in range(3)]
+        is_ = {f"Is{n}": lambda n=n: n == kind for n in ("Plane", "Cylinder", "Cone")}
+        surf = SimpleNamespace(**is_, **{f"{kind}Params": params or [*normal, *points[0]]}, **surface)
         return SimpleNamespace(
-            Normal=normal, GetArea=lambda: sum(ts._area(t) for t in tris), GetTessTriangles=lambda _: [c for p in points for c in p], FaceInSurfaceSense=lambda: False,
-            GetBox=[f(p[n] for p in points) for f in (min, max) for n in range(3)],
-            GetSurface=lambda: SimpleNamespace(IsPlane=lambda: True, IsCylinder=lambda: False, PlaneParams=[*normal, *(at * (n == k) for n in range(3))]))
+            Normal=normal, GetArea=lambda: sum(ts._area(t) for t in tris), GetTessTriangles=lambda _: [c for p in points for c in p], FaceInSurfaceSense=lambda: kind != "Plane",
+            GetBox=[f(p[n] for p in points) for f in (min, max) for n in range(3)], GetClosestPointOn=closest, GetSurface=lambda: surf)
+
+    def inside(self, p):
+        return all(v[0] < c < v[-1] for c, v in zip(p, self.grid)) and self.solid(*p)
+
+    def cuts(self, p, d):
+        """How far on a ray can go in or out (mm)."""
+        return {(x - c) / w for c, w, v in zip(p, d, self.grid) if abs(w) > 1e-12 for x in v}
 
     def GetFaces(self):  # noqa: N802
         return self.faces
@@ -431,11 +607,10 @@ class Cells:
 
     def RayIntersections(self, bodies, points, ways, *_):  # noqa: N802
         self.found = []
-        inside = lambda p: all(v[0] < c < v[-1] for c, v in zip(p, self.grid)) and self.solid(*p)
         for n in range(len(points) // 3):
             p, d = [1000 * c for c in points[3 * n:3 * n + 3]], ways[3 * n:3 * n + 3]
-            at = sorted({0.0, 1e4} | {t for c, w, v in zip(p, d, self.grid) if abs(w) > 1e-12 for x in v if (t := (x - c) / w) > 1e-9})
-            full = [inside([c + w * (a + b) / 2 for c, w in zip(p, d)]) for a, b in itertools.pairwise(at)]
+            at = sorted({0.0, 1e4} | {t for t in self.cuts(p, d) if t > 1e-9})
+            full = [self.inside([c + w * (a + b) / 2 for c, w in zip(p, d)]) for a, b in itertools.pairwise(at)]
             for t, a, b in zip(at[1:], full, full[1:]):
                 if a != b:
                     self.found += [0, n, 1, *((c + w * t) / 1000 for c, w in zip(p, d))]
@@ -443,6 +618,118 @@ class Cells:
 
     def GetRayIntersectionsPoints(self):  # noqa: N802
         return self.found
+
+
+class Drilled(Cells):
+    """A plate of 60 x 40 x 20 with a hole of 10 from above that ends in a point, `left` mm above the bottom; below 0 it has come
+    through. The cone can be in halves, as in an import."""
+
+    def __init__(self, left, point=118, halves=1):
+        self.left, self.half, self.rays, self.Extension = left, math.radians(point / 2), 0, self
+        self.foot, slope, n = left + 5 / math.tan(self.half), math.tan(self.half), 36
+        self.grid = (-30, 30), (0, self.foot, 20), (-20, 20)
+        low = max(0.0, left)
+        self.solid = lambda x, y, z: math.hypot(x, z) > (5 if y > self.foot else (y - left) * slope)
+        ring = lambda k, r, y: [r * math.cos(math.tau * k / n) / 1000, y / 1000, r * math.sin(math.tau * k / n) / 1000]
+        quad = lambda a, b, c, d: [[a, b, c], [a, c, d]]
+        box = lambda s, k: [[(v if i != k else abs(v) * s) / 1000 for i, v in enumerate(p)] for p in ((-30, 0, -20), (30, 0, -20), (30, 0, 20), (-30, 0, 20))]
+        wall = lambda x, z, dx, dz: quad(*([a / 1000, b / 1000, c / 1000] for a, b, c in ((x - dx, 0, z - dz), (x + dx, 0, z + dz), (x + dx, 20, z + dz), (x - dx, 20, z - dz))))
+
+        def rim(k):  # where the ray from the axis leaves the plate
+            c, s = math.cos(math.tau * k / n), math.sin(math.tau * k / n)
+            t = min(30 / max(abs(c), 1e-9), 20 / max(abs(s), 1e-9))
+            return [t * c / 1000, 0.02, t * s / 1000]
+
+        def on_cone(x, y, z):
+            r, (c, s) = math.hypot(x, z), (math.cos(self.half), math.sin(self.half))
+            q = min(max(r * s + (y - left / 1000) * c, (low - left) / 1000 / c), 0.005 / s)
+            u, w = (x / r, z / r) if r > 1e-12 else (1.0, 0.0)
+            return [u * q * s, left / 1000 + q * c, w * q * s, 0.0, 0.0]
+
+        def out_of_cone(x, y, z):
+            r = math.hypot(x, z)
+            return [math.cos(self.half) * x / r, -math.sin(self.half), math.cos(self.half) * z / r]
+
+        sector = [quad(ring(k, 5, self.foot), ring(k + 1, 5, self.foot), ring(k + 1, (low - left) * slope, low), ring(k, (low - left) * slope, low)) for k in range(n)]
+        cone = [0.0, self.foot / 1000, 0.0, 0.0, -1.0, 0.0, 0.005, self.half]
+        self.faces = [
+            self.face("Plane", quad(*box(1, 1)), [0.0, -1.0, 0.0]), self.face("Plane", [t for k in range(n) for t in quad(ring(k, 5, 20), ring(k + 1, 5, 20), rim(k + 1), rim(k))], [0.0, 1.0, 0.0]),
+            *(self.face("Plane", wall(30 * s, 0, 0, 20), [float(s), 0.0, 0.0]) for s in (1, -1)), *(self.face("Plane", wall(0, 20 * s, 30, 0), [0.0, 0.0, float(s)]) for s in (1, -1)),
+            self.face("Cylinder", [t for k in range(n) for t in quad(ring(k, 5, 20), ring(k + 1, 5, 20), ring(k + 1, 5, self.foot), ring(k, 5, self.foot))], params=[0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.005]),
+            *(self.face("Cone", [t for s in sector[h * n // halves:(h + 1) * n // halves] for t in s], closest=on_cone, params=cone, EvaluateAtPoint=out_of_cone) for h in range(halves))]
+
+    def cuts(self, p, d):
+        out, h = super().cuts(p, d), p[1] - self.left
+        for k, off in ((0.0, 25.0), (math.tan(self.half) ** 2, 0.0)):  # x2 + z2 = k (y - tip)2 + off
+            a, b, c = d[0]**2 + d[2]**2 - k * d[1]**2, p[0] * d[0] + p[2] * d[2] - k * h * d[1], p[0]**2 + p[2]**2 - k * h * h - off
+            if abs(a) > 1e-12 and b * b >= a * c:
+                out |= {(-b + s * math.sqrt(b * b - a * c)) / a for s in (1, -1)}
+            elif abs(a) <= 1e-12 < abs(b):
+                out.add(-c / (2 * b))
+        return out
+
+
+class Prism(Cells):
+    """An outline in x and y (mm, counterclockwise), 60 long along z, that is seen whole from its first corner; with its edges."""
+
+    def __init__(self, *corners):
+        self.corners, self.rays, self.Extension = corners, 0, self
+        self.sides = [(a, b, (b[1] - a[1], a[0] - b[0]), math.dist(a, b)) for a, b in zip(corners, (*corners[1:], corners[0]))]
+        self.grid = *((min(c) - 1, max(c) + 1) for c in zip(*corners)), (-30, 30)
+        at = lambda p, z: [p[0] / 1000, p[1] / 1000, z / 1000]
+        self.faces = [self.face("Plane", [[at(a, -30), at(b, -30), at(b, 30)], [at(a, -30), at(b, 30), at(a, 30)]], [n[0] / long, n[1] / long, 0.0],
+                                closest=lambda x, y, z, a=a, b=b: [*self.near((1000 * x, 1000 * y), a, b), min(max(z, -0.03), 0.03)]) for a, b, n, long in self.sides]
+        self.faces += [self.face("Plane", [[at(corners[0], z), at(a, z), at(b, z)] for a, b in itertools.pairwise(corners[1:])], [0.0, 0.0, z / 30], closest=lambda *p, z=z: self.on_end(*p, z)) for z in (-30, 30)]
+
+    @staticmethod
+    def near(p, a, b):
+        t = min(max(sum((q - i) * (j - i) for q, i, j in zip(p, a, b)) / math.dist(a, b) ** 2, 0.0), 1.0)
+        return [(i + t * (j - i)) / 1000 for i, j in zip(a, b)]
+
+    def on_end(self, x, y, _, z):
+        p = 1000 * x, 1000 * y
+        return [*([x, y] if self.solid(*p, 0) else min((self.near(p, a, b) for a, b, *_ in self.sides), key=lambda q: math.dist(q, (x, y)))), z / 1000]
+
+    def solid(self, x, y, z):
+        return sum((a[1] > y) != (b[1] > y) and x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) for a, b, *_ in self.sides) % 2 == 1
+
+    def cuts(self, p, d):
+        flat = {((a[0] - p[0]) * n[0] + (a[1] - p[1]) * n[1]) / w for a, _, n, _ in self.sides if abs(w := d[0] * n[0] + d[1] * n[1]) > 1e-9}
+        return flat | super().cuts(p, d)
+
+    def read(self):
+        n = len(self.corners)
+        long = [dfm.Edge("line", [[*p, -30.0], [*p, 30.0]], sides=sorted({(k - 1) % n, k})) for k, p in enumerate(self.corners)]
+        ends = {z: [dfm.Edge("line", [[*a, z], [*b, z]], sides=[k, n + (z > 0)]) for k, (a, b, *_) in enumerate(self.sides)] for z in (-30.0, 30.0)}
+        faces = [dfm.Face("plane", [dfm.Loop(True, [long[k], ends[30.0][k], long[(k + 1) % n], ends[-30.0][k]])], way=f.Normal) for k, f in enumerate(self.faces[:n])]
+        return faces + [dfm.Face("plane", [dfm.Loop(True, ends[z])], way=[0.0, 0.0, z / 30]) for z in (-30.0, 30.0)]
+
+
+class Bar(Cells):
+    """A round bar of 20 with a square passage of 13 along it: 10 - 6.5 sqrt 2 thick behind its corners; beside its walls 3.5, and
+    10 cos 30 - 6.5 where the outside leans 30 degrees."""
+
+    def __init__(self):
+        self.rays, self.Extension, self.grid = 0, self, ((-6.5, 6.5), (-6.5, 6.5), (-30, 30))
+        self.corners = [(6.5, -6.5), (6.5, 6.5), (-6.5, 6.5), (-6.5, -6.5)]
+        at = lambda p, z: [p[0] / 1000, p[1] / 1000, z / 1000]
+        tube = lambda a, b: [[at(a, -30), at(b, -30), at(b, 30)], [at(a, -30), at(b, 30), at(a, 30)]]
+        ring = [(10 * math.cos(math.tau * k / 48), 10 * math.sin(math.tau * k / 48)) for k in range(49)]
+        self.faces = [self.face("Plane", tube(a, b), [-float(k == 0) + (k == 2), -float(k == 1) + (k == 3), 0.0],
+                                closest=lambda x, y, z, a=a, b=b: [*Prism.near((1000 * x, 1000 * y), a, b), z]) for k, (a, b) in enumerate(zip(self.corners, (*self.corners[1:], self.corners[0])))]
+        self.faces.append(self.face("Cylinder", [t for a, b in itertools.pairwise(ring) for t in tube(a, b)], params=[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.01]))
+        self.faces[-1].FaceInSurfaceSense = lambda: False
+
+    def inside(self, p):
+        return abs(p[2]) < 30 and math.hypot(*p[:2]) < 10 and max(abs(p[0]), abs(p[1])) > 6.5
+
+    def cuts(self, p, d):
+        a, b, c = d[0]**2 + d[1]**2, p[0] * d[0] + p[1] * d[1], p[0]**2 + p[1]**2 - 100
+        return super().cuts(p, d) | ({(-b + s * math.sqrt(b * b - a * c)) / a for s in (1, -1)} if a > 1e-12 and b * b >= a * c else set())
+
+    def read(self):
+        edges = [dfm.Edge("line", [[*p, -30.0], [*p, 30.0]], sides=sorted({(k - 1) % 4, k})) for k, p in enumerate(self.corners)]
+        return [dfm.Face("plane", [dfm.Loop(True, [edges[k], edges[(k + 1) % 4]])], way=f.Normal) for k, f in enumerate(self.faces[:4])] + [dfm.Face("cylinder", [])]
 
 
 @pytest.fixture
@@ -456,7 +743,7 @@ def check(monkeypatch):
         monkeypatch.setattr(ts, "_one_body", lambda doc, name: body)
         monkeypatch.setattr(dfm, "_chosen", lambda doc, name: [body])
         monkeypatch.setattr(dfm, "_material", lambda doc: None)
-        monkeypatch.setattr(dfm, "_read", lambda b: [])
+        monkeypatch.setattr(dfm, "_read", lambda b: b.read() if hasattr(b, "read") else [])
         monkeypatch.setattr(dfm, "_print_readings", lambda *_: ([], 100.0, 0))
         return dfm.dfm_check(process=process, **args)
 
@@ -487,6 +774,72 @@ def test_walls_are_measured_from_face_to_face(check):
     assert rows(check(body, "printed", limits={"wall": 1.8}), "wall") == [1.5, 1.5] and check(body, limits={"wall": 0})["ok"] is True
     out = check(pocketed())  # nothing is asked, nothing is cast
     assert "sampled" not in out and "wall" not in out["checked"] and "limits={'wall': 1.0}" in out["not_checked"][0]
+
+
+@pytest.mark.parametrize("point, halves", [(90, 1), (118, 1), (118, 2), (135, 1), (140, 1)])
+def test_a_floor_is_thinnest_under_the_point_of_a_drill(check, point, halves):
+    body = Drilled(0.4, point, halves)
+    for process in ("machined", "printed"):
+        out = check(body, process, limits={"wall": 1.0})
+        thin = out["findings"][0]
+        assert out["ok"] is False and (thin["value"], thin["at"]) == (0.4, "face@0,0.4,0") and thin["what"] == "wall under the point of a hole, through to face@0,0,0"
+        assert body.rays == out["sampled"]["rays"] == out["sampled"]["points"] + 1  # the ray from the point, once for both halves
+        body.rays = 0
+    assert check(Drilled(1.2, point, halves), limits={"wall": 1.0})["ok"] is True
+
+
+def test_a_drill_that_nearly_or_really_comes_through(check):
+    out = check(Drilled(0.005), limits={"wall": 1.0})  # less than a ray can tell
+    assert out["ok"] is False and out["incomplete"] == ["wall"] and "behind 1 point(s) of holes or inside edges, 0.01 mm or less if anything: face@0,0.005,0" in out["not_checked"][0]
+    open_ = Drilled(-1.0)
+    out = check(open_, limits={"wall": 1.0})
+    assert open_.rays == out["sampled"]["points"] and "incomplete" not in out
+
+
+def groove(left, angle, lean=0.0):
+    """A plate 20 thick with a V groove from above, down to `left` mm above a bottom that rises by `lean` degrees."""
+    wide = (20 - left) * math.tan(math.radians(angle / 2))
+    end, rise = wide + 6, (wide + 6) * math.tan(math.radians(lean))
+    return Prism((0, left), (-wide, 20), (-end, 20), (-end, -rise), (end, rise), (end, 20), (wide, 20))
+
+
+def test_walls_are_thinnest_behind_inside_edges(check):
+    for angle in (60, 90, 140):
+        body = groove(0.4, angle)
+        out = check(body, "printed", limits={"wall": 1.0})
+        thin = out["findings"][0]
+        assert out["ok"] is False and thin["value"] == 0.4 and thin["at"].startswith("edge@0,0.4,") and "wall behind an inside edge, through to face@0,0," in thin["what"]
+        assert out["sampled"]["points"] < body.rays == out["sampled"]["rays"] <= out["sampled"]["points"] + 25 and check(groove(1.2, angle), "printed", limits={"wall": 1.0})["ok"] is True
+    # square across to a bottom that leans it is less than straight down
+    assert check(groove(0.4, 90, 20), "printed", limits={"wall": 1.0})["findings"][0]["value"] == pytest.approx(0.4 * math.cos(math.radians(20)), abs=1e-3)
+    # an angle of 10 thick with 16 off its outer corner: from the inner corner to that it is (10 + 10 - 16) / sqrt 2
+    angle = Prism((10, 10), (10, 40), (0, 40), (0, 16), (16, 0), (40, 0), (40, 10))
+    assert rows(check(angle, "printed", limits={"wall": 3.0}), "wall") == [pytest.approx(4 / math.sqrt(2), abs=1e-3)]
+    # with the corner there both faces beside the inner edge measure what is behind it, and no ray is spent on that
+    whole = Prism((10, 10), (10, 40), (0, 40), (0, 0), (40, 0), (40, 10))
+    assert check(whole, "printed", limits={"wall": 11.0})["sampled"]["points"] == whole.rays
+
+
+def test_every_corner_of_a_passage_is_a_place_of_its_own(check):
+    left = round(10 - 6.5 * math.sqrt(2), 3)
+    assert rows(check(Bar(), "printed", limits={"wall": 1.0}), "wall") == [left] * 4
+    assert sorted(f["at"].rsplit(",", 1)[0] for f in check(Bar(), "printed", limits={"wall": 1.0})["findings"] if f["rule"] == "wall") == ["edge@-6.5,-6.5", "edge@-6.5,6.5", "edge@6.5,-6.5", "edge@6.5,6.5"]
+    *corners, a, b, c, d = rows(check(Bar(), "printed", limits={"wall": 3.6}), "wall")
+    assert corners == [left] * 4 and all(10 * math.cos(math.radians(30)) - 6.5 <= v < 2.5 for v in (a, b, c, d))
+
+
+def test_more_inside_edges_than_rays(check, monkeypatch):
+    body = groove(0.4, 90)
+    check(body, "printed", limits={"wall": 1.0})
+    skin = dfm._Skin(body.faces)
+    assert dfm._roots(skin, body.read(), 5.0, 0) == ([], 1)
+    ((root,), dark) = dfm._roots(skin, body.read(), 5.0, 1)  # one point is the middle
+    assert dark == 0 and root.at == pytest.approx([0, 0.0004, 0]) and root.way == pytest.approx([0, -1, 0])
+    assert [round(1000 * r.at[2], 2) for r in dfm._roots(skin, body.read(), 5.0, 3)[0]] == [-29.95, 0, 29.95]
+    few = dfm._Rays(left=39)
+    monkeypatch.setattr(dfm, "_Rays", lambda: few)
+    out = check(body, "printed", limits={"wall": 1.0})
+    assert out["incomplete"] == ["wall"] and any("walls behind 1 points of holes and inside edges" in text for text in out["not_checked"])
 
 
 def test_what_no_straight_tool_gets_to(check):

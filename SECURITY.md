@@ -31,7 +31,8 @@ What it does not do:
 - It is not a sandbox. SolidWorks itself runs with your Windows permissions, and documents you open
   can reference files outside the allowed folders.
 - It does not stop work on documents you opened yourself from other folders: they can be changed and
-  saved in place.
+  saved in place. Parts that are only loaded because an open assembly uses them are not stamped or saved
+  by a release of that assembly.
 - The audit log proves that the records in it are unchanged and in order. Someone with access to the
   file can still cut records off its end, or delete or rewrite it as a whole. `verify-audit` compares the
   log with the records noted in all release manifests, and `verify-release` compares issued files, their

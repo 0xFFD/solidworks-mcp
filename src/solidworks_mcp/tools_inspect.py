@@ -1026,8 +1026,15 @@ def _toleranced(dim: Any, where: str, read_tolerance: bool = True) -> tuple[floa
     return nominal, plus, minus, unit
 
 
-def _read_contributor(i: int, ct: dict[str, Any], holder: list, expression: str | None = None) -> tuple[dict[str, Any], tuple[float, float, float, float]]:
-    """A contributor as a row of the answer, and as nominal, plus, minus and sensitivity."""
+def check_unit(ct: dict[str, Any], label: str, unit: str, where: str) -> None:
+    """Refuse a unit that is not the one the contributor is read in: its limits would be taken for something else."""
+    if str(ct.get("unit", unit)).strip().lower() != unit.strip().lower():
+        raise SwError(f"{where}: {label} counts in {unit}, not '{ct['unit']}'; give its values in {unit} and leave unit out.")
+
+
+def _read_contributor(i: int, ct: dict[str, Any], holder: list, expression: str | None = None, into: str = "mm", measured: bool = False) -> tuple[dict[str, Any], tuple[float, float, float, float]]:
+    """A contributor as a row of the answer, and as nominal, plus, minus and sensitivity. `into` is the unit of the result,
+    `measured` says that this is taken from the model."""
     d = int(ct.get("direction", 1))
     if d not in (1, -1):
         raise SwError(f"contributors[{i}]: direction must be 1 or -1.")
@@ -1061,15 +1068,17 @@ def _read_contributor(i: int, ct: dict[str, Any], holder: list, expression: str 
         label = ct.get("name") or f"#{i + 1}"
     if plus < -minus:
         raise SwError(f"contributors[{i}]: the upper limit (plus {plus:g}) is below the lower one (minus {minus:g}).")
-    if str(ct.get("unit", unit)).strip().lower() != unit.strip().lower():
-        raise SwError(f"contributors[{i}]: {label} counts in {unit}, not '{ct['unit']}'; give its values in {unit} and leave unit out.")
-    if unit != "mm" and not expression and "sensitivity" not in ct:
-        raise SwError(f"contributors[{i}]: {label} is {'an angle' if unit == 'deg' else 'a ' + unit}, not a length: give its sensitivity "
-                      f"(mm of result per {unit}), or an expression that uses it.")
+    check_unit(ct, label, unit, f"contributors[{i}]")
+    if unit.strip().lower() != into and not expression and "sensitivity" not in ct:
+        names = {"deg": "an angle", "mm": "a length"}
+        bare = "nominal" in ct and "unit" not in ct
+        raise SwError(f"contributors[{i}]: {label} is {names.get(unit.strip().lower(), f'a {unit}')}, not {names[into]}: give {f'unit: {into!r} if it is {names[into]}, or ' if bare else ''}its sensitivity "
+                      f"({into} of result per {unit}{'; for a zone on a face L mm long that is 57.3 / L' if 'gdt' in ct and into == 'deg' else ''})"
+                      f"{'' if measured else ', or an expression that uses it'}.")
     row = {"name": label, "direction": d, "nominal": round(nominal, 4), "plus": round(plus, 4), "minus": round(minus, 4)}
     if plus < 0 or minus < 0:  # both on one side of nominal
         row["lower"], row["upper"] = -row["minus"], row["plus"]
-    if unit != "mm":
+    if unit != "mm" or into != "mm":
         row["unit"] = unit
     if sens != d:
         row["sensitivity"] = round(sens, 6)
@@ -1088,7 +1097,7 @@ def tolerance_stack(
         "angle: degrees between the contributor and the result's direction (it counts cos(angle)), or sensitivity: the "
         "partial derivative of the result with respect to the contributor (it replaces direction). An angular dimension is "
         "in degrees and needs sensitivity (mm per degree) or an expression."))],
-    requirement: Annotated[dict[str, float] | None, Field(description="Allowed result {min, max} in mm (e.g. a clearance), to check against.")] = None,
+    requirement: Annotated[dict[str, float] | None, Field(description="Allowed result {min, max} in mm (e.g. a clearance; deg for result value 'angle'), to check against.")] = None,
     expression: Annotated[str | None, Field(description=(
         "Non-linear result as a formula of the contributors' names, e.g. 'L * cos(radians(theta)) - gap' (numbers, + - * / **, "
         "sin cos tan asin acos atan atan2 sqrt hypot radians degrees exp log abs min max, pi). Each contributor then needs a "
@@ -1100,7 +1109,8 @@ def tolerance_stack(
         "Take the result from the active part or assembly instead of adding up a chain: {between: [ref, ref], value: 'distance' (default) | "
         "'center_distance' | 'angle' | 'dx' | 'dy' | 'dz'}. Each contributor's dimension (a part's as 'D1@Sketch1@Bracket-1' in an assembly; no "
         "direction, angle or sensitivity) is moved to its limits, the model rebuilt and the gap measured, two rebuilds a dimension and four "
-        "more; then everything is put back. between takes flat and round faces, straight edges, corners (vertex@x,y,z), planes, axes and points."))] = None,
+        "more; then everything is put back. between takes flat and round faces, straight edges, corners (vertex@x,y,z), planes, axes and points. "
+        "For an 'angle' the other contributors are in degrees (unit: 'deg') or have a sensitivity (deg per mm)."))] = None,
 ) -> dict:
     """Tolerance stack-up: worst case and RSS (statistical) limits of a result such as a clearance, gap, edge
     distance or fastener grip, checked against the requirement. One-dimensional chains add the contributors;
@@ -1110,7 +1120,7 @@ def tolerance_stack(
     spread and the fraction inside the requirement; worst_case is then the range found by a numerical search over all
     contributors within their limits. With result the model gives the sensitivities itself, through its sketches, angles, mates
     and equations, and worst_case_measured is the gap measured with every dimension at its worst limit at once. The model comes
-    back as it was (restored: true), though SolidWorks then counts it as changed; all instances of a part move together."""
+    back as it was (restored: true; false names what did not), though SolidWorks then counts it as changed; all instances of a part move together."""
     limits = _check_stack(contributors, requirement, expression, result is not None)
     holder: list = []
     if result is not None:
@@ -1118,7 +1128,7 @@ def tolerance_stack(
             raise SwError("Give expression (a formula) or result (measured on the model), not both.")
         from .stack_model import stack
 
-        return stack(SW.active(), contributors, lambda i, ct: _read_contributor(i, ct, holder), result, limits, samples)
+        return stack(SW.active(), contributors, lambda i, ct, unit: _read_contributor(i, ct, holder, into=unit, measured=True), result, limits, samples)
     rows, chain = [], []
     for i, ct in enumerate(contributors):
         row, term = _read_contributor(i, ct, holder, expression)

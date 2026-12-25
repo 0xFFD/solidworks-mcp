@@ -51,13 +51,43 @@ def in_edrawings(path: Path) -> bool | None:
     return False if read else None
 
 
+def _symbols() -> dict[int, str]:
+    """The annotations that say something of the tolerances of a face, in words."""
+    C = SW.C
+    return {C.swDatumTag: "datum", C.swDatumTargetSym: "datum target", C.swGTol: "feature control frame", C.swSFSymbol: "surface finish", C.swWeldSymbol: "weld symbol"}
+
+
 def annotations(doc: Any) -> list[Any]:
     """The annotations of a part or assembly that say more than its shape: datums, tolerances, finishes, weld symbols, and
     dimensions that are not those of a sketch or feature (which are named D1, D2, ...)."""
-    C = SW.C
-    kinds = (C.swDatumTag, C.swDatumTargetSym, C.swGTol, C.swSFSymbol, C.swWeldSymbol)
+    kinds, dimension = _symbols(), SW.C.swDisplayDimension
     found = SW.cast_all(SW.cast(doc.Extension, "IModelDocExtension").GetAnnotations() or [], "IAnnotation")
-    return [a for a in found if (t := a.GetType()) in kinds or t == C.swDisplayDimension and not re.fullmatch(r"D\d+", a.GetName() or "")]
+    return [a for a in found if (t := a.GetType()) in kinds or t == dimension and not re.fullmatch(r"D\d+", a.GetName() or "")]
+
+
+def label(annotation: Any) -> str:
+    """What an annotation of a model is, for somebody who does not know it as DetailItem1: datum A (DetailItem1)."""
+    kind = _symbols().get(annotation.GetType(), "dimension")
+    if annotation.GetType() == SW.C.swDatumTag:
+        kind += f" {SW.cast(annotation.GetSpecificAnnotation(), 'IDatumTag').GetLabel()}"
+    return f"{kind} ({annotation.GetName()})"
+
+
+def on_drawing(ddoc: Any) -> bool:
+    """Whether a drawing shows a datum, a tolerance, a finish or a weld symbol, or a dimension with limits of its own."""
+    C, kinds = SW.C, _symbols()
+    for sheet_views in SW.drawing(ddoc).GetViews() or []:  # the first of each sheet is the sheet itself
+        for a in (a for v in SW.cast_all(list(sheet_views), "IView") for a in SW.cast_all(v.GetAnnotations() or [], "IAnnotation")):
+            t = a.GetType()
+            if a.Visible == C.swAnnotationHidden or t not in kinds and t != C.swDisplayDimension:
+                continue
+            if t in kinds:
+                return True
+            dim = SW.cast(SW.cast(a.GetSpecificAnnotation(), "IDisplayDimension").GetDimension2(0), "IDimension")
+            tol = SW.cast(dim.Tolerance, "IDimensionTolerance") if dim is not None else None
+            if tol is not None and tol.Type not in (C.swTolNONE, C.swTolBASIC):
+                return True
+    return False
 
 
 def carried(doc: Any) -> dict[str, int]:

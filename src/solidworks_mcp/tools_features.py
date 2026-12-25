@@ -13,7 +13,7 @@ from pydantic import Field
 from . import geometry as g
 from .com import SW, const_name, doc_kind, mm, rad, to_deg, to_mm
 from .errors import SwError
-from .registry import DESTRUCTIVE, WRITES, tool
+from .registry import DESTRUCTIVE, WRITES, _explain, tool
 from .tools_sketch import SketchFrame, _doubles, last_sketch
 
 END = {"blind": "swEndCondBlind", "through_all": "swEndCondThroughAll", "through_all_both": "swEndCondThroughAllBoth",
@@ -66,27 +66,45 @@ def _discard(doc: Any, feat: Any) -> None:
 
 
 def _discard_keeping_sketch(doc: Any, feat: Any) -> None:
-    """Take a feature out again and leave its sketch, which was there before."""
+    """Take the newest feature out again and leave its sketch, which was there before."""
+    name = feat.Name
     doc.ClearSelection2(True)
     feat.Select2(False, 0)
     doc.Extension.DeleteSelection2(0)
     doc.ClearSelection2(True)
+    if (now := _last_feature(doc)) is not None and now.Name == name:
+        raise SwError(f"{name} did not come out as it should, and SolidWorks would not take it back: it is still in the tree. Delete it with feature_action.")
+
+
+class LeftBehind(SwError):
+    """A failure that could not be undone, so that the model is not as it was. Whoever tries another way after an SwError has to
+    let this one pass."""
+
+    def __init__(self, first: Exception, left: str):
+        super().__init__(f"{_explain('this call', first)} What it had made could not be removed: {left} is still in the tree; delete it with feature_action.")
+        self.first = first  # what went wrong before the undoing did
+        self.left = left
 
 
 @contextlib.contextmanager
 def _or_nothing(doc: Any) -> Iterator[None]:
     """All or nothing: when something inside fails, the features it had already made are deleted again, so that the
-    call can be repeated on the model as it was."""
+    call can be repeated on the model as it was. Raises LeftBehind when they cannot be."""
     mark = _tree_end(doc)
     try:
         yield
     except BaseException as e:
+        first = e.first if isinstance(e, LeftBehind) else e  # what a step inside could not remove may go now
         try:
             left = _discard_after(doc, mark)
-        except Exception:  # SolidWorks refuses or is gone: what went wrong first says more
+        except Exception as refused:
+            if SW.session() is None:  # gone, and the tree with it: only an error of SolidWorks says so
+                raise (refused if isinstance(first, SwError) else first) from None
             left = "part of it"
-        if left and isinstance(e, SwError):
-            raise SwError(f"{e} What it had made could not be removed: {left} is still in the tree; delete it with feature_action.") from e
+        if left and isinstance(first, Exception):
+            raise LeftBehind(first, left) from e
+        if first is not e:
+            raise first from None
         raise
 
 
@@ -108,6 +126,17 @@ def _discard_after(doc: Any, mark: tuple[str, int]) -> str | None:
         if now is not None and now.Name == name:
             return name
     return None
+
+
+def _made_since(doc: Any, mark: tuple[str, int]) -> list[str]:
+    """The names of the features made since `mark`, oldest first."""
+    last, count = mark
+    if doc.GetFeatureCount() <= count:
+        return []
+    made = []
+    while (f := doc.FeatureByPositionReverse(len(made))) is not None and (f := SW.cast(f, "IFeature")).Name != last:
+        made.append(f)
+    return [f.Name for f in reversed(made) if f.GetTypeName2() not in ("FlatPattern", "TemplateFlatPattern")]
 
 
 def _volume(doc: Any) -> float | None:
@@ -1401,6 +1430,7 @@ def hole(
     head_diameter: Annotated[float | None, Field(gt=0, description="Counterbore, countersink: head diameter in mm instead of the table's.")] = None,
     head_depth: Annotated[float | None, Field(gt=0, description="Counterbore: depth in mm instead of the table's.")] = None,
     head_angle: Annotated[float | None, Field(gt=0, lt=180, description="Countersink: full angle in degrees instead of the table's, e.g. 100.")] = None,
+    end: Annotated[Literal["through_all", "up_to_next"], Field(description="Without depth: through everything, or up_to_next to stop where the drill first comes out (one lug of a clevis, one wall of a tube or box).")] = "through_all",
 ) -> dict:
     """Hole Wizard holes from standard tables (plain, counterbore, countersink, tapped), with every
     centre placed exactly at the given model coordinates. Sizes of your own replace the table's."""
@@ -1436,12 +1466,14 @@ def hole(
         raise SwError("diameter says how wide the hole is, so it does not go with fit; leave one of them out.")
     if diameter and head_diameter and head_diameter <= diameter:
         raise SwError(f"The head (Ø{head_diameter:g}) must be wider than the hole (Ø{diameter:g}).")
+    if depth and end != "through_all":
+        raise SwError(f"depth says where the hole ends, so it does not go with end='{end}'; leave one of them out.")
     if depth and head_depth and head_depth >= depth:
         raise SwError(f"The counterbore ({head_depth:g} mm) is as deep as the hole ({depth:g} mm) or deeper.")
     fast = getattr(C, "swStandard" + table[fname])
     std = getattr(C, _STANDARD[standard])
     htype = getattr(C, _HOLE_TYPE[kind])
-    end_t = C.swEndCondBlind if depth else C.swEndCondThroughAll
+    end_t = C.swEndCondBlind if depth else getattr(C, END[end])
     given = g.resolve(doc, face) if face else None
     if given is not None and given.kind != "face":
         raise SwError(f"{face} is not a face.")
@@ -1465,7 +1497,7 @@ def hole(
         with _or_nothing(doc):
             for _, members in groups:
                 # by position, not by `face`: the holes before may have taken away the point, or changed the index, it was given by
-                done.append(hole(size, members, kind, standard, fastener, None, depth, thread_depth, fit, cosmetic_thread, **own))
+                done.append(hole(size, members, kind, standard, fastener, None, depth, thread_depth, fit, cosmetic_thread, end=end, **own))
         out = {"features": [d["feature"] for d in done], "holes": sum(d["holes"] for d in done), "faces": len(groups),
                "table": done[0]["table"], "diameter_mm": done[0]["diameter_mm"], "volume_mm3": done[-1].get("volume_mm3")}
         if own:
@@ -1513,11 +1545,15 @@ def hole(
     def make(size_text: str) -> Any:
         if kind == "simple":
             data = define(size_text, end_t, depth)
-            if not _is_size(data, want):
-                offered.append(_hole_measure(data, _HOLE_DIAMETER))
+            name = _first_used(data, _HOLE_DIAMETER[:2])  # the others are for tapped holes
+            got = round(to_mm(getattr(data, name)), 4) if name else None
+            if want is not None and got is not None and abs(got - want) >= 1e-3:
+                offered.append(got)
                 return None
             if fit != "normal" or diameter:
-                setattr(data, _first_used(data, _HOLE_DIAMETER), mm(diameter) if diameter else fitted())
+                if name is None:
+                    raise SwError(f"SolidWorks tells no diameter for a hole with end='{end}', so it cannot be changed. Cut the hole from a sketched circle instead: extrude(cut=true, end='{end}').")
+                setattr(data, name, mm(diameter) if diameter else fitted())
             pick()
             return fm.CreateFeature(data)
         v = [-1.0] * 12
@@ -1537,7 +1573,7 @@ def hole(
             v[0] = mm(thread_depth) if thread_depth else -1.0
             v[5] = _DRILL_ANGLE if depth else -1.0
             v[6] = C.swCosmeticThreadWithCallout if cosmetic_thread else C.swCosmeticThreadNone
-            v[7] = C.swEndThreadTypeBLIND if depth or thread_depth else C.swEndThreadTypeTHROUGH_ALL
+            v[7] = C.swEndThreadTypeBLIND if depth or thread_depth else C.swEndThreadTypeTHROUGH_NEXT if end == "up_to_next" else C.swEndThreadTypeTHROUGH_ALL
         pick()
         # a thread of its own depth in a through hole is only made with some hole depth given, which the end then overrules
         deep = depth or thread_depth
@@ -1562,7 +1598,11 @@ def hole(
             _place_on_curved(doc, feat, sub, sk, pts[0], positions[0])
         else:
             _place_on_plane(doc, sub, sk, pts, positions)
-        if own and (other := _own_hole_sizes(feat, kind == "countersink", diameter, head_diameter, head_angle)):
+        if end == "up_to_next" and (made := _hole_data(feat).EndCondition) not in (C.swEndCondUpToNext, C.swEndCondThroughNext):
+            raise SwError(f"SolidWorks gave the hole another end ({const_name('swEndCond', made)}) than the next face, so nothing was created. "
+                          "Cut it from a sketched circle instead: extrude(cut=true, end='up_to_next').")
+        measured = diameter or (want if end == "up_to_next" else None)  # a definition with this end may not have told its size
+        if (own or measured) and (other := _own_hole_sizes(feat, kind == "countersink", measured, head_diameter, head_angle)):
             raise SwError(f"SolidWorks did not take these sizes over and made {other}, so nothing was created. Cut the hole from sketched circles instead.")
         if own:  # named after a screw it would mislead
             name = f"Ø{diameter:g} Hole" if kind == "simple" else f"{kind.capitalize()} {' x '.join(f'{v:g}' for v in own.values())} Hole"
@@ -2919,6 +2959,7 @@ def edit_feature(
             if size is not None:
                 std_e, fast_e, std, fastener = _hole_table(data, standard, fastener)
                 want, spellings = _drill_size(size)
+                stop = data.EndCondition
                 fit = data.HoleFit if data.HoleFit in (_FIT["close"], _FIT["loose"]) else None
                 if fit is not None:  # a new size comes with the normal diameter, whatever fit is named
                     tip = data.DrillAngle
@@ -2931,6 +2972,8 @@ def edit_feature(
                     if data.EndCondition == C.swEndCondBlind:
                         data.DrillAngle = tip or _DRILL_ANGLE
                     notes.append("The hole has the normal fit of the new size now; for another fit delete it and make it with hole(fit=...).")
+                if data.EndCondition != stop:  # through one wall it stays through that wall
+                    data.EndCondition = stop
                 changed.append("size")
             was_through = data.EndCondition != C.swEndCondBlind
             if end is not None:
@@ -3902,11 +3945,32 @@ def _axis_line(doc: Any, ref: str) -> tuple[g.Ref, list[float], list[float]]:
     return r, ends[0], [c / n for c in d]
 
 
+def _offset(face: Any, surface: tuple, by: float) -> tuple | None:
+    """Where the surface of a face lies when the face moves by so much along its outward normal; None for a round one that
+    would shrink to nothing, or when SolidWorks does not tell the normal of a free-form one."""
+    kind, (p,), d, sizes = surface
+    if kind == "other":
+        n = SW.cast(face.GetSurface(), "ISurface").EvaluateAtPoint(*p)
+        if not n:
+            return None
+        d = [-c if face.FaceInSurfaceSense() else c for c in list(n)[:3]]
+    if kind in ("plane", "other"):
+        return kind, [[a + by * b for a, b in zip(p, d)]], surface[2], sizes
+    out = -by if sizes[-1] else by  # away from the axis or centre: the material of a hole is outside
+    if kind == "cone":  # the angle stays, so its tip moves along the axis, which points at it
+        return kind, [[a + out / math.sin(sizes[0]) * b for a, b in zip(p, d)]], d, sizes
+    *more, r, side = sizes
+    return (kind, [p], d, [*more, r + out, side]) if r + out > 1e-7 else None
+
+
 def _missing_after(doc: Any, wanted: list[tuple]) -> int:
     """How many of the surfaces that faces were to lie on after a move are not there."""
     there = [_surface_of(f) for f in g.faces(doc)]
-    lies = lambda p: any((q := f.GetClosestPointOn(*p)) is not None and math.dist(p, list(q)[:3]) < 1e-6 for f in g.faces(doc))
-    return sum(not (lies(w[1][0]) if w[0] == "other" else any(_same_surface(w, s) for s in there)) for w in wanted)
+    return sum(not (_on_a_face(doc, w[1][0]) if w[0] == "other" else any(_same_surface(w, s) for s in there)) for w in wanted)
+
+
+def _on_a_face(doc: Any, p: list[float]) -> bool:
+    return any((q := f.GetClosestPointOn(*p)) is not None and math.dist(p, list(q)[:3]) < 1e-6 for f in g.faces(doc))
 
 
 @tool(WRITES)
@@ -3923,7 +3987,7 @@ def move_faces(
     wall, lengthens a boss or opens up a clearance: move_faces(faces, distance=-0.5). Shift moves a hole or boss to another place:
     move_faces(faces=['face@-50,10,33'], translate=[4, 0, 2]). Tilt turns a wall about one of its edges: about='edge@60,0,0', angle=5.
     The neighbouring faces are extended or trimmed to meet the moved ones. It is checked that the faces are where they
-    were to go; a move that cannot be made leaves nothing behind."""
+    were to go, and what could not be checked is said in `note`; a move that cannot be made leaves nothing behind."""
     if (about is None) != (angle is None):
         raise SwError("To turn faces give both about (a straight edge or an axis) and angle.")
     if sum(x is not None for x in (distance, translate, angle)) != 1:
@@ -3935,25 +3999,24 @@ def move_faces(
     doc = SW.active("part")
     C = SW.C
     before = _volume(doc)
-    picked = _with_split_halves(_faces_from(doc, faces))
-    hint = "The faces must be on a solid, and the {} must not collapse a neighbouring face."
-    if distance is not None:
-        doc.ClearSelection2(True)
-        for f in picked:
-            g.Ref(f, "face", "face").select(doc, mark=1)
-        with _or_nothing(doc):
-            feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeOffset, distance < 0, 0.0, mm(abs(distance)), None, None, C.swEndCondBlind, 0.0)
-            out = result(doc, feat, "move face", hint.format("offset"))
-            if before is not None and out.get("volume_mm3") == before:
-                raise SwError("The face move changed nothing, so it was removed again.")
-        out["moved_faces"] = len(picked)
-        out["dimensions"] = [f"D1@{out['feature']}"]
-        return out
-    what, by = "turn" if about else "shift", [mm(c) for c in translate or []]
+    what, by = "offset" if distance is not None else "turn" if about else "shift", [mm(c) for c in translate or []]
     _, at, along = _axis_line(doc, about) if about else (None, [], [])
-    was = [_surface_of(f) for f in _with_split_halves(_hole_cavity(doc, picked))]
-    wanted = [_swung(s, at, along, rad(angle)) if about else _shifted(s, by) for s in was]
-    if all(_same_surface(s, w) for s, w in zip(was, wanted)):
+
+    def moving() -> list[Any]:
+        """The faces to move: those given, and with a shift or a turn all of a hole."""
+        picked = _with_split_halves(_faces_from(doc, faces))
+        return picked if distance is not None else _with_split_halves(_hole_cavity(doc, picked))
+
+    picked = moving()
+    was = [_surface_of(f) for f in picked]
+    free: list[tuple[tuple, tuple]] = []  # free-form faces of an offset: the point looked at, before and after
+    if distance is not None:
+        goals = [_offset(f, s, mm(distance)) for f, s in zip(picked, was)]
+        free = [(s, w) for s, w in zip(was, goals) if w and w[0] == "other"]
+        wanted = [w for w in goals if w and w[0] != "other"]
+    else:
+        wanted = [_swung(s, at, along, rad(angle)) if about else _shifted(s, by) for s in was]
+    if distance is None and all(_same_surface(s, w) for s, w in zip(was, wanted)):
         raise SwError(f"These faces {'turn' if about else 'slide'} within themselves, so the part would stay as it is. "
                       f"{'Take another axis' if about else 'Give a direction across them'}, or all faces of the feature.")
     solids = len(g.bodies(doc))
@@ -3961,21 +4024,35 @@ def move_faces(
     def make(reverse: bool) -> dict:
         # looked up each time: a feature made and taken out again leaves the faces held before dead
         doc.ClearSelection2(True)
-        for f in _with_split_halves(_hole_cavity(doc, _with_split_halves(_faces_from(doc, faces)))):
+        for f in moving():
             g.Ref(f, "face", "face").select(doc, mark=1)
         if about:
             g.select(doc, about, mark=4)
             feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeRotate, reverse, rad(abs(angle)), 0.0, None, None, C.swEndCondBlind, 0.0)
+        elif distance is not None:
+            feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeOffset, distance < 0, 0.0, mm(abs(distance)), None, None, C.swEndCondBlind, 0.0)
         else:
             feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeTranslate, False, 0.0, 0.0, _doubles(by), None, C.swEndCondBlind, 0.0)
-        out = result(doc, feat, "move face", hint.format(what) + " Faces cannot be moved right out of the body.")
-        wrong = None
-        if missing := _missing_after(doc, wanted):
-            wrong = f"{missing} of the {len(wanted)} faces did not end up where they were to go"
+        out = result(doc, feat, "move face", f"The faces must be on a solid, and the {what} must not collapse a neighbouring face."
+                     + ("" if distance is not None else " Faces cannot be moved right out of the body."))
+        if distance is not None and before is not None and out.get("volume_mm3") == before:
+            raise SwError("The face move changed nothing, so it was removed again.")
+        wrong, notes = None, []
+        # the point of a free-form face can be trimmed off on its way; it has not moved when that is still where it was
+        unseen = [s for s, w in free if not _on_a_face(doc, w[1][0])]
+        stuck = sum(_on_a_face(doc, s[1][0]) for s in unseen)
+        if missing := _missing_after(doc, wanted) + stuck:
+            wrong = f"{missing} of the {len(picked)} faces did not end up where they were to go"
         elif str(out.get("rebuild", "")).startswith("error"):
             wrong = f"the feature has an {out['rebuild']}"
-        elif (now := len(g.bodies(doc))) != solids:
+        elif (now := len(g.bodies(doc))) != solids and distance is None:
             wrong = f"it leaves {now} solid bodies instead of {solids}"
+        elif now != solids:  # a slot widened until the part falls in two: that can be what is wanted
+            notes.append(f"The part is in {now} solid bodies now instead of {solids}; delete {out['feature']} with feature_action if that was not meant.")
+        if unchecked := len(unseen) + len(picked) - len(wanted) - len(free):
+            notes.append(f"Whether {unchecked} of the {len(picked)} faces moved by {distance:g} mm could not be checked (free-form, or a radius that shrinks to nothing); measure them.")
+        if notes:
+            out["note"] = " ".join(notes)
         if wrong:
             raise SwError(f"SolidWorks made the {what}, but {wrong}, so it was removed again. Look at what the faces meet on their way "
                           "(screenshot, list_faces), or move them less far.")
@@ -3987,10 +4064,15 @@ def move_faces(
             with _or_nothing(doc):
                 out = make(reverse)
             break
+        except LeftBehind:  # the other way would begin from a part that is not as it was
+            raise
         except SwError:
             if reverse or not about:
                 raise
-    out["moved_faces"] = len(wanted)
+    out["moved_faces"] = len(picked)
+    if distance is not None:
+        out["dimensions"] = [f"D1@{out['feature']}"]
+        return out
     out.update({"turned": {"about": about, "direction": [round(c, 6) + 0.0 for c in along], "angle": angle}} if about else {"moved_by": [float(c) for c in translate or []]})
     if before is not None and "volume_mm3" in out:
         out["volume_change_mm3"] = round(out["volume_mm3"] - before, 3)
