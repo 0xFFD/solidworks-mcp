@@ -149,6 +149,9 @@ def test_exploded_assembly_is_measured_as_assembled(tmp_path: Path):
             up = {"components": ["comp:block-2"], "direction": "z", "distance": 40}
             assert "steps[1]" in await c.fails("exploded_view", steps=[up, {"components": ["block-1"], "direction": "up", "distance": 5}])
             assert "no exploded view" in await c.fails("exploded_view")
+            ring = {"components": ["block-2", "block-2"], "radial": True, "distance": 5}  # one part has no ring to move out from
+            assert "could not add the radial step" in await c.fails("exploded_view", steps=[ring])
+            assert "no exploded view" in await c.fails("exploded_view")  # the one made for the step is gone with it
             out = await c.call("exploded_view", steps=[up])
             assert out["moved_mm"] == {"block-2": pytest.approx([0, 0, 40], abs=0.01)}
             row = await placed(c, "block-2")
@@ -195,6 +198,9 @@ def test_inspection_numbers(tmp_path: Path):
             assert box["max"] == pytest.approx([238, 60, 10], abs=0.001) and box["min"] == pytest.approx([0, -6, -10], abs=0.001)
             bodies = (await c.call("list_bodies"))["bodies"]
             assert len(bodies) == 2 and max(b["box_max"][0] for b in bodies) == pytest.approx(238, abs=0.001)
+            disc = next(b for b in bodies if b["box_max"][0] > 200)
+            alone = await c.call("mass_properties", bodies=[disc["name"]])
+            assert alone["center_of_mass_mm"] == pytest.approx([215, 20, 0], abs=0.001) and alone["volume_mm3"] == pytest.approx(math.pi * 100 * 50, rel=1e-4)
             assert (await c.call("check_geometry"))["ok"] is True
         finally:
             await c.call("close_document")
@@ -240,6 +246,178 @@ def test_changes_are_all_or_nothing(tmp_path: Path):
             assert "Nothing was changed" in await c.fails("set_dimensions", values={f"D1@{post}": 7, f"D1@{boss}": -1e9})
             table = await c.call("configuration_table", columns=[f"D1@{post}", f"D1@{boss}"])  # back in every configuration
             assert {r["config"]: (r[f"D1@{post}"], r[f"D1@{boss}"]) for r in table["configurations"]} == {"Default": (6, 10), "-001": (6, 4)}
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_components_placed_and_mated_by_their_planes(tmp_path: Path):
+    """Several instances of a configuration, turned; mates and distances by the planes, axes and origins inside the
+    components; what list_mates says of them."""
+
+    async def body(c: Session):
+        await part(c, "base.sldprt", [rectangle((0, 0), (40, 20))], 10)
+        depth = await part(c, "pin.sldprt", [circle(10)], 30)
+        await c.call("open_document", path="pin.sldprt")
+        await c.call("ref_axis", refs=["face@5,0,15"])
+        await c.call("configuration_table", rows=[{"config": "-002", "dimensions": {depth: 50}}])
+        await c.call("save_document")
+        await c.call("close_document")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="base.sldprt", fix=True)
+            pins = await c.call("insert_component", path="pin.sldprt", positions=[[100, 0, 0], [130, 0, 0]], rotation=[90, 0, 0], configuration="-002")
+            assert pins["components"] == ["pin-1", "pin-2"] and pins["configuration"] == "-002"
+            row = await placed(c, "pin-1")
+            assert (row["origin_mm"], row["rotation_deg"], row["configuration"]) == ([100, 0, 0], [90, 0, 0], "-002")
+            box = await c.call("bounding_box")  # a pin along +Z, 50 long, points down after a quarter turn about X
+            assert box["min"] == pytest.approx([0, -50, -5], abs=0.001) and box["max"] == pytest.approx([135, 20, 10], abs=0.001)
+            assert "Default" in await c.fails("insert_component", path="pin.sldprt", configuration="-009")
+            assert (await c.call("insert_component", path="pin.sldprt", position=[0, 0, 200]))["configuration"] == "Default"
+            assert len((await c.call("list_components"))["components"]) == 4
+
+            assert (await c.call("measure", refs=["plane:base-1/Right", "plane:pin-1/Right"]))["distance_mm"] == pytest.approx(100)
+            assert (await c.call("measure", refs=["axis:pin-1/Axis1", "axis:pin-2/Axis1"]))["distance_mm"] == pytest.approx(30)
+            assert (await c.call("measure", refs=["point:pin-3/Origin", "point:Origin"]))["distance_mm"] == pytest.approx(200)
+            assert "It has Axis1" in await c.fails("measure", refs=["axis:pin-1/Axis9"])
+
+            far = (await c.call("add_mate", type="distance", refs=["plane:base-1/Right", "plane:pin-1/Right"], distance=60))["mate"]
+            low = (await c.call("add_mate", type="limit_distance", refs=["plane:base-1/Top", "plane:pin-2/Front"], minimum=5, maximum=20, distance=8))["mate"]
+            top = (await c.call("add_mate", type="coincident", refs=["point:pin-3/Origin", "point:Origin"]))["mate"]
+            assert (await placed(c, "pin-3"))["origin_mm"] == pytest.approx([0, 0, 0], abs=0.001)
+            listed = await c.call("list_mates")
+            rows = {r["name"]: r for r in listed["mates"]}
+            assert listed["count"] == 3 and "in_error" not in listed and "pin-1" in listed["can_move"]
+            assert sorted(rows[far]["components"]) == ["base-1", "pin-1"] and (rows[far]["value"], rows[far]["unit"]) == (60, "mm")
+            assert {k: rows[low][k] for k in ("type", "minimum", "maximum", "value")} == {"type": "limit_distance", "minimum": 5, "maximum": 20, "value": 8}
+            assert sorted(rows[top]["components"]) == ["assembly", "pin-3"] and rows[top]["entities"] == ["point", "point"]
+            assert [r["name"] for r in (await c.call("list_mates", component="pin-2"))["mates"]] == [low]
+            await c.call("set_dimensions", values={rows[far]["dimension"]: 70})
+            assert abs((await placed(c, "pin-1"))["origin_mm"][0]) == pytest.approx(70, abs=0.001)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_components_changed_in_place(tmp_path: Path):
+    """Move as far as the mates allow and bring partners along, turn, hide, fix, another configuration, another file."""
+
+    async def body(c: Session):
+        await part(c, "block.sldprt", [rectangle((0, 0), (40, 20))], 10)
+        await c.call("open_document", path="block.sldprt")
+        await c.call("save_document", path="blockb.sldprt")
+        await c.call("close_document")
+        depth = await part(c, "pin.sldprt", [circle(10)], 30)
+        await c.call("open_document", path="pin.sldprt")
+        await c.call("configuration_table", rows=[{"config": "-002", "dimensions": {depth: 50}}])
+        await c.call("save_document")
+        await c.call("close_document")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="block.sldprt", fix=True)
+            await c.call("insert_component", path="block.sldprt", position=[0, 0, 30])
+            await c.call("insert_component", path="pin.sldprt", position=[100, 0, 0])
+            gap = (await c.call("add_mate", type="distance", refs=["face@block-1/10,5,10", "face@block-2/10,5,30"], distance=20))["mate"]
+
+            async def edit(*names: str, **what) -> dict:
+                return await c.call("edit_component", components=list(names), **what)
+
+            moved = await edit("block-2", action="move", offset=[5, 0, 0])
+            assert moved["components"][0]["origin_mm"] == [5, 0, 30] and "also_moved" not in moved and moved["components"][0]["constrained"] == "under"
+            assert gap in await c.fails("edit_component", components=["block-2"], action="move", offset=[0, 0, 7])
+            assert (await placed(c, "block-2"))["origin_mm"] == [5, 0, 30]
+            moved = await edit("block-1", action="move", position=[0, 0, -3])
+            assert moved["also_moved"] == ["block-2"] and moved["components"][0]["fixed"] is True
+            assert (await placed(c, "block-2"))["origin_mm"] == pytest.approx([5, 0, 27], abs=0.001)
+            moved = await edit("block-1", "block-2", action="move", offset=[0, 0, 3])
+            assert [r["origin_mm"][2] for r in moved["components"]] == pytest.approx([0, 30], abs=0.001)
+
+            assert (await edit("pin-1", action="move", rotation=[0, 90, 0]))["components"][0]["rotation_deg"] == [0, 90, 0]
+            assert (await edit("pin-1", action="configuration", configuration="-002"))["components"][0]["configuration"] == "-002"
+            assert (await c.call("bounding_box"))["max"][0] == pytest.approx(150, abs=0.001)  # 50 long along X from x = 100
+            assert "-002" in await c.fails("edit_component", components=["pin-1"], action="configuration", configuration="-009")
+            assert (await edit("pin-1", action="hide"))["components"][0]["hidden"] is True
+            assert "hidden" not in (await edit("pin-1", action="show"))["components"][0]
+            assert (await edit("pin-1", action="fix"))["components"][0]["fixed"] is True
+            assert "fixed" not in (await edit("pin-1", action="float"))["components"][0]
+
+            swapped = await edit("block-2", action="replace", path="blockb.sldprt")
+            name = swapped["components"][0]["name"]
+            assert name.startswith("blockb-") and swapped["components"][0]["origin_mm"] == pytest.approx([5, 0, 30], abs=0.001) and "mate_errors" not in swapped
+            broken = await edit(name, action="replace", path="pin.sldprt")
+            assert list(broken["mate_errors"]) == [gap]
+            listed = await c.call("list_mates")
+            assert listed["in_error"] == 1 and "error" in listed["mates"][0]
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_clearances_and_masses_of_a_selection(tmp_path: Path):
+    """Gaps between boxes and a pin, by themselves and in a sub-assembly; mass and inertia of a part of the assembly."""
+
+    async def body(c: Session):
+        await part(c, "block.sldprt", [rectangle((0, 0), (40, 20))], 10)
+        await part(c, "pin.sldprt", [circle(10)], 30)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="block.sldprt", fix=True)
+            await c.call("insert_component", path="block.sldprt", positions=[[43, 0, 0], [0, 20, 0]])  # 3 mm beside the first, and on it
+            await c.call("insert_component", path="pin.sldprt", position=[100, 10, 0])
+            assert set(await c.call("interference_check")) == {"interferences", "items"}
+            near = await c.call("interference_check", minimum_clearance=5)
+            assert near["interferences"] == 0 and near["clearance_ok"] is False and [sorted(t) for t in near["touching"]] == [["block-1", "block-3"]]
+            assert sorted((*sorted(r["components"]), r["distance_mm"]) for r in near["clearances"]) == [("block-1", "block-2", 3), ("block-2", "block-3", 3)]
+            for least, ok in ((12, True), (20, False)):
+                tip = await c.call("interference_check", minimum_clearance=least, components=["block-2", "pin-1"])
+                assert tip["clearance_ok"] is ok and tip["clearances"][0]["distance_mm"] == pytest.approx(12)
+                assert [p[:2] for p in tip["clearances"][0]["nearest_points_mm"]] == [[83, 10], [95, 10]]
+
+            mass = 0.03 * math.pi * 0.005**2 * 1000  # kg, no material: 1000 kg/m3
+            pin = await c.call("mass_properties", components=["pin-1"], about=[100, 10, -15])
+            assert pin["mass_kg"] == pytest.approx(mass, rel=1e-3) and pin["center_of_mass_mm"] == pytest.approx([100, 10, 15], abs=0.001)
+            across = mass * (3 * 5**2 + 30**2) / 12
+            assert pin["inertia_at_com_kg_mm2"]["Ixx"] == pytest.approx(across, abs=1e-4)
+            assert pin["inertia_about_point_kg_mm2"]["Ixx"] == pytest.approx(across + mass * 30**2, abs=1e-3)
+            assert pin["inertia_about_point_kg_mm2"]["Izz"] == pytest.approx(mass * 12.5, abs=1e-4)
+            assert [abs(v) for v in pin["principal_axes"][0]] == pytest.approx([0, 0, 1], abs=1e-5)
+            assert pin["radii_of_gyration_mm"][0] == pytest.approx(math.sqrt(12.5), abs=0.001)
+
+            kit = (await c.call("subassembly", action="form", components=["block-3", "pin-1"], name="Kit"))["subassembly"]
+            gap = (await c.call("interference_check", minimum_clearance=1, components=["block-2", kit]))["clearances"][0]
+            assert gap["distance_mm"] == pytest.approx(3) and gap["ok"] is True and gap["between"][1].startswith(f"{kit}/block-")
+            shares = {r["component"]: r["mass_kg"] for r in (await c.call("mass_properties", by_component=True))["by_component"]}
+            assert shares == {"block-1": 0.008, "block-2": 0.008, kit: pytest.approx(0.008 + mass, abs=1e-5)}
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_component_whose_file_is_gone(tmp_path: Path):
+    """SolidWorks only shows it as suppressed: the list and the bill say that its file is missing, and another file can take its place."""
+
+    async def body(c: Session):
+        await part(c, "block.sldprt", [rectangle((0, 0), (40, 20))], 10)
+        await part(c, "gone.sldprt", [circle(10)], 30)
+        await c.call("new_document", kind="assembly")
+        await c.call("insert_component", path="block.sldprt", fix=True)
+        await c.call("insert_component", path="gone.sldprt", position=[80, 0, 0])
+        await c.call("save_document", path="kit.sldasm")
+        await c.call("close_document")
+        (tmp_path / "gone.sldprt").unlink()
+        await c.call("open_document", path="kit.sldasm")
+        try:
+            row = await placed(c, "gone-1")
+            assert row["file_missing"] is True and "suppressed" not in row and "file_missing" not in await placed(c, "block-1")
+            bill = await c.call("bom")
+            assert bill["file_missing"] == ["gone-1"] and bill["parts"] == 1
+            assert "file is missing" in await c.fails("edit_component", components=["gone-1"], action="hide")
+            there = (await c.call("edit_component", components=["gone-1"], action="replace", path="block.sldprt"))["components"][0]
+            assert there["origin_mm"] == [80, 0, 0] and "suppressed" not in there and (await c.call("bom"))["parts"] == 2
         finally:
             await c.call("close_document")
 

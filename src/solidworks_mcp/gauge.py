@@ -7,6 +7,7 @@ sheet thickness and bend radius.
 
 from __future__ import annotations
 
+import math
 import re
 import xml.etree.ElementTree as ET
 import zipfile
@@ -165,3 +166,55 @@ def find_gauge(table: dict, gauge: str) -> dict:
             if match(name):
                 return g
     raise SwError(f"No gauge '{gauge}' in the table. Gauges: {', '.join(g['gauge'] for g in table['gauges'])}")
+
+
+def gauge_of_thickness(table: dict, thickness: float) -> dict:
+    """The gauge a sheet of this thickness (mm) is, within 1 %."""
+    best = min(table["gauges"], key=lambda g: abs(g["thickness_mm"] - thickness))
+    if abs(best["thickness_mm"] - thickness) > 0.01 * thickness:
+        sizes = ", ".join(f"{g['gauge']} ({g['thickness_mm']:g} mm)" for g in table["gauges"])
+        raise SwError(f"The gauge table has no gauge {thickness:g} mm thick, as the sheet is. It has {sizes}.")
+    return best
+
+
+def _between(at: float, grid: list[float], what: str) -> tuple[int, int, float]:
+    """The grid values around `at` (their indices) and how far it is from the first to the second."""
+    for i, v in enumerate(grid):
+        if abs(at - v) < 1e-3:
+            return i, i, 0.0
+    order = sorted(range(len(grid)), key=grid.__getitem__)
+    for i, k in zip(order, order[1:]):
+        if grid[i] < at < grid[k]:
+            return i, k, (at - grid[i]) / (grid[k] - grid[i])
+    raise SwError(f"The gauge table has no value for {what} {at:g}; it goes from {min(grid):g} to {max(grid):g}.")
+
+
+def bend_value(table: dict, gauge: dict, angle: float, radius: float) -> tuple[str, float]:
+    """What a gauge table gives for a bend of this angle (degrees) and inside radius (mm): ('k_factor' | 'bend_allowance' |
+    'bend_deduction', the value). Between the angles and radii of a grid the values are interpolated in straight lines."""
+    if "values" not in gauge:
+        if table.get("k_factor") is None:
+            raise SwError("The gauge table gives no K-factor, bend allowance or bend deduction; give one of them yourself.")
+        if gauge["bend_radii_mm"] and all(abs(radius - r) > 1e-3 for r in gauge["bend_radii_mm"]):
+            raise SwError(f"{gauge['gauge']} allows bend radii {gauge['bend_radii_mm']} mm, not {radius:g}.")
+        return "k_factor", table["k_factor"]
+    rows = list(gauge["values"].values())
+    a0, a1, fa = _between(angle, [float(a) for a in gauge["values"]], "a bend angle of")
+    r0, r1, fr = _between(radius, gauge["bend_radii_mm"], "an inside radius of")
+    low, high = (rows[a][r0] + (rows[a][r1] - rows[a][r0]) * fr for a in (a0, a1))
+    return table["kind"], round(low + (high - low) * fa, 6)
+
+
+def bend_length(kind: str, value: float, angle: float, radius: float, thickness: float) -> float:
+    """Length of flat sheet (mm) that goes into a bend, its allowance, from a K-factor, a bend allowance or a bend deduction.
+    A deduction is what the two legs, measured to their outer virtual sharp, are longer than the sheet."""
+    a = math.radians(angle)
+    if kind == "k_factor":
+        return a * (radius + value * thickness)
+    return value if kind == "bend_allowance" else 2 * math.tan(a / 2) * (radius + thickness) - value
+
+
+def as_k_factor(kind: str, value: float, angle: float, radius: float, thickness: float) -> float:
+    """The K-factor that gives a bend the same flat length: between 0 (the inside of the bend) and 1 (its outside) for any
+    real one, about 0.3 to 0.5 for most."""
+    return (bend_length(kind, value, angle, radius, thickness) / math.radians(angle) - radius) / thickness

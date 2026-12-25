@@ -33,9 +33,13 @@ WORKFLOW FOR ANY DESIGN REQUEST
    ExportControl marking when required), document_settings(drafting_standard='asme' or 'iso').
 6. Verify: check_geometry (must be ok), mass_properties (mass and centre of mass against the
    budget), bounding_box (envelope), measure for critical clearances.
-7. Assemble: new assembly, insert the base part with fix=true, add the others, mate them
-   (concentric for holes and pins, coincident for faces), then interference_check (must be 0)
-   and bom() for the parts list and mass budget.
+7. Assemble: new assembly, insert the base part with fix=true, add the others (insert_component
+   takes positions=[...] for several instances, a rotation and a configuration), mate them
+   (concentric for holes and pins, coincident for faces, or for planes and axes of the parts:
+   'plane:Bracket-1/Right', 'axis:Bracket-1/Axis1'). list_mates shows what each mate holds, and in
+   can_move what is still free. Then interference_check (must be 0; minimum_clearance=... for what
+   has to keep its distance) and bom() for the parts list and mass budget. edit_component moves,
+   turns, swaps or hides what is already there.
 8. Output: save_document every part and the assembly, export STEP for suppliers, create_drawing
    for parts that get manufactured, add datums and GD&T on functional faces first.
 9. Report: what you built, the assumptions, mass and CoG, files written, and anything an engineer
@@ -141,14 +145,19 @@ FAIRING (PA12): ref_plane offset from 'plane:Front' 45 and 95 with flip=true (fo
 ASSEMBLY
   new_document(kind='assembly'); insert_component('drone/frame_bottom.sldprt', fix=true)
   insert_component positions put the component ORIGIN at the point, in assembly mm.
+  insert_component('drone/standoff_25.sldprt', positions=[[21,5,0], [-21,5,0], [0,5,39], [0,5,-39]])   # all four
   For each standoff at (x, z) = (+-21, 0) and (0, +-39) in model coordinates (sketch y 39 is model z -39):
-    insert_component('drone/standoff_25.sldprt', position=[x, 5, z]); list_faces(component='standoff_25-N', type='cylinder')
+    list_faces(component='standoff_25-N', type='cylinder')
     add_mate('concentric', [standoff hole face 'face:standoff_25-N/<i>', 'face@frame_bottom-1/<x+1.7>,2.5,<z>'])
-    add_mate('coincident', ['face@standoff_25-N/<x>,5,<z+2>', 'face@frame_bottom-1/<x>,5,<z+3.5>'], alignment='anti_aligned')
+    add_mate('coincident', ['plane:standoff_25-N/Top', 'face@frame_bottom-1/<x>,5,<z+3.5>'])   # its base is on its Top plane
   insert_component('drone/frame_top.sldprt', position=[0,30,0]); coincident its bottom face to a standoff top,
     concentric two of its standoff holes with the bottom plate's.
   insert_component('drone/fairing.sldprt', position=[0,52,40], fix=true)
-  interference_check() must report 0; mass_properties() gives the frame mass and centre of mass;
+  list_mates() must have no in_error; can_move still names the standoffs, which may turn about their own axes.
+  Propellers: a flat disc of the propeller's diameter as a part, inserted at the four motors with positions=[...];
+    interference_check(minimum_clearance=5, components=['prop_disc-1', 'prop_disc-2', 'fairing-1']) measures between them.
+  interference_check() must report 0; mass_properties() gives the frame mass and centre of mass
+    (by_component=true: what weighs how much and where, to balance it by moving the battery or payload);
   bom() lists every part with quantity, part number, material and mass.
   Points given as 'face@Component-1/x,y,z' are in assembly coordinates.
 Result of this recipe: about 125 g frame (without electronics), centre of mass on the centreline.
@@ -179,7 +188,8 @@ STRUCTURE
 - Wing spars: tubes or flat carbon strips at about 25-30 % chord, where the section is thickest.
 - Keep skins at least 0.8 mm (machined aluminium) or 1.2-2 mm (printed polymer).
 - Check centre of mass against the intended position (for conventional layouts roughly 25-33 % of
-  the mean aerodynamic chord) with mass_properties on the assembly.
+  the mean aerodynamic chord) with mass_properties on the assembly; about=[x, y, z] adds the inertia about
+  that point, e.g. of a control surface (components=['Elevator-1']) about its hinge line.
 """
 
 GUIDES["fasteners"] = """\

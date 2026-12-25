@@ -168,6 +168,7 @@ def server(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(registry, "TOOLS", [])
     monkeypatch.setattr(registry, "APP", None)
     monkeypatch.setattr(registry, "_active_title", lambda: "Part1")
+    monkeypatch.setattr(com, "memory_left", lambda: 8.0)  # results carry a warning when this machine is short of memory
 
     def start(**kw):
         return registry.configure(Settings(workspace=tmp_path, **kw))

@@ -15,7 +15,7 @@ from . import shapes
 from .com import SW, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
-from .tools_features import feature_error
+from .tools_features import _dispatch_array, feature_error
 
 # Folder-like tree items that carry no geometry.
 _HIDDEN_TYPES = {
@@ -363,7 +363,8 @@ def _suppress_components(doc: Any, names: list[str], suppress: bool, configurati
                 comp = g.find_component(doc, n)
                 comp.SetSuppression2(state)
                 if g.is_suppressed(comp) != suppress:
-                    raise SwError(f"SolidWorks did not {'suppress' if suppress else 'unsuppress'} {n} in {cfg}.")
+                    why = f": its file is missing ({comp.GetPathName()})" if g.is_missing(comp) else ""
+                    raise SwError(f"SolidWorks did not {'suppress' if suppress else 'unsuppress'} {n} in {cfg}{why}.")
             SW.rebuild(doc)
     finally:
         doc.ShowConfiguration2(start)
@@ -479,38 +480,136 @@ def rebuild(force: Annotated[bool, Field(description="Rebuild every feature, not
     return {"ok": bool(ok) and not errs, "rebuild_errors": errs}
 
 
-@tool(READ_ONLY)
-def mass_properties() -> dict:
-    """Mass, volume, surface area, centre of mass and inertia (about the centre of mass, aligned with
-    the model axes) of the whole part or assembly, hidden bodies and components included, using the assigned material.
-    Units: kg, mm, kg*mm^2. Ixy, Ixz and Iyz are the elements of the inertia tensor: Ixy = -sum(x*y*dm)."""
-    doc = SW.active()
-    if doc_kind(doc) == "drawing":
-        raise SwError("Open the part or assembly, not the drawing.")
+Tensor = list[list[float]]
+
+
+def inertia_in(at_com: Tensor, mass: float, arm: list[float], axes: Tensor) -> Tensor:
+    """The inertia tensor about a point, along other axes: from the one about the centre of mass (kg m^2, along the model
+    axes, products as -sum(x*y*dm)), the way from the point to the centre of mass (m) and the unit vectors of the axes."""
+    square = sum(v * v for v in arm)
+    here = [[at_com[i][j] + mass * ((i == j) * square - arm[i] * arm[j]) for j in range(3)] for i in range(3)]
+    return [[sum(u[i] * here[i][j] * v[j] for i in range(3) for j in range(3)) for v in axes] for u in axes]
+
+
+def _inertia_row(t: Tensor) -> dict:
+    k = 1e6  # kg*m^2 -> kg*mm^2
+    return {f"I{'xyz'[i]}{'xyz'[j]}": round(t[i][j] * k, 4) + 0.0 for i in range(3) for j in range(i, 3)}
+
+
+def _mass_of(doc: Any, items: list[Any] | None) -> Any:
+    """Mass properties of a document, or of some of its bodies or components, in SI units and with the hidden ones."""
     doc.ClearSelection2(True)  # the result covers only what is selected, if anything is
     mp = SW.cast(doc.Extension.CreateMassProperty2(), "IMassProperty2")
     if mp is None:
         raise SwError("SolidWorks could not compute mass properties (no solid bodies?).")
     mp.UseSystemUnits = True
+    if items is not None:
+        mp.SelectedItems = _dispatch_array(items)
+    if items is not None or not mp.IncludeHiddenBodiesOrComponents:  # SolidWorks remembers this from the last time, also from its own dialog
+        mp.IncludeHiddenBodiesOrComponents = True
+        done = mp.Recalculate()
+        doc.ClearSelection2(True)  # weighing something leaves it selected
+        if not done:
+            raise SwError("SolidWorks could not compute the mass properties of that selection (no solid bodies in it?).")
+    return mp
+
+
+def _weighed(doc: Any, components: list[str] | None, bodies: list[str] | None) -> list[Any] | None:
+    """The components or bodies to weigh, or None for all."""
+    kind = doc_kind(doc)
+    if components is not None and kind != "assembly":
+        raise SwError("components needs an assembly; of a part give bodies.")
+    if bodies is not None and kind != "part":
+        raise SwError("bodies needs a part; of an assembly give components.")
+    if components == [] or bodies == []:
+        raise SwError("Name at least one component or body, or leave the list out for the whole model.")
+    if bodies is not None:
+        return [g.resolve(doc, b if b.startswith("body:") else f"body:{b}").obj for b in bodies]
+    if components is None:
+        return None
+    comps = [g.find_component(doc, c.removeprefix("comp:").strip()) for c in components]
+    if gone := [c.Name2 for c in comps if g.is_suppressed(c)]:
+        raise SwError(f"{', '.join(gone)} is suppressed or its file is missing, so it has no mass here.")
+    return comps
+
+
+def _frame(doc: Any, name: str) -> tuple[list[float], Tensor]:
+    """Origin (m) and axes of a coordinate system of the document, or of one of its components, in model coordinates."""
+    ref = g.resolve(doc, name if name.startswith("coord:") else f"coord:{name}")
+    if ref.kind != "feature" or ref.obj.GetTypeName2() != "CoordSys":
+        raise SwError(f"{name} is not a coordinate system.")
+    arr = list(SW.cast(SW.cast(ref.obj.GetDefinition(), "ICoordinateSystemFeatureData").Transform, "IMathTransform").ArrayData)
+    axes, origin = [arr[0:3], arr[3:6], arr[6:9]], arr[9:12]
+    if ref.component:
+        xf = g.placement(doc, ref.component)
+        axes, origin = [xf.direction(v) for v in axes], xf.point(origin)
+    return origin, axes
+
+
+@tool(READ_ONLY)
+def mass_properties(
+    components: Annotated[list[str] | None, Field(description="Assembly: weigh only these components, e.g. ['Payload-1', 'Avionics-1'] (a sub-assembly with all it holds); default everything.")] = None,
+    bodies: Annotated[list[str] | None, Field(description="Part: weigh only these bodies (names from list_bodies).")] = None,
+    about: Annotated[list[float] | None, Field(description="Also give the inertia about this point [x, y, z] in model mm (a hinge line, a reference point), along the model axes.")] = None,
+    coordinate_system: Annotated[str | None, Field(description=(
+        "Also give centre of mass and inertia in this coordinate system, about its origin and along its axes: the name of the "
+        "feature, e.g. 'Coordinate System1', or 'Bracket-1/Coordinate System1' for one of a component."))] = None,
+    by_component: Annotated[bool, Field(description="Assembly: add mass and centre of mass of each of the components (default each at the top level), heaviest first.")] = False,
+) -> dict:
+    """Mass, volume, surface area, centre of mass and inertia (about the centre of mass, aligned with
+    the model axes) of the whole part or assembly, or of some components or bodies, hidden ones included, using the assigned
+    material. Units: kg, mm, kg*mm^2. Ixy, Ixz and Iyz are the elements of the inertia tensor: Ixy = -sum(x*y*dm).
+    principal_axes are the directions of the three principal moments, in their order."""
+    doc = SW.active()
+    if doc_kind(doc) == "drawing":
+        raise SwError("Open the part or assembly, not the drawing.")
+    if about is not None and coordinate_system is not None:
+        raise SwError("Give about or coordinate_system, not both.")
+    if about is not None and len(about) != 3:
+        raise SwError("about must be [x, y, z] in mm.")
+    if by_component and doc_kind(doc) != "assembly":
+        raise SwError("by_component needs an assembly; list_bodies gives the bodies of a part.")
+    items = _weighed(doc, components, bodies)
+    frame = _frame(doc, coordinate_system) if coordinate_system else None
+    mp = _mass_of(doc, items)
     C = SW.C
     moi = list(mp.GetMomentOfInertia(C.swMassPropertyMomentAboutCenterOfMass) or [])
     k = 1e6  # kg*m^2 -> kg*mm^2
     # a document option decides whether SolidWorks gives the products as sum(x*y*dm) or with the tensor's minus sign
     positive = doc.Extension.GetUserPreferenceToggle(C.swUsePositiveInertiaTensorNotation, C.swDetailingNoOptionSpecified)
-    p = -k if positive else k
+    tensor = [[moi[3 * i + j] * (1 if i == j or not positive else -1) for j in range(3)] for i in range(3)] if len(moi) == 9 else None
+    mass, com = mp.Mass, list(mp.CenterOfMass)
+    principal = list(mp.PrincipalMomentsOfInertia or [])
     out = {
-        "mass_kg": round(mp.Mass, 6),
+        "mass_kg": round(mass, 6),
         "volume_mm3": round(mp.Volume * 1e9, 3),
         "surface_area_mm2": round(mp.SurfaceArea * 1e6, 3),
         "density_kg_m3": round(mp.Density, 3),
-        "center_of_mass_mm": [round(to_mm(c), 4) for c in mp.CenterOfMass],
-        "inertia_at_com_kg_mm2": {
-            "Ixx": round(moi[0] * k, 4), "Ixy": round(moi[1] * p, 4) + 0.0, "Ixz": round(moi[2] * p, 4) + 0.0,
-            "Iyy": round(moi[4] * k, 4), "Iyz": round(moi[5] * p, 4) + 0.0, "Izz": round(moi[8] * k, 4),
-        } if len(moi) == 9 else None,
+        "center_of_mass_mm": [round(to_mm(c), 4) for c in com],
+        "inertia_at_com_kg_mm2": _inertia_row(tensor) if tensor else None,
         "products_convention": "tensor elements: Ixy = -sum(x*y*dm)",
-        "principal_moments_kg_mm2": [round(v * k, 4) for v in (mp.PrincipalMomentsOfInertia or [])],
+        "principal_moments_kg_mm2": [round(v * k, 4) for v in principal],
     }
+    if principal and mass > 0:
+        out["principal_axes"] = [[round(v, 6) + 0.0 for v in mp.PrincipalAxesOfInertia(i)] for i in range(3)]
+        out["radii_of_gyration_mm"] = [round(to_mm(math.sqrt(max(v, 0.0) / mass)), 4) for v in principal]
+    if tensor and about is not None:
+        arm = [c - mm(a) for c, a in zip(com, about)]
+        out["about_mm"] = about
+        out["inertia_about_point_kg_mm2"] = _inertia_row(inertia_in(tensor, mass, arm, [[1, 0, 0], [0, 1, 0], [0, 0, 1]]))
+    if tensor and frame:
+        origin, axes = frame
+        arm = [c - o for c, o in zip(com, origin)]
+        out["in_coordinate_system"] = {
+            "name": coordinate_system, "origin_mm": [round(to_mm(v), 4) + 0.0 for v in origin], "axes": [[round(v, 6) + 0.0 for v in a] for a in axes],
+            "center_of_mass_mm": [round(to_mm(sum(a * b for a, b in zip(arm, axis))), 4) + 0.0 for axis in axes],
+            "inertia_kg_mm2": _inertia_row(inertia_in(tensor, mass, arm, axes))}
+    if by_component:
+        rows = []
+        for c in items or [c for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsEnvelope()]:
+            one = _mass_of(doc, [c])
+            rows.append({"component": c.Name2, "mass_kg": round(one.Mass, 6), "center_of_mass_mm": [round(to_mm(v), 4) + 0.0 for v in one.CenterOfMass]})
+        out["by_component"] = sorted(rows, key=lambda r: -r["mass_kg"])
     if doc_kind(doc) == "part":
         m = SW.part(doc).GetMaterialPropertyName2("")
         name = m[0] if isinstance(m, tuple) else m
@@ -575,7 +674,9 @@ def check_geometry() -> dict:
 
 @tool(READ_ONLY)
 def measure(
-    refs: Annotated[list[str], Field(description="One or two entity references (faces, edges, planes, axes).")],
+    refs: Annotated[list[str], Field(description=(
+        "One or two entity references: faces, edges, planes, axes, points, in an assembly also those of a component, e.g. "
+        "'plane:Bracket-1/Top', 'axis:Bracket-1/Axis1', 'point:Bracket-1/Origin'."))],
 ) -> dict:
     """Measure entities: distance (distance_mm is the minimum, the clearance between two holes or shafts;
     center_distance_mm goes from centre to centre), normal distance, angle, length, radius and area, whatever applies to

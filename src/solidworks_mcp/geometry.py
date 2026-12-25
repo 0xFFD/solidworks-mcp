@@ -12,12 +12,17 @@ output or from coordinates it already knows:
                         sub-assembly is named with its path, e.g. face@Gearbox-1/Bolt-2/10,0,5
     plane:Top           a reference plane by name; Front, Top and Right map to the default planes
     axis:Axis1, feature:Boss-Extrude1, sketch:Sketch2, point:Point1, comp:Bracket-1, body:Boss-Extrude1
+    plane:Bracket-1/Top, axis:Kit-1/Pin-2/Axis1
+                        the same inside an assembly component, to mate and measure by (also sketch:, point: and coord:)
+    point:Origin, point:Bracket-1/Origin
+                        the origin itself, of the document or of a component
     Front Plane         a bare name is looked up as a feature (planes, sketches, axes, features)
 """
 
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -55,6 +60,15 @@ def components(doc: Any) -> list[Any]:
 def is_suppressed(comp: Any) -> bool:
     """IComponent2.IsSuppressed also answers True for a lightweight component, which is there and has mass."""
     return comp.GetSuppression2() == SW.C.swComponentSuppressed
+
+
+def is_missing(comp: Any) -> bool:
+    """Whether SolidWorks left a component out because its file is not there: it only shows it as suppressed. A virtual
+    component has a file of its own only while the assembly is open."""
+    if not is_suppressed(comp) or comp.IsVirtual:
+        return False
+    path = comp.GetPathName()
+    return bool(path) and not os.path.exists(path)
 
 
 def find_component(doc: Any, name: str) -> Any:
@@ -109,6 +123,23 @@ class Placement:
     def local(self, p: Any) -> list[float]:
         q = [(list(p)[i] - self.T[i]) / self.s for i in range(3)]
         return [sum(q[j] * self.R[i][j] for j in range(3)) for i in range(3)]
+
+
+def rotation(deg: list[float]) -> list[list[float]]:
+    """Orientation (rows are the turned axes, as in Placement.R) after a turn of deg[0] about the X axis, then of deg[1] about
+    Y, then of deg[2] about Z; the axes stand still."""
+    (sa, ca), (sb, cb), (sc, cc) = ((math.sin(math.radians(v)), math.cos(math.radians(v))) for v in deg)
+    return [[cc * cb, sc * cb, -sb], [cc * sb * sa - sc * ca, sc * sb * sa + cc * ca, cb * sa], [cc * sb * ca + sc * sa, sc * sb * ca - cc * sa, cb * ca]]
+
+
+def angles(r: list[list[float]]) -> list[float]:
+    """The turns about X, then Y, then Z (deg) that `rotation` makes this orientation of."""
+    b = math.atan2(-r[0][2], math.hypot(r[0][0], r[0][1]))
+    if math.hypot(r[0][0], r[0][1]) > 1e-9:
+        a, c = math.atan2(r[1][2], r[2][2]), math.atan2(r[0][1], r[0][0])
+    else:  # a quarter turn about Y: turns about X and Z come to the same, so all of it is given as Z
+        a, c = 0.0, math.atan2(-r[1][0], r[1][1])
+    return [_r(math.degrees(v)) for v in (a, b, c)]
 
 
 def surface_bodies(doc: Any, hidden: bool = False) -> list[Any]:
@@ -270,29 +301,26 @@ def edge_info(edge: Any, index: int, xf: Placement | None = None) -> dict:
 
 @dataclass
 class Ref:
-    obj: Any  # IFace2, IEdge, IVertex, IFeature, IComponent2 or IBody2
-    kind: str  # face, edge, vertex, feature, component, body
+    obj: Any  # IFace2, IEdge, IVertex, IFeature, ISketchPoint, IComponent2 or IBody2
+    kind: str  # face, edge, vertex, feature, point (the origin), component, body
     label: str
+    component: str | None = None  # of a plane, axis, point or sketch inside an assembly component: its own coordinates are that component's
 
     def select(self, doc: Any, append: bool = True, mark: int = 0) -> None:
-        ok = False
-        if self.kind in ("face", "edge", "vertex"):
-            sm = SW.cast(doc.SelectionManager, "ISelectionMgr")
-            data = SW.cast(sm.CreateSelectData(), "ISelectData")
-            data.Mark = mark
-            ok = SW.cast(self.obj, "IEntity").Select4(append, data)
-        elif self.kind == "feature":
+        if self.kind == "feature":
             ok = self.obj.Select2(append, mark)
-        elif self.kind == "body":
+        else:
             sm = SW.cast(doc.SelectionManager, "ISelectionMgr")
             data = SW.cast(sm.CreateSelectData(), "ISelectData")
             data.Mark = mark
-            ok = self.obj.Select2(append, data)
-        elif self.kind == "component":
-            sm = SW.cast(doc.SelectionManager, "ISelectionMgr")
-            data = SW.cast(sm.CreateSelectData(), "ISelectData")
-            data.Mark = mark
-            ok = self.obj.Select4(append, data, False)
+            if self.kind in ("face", "edge", "vertex"):
+                ok = SW.cast(self.obj, "IEntity").Select4(append, data)
+            elif self.kind == "body":
+                ok = self.obj.Select2(append, data)
+            elif self.kind == "component":
+                ok = self.obj.Select4(append, data, False)
+            else:
+                ok = self.obj.Select4(append, data)
         if not ok:
             raise SwError(f"Could not select {self.label}.")
 
@@ -309,6 +337,7 @@ def feature_by_name(doc: Any, name: str) -> Any:
 
 
 def iter_features(doc: Any):
+    """The features of a document, or of an assembly component."""
     f = SW.cast(doc.FirstFeature(), "IFeature")
     while f is not None:
         yield f
@@ -316,24 +345,51 @@ def iter_features(doc: Any):
 
 
 def mates(doc: Any) -> list[Any]:
-    """The mates of an assembly, as features: iter_features gives only the group that holds them."""
+    """The mates of an assembly, as features: iter_features gives only the group that holds them. Folders that the mates
+    were sorted into stand between them, as a start and an end."""
     out = []
     for f in iter_features(doc):
         if f.GetTypeName2() == "MateGroup":
             sub = SW.cast(f.GetFirstSubFeature(), "IFeature")
             while sub is not None:
-                out.append(sub)
+                if sub.GetTypeName2() != "FtrFolder":
+                    out.append(sub)
                 sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
     return out
 
 
 def default_plane(doc: Any, which: str) -> Any:
+    """Front, Top or Right of a document or an assembly component, whatever its template calls them."""
     n = _DEFAULT_PLANES[which]
     planes = (f for f in iter_features(doc) if f.GetTypeName2() == "RefPlane")
     for i, f in enumerate(planes):  # they come first in the tree, so a long one is not read to its end
         if i == n:
             return f
     raise SwError("The document does not have the three default planes.")
+
+
+# what list_features and the feature tree call the things a prefix stands for
+_NAMED_TYPES = {"plane": ("RefPlane",), "axis": ("RefAxis",), "point": ("RefPoint",), "sketch": ("ProfileFeature", "3DProfileFeature"), "coord": ("CoordSys",)}
+
+
+def _of_component(doc: Any, name: str) -> tuple[Any, str] | None:
+    """The component a name like 'Kit-1/Pin-2/Axis1' begins with, and what is left of it: the longest component name that
+    fits, as the name of a hole can hold a slash as well ('1/4-20 Tapped Hole1'). None when it begins with none."""
+    if "/" not in name or doc_kind(doc) != "assembly":
+        return None
+    known = {n for c in components(doc) for n in (c.Name2, c.Name2.split("/")[-1])}
+    for i in reversed([i for i, ch in enumerate(name) if ch == "/"]):
+        if name[:i] in known and name[i + 1:]:
+            return find_component(doc, name[:i]), name[i + 1:]
+    return None
+
+
+def origin_point(owner: Any) -> Any:
+    """The point of the origin of a document or of an assembly component, as something to mate or measure to."""
+    for f in iter_features(owner):
+        if f.GetTypeName2() == "OriginProfileFeature":
+            return SW.cast_all(SW.cast(f.GetSpecificFeature2(), "ISketch").GetSketchPoints2(), "ISketchPoint")[0]
+    raise SwError("There is no origin in the feature tree.")
 
 
 def _nearest(items: list[Any], p: tuple[float, float, float]) -> tuple[int, float]:
@@ -403,7 +459,7 @@ def resolve(doc: Any, ref: str) -> Ref:
         kind = m.group(1).lower()
         raise SwError(f"{ref}: expected {kind}@x,y,z in mm, or {kind}@Component-1/x,y,z in an assembly.")
     prefix, _, name = ref.partition(":")
-    prefix = prefix.lower()
+    prefix, name = prefix.lower(), name.strip()
     if prefix not in ("plane", "axis", "feature", "sketch", "point", "comp", "coord", "body") or not name:
         prefix, name = "feature", ref
     if prefix == "comp":
@@ -414,14 +470,28 @@ def resolve(doc: Any, ref: str) -> Ref:
         if not found:
             raise SwError(f"No body named '{name}'. Bodies: {[b.Name for b in everything]}")
         return Ref(found[0], "body", ref)
+    owner, comp = doc, None
+    if "/" in name and feature_by_name(doc, name) is None and (part := _of_component(doc, name)):
+        owner, name = part
+        comp = owner.Name2
+        if is_suppressed(owner):
+            raise SwError(f"{ref}: {comp} is suppressed; bring it back first with feature_action(features=['{comp}'], action='unsuppress').")
     if prefix == "plane" and name.lower() in _DEFAULT_PLANES:
-        return Ref(default_plane(doc, name.lower()), "feature", ref)
-    if name.lower().removesuffix(" plane") in _DEFAULT_PLANES and feature_by_name(doc, name) is None:
-        return Ref(default_plane(doc, name.lower().removesuffix(" plane")), "feature", ref)
-    f = feature_by_name(doc, name)
+        return Ref(default_plane(owner, name.lower()), "feature", ref, comp)
+    if prefix == "point" and name.lower() == "origin":
+        return Ref(origin_point(owner), "point", ref, comp)
+    f = SW.cast(owner.FeatureByName(name), "IFeature") if comp else feature_by_name(doc, name)
+    if f is None and name.lower().removesuffix(" plane") in _DEFAULT_PLANES:
+        return Ref(default_plane(owner, name.lower().removesuffix(" plane")), "feature", ref, comp)
+    if f is None and comp:
+        there = [x.Name for x in iter_features(owner) if x.GetTypeName2() in _NAMED_TYPES.get(prefix, sum(_NAMED_TYPES.values(), ()))]
+        what = {"coord": "coordinate system", "feature": "plane, axis, point or sketch"}.get(prefix, prefix)
+        raise SwError(f"{ref}: nothing named '{name}' in {comp}. " + (f"It has {', '.join(there[:30])}." if there else f"It has no {what}."))
+    if f is None and "/" in name and doc_kind(doc) == "assembly":
+        raise SwError(f"{ref}: '{name}' begins with no component of this assembly. Components: {[c.Name2 for c in components(doc)][:30]}")
     if f is None:
         raise SwError(f"Nothing named '{name}' in the feature tree. Use list_features to see names.")
-    return Ref(f, "feature", ref)
+    return Ref(f, "feature", ref, comp)
 
 
 def select(doc: Any, refs: list[str] | str, mark: int = 0, append: bool = True) -> list[Ref]:

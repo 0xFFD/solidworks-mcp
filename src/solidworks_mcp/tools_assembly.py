@@ -12,7 +12,7 @@ from pydantic import Field
 
 from . import geometry as g
 from . import shapes
-from .com import SW, const_name, doc_kind, mm, rad, to_mm
+from .com import SW, const_name, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
 from .tools_doc import NATIVE, load_failure
@@ -24,42 +24,126 @@ MATES = {"coincident": "swMateCOINCIDENT", "concentric": "swMateCONCENTRIC", "pe
 ALIGN = {"aligned": "swMateAlignALIGNED", "anti_aligned": "swMateAlignANTI_ALIGNED", "closest": "swMateAlignCLOSEST"}
 
 
+def _component_row(c: Any, exploded: bool = False) -> dict:
+    row = {"name": c.Name2, "file": c.GetPathName()}
+    if (cfg := c.ReferencedConfiguration) and cfg != "Default":
+        row["configuration"] = cfg
+    try:
+        turned, at = _pose(c)
+        row["origin_mm"] = [round(to_mm(v), 3) for v in at]
+        if any(turn := g.angles(turned)):
+            row["rotation_deg"] = turn
+        if exploded and (home := [round(to_mm(v), 3) for v in g.Placement(c, assembled=True).T]) != row["origin_mm"]:
+            row["assembled_mm"] = home
+    except Exception:
+        pass
+    if c.IsFixed():
+        row["fixed"] = True
+    if g.is_missing(c):
+        row["file_missing"] = True
+    elif g.is_suppressed(c):
+        row["suppressed"] = True
+    elif "/" not in c.Name2 and not c.IsFixed():
+        row["constrained"] = {SW.C.swUnderConstrained: "under", SW.C.swFullyConstrained: "fully", SW.C.swOverConstrained: "over",
+                              SW.C.swNoSolution: "no solution", SW.C.swInvalidSolution: "invalid"}.get(c.GetConstrainedStatus(), "unknown")
+    if c.GetSuppression2() in (SW.C.swComponentLightweight, SW.C.swComponentFullyLightweight):
+        row["lightweight"] = True
+    if c.IsHidden(False):
+        row["hidden"] = True
+    return row
+
+
 @tool(READ_ONLY)
 def list_components() -> dict:
-    """Components of the active assembly with file, position, fixed/suppressed/lightweight/hidden state and mate status:
-    constrained is 'fully' when the mates leave a component no movement, 'under' when it can still move, 'over' when they
-    contradict each other. Components of a sub-assembly are placed by it and have none."""
+    """Components of the active assembly with file, configuration (left out for 'Default'), position, rotation_deg (turns
+    about the assembly's X, then Y, then Z axis, left out when not turned), fixed/suppressed/lightweight/hidden state and mate
+    status: constrained is 'fully' when the mates leave a component no movement, 'under' when it can still move, 'over' when
+    they contradict each other. Components of a sub-assembly are placed by it and have none. file_missing marks one that
+    SolidWorks left out because it did not find its file."""
     doc = SW.active("assembly")
-    status = {SW.C.swUnderConstrained: "under", SW.C.swFullyConstrained: "fully", SW.C.swOverConstrained: "over",
-              SW.C.swNoSolution: "no solution", SW.C.swInvalidSolution: "invalid"}
     exploded = bool(doc.IsExploded())
-    rows = []
-    for c in g.components(doc):
-        row = {"name": c.Name2, "file": c.GetPathName()}
-        if (cfg := c.ReferencedConfiguration) and cfg != "Default":
-            row["configuration"] = cfg
-        try:
-            row["origin_mm"] = [round(to_mm(v), 3) for v in _pose(c)[1]]
-            if exploded and (home := [round(to_mm(v), 3) for v in g.Placement(c, assembled=True).T]) != row["origin_mm"]:
-                row["assembled_mm"] = home
-        except Exception:
-            pass
-        if c.IsFixed():
-            row["fixed"] = True
-        if g.is_suppressed(c):
-            row["suppressed"] = True
-        elif "/" not in c.Name2 and not c.IsFixed():
-            row["constrained"] = status.get(c.GetConstrainedStatus(), "unknown")
-        if c.GetSuppression2() in (SW.C.swComponentLightweight, SW.C.swComponentFullyLightweight):
-            row["lightweight"] = True
-        if c.IsHidden(False):
-            row["hidden"] = True
-        rows.append(row)
+    rows = [_component_row(c, exploded) for c in g.components(doc)]
     out: dict[str, Any] = {"assembly": doc.GetTitle(), "components": rows}
+    notes = []
     if exploded:
         out["exploded"] = True
-        out["note"] = ("origin_mm is where a component is shown in the exploded view, and assembled_mm where its mates hold it; "
-                       "exploded_view(show=False) collapses the view.")
+        notes.append("origin_mm is where a component is shown in the exploded view, and assembled_mm where its mates hold it; "
+                     "exploded_view(show=False) collapses the view.")
+    if any(r.get("file_missing") for r in rows):
+        notes.append("Put a missing file back where 'file' says and open the assembly again, or give another one with "
+                     "edit_component(action='replace').")
+    if notes:
+        out["note"] = " ".join(notes)
+    return out
+
+
+# what list_mates calls the mates: the names add_mate takes, by the constant SolidWorks gives as the type of a mate
+_MATE_TYPES = {**MATES, "width": "swMateWIDTH", "symmetric": "swMateSYMMETRIC", "gear": "swMateGEAR", "slot": "swMateSLOT", "hinge": "swMateHINGE",
+               "rack_pinion": "swMateRACKPINION", "screw": "swMateSCREW", "universal_joint": "swMateUNIVERSALJOINT"}
+
+
+def _mate_row(f: Any) -> tuple[dict, set[str]]:
+    """What a mate is and ties, and the components it ties by their full names."""
+    C = SW.C
+    row: dict[str, Any] = {"name": f.Name, "type": f.GetTypeName2().removeprefix("Mate").lower()}
+    tied: list[str] = []
+    mate = SW.try_cast(f.GetSpecificFeature2(), "IMate2")
+    if mate is not None:
+        row["type"] = next((n for n, c in _MATE_TYPES.items() if getattr(C, c) == mate.Type), row["type"])
+        entity = {C.swSelFACES: "face", C.swSelEDGES: "edge", C.swSelVERTICES: "vertex", C.swSelDATUMPLANES: "plane", C.swSelDATUMAXES: "axis",
+                  C.swSelDATUMPOINTS: "point", C.swSelSKETCHPOINTS: "point", C.swSelEXTSKETCHPOINTS: "point", C.swSelSKETCHSEGS: "sketch curve",
+                  C.swSelEXTSKETCHSEGS: "sketch curve", C.swSelCOMPONENTS: "component"}
+        entities = []
+        for e in (SW.cast(mate.MateEntity(i), "IMateEntity2") for i in range(mate.GetMateEntityCount())):
+            comp = SW.cast(e.ReferenceComponent, "IComponent2")
+            tied.append("assembly" if comp is None or comp.IsRoot() else comp.Name2)
+            entities.append("component" if mate.Type == C.swMateLOCK else entity.get(e.ReferenceType2, "other"))
+        row["components"], row["entities"] = tied, entities
+        shown = SW.cast(mate.DisplayDimension2(0), "IDisplayDimension")
+        if mate.Type == C.swMateGEAR:
+            data = SW.cast(f.GetDefinition(), "IGearMateFeatureData")
+            row["ratio"] = [data.GearRatioDenominator, data.GearRatioNumerator]  # teeth of the first and of the second, as add_mate takes them
+            if data.Reverse:
+                row["flipped"] = True
+        elif shown is not None:
+            d = SW.cast(shown.GetDimension2(0), "IDimension")
+            unit, conv = ("deg", to_deg) if d.GetType() == C.swDimensionParamTypeDoubleAngular else ("mm", to_mm)
+            row["value"], row["unit"], row["dimension"] = round(conv(d.SystemValue), 4), unit, "@".join(d.FullName.split("@")[:2])
+            if "Limit" in f.GetTypeName2():
+                row["type"] = f"limit_{row['type']}"
+                row["minimum"], row["maximum"] = (round(conv(d.SystemValue + v), 4) for v in (mate.MinimumVariation, mate.MaximumVariation))
+        if mate.Alignment in (C.swMateAlignALIGNED, C.swMateAlignANTI_ALIGNED):
+            row["alignment"] = "aligned" if mate.Alignment == C.swMateAlignALIGNED else "anti_aligned"
+        if mate.Flipped and mate.Type in (C.swMateDISTANCE, C.swMateANGLE):
+            row["flipped"] = True
+    if f.IsSuppressed():
+        row["suppressed"] = True
+    if err := feature_error(f):
+        row["error"] = err
+    return row, set(tied)
+
+
+def _ties(tied: set[str], name: str) -> bool:
+    """Whether a mate holds a component, by itself or by something inside it."""
+    return any(n == name or n.startswith(name + "/") for n in tied)
+
+
+@tool(READ_ONLY)
+def list_mates(
+    component: Annotated[str | None, Field(description="Only the mates that hold this component, e.g. 'Bracket-1'; default all.")] = None,
+) -> dict:
+    """Mates of the active assembly: name (for feature_action), type, the components it ties and what of each (face, plane,
+    axis ...; 'assembly' for its own planes and sketches), value in mm or degrees with the dimension that drives it (for
+    set_dimensions), the limits of a limit mate, alignment, and the error of a mate that is broken or contradicts others.
+    can_move names the components that the mates still leave free. The mates inside a sub-assembly are listed with that open."""
+    doc = SW.active("assembly")
+    name = g.find_component(doc, component.removeprefix("comp:").strip()).Name2 if component else None
+    rows = [row for row, tied in map(_mate_row, g.mates(doc)) if name is None or _ties(tied, name)]
+    out: dict[str, Any] = {"count": len(rows), "mates": rows}
+    if broken := sum("error" in r for r in rows):
+        out["in_error"] = broken
+    top = [c for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsFixed()]
+    out["can_move"] = sorted(c.Name2 for c in top if c.GetConstrainedStatus() == SW.C.swUnderConstrained and name in (None, c.Name2))
     return out
 
 
@@ -67,50 +151,125 @@ def _transform(arr: list[float]) -> Any:
     return SW.math().CreateTransform(_doubles(arr))
 
 
+def _placed_at(comp: Any, rows: list[list[float]], origin: list[float]) -> bool:
+    """Put a component in an orientation with its origin at a point (m); the answer is whether it is there."""
+    comp.Transform2 = _transform([*rows[0], *rows[1], *rows[2], *origin, 1, 0, 0, 0])
+    return _is_at(comp, rows, origin)
+
+
+def _is_at(comp: Any, rows: list[list[float]], origin: list[float]) -> bool:
+    r, p = _pose(comp)
+    return math.dist(p, origin) < 1e-7 and all(math.dist(a, b) < 1e-7 for a, b in zip(r, rows))
+
+
+def _three(values: list[float], what: str) -> list[float]:
+    if len(values) != 3:
+        raise SwError(f"{what} needs three numbers [x, y, z]; it has {len(values)}.")
+    return [float(v) for v in values]
+
+
+def _set_fixed(doc: Any, comp: Any, fixed: bool) -> None:
+    if comp.IsFixed() == fixed:
+        return
+    doc.ClearSelection2(True)
+    comp.Select4(False, None, False)
+    SW.assembly(doc).FixComponent() if fixed else SW.assembly(doc).UnfixComponent()
+    doc.ClearSelection2(True)
+
+
+@contextlib.contextmanager
+def _loaded(doc: Any, path: Path) -> Iterator[Any]:
+    """A part or assembly file loaded, as SolidWorks needs it to put it into the assembly `doc`. A window opened for that is
+    closed again afterwards: the assembly holds the file, and releases it when it is closed itself."""
+    was_open = any(d.GetPathName() and Path(d.GetPathName()).resolve() == path.resolve()
+                   for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2"))
+    res = SW.app.OpenDoc6(str(path), NATIVE[path.suffix.lower()], SW.C.swOpenDocOptions_Silent, "", 0, 0)
+    model = res[0] if isinstance(res, tuple) else res
+    if model is None:
+        raise SwError(load_failure(path))
+    SW.activate(doc)
+    try:
+        yield SW.cast(model, "IModelDoc2")
+    finally:
+        if not was_open:
+            SW.app.CloseDoc(str(path))
+            SW.activate(doc)
+
+
+@contextlib.contextmanager
+def _keeping_configuration(model: Any) -> Iterator[None]:
+    """A configuration used in an assembly can become the active one of its file, and the next instance inserted without
+    naming one would be in it: the active one is brought back."""
+    manager = SW.cast(model.ConfigurationManager, "IConfigurationManager") if model is not None else None
+    was = SW.cast(manager.ActiveConfiguration, "IConfiguration").Name if manager else None
+    try:
+        yield
+    finally:
+        if manager and SW.cast(manager.ActiveConfiguration, "IConfiguration").Name != was:
+            model.ShowConfiguration2(was)
+
+
+def _check_configuration(name: str, known: Any, file: str) -> None:
+    """SolidWorks takes a name it does not know without a word and uses another configuration."""
+    if name not in (known := list(known or [])):
+        raise SwError(f"{file} has no configuration '{name}'. Configurations: {known}. Nothing was changed.")
+
+
 @tool(WRITES)
 def insert_component(
     path: Annotated[str, Field(description="Part or sub-assembly file to insert.")],
-    position: Annotated[list[float], Field(description="Where the component origin goes, assembly mm [x, y, z]. Orientation is unchanged; use mates to orient and constrain it.")] = [0.0, 0.0, 0.0],  # noqa: B006
+    position: Annotated[list[float], Field(description="Where the component origin goes, assembly mm [x, y, z].")] = [0.0, 0.0, 0.0],  # noqa: B006
     fix: Annotated[bool, Field(description="Fix the component in place (usually the first, base component).")] = False,
+    configuration: Annotated[str | None, Field(description="Configuration of the file to insert, e.g. '-002' of a dash-number family; default the one that is active in it.")] = None,
+    rotation: Annotated[list[float] | None, Field(description=(
+        "Turn it [rx, ry, rz] degrees about the assembly's X axis, then Y, then Z, e.g. [90, 0, 0]; default as modelled."))] = None,
+    positions: Annotated[list[list[float]] | None, Field(description="Insert one instance at each of these origins [[x, y, z], ...], instead of at position.")] = None,
 ) -> dict:
-    """Insert a part or sub-assembly into the active assembly."""
+    """Insert a part or sub-assembly into the active assembly, once or several times. Mates then hold it in place."""
     a = app()
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
     p = a.path(path, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+    if positions is not None and any(position):
+        raise SwError("Give position for one instance or positions for several, not both.")
+    if positions == []:
+        raise SwError("positions is empty; give one [x, y, z] for each instance.")
+    spots = [_three(q, f"positions[{i}]") for i, q in enumerate(positions)] if positions else [(list(position) + [0, 0, 0])[:3]]
+    rows = g.rotation(_three(rotation, "rotation") if rotation else [0, 0, 0])
     C = SW.C
-    # the referenced document has to be loaded before AddComponent5
-    was_open = any(d.GetPathName() and Path(d.GetPathName()).resolve() == p.resolve()
-                   for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2"))
-    res = SW.app.OpenDoc6(str(p), NATIVE[p.suffix.lower()], C.swOpenDocOptions_Silent, "", 0, 0)
-    loaded = res[0] if isinstance(res, tuple) else res
-    if loaded is None:
-        raise SwError(load_failure(p))
-    SW.activate(doc)
-    x, y, z = (mm(v) for v in (list(position) + [0, 0, 0])[:3])
-    comp = asm.AddComponent5(str(p), C.swAddComponentConfigOptions_CurrentSelectedConfig, "", False, "", x, y, z)
-    if not was_open:  # close the window opened for the insert: the assembly holds the part, and releases it on close
-        SW.app.CloseDoc(str(p))
-        SW.activate(doc)
-    if comp is None:
-        raise SwError(f"SolidWorks could not insert {p.name}.")
-    comp = SW.cast(comp, "IComponent2")
-    # AddComponent5 centres the component's bounding box on the point; move its origin there instead
-    # so positions mean the same thing as in the part.
-    arr = list(SW.cast(comp.Transform2, "IMathTransform").ArrayData)
-    arr[9:12] = [x, y, z]
-    comp.Transform2 = _transform(arr)
+    made: list[Any] = []
+    with _loaded(doc, p) as model, _keeping_configuration(model):
+        if configuration:
+            _check_configuration(configuration, model.GetConfigurationNames(), p.name)
+        try:
+            for spot in spots:
+                x, y, z = (mm(v) for v in spot)
+                comp = asm.AddComponent5(str(p), C.swAddComponentConfigOptions_CurrentSelectedConfig, "", bool(configuration), configuration or "", x, y, z)
+                if comp is None:
+                    raise SwError(f"SolidWorks could not insert {p.name}.")
+                comp = SW.cast(comp, "IComponent2")
+                made.append(comp)
+                # AddComponent5 centres the component's bounding box on the point; move its origin there instead
+                # so positions mean the same thing as in the part.
+                if not _placed_at(comp, rows, [x, y, z]):
+                    raise SwError(f"SolidWorks did not put {p.name} at {spot}.")
+                if configuration and comp.ReferencedConfiguration != configuration:
+                    raise SwError(f"SolidWorks inserted {p.name} in configuration '{comp.ReferencedConfiguration}', not '{configuration}'.")
+        except Exception:  # a retry would add those before it a second time
+            doc.ClearSelection2(True)
+            for comp in made:
+                comp.Select4(True, None, False)
+            if made:
+                doc.Extension.DeleteSelection2(C.swDelete_Absorbed)
+            raise
     SW.rebuild(doc)
-    if fix:
-        doc.ClearSelection2(True)
-        comp.Select4(False, None, False)
-        asm.FixComponent()
-    elif comp.IsFixed():
-        doc.ClearSelection2(True)
-        comp.Select4(False, None, False)
-        asm.UnfixComponent()
+    for comp in made:  # SolidWorks fixes the first component of an assembly by itself
+        _set_fixed(doc, comp, fix)
     doc.ClearSelection2(True)
-    return {"component": comp.Name2, "file": str(p), "fixed": bool(comp.IsFixed())}
+    out = {"component": made[0].Name2, "file": str(p), "fixed": bool(made[0].IsFixed()), "configuration": made[0].ReferencedConfiguration}
+    if positions:
+        out["components"] = [c.Name2 for c in made]
+    return out
 
 
 ADVANCED = ("limit_distance", "limit_angle", "width", "symmetric", "gear", "slot", "hinge", "rack_pinion", "screw", "universal_joint")
@@ -307,12 +466,14 @@ def _path_mate(doc, asm, refs: list[str], orientation: str, made: list[str]) -> 
     if path.startswith("edge"):
         g.select(doc, path, mark=1)
     else:
-        f = g.feature_by_name(doc, path.removeprefix("sketch:"))
-        if f is None or f.GetTypeName2() not in ("ProfileFeature", "3DProfileFeature"):
-            raise SwError(f"{path} is not a sketch of the assembly.")
-        segs = [x for x in SW.cast_all(SW.cast(f.GetSpecificFeature2(), "ISketch").GetSketchSegments(), "ISketchSegment") if not x.ConstructionGeometry]
+        ref = g.resolve(doc, path)
+        if ref.kind != "feature" or ref.obj.GetTypeName2() not in ("ProfileFeature", "3DProfileFeature"):
+            raise SwError(f"{path} is not a sketch.")
+        segs = [x for x in SW.cast_all(SW.cast(ref.obj.GetSpecificFeature2(), "ISketch").GetSketchSegments(), "ISketchSegment") if not x.ConstructionGeometry]
         if not segs:
             raise SwError(f"{path} holds no curves.")
+        if ref.component and len(segs) > 1:
+            raise SwError(f"{path} holds {len(segs)} curves. A sketch of a component can be a path when it is one line, arc or spline; draw a longer path in the assembly.")
         if len(segs) > 1:  # a chain: one spline fitted closely through it, since a point-on-curve mate takes one curve
             doc.ClearSelection2(True)
             curve, deviation, fitted = _chain_spline(doc, segs, made)
@@ -413,16 +574,19 @@ def add_mate(
         "cylindrical faces with distance = lead per revolution (jackscrews, actuators); universal_joint couples two shafts; "
         "cam keeps a follower (refs[1]: a face, edge or vertex) on a cam (refs[0]: any face of the cam's closed chain of "
         "tangent faces, such as an extruded lobe of lines and arcs); path keeps a component vertex (refs[0]: 'vertex@Comp-1/x,y,z', "
-        "the corner nearest that point) on a curve (refs[1]: an assembly sketch holding one line, arc or spline, or an edge), "
+        "the corner nearest that point) on a curve (refs[1]: an assembly sketch of lines, arcs or a spline, a component's sketch of one such curve ('sketch:Comp-1/Sketch2'), or an edge), "
         "for carriages, cable runs and flap tracks."))],
-    refs: Annotated[list[str], Field(description="Two references on different components: 'face:Comp-1/N', 'edge:Comp-1/N', 'face@Comp-1/x,y,z', plane names, or 'comp:Name' for lock. Width: the two width faces.")],
+    refs: Annotated[list[str], Field(description=(
+        "Two references on different components: 'face:Comp-1/N', 'edge:Comp-1/N', 'face@Comp-1/x,y,z'; a plane, axis, point or "
+        "the origin of a component ('plane:Comp-1/Top', 'axis:Comp-1/Axis1', 'point:Comp-1/Origin') or of the assembly "
+        "('plane:Front', 'point:Origin'); 'comp:Name' for lock. Width: the two width faces. Symmetric: faces, as SolidWorks takes no planes there."))],
     distance: Annotated[float | None, Field(description="Distance in mm (distance mates; for limit_distance where it starts, default 0 or the limit nearest to it).")] = None,
     angle: Annotated[float | None, Field(description="Angle in degrees (angle mates; for limit_angle where it starts, default 0 or the limit nearest to it).")] = None,
     alignment: Annotated[Literal["aligned", "anti_aligned", "closest"], Field(description="Normal alignment.")] = "closest",
     flip: Annotated[bool, Field(description="Flip the dimension side (distance/angle mates) or reverse a gear.")] = False,
     minimum: Annotated[float | None, Field(description="limit_distance (mm) / limit_angle (deg): lower limit.")] = None,
     maximum: Annotated[float | None, Field(description="limit_distance (mm) / limit_angle (deg): upper limit.")] = None,
-    plane: Annotated[str | None, Field(description="symmetric: the symmetry plane.")] = None,
+    plane: Annotated[str | None, Field(description="symmetric: the symmetry plane, e.g. 'plane:Right' or 'plane:Comp-1/Right'.")] = None,
     tab: Annotated[list[str] | None, Field(description="width: the tab's two faces (or one cylindrical face) on the other component.")] = None,
     ratio: Annotated[list[float] | None, Field(description="gear: [first, second] teeth counts or pitch diameters.")] = None,
     faces: Annotated[list[str] | None, Field(description="hinge: the two planar faces that stay in contact.")] = None,
@@ -468,6 +632,159 @@ def _plain_mate(doc, asm, type: str, refs: list[str], distance: float | None, an
     if mate is None:
         raise SwError(f"SolidWorks could not add the {type} mate ({const_name('swAddMateError_', err)}). Check that the entities suit this mate type.")
     made.append(_last_mate(doc))
+
+
+def _held_by(doc: Any, name: str) -> list[str]:
+    return [row["name"] for row, tied in map(_mate_row, g.mates(doc)) if _ties(tied, name) and "suppressed" not in row]
+
+
+def _move(doc: Any, comps: list[Any], position: list[float] | None, offset: list[float] | None, rotation: list[float] | None) -> None:
+    """Put components somewhere else, all of them or none; what is mated to them follows as far as it can."""
+    if position is None and offset is None and rotation is None:
+        raise SwError("move needs position, offset or rotation.")
+    if position is not None and (offset is not None or len(comps) > 1):
+        raise SwError("position puts the origin of one component at a point; use offset alone to shift several, or from where they are.")
+    if doc.IsExploded():
+        raise SwError("The assembly is shown exploded, and components would move from there: collapse it first with exploded_view(show=False).")
+    at = [mm(v) for v in _three(position, "position")] if position is not None else None
+    by = [mm(v) for v in _three(offset, "offset")] if offset is not None else [0.0] * 3
+    turn = g.rotation(_three(rotation, "rotation")) if rotation is not None else None
+    goals = []
+    for c in comps:
+        rows, origin = _pose(c)
+        goals.append((c, turn or rows, at or [a + b for a, b in zip(origin, by)]))
+    with _undone_on_failure(doc):
+        if len(goals) == 1:  # solved like a drag with the mouse: its partners come along
+            (c, rows, origin), = goals
+            c.SetTransformAndSolve3(_transform([*rows[0], *rows[1], *rows[2], *origin, 1, 0, 0, 0]), True)
+        if not all(_is_at(*goal) for goal in goals):
+            for goal in goals:
+                _placed_at(*goal)
+        SW.rebuild(doc)
+        for c, rows, origin in goals:
+            if not _is_at(c, rows, origin):
+                got = [round(to_mm(v), 3) for v in _pose(c)[1]]
+                raise SwError(f"{c.Name2} cannot go to {[round(to_mm(v), 3) for v in origin]}"
+                              + (f" turned by {[round(v, 3) for v in rotation]}" if rotation is not None else "")
+                              + f": its mates hold it ({', '.join(_held_by(doc, c.Name2)) or 'or those of its partners'}; nearest {got}). Nothing was moved. "
+                              "Move its partners with it, or change the mate: its value with set_dimensions, or suppress it with feature_action.")
+
+
+def _replace(doc: Any, comps: list[Any], path: str | None, configuration: str | None, all_instances: bool) -> list[Any]:
+    """Another file in the place of components; returns the components that hold it now."""
+    if not path:
+        raise SwError("replace needs path (the part or sub-assembly file to put there).")
+    p = app().path(path, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+    for c in comps:
+        old = Path(c.GetPathName())
+        if old.name.lower() == p.name.lower():
+            raise SwError(f"{c.Name2} already is a {old.name}: SolidWorks does not replace a file by one of the same name. Rename one of them; "
+                          "for another configuration of the same file use action='configuration'.")
+        model = SW.cast(c.GetModelDoc2(), "IModelDoc2")
+        if model is not None and model.GetSaveFlag() and not c.IsVirtual:
+            raise SwError(f"{old.name} has changes that are not saved, and SolidWorks closes it when it is replaced: save it first.")
+    ids = {c.GetID() for c in comps}
+    missing = {c.GetID() for c in comps if g.is_missing(c)}
+    same = {c.GetPathName().lower() for c in comps}
+    if all_instances:
+        ids |= {c.GetID() for c in g.components(doc) if "/" not in c.Name2 and c.GetPathName().lower() in same}
+    C = SW.C
+    with _loaded(doc, p) as model, _keeping_configuration(model):
+        if configuration:
+            _check_configuration(configuration, model.GetConfigurationNames(), p.name)
+        doc.ClearSelection2(True)
+        for c in comps:
+            c.Select4(True, None, False)
+        done = SW.assembly(doc).ReplaceComponents2(str(p), configuration or "", all_instances, C.swReplaceComponentsConfiguration_MatchName, True)
+        doc.ClearSelection2(True)
+    now = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() in ids]
+    for c in now:  # what SolidWorks left out for want of its file stays suppressed when it gets one
+        if g.is_suppressed(c) and (c.GetID() in missing or all_instances and missing):
+            c.SetSuppression2(C.swComponentFullyResolved)
+    SW.rebuild(doc)
+    if not done or len(now) != len(ids) or any(Path(c.GetPathName()).resolve() != p for c in now):
+        raise SwError(f"SolidWorks did not replace {', '.join(c.Name2 for c in comps)} by {p.name}; list_components shows what is there now.")
+    return now
+
+
+@tool(WRITES)
+def edit_component(
+    components: Annotated[list[str], Field(min_length=1, description="Names from list_components, e.g. ['Bolt-1', 'Bolt-2'].")],
+    action: Annotated[Literal["move", "fix", "float", "hide", "show", "configuration", "replace", "resolve"], Field(description=(
+        "move: to position, by offset and/or to rotation; fix: hold it where it is; float: leave it to its mates; hide or show "
+        "it; configuration: use another configuration of its file; replace: put another file (path) in its place, with its mates; "
+        "resolve: load lightweight components fully."))],
+    position: Annotated[list[float] | None, Field(description="move one component: where its origin goes, assembly mm [x, y, z].")] = None,
+    offset: Annotated[list[float] | None, Field(description="move: shift by [dx, dy, dz] mm along the assembly axes. Several components move together.")] = None,
+    rotation: Annotated[list[float] | None, Field(description=(
+        "move: orientation as [rx, ry, rz] degrees about the assembly's X, then Y, then Z axis, as in insert_component and "
+        "list_components ([0, 0, 0] is as modelled; it is not added to the present one)."))] = None,
+    path: Annotated[str | None, Field(description="replace: the part or sub-assembly file.")] = None,
+    configuration: Annotated[str | None, Field(description="configuration, replace: name of the configuration, e.g. '-002'.")] = None,
+    all_instances: Annotated[bool, Field(description="configuration, replace: do it to every top-level instance of the same file.")] = False,
+) -> dict:
+    """Change components of the active assembly after they were inserted: move or turn, fix, float, hide, show, swap the
+    configuration or the file. A move that the mates do not allow is refused. Returns where the components are now, what else
+    moved with them, and mates that no longer work. Suppress or delete them with feature_action."""
+    doc = SW.active("assembly")
+    comps = [g.find_component(doc, c.removeprefix("comp:").strip()) for c in components]
+    if action not in ("hide", "show", "resolve") and (inner := [c.Name2 for c in comps if "/" in c.Name2]):
+        raise SwError(f"{', '.join(inner)} belongs to a sub-assembly: open that and change it there, or give the sub-assembly's name.")
+    if gone := [c.Name2 for c in comps if g.is_suppressed(c)] if action != "replace" else []:
+        why = "its file is missing" if any(g.is_missing(c) for c in comps) else "bring it back first with feature_action(action='unsuppress')"
+        raise SwError(f"{', '.join(gone)} is not loaded: {why}. Nothing was changed.")
+    C = SW.C
+    start = {c.GetID(): _pose(c) for c in g.components(doc) if "/" not in c.Name2}
+    broken = _broken_mates(doc)
+    if action == "move":
+        _move(doc, comps, position, offset, rotation)
+    elif action in ("fix", "float"):
+        for c in comps:
+            _set_fixed(doc, c, action == "fix")
+        if stuck := [c.Name2 for c in comps if bool(c.IsFixed()) != (action == "fix")]:
+            raise SwError(f"SolidWorks did not {action} {', '.join(stuck)}.")
+        SW.rebuild(doc)
+    elif action in ("hide", "show"):
+        for c in comps:
+            c.Visible = C.swComponentHidden if action == "hide" else C.swComponentVisible
+        if stuck := [c.Name2 for c in comps if bool(c.IsHidden(False)) != (action == "hide")]:
+            raise SwError(f"SolidWorks did not {action} {', '.join(stuck)}.")
+        doc.GraphicsRedraw2()
+    elif action == "configuration":
+        if not configuration:
+            raise SwError("Give the name of the configuration.")
+        if all_instances:
+            files = {c.GetPathName().lower() for c in comps}
+            comps = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetPathName().lower() in files]
+        for c in comps:
+            _check_configuration(configuration, c.GetConfigurationNames(), Path(c.GetPathName()).name)
+        for c in comps:
+            with _keeping_configuration(SW.cast(c.GetModelDoc2(), "IModelDoc2")):
+                c.ReferencedConfiguration = configuration
+        SW.rebuild(doc)
+        if stuck := [c.Name2 for c in comps if c.ReferencedConfiguration != configuration]:
+            raise SwError(f"SolidWorks did not switch {', '.join(stuck)} to '{configuration}'.")
+    elif action == "replace":
+        comps = _replace(doc, comps, path, configuration, all_instances)
+    else:
+        for c in comps:
+            c.SetSuppression2(C.swComponentFullyResolved)
+        if stuck := [c.Name2 for c in comps if c.GetSuppression2() not in (C.swComponentFullyResolved, C.swComponentResolved)]:
+            raise SwError(f"SolidWorks did not load {', '.join(stuck)} fully.")
+    if unsure := [c for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsFixed() and c.GetConstrainedStatus() == C.swNoSolution]:
+        # after a move SolidWorks says this of components whose mates are fine, until it solves them anew: fixing and floating one
+        # makes it do so. A forced rebuild would too, but marks every part as changed.
+        _set_fixed(doc, unsure[0], True)
+        _set_fixed(doc, unsure[0], False)
+    out: dict[str, Any] = {"action": action, "components": [_component_row(c) for c in comps]}
+    ids = {c.GetID() for c in comps}
+    top = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() not in ids]  # the ids of a sub-assembly's components start again at 1
+    if moved := [c.Name2 for c in top if (was := start.get(c.GetID())) and not _is_at(c, *was)]:
+        out["also_moved"] = sorted(moved)
+    if errors := {n: e for n, e in _broken_mates(doc).items() if n not in broken}:
+        out["mate_errors"] = errors
+        out["warning"] = "These mates no longer find what they held, or contradict others: delete them with feature_action and add them again."
+    return out
 
 
 _AXES = {"x": 0, "y": 1, "z": 2}
@@ -540,7 +857,8 @@ def exploded_view(
         "Explode steps in order: {components: ['Bracket-1', ...], direction: 'x' | 'y' | 'z' | '-x' | '-y' | '-z' "
         "(assembly axes), distance: mm, rotate: degrees (optional), axis: 'x' | 'y' | 'z' (rotation axis, default the "
         "direction axis)}. direction may also be a reference: along an edge or axis ('edge@Comp-1/x,y,z', from its start "
-        "to its end) or square to a planar face ('face@Comp-1/x,y,z', along its normal); a negative distance reverses it "
+        "to its end; 'axis:Comp-1/Axis1') or square to a planar face or a plane ('face@Comp-1/x,y,z', along its normal; "
+        "'plane:Comp-1/Top'); a negative distance reverses it "
         "(the result reports how far each component moved). A step may only rotate (distance 0). "
         "{components, radial: true, distance} moves a ring of parts "
         "(bolts around a flange, fasteners around a bulkhead) straight out from their common centre axis. Omit steps to "
@@ -556,7 +874,8 @@ def exploded_view(
     moved_names = sorted({c for st in plan for c in st["components"]})
     done = []
     if plan:
-        if not list(asm.GetExplodedViewNames() or []):
+        new = not list(asm.GetExplodedViewNames() or [])
+        if new:
             asm.ShowExploded2(False, "")
             if not asm.CreateExplodedView():
                 raise SwError("SolidWorks could not create an exploded view.")
@@ -570,7 +889,11 @@ def exploded_view(
         except Exception:  # a retry would add the steps before it a second time
             for name in reversed(added):
                 cfg.DeleteExplodeStep(name)
-            asm.ShowExploded2(False, list(asm.GetExplodedViewNames() or [""])[0])
+            name = list(asm.GetExplodedViewNames() or [""])[0]
+            asm.ShowExploded2(False, name)
+            if new and doc.Extension.SelectByID2(name, "EXPLODEDVIEWS", 0, 0, 0, False, 0, None, 0):  # an empty view is no use either
+                doc.Extension.DeleteSelection2(0)
+            doc.ClearSelection2(True)
             SW.rebuild(doc)
             raise
     names = list(asm.GetExplodedViewNames() or [])
@@ -617,7 +940,8 @@ def bom(
 ) -> dict:
     """Bill of materials with a mass budget: quantity, configuration, part number, description, material and mass of
     each part in the active assembly, plus totals. Each configuration of a file has a line of its own; suppressed
-    components are not counted, and envelopes and those excluded from the bill are named in excluded."""
+    components are not counted, envelopes and those excluded from the bill are named in excluded, and components whose file
+    is missing in file_missing."""
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
     if asm.GetLightWeightComponentCount():
@@ -625,12 +949,17 @@ def bom(
     mass = SW.cast(doc.Extension.CreateMassProperty2(), "IMassProperty2") if g.components(doc) else None
     if mass is not None:
         mass.UseSystemUnits = True
+        mass.IncludeHiddenBodiesOrComponents = True  # SolidWorks remembers this from the last time, also from its own dialog
+        mass.Recalculate()
     whole = mass.Mass * 1000 if mass is not None else 0.0
     rows: dict[tuple[str, str], dict] = {}
     bare: dict[tuple[str, str], str] = {}  # parts without a material, also inside sub-assemblies
-    excluded, unread = [], []
+    excluded, unread, missing = [], [], []
     for c in sorted(g.components(doc), key=lambda c: c.Name2.count("/")):  # a sub-assembly comes before what it holds
         name = c.Name2
+        if g.is_missing(c):
+            missing.append(name)
+            continue
         if g.is_suppressed(c) or any(name.startswith(n + "/") for n in excluded):
             continue
         if c.IsEnvelope() or c.ExcludeFromBOM:
@@ -677,6 +1006,9 @@ def bom(
     warnings = []
     if excluded:
         out["excluded"] = excluded
+    if missing:
+        out["file_missing"] = missing
+        warnings.append(f"The file of {', '.join(missing)} is missing, so SolidWorks left it out: it is not counted here.")
     if bare:
         warnings.append(f"No material on {sorted(set(bare.values()))}: their mass uses a default density.")
     if unread:
@@ -689,15 +1021,97 @@ def bom(
     return out
 
 
+def _box_gap(a: Any, b: Any) -> float:
+    """Distance between two boxes (x, y, z of the lower, then of the upper corner): what they hold is at least that far apart."""
+    return math.hypot(*(max(0.0, b[i] - a[i + 3], a[i] - b[i + 3]) for i in range(3)))
+
+
+_MOST_PAIRS = 1000  # pairs of parts measured in one call: each takes about 0.1 s
+
+
+def _clearances(doc: Any, minimum: float, names: list[str] | None, whole: bool, clashes: list[list[str]]) -> dict:
+    """The distances (mm) between components: of every pair of the named ones, or of what comes closer than `minimum`
+    where one or none is named."""
+    parts = [(c.Name2, c, list(c.GetBox(False, False) or [])) for c in g.components(doc)
+             if c.GetPathName().lower().endswith(".sldprt") and not g.is_suppressed(c) and not c.IsEnvelope()]
+    parts = [(n, c, box) for n, c, box in parts if len(box) == 6]
+
+    def inside(name: str) -> list[tuple[str, Any, list[float]]]:
+        found = [p for p in parts if _ties({p[0]}, name)]
+        if not found:
+            raise SwError(f"{name} has no part to measure to (suppressed, an envelope, or empty).")
+        return found
+
+    named = [g.find_component(doc, n.removeprefix("comp:").strip()).Name2 for n in names or []]
+    if len(named) != len(set(named)) or any(_ties({a}, b) for a in named for b in named if a != b):
+        raise SwError("Name each component once, and none together with a sub-assembly that holds it.")
+    others = sorted({n.split("/")[0] if whole else n for n, *_ in parts})
+    if len(named) == 1:
+        pairs = [(named[0], n) for n in others if not _ties({n}, named[0]) and not _ties({named[0]}, n)]
+    else:
+        pairs = [(a, b) for i, a in enumerate(named or others) for b in (named or others)[i + 1:]]
+    groups = {n: inside(n) for n in {n for pair in pairs for n in pair}}
+    todo = []
+    for a, b in pairs:
+        near = sorted(((_box_gap(p[2], q[2]), p, q) for p in groups[a] for q in groups[b]), key=lambda t: t[0])
+        if len(named) > 1 or near[0][0] < mm(minimum):
+            todo.append((a, b, near))
+    if (n := sum(1 if len(named) > 1 else sum(gap < mm(minimum) for gap, *_ in near) for *_, near in todo)) > _MOST_PAIRS:
+        raise SwError(f"{n} pairs of parts lie so close together that they have to be measured one by one, more than the {_MOST_PAIRS} of one call. "
+                      "Name the components that matter, or give a smaller minimum_clearance.")
+    rows, touching, unread = [], [], []
+    for a, b, near in todo:
+        best: tuple[float, Any, Any, str, str] | None = None
+        for gap, p, q in near:
+            if best is not None and gap >= best[0] or len(named) < 2 and gap >= mm(minimum):
+                break
+            d, at, to = doc.ClosestDistance(p[1], q[1])
+            if d < 0:
+                unread.append([p[0], q[0]])
+            elif best is None or d < best[0]:
+                best = (d, at, to, p[0], q[0])
+        if best is None or (len(named) < 2 and best[0] >= mm(minimum)):
+            continue
+        d, at, to, p, q = best
+        overlap = d == 0 and any(any(_ties({x}, a) for x in c) and any(_ties({x}, b) for x in c) for c in clashes)
+        if len(named) < 2 and d < 1e-8 and not overlap:
+            touching.append([a, b])
+            continue
+        row = {"components": [a, b], "distance_mm": round(to_mm(d), 4), "ok": to_mm(d) >= minimum - 1e-6,
+               "nearest_points_mm": [[round(to_mm(v), 3) + 0.0 for v in x] for x in (at, to)]}
+        if [p, q] != [a, b]:
+            row["between"] = [p, q]
+        if overlap:
+            row["interferes"] = True
+        rows.append(row)
+    out: dict[str, Any] = {"minimum_clearance_mm": minimum, "clearance_ok": all(r["ok"] for r in rows) and not unread, "pairs": len(pairs),
+                           "clearances": sorted(rows, key=lambda r: r["distance_mm"])}
+    if touching:
+        out["touching"] = touching
+    if unread:
+        out["not_measured"] = unread
+        out["warning"] = "SolidWorks could not measure the pairs in not_measured (parts without a solid body?)."
+    return out
+
+
 @tool(READ_ONLY)
 def interference_check(
     coincident_as_interference: Annotated[bool, Field(description="Report touching faces as interference.")] = False,
     treat_subassemblies_as_components: Annotated[bool, Field(description=(
         "Take each sub-assembly as one component, so clashes between its own parts are not reported."))] = False,
     bodies_within_parts: Annotated[bool, Field(description="Also report overlaps between the bodies of one multibody part.")] = False,
+    minimum_clearance: Annotated[float | None, Field(gt=0, description=(
+        "Also measure clearances: report components that come closer than this (mm), e.g. 5 for a propeller tip."))] = None,
+    components: Annotated[list[str] | None, Field(description=(
+        "minimum_clearance: measure between these, each pair of them whatever the distance (sub-assemblies as a whole), or, for "
+        "one name, from it to everything else; default all parts."))] = None,
 ) -> dict:
     """Find interfering components in the active assembly, those inside sub-assemblies included, with the interference
-    volume. An exploded assembly is checked as assembled."""
+    volume. With minimum_clearance also how close components come to each other (clearances, with the nearest points in
+    assembly mm). Parts that touch, as mated ones do, are listed in touching and not counted as too close unless both are named. An
+    exploded assembly is checked as assembled."""
+    if components is not None and minimum_clearance is None:
+        raise SwError("components is for the clearance check: give minimum_clearance (mm) with it.")
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
     mgr = SW.cast(asm.InterferenceDetectionManager, "IInterferenceDetectionMgr")
@@ -713,18 +1127,45 @@ def interference_check(
             rows.append({"components": comps, "volume_mm3": round(it.Volume * 1e9, 4)})
     finally:
         mgr.Done()
-    return {"interferences": len(rows), "items": rows}
+    out: dict[str, Any] = {"interferences": len(rows), "items": rows}
+    if minimum_clearance is not None:
+        with _collapsed(doc):  # distances are measured as shown
+            out.update(_clearances(doc, minimum_clearance, components, treat_subassemblies_as_components, [r["components"] for r in rows if r["volume_mm3"] > 0]))
+    return out
 
 
-def _boxes(doc) -> list[tuple[float, ...]]:
-    """Sorted world bounding boxes of every part instance, to check a restructure moved nothing."""
-    out = []
-    for c in g.components(doc):
-        if SW.cast(c.GetModelDoc2(), "IModelDoc2") is not None and doc_kind(SW.cast(c.GetModelDoc2(), "IModelDoc2")) == "part":
-            box = c.GetBox(False, False)
-            if box:
-                out.append(tuple(round(v * 1000, 3) for v in list(box)[:6]))
-    return sorted(out)
+@contextlib.contextmanager
+def _collapsed(doc: Any) -> Iterator[None]:
+    """The assembly as assembled while the body runs, and exploded again afterwards if it was."""
+    asm, exploded = SW.assembly(doc), bool(doc.IsExploded())
+    name = list(asm.GetExplodedViewNames() or [""])[0] if exploded else ""
+    if exploded:
+        asm.ShowExploded2(False, name)
+        SW.rebuild(doc)
+    try:
+        yield
+    finally:
+        if exploded:
+            asm.ShowExploded2(True, name)
+            SW.rebuild(doc)
+
+
+def _places(doc) -> list[list[float]]:
+    """Where every part instance is and how it is turned, to check that a restructure moved nothing. A lightweight or
+    suppressed one tells that too, though it gives no geometry."""
+    parts = [c for c in g.components(doc) if c.GetPathName().lower().endswith(".sldprt")]
+    return [list(SW.cast(c.GetSpecificTransform(True), "IMathTransform").ArrayData)[:12] for c in parts]
+
+
+def _moved(before: list[list[float]], after: list[list[float]]) -> bool:
+    """Whether the instances stand in other places than before; which is which is lost, as they get other names."""
+    left = list(after)
+    for was in before:
+        same = next((i for i, now in enumerate(left) if max(abs(a - b) for a, b in zip(was, now)) < 1e-6), None)
+        if same is None:
+            return True
+        del left[same]
+    return bool(left)
 
 
 @tool(WRITES)
@@ -744,7 +1185,7 @@ def subassembly(
     Components keep their positions."""
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
-    before = _boxes(doc)
+    before = _places(doc)
     if action == "form":
         if not components:
             raise SwError("Give the components to group.")
@@ -784,7 +1225,7 @@ def subassembly(
         saved = next((c for c in g.components(doc) if not c.IsVirtual and Path(c.GetPathName()).resolve() == target.resolve()), None)
         if saved is None:
             raise SwError(f"{target.name} was written but the assembly does not reference it.")
-        if _boxes(doc) != before:
+        if _moved(before, _places(doc)):
             raise SwError("Saving out moved components; undo it in SolidWorks.")
         return {"action": action, "subassembly": saved.Name2, "file": str(target),
                 "components": [c.Name2 for c in g.components(doc)], "note": "Save the parent assembly to keep the new reference."}
@@ -796,8 +1237,7 @@ def subassembly(
             raise SwError(f"SolidWorks could not dissolve {name}.")
         SW.rebuild(doc)
     doc.ClearSelection2(True)
-    after = _boxes(doc)
-    if after != before:
+    if _moved(before, _places(doc)):
         raise SwError("The restructure moved components; undo it in SolidWorks and check the mates of the moved components.")
     return {"action": action, "subassembly": label, "components": [c.Name2 for c in g.components(doc)]}
 
@@ -919,19 +1359,10 @@ def motion_study(
     limits = [f for f in g.mates(doc) if "Limit" in f.GetTypeName2() and not f.IsSuppressed()]
     limit_info = []
     for f in limits:
-        mate = SW.try_cast(f.GetSpecificFeature2(), "IMate2")
-        angular = "Angle" in f.GetTypeName2()
-        conv = math.degrees if angular else to_mm
-        row = {"mate": f.Name, "unit": "deg" if angular else "mm"}
-        if mate is not None:
-            row.update(minimum=round(conv(mate.MinimumVariation), 4), maximum=round(conv(mate.MaximumVariation), 4))
-            names = []
-            for k in range(mate.GetMateEntityCount()):
-                comp = SW.try_cast(SW.cast(mate.MateEntity(k), "IMateEntity2").ReferenceComponent, "IComponent2")
-                if comp is not None and "/" not in comp.Name2:
-                    names.append(comp.Name2)
-            row["_components"] = names
-        limit_info.append(row)
+        row, tied = _mate_row(f)
+        at = row.get("value", 0.0)
+        limit_info.append({"mate": f.Name, "unit": row.get("unit"), "minimum": row.get("minimum"), "maximum": row.get("maximum"),
+                           "_reach": max(abs(row.get(k, at) - at) for k in ("minimum", "maximum")), "_components": [n for n in tied if "/" not in n]})
     try:
         for f in limits:
             f.SetSuppression2(C.swSuppressFeature, C.swThisConfiguration, None)
@@ -1036,9 +1467,8 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
     out = {"study": st.Name, "duration_s": duration, "results": rows}
     if limit_info:
         for lim in limit_info:  # an angle limit is passed when a component it ties turns further than the range allows
-            names = lim.pop("_components", [])
-            if lim["unit"] == "deg" and "maximum" in lim:
-                reach = max(abs(lim["minimum"]), abs(lim["maximum"]))
+            names, reach = lim.pop("_components"), lim.pop("_reach")
+            if lim["unit"] == "deg":
                 over = [r["time_s"] for r in rows for n in names if r["components"].get(n, {}).get("turned_deg", 0) > reach + 1e-6]
                 if over:
                     lim["exceeded_at_s"] = min(over)

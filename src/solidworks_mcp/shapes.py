@@ -1,4 +1,4 @@
-"""Pure 2D geometry used by the sketch tool: rounded outlines, airfoils and mirrored copies.
+"""Pure 2D geometry used by the sketch tool: rounded outlines, airfoils, mirrored copies and curves from files.
 
 Nothing here talks to SolidWorks, so it is unit tested directly. Lengths are in whatever unit the caller
 uses consistently (the sketch tool passes metres).
@@ -6,9 +6,11 @@ uses consistently (the sketch tool passes metres).
 
 from __future__ import annotations
 
+import bisect
 import itertools
 import math
 import random
+import re
 from collections.abc import Callable
 
 from .errors import SwError
@@ -128,39 +130,163 @@ def rounded_path(pts: list[tuple[float, float]], radii: list[float], closed: boo
     return items
 
 
-def naca4(code: str, n: int = 40, closed_te: bool = False) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """Upper and lower surfaces (unit chord, leading edge first, cosine spacing) of a NACA 4-digit airfoil."""
-    code = str(code).strip()
-    if not (len(code) == 4 and code.isdigit()):
-        raise SwError(f"NACA code '{code}' must be 4 digits, e.g. '0012' or '2412'.")
-    m, p, t = int(code[0]) / 100, int(code[1]) / 10, int(code[2:]) / 100
+Points = list[tuple[float, float]]
+
+# NACA 5-digit camber lines for a design lift coefficient of 0.3: the first arc's end and constant, and what the second
+# arc of a reflexed one is of the first (Abbott and von Doenhoff; NASA TM 4741)
+_CAMBER5 = {
+    "10": (0.0580, 361.400, 0.0), "20": (0.1260, 51.640, 0.0), "30": (0.2025, 15.957, 0.0), "40": (0.2900, 6.643, 0.0), "50": (0.3910, 3.230, 0.0),
+    "21": (0.1300, 51.990, 0.000764), "31": (0.2170, 15.793, 0.00677), "41": (0.3180, 6.520, 0.0303), "51": (0.4410, 3.191, 0.1355),
+}
+
+
+def naca_section(code: str, n: int = 40) -> tuple[Points, Points]:
+    """Upper and lower surfaces (unit chord, leading edge first, cosine spacing) of a NACA 4-digit or 5-digit airfoil."""
+    code = re.sub(r"^naca[\s-]*", "", str(code).strip(), flags=re.I)
+    if not (code.isascii() and code.isdigit() and len(code) in (4, 5)):
+        raise SwError(f"NACA code '{code}' must be 4 digits (e.g. '0012', '2412') or 5 (e.g. '23012'); other sections need a coordinate file.")
+    t = int(code[-2:]) / 100
     if t <= 0:
         raise SwError("NACA thickness (last two digits) must be above 0.")
-    if m > 0 and not 0 < p < 1:
-        raise SwError("A cambered NACA section needs a camber position digit between 1 and 9.")
-    a4 = -0.1036 if closed_te else -0.1015
+    if len(code) == 4:
+        m, p = int(code[0]) / 100, int(code[1]) / 10
+        if m > 0 and p == 0:
+            raise SwError("A cambered NACA section needs a camber position digit between 1 and 9.")
+
+        def camber(x: float) -> tuple[float, float]:
+            if m == 0:
+                return 0.0, 0.0
+            if x < p:
+                return m / p**2 * (2 * p * x - x**2), 2 * m / p**2 * (p - x)
+            return m / (1 - p) ** 2 * ((1 - 2 * p) + 2 * p * x - x**2), 2 * m / (1 - p) ** 2 * (p - x)
+    else:
+        if code[1:3] not in _CAMBER5 or code[0] == "0":
+            raise SwError(f"NACA {code} is not a 5-digit section: the first digit is the design lift (1 to 6 as a rule), and the next two are one of {', '.join(sorted(_CAMBER5))} (ending in 1: reflexed).")
+        r, k1, k21 = _CAMBER5[code[1:3]]
+        k = k1 / 6 * int(code[0]) / 2
+
+        def camber(x: float) -> tuple[float, float]:
+            a, b = ((x - r) ** 3, 3 * (x - r) ** 2) if x < r else (k21 * (x - r) ** 3, 3 * k21 * (x - r) ** 2)
+            fall = k21 * (1 - r) ** 3 + r**3
+            return k * (a - fall * x + r**3), k * (b - fall)
     up, lo = [], []
     for i in range(n + 1):
         x = (1 - math.cos(math.pi * i / n)) / 2
-        yt = 5 * t * (0.2969 * math.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 + a4 * x**4)
-        if m > 0:
-            if x < p:
-                yc, dyc = m / p**2 * (2 * p * x - x**2), 2 * m / p**2 * (p - x)
-            else:
-                yc, dyc = m / (1 - p) ** 2 * ((1 - 2 * p) + 2 * p * x - x**2), 2 * m / (1 - p) ** 2 * (p - x)
-        else:
-            yc, dyc = 0.0, 0.0
+        yt = 5 * t * (0.2969 * math.sqrt(x) - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1015 * x**4)
+        yc, dyc = camber(x)
         th = math.atan(dyc)
         up.append((x - yt * math.sin(th), yc + yt * math.cos(th)))
         lo.append((x + yt * math.sin(th), yc - yt * math.cos(th)))
     return up, lo
 
 
-def airfoil_loop(code: str, chord: float, origin: tuple[float, float], angle_deg: float, n: int = 40, flip: bool = False) -> list[tuple[float, float]]:
+def read_section(text: str) -> tuple[str, Points, Points]:
+    """Name, upper and lower surface (unit chord, leading edge first) from the text of an airfoil coordinate file.
+
+    Published files come in two orders: Selig's goes once round, from the trailing edge over the top to the leading edge
+    and back below; Lednicer's gives how many points each surface has and then both of them from the leading edge.
+    """
+    rows: list[tuple[float, float]] = []
+    name = ""
+    for line in filter(str.strip, text.splitlines()):
+        parts = line.replace(",", " ").replace(";", " ").split()
+        try:
+            x, y = float(parts[0]), float(parts[1])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError
+        except (ValueError, IndexError):
+            if rows:
+                raise SwError(f"line '{line.strip()[:60]}' is not a pair of coordinates.") from None
+            name = name or line.strip()
+            continue
+        if not rows or (x, y) != rows[-1]:
+            rows.append((x, y))
+    counts = rows and all(v == int(v) and v > 2 for v in rows[0])
+    if counts:
+        n = int(rows[0][0])
+        a, b = rows[1:n + 1], rows[n + 1:]
+        if a and b and a[-1] == b[0]:  # both surfaces end and start in one point, which was read once
+            b.insert(0, a[-1])
+        if abs(len(a) - rows[0][0]) > 1 or abs(len(b) - rows[0][1]) > 1:
+            raise SwError(f"it announces {rows[0][0]:g} + {rows[0][1]:g} points but has {len(rows) - 1}.")
+    else:
+        if len(rows) < 10:
+            raise SwError(f"only {len(rows)} coordinate pairs were found; a section needs at least 10, one 'x y' pair on a line.")
+        size = max(p[0] for p in rows) - min(p[0] for p in rows)
+        back = next((i for i in range(1, len(rows)) if rows[i - 1][0] - rows[i][0] > 0.8 * size), None)
+        if back is not None:  # both surfaces from the leading edge, without the line that counts them
+            a, b = rows[:back], rows[back:]
+        else:
+            nose = min(range(len(rows)), key=lambda i: rows[i][0])
+            a, b = rows[nose::-1], rows[nose:]
+    if min(len(a), len(b)) < 5:
+        raise SwError(f"it has {len(a)} points on one surface and {len(b)} on the other; each needs at least 5.")
+    lo_x, hi_x = min(p[0] for p in a + b), max(p[0] for p in a + b)
+    size = hi_x - lo_x
+    for side in (a, b):
+        if sum(max(0.0, p[0] - q[0]) for p, q in zip(side, side[1:])) > 0.02 * size or side[-1][0] - side[0][0] < 0.9 * size:
+            raise SwError("the points do not run once round a section, or along both surfaces from the leading to the trailing edge.")
+    if abs(lo_x) > 0.01 or abs(hi_x - 1) > 0.01:  # not in chords: scaled, and moved if it does not start at 0
+        x0 = lo_x if abs(lo_x) > 0.01 * size else 0.0
+        a, b = ([((x - x0) / (hi_x - x0), y / (hi_x - x0)) for x, y in side] for side in (a, b))
+    if section_measures([*reversed(a), *b])["thickness"] < section_measures([*reversed(b), *a])["thickness"]:
+        a, b = b, a
+    m = section_measures([*reversed(a), *b])
+    if not 0.005 < m["thickness"] < 0.7:
+        raise SwError(f"its thickness comes out as {m['thickness'] * 100:.2f} % of the chord, so these are not the coordinates of a section.")
+    return name, a, b
+
+
+def section_measures(loop: Points) -> dict[str, float]:
+    """Largest thickness and camber of a section and where along the chord they are, all in chords. The points go from
+    the upper trailing edge round the nose to the lower one; both are measured square to the chord."""
+    nose = min(range(len(loop)), key=lambda i: loop[i][0])
+    up, lo = loop[nose::-1], loop[nose:]
+
+    def height(side: Points, x: float) -> float:
+        for p, q in zip(side, side[1:]):
+            if p[0] <= x <= q[0] and q[0] > p[0]:
+                return p[1] + (q[1] - p[1]) * (x - p[0]) / (q[0] - p[0])
+        return side[-1][1] if x > side[-1][0] else side[0][1]
+
+    end = min(up[-1][0], lo[-1][0])
+    at = [end * k / 500 for k in range(1, 501)]
+    pairs = [(height(up, x), height(lo, x)) for x in at]
+    t = max(range(500), key=lambda k: pairs[k][0] - pairs[k][1])
+    c = max(range(500), key=lambda k: abs(pairs[k][0] + pairs[k][1]))
+    return {"thickness": pairs[t][0] - pairs[t][1], "thickness_at": at[t], "camber": (pairs[c][0] + pairs[c][1]) / 2, "camber_at": at[c],
+            "te": math.dist(up[-1], lo[-1])}
+
+
+def trailing_edge(up: Points, lo: Points, gap: float) -> tuple[Points, Points]:
+    """The section with its trailing edge opened or closed to `gap` (in chords). The change grows with the fourth power
+    of the distance from the nose, as between the two published NACA thickness formulas, so the front stays as it is."""
+    a, b = up[-1], lo[-1]
+    now = math.dist(a, b)
+    along = ((a[0] - b[0]) / now, (a[1] - b[1]) / now) if now > 1e-9 else (0.0, 1.0)
+    half = (gap - now) / 2
+
+    def moved(side: Points, sign: int) -> Points:
+        return [(x + sign * along[0] * half * max(x, 0.0) ** 4 / side[-1][0] ** 4, y + sign * along[1] * half * max(x, 0.0) ** 4 / side[-1][0] ** 4) for x, y in side]
+
+    up, lo = moved(up, 1), moved(lo, -1)
+    if gap == 0:
+        lo[-1] = up[-1]
+    return up, lo
+
+
+def airfoil_loop(section: str | tuple[Points, Points], chord: float, origin: tuple[float, float], angle_deg: float, n: int = 40, flip: bool = False,
+                 te: float | None = None) -> Points:
     """Airfoil outline from the upper trailing edge round the nose to the lower trailing edge,
-    scaled to `chord`, rotated counterclockwise by `angle_deg` about the leading edge at `origin`.
+    scaled to `chord`, rotated counterclockwise by `angle_deg` about the leading edge at `origin`. The section is a NACA
+    code or its two surfaces, and `te` the thickness of the trailing edge if it is to change (0: a point).
     `flip` turns the section upside down about its chord first, which is what a mirror image needs."""
-    up, lo = naca4(code, n)
+    up, lo = naca_section(section, n) if isinstance(section, str) else section
+    if te is not None:
+        thick = section_measures([*reversed(up), *lo])["thickness"]
+        if not 0 <= te / chord < thick:
+            raise SwError(f"airfoil: te_thickness must be at least 0 and less than the section's thickness, {thick * 100:.3g} % of the chord.")
+        up, lo = trailing_edge(up, lo, te / chord)
     if flip:
         up, lo = ([(x, -y) for x, y in side] for side in (up, lo))
     a = math.radians(angle_deg)
@@ -170,7 +296,100 @@ def airfoil_loop(code: str, chord: float, origin: tuple[float, float], angle_deg
     def tf(q: tuple[float, float]) -> tuple[float, float]:
         return ox + chord * (q[0] * ca - q[1] * sa), oy + chord * (q[0] * sa + q[1] * ca)
 
-    return [tf(q) for q in reversed(up)] + [tf(q) for q in lo[1:]]
+    return [tf(q) for q in reversed(up)] + [tf(q) for q in (lo[1:] if math.dist(up[0], lo[0]) < 1e-7 else lo)]
+
+
+def polygon_radius(e: dict) -> tuple[int, float]:
+    """Number of sides of a polygon entity and the distance from its center to its corners, in the entity's units."""
+    n, r, flats = int(e.get("sides", 6)), e.get("radius"), e.get("across_flats")
+    if n < 3:
+        raise SwError("polygon needs at least 3 sides.")
+    if (r is None) == (flats is None) or not float(r if flats is None else flats) > 0:
+        raise SwError("polygon needs radius (center to corner) or across_flats (between opposite sides, as spanner sizes are given), one of them and above 0.")
+    if flats is None:
+        return n, float(r)
+    if n % 2:
+        raise SwError(f"A polygon with {n} sides has no opposite sides, so no across_flats; give radius (center to corner).")
+    return n, float(flats) / 2 / math.cos(math.pi / n)
+
+
+_KNOWN = ("sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "sqrt", "exp", "log", "log10", "abs", "hypot")
+_OTHER_NAMES = {"arcsin": "asin", "arccos": "acos", "arctan": "atan", "atn": "atan", "sqr": "sqrt", "ln": "log"}
+_IN_SOLIDWORKS = {"asin": "arcsin", "acos": "arccos", "atan": "arctan"}  # it does not know atan
+# what SolidWorks has no function for, in terms of those it has
+_MADE_OF = {"sinh": "((exp({0})-exp(-({0})))/2)", "cosh": "((exp({0})+exp(-({0})))/2)", "tanh": "((exp({0})-exp(-({0})))/(exp({0})+exp(-({0}))))", "hypot": "sqrt(({0})^2+({1})^2)"}
+
+
+def curve_formula(text: str, variable: str = "", scale: float = 1.0) -> tuple[str, Callable[[float], float]]:
+    """A formula in SolidWorks' notation, with `variable` multiplied by `scale` in it, and the same as a function.
+
+    It may be written as in SolidWorks (x^2, sqr, arctan) or as in Python (x**2, sqrt, atan, 1e-3): SolidWorks takes
+    neither ** nor exponents nor atan, and says only that there is no curve. Names of global variables are refused:
+    SolidWorks takes them, but puts a changed value into the curve at a forced rebuild only, so the model would be stale.
+    """
+    import ast
+    from decimal import Decimal
+
+    if '"' in str(text):
+        raise SwError(f"'{text}': a curve does not follow global variables and dimensions; write their values as numbers.")
+    try:
+        tree = ast.parse(str(text).lower().replace("^", "**").strip(), mode="eval")
+    except SyntaxError as err:
+        raise SwError(f"'{text}' is not a valid formula ({err.msg}); write products with *, as in 2*{variable or 'pi'}.") from None
+    ops = {ast.Add: ("+", lambda a, b: a + b), ast.Sub: ("-", lambda a, b: a - b), ast.Mult: ("*", lambda a, b: a * b), ast.Div: ("/", lambda a, b: a / b), ast.Pow: ("^", lambda a, b: a**b)}
+
+    def build(node: ast.AST) -> tuple[str, Callable[[float], float]]:
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            v = float(node.value)
+            return format(Decimal(repr(v)), "f").removesuffix(".0"), lambda x: v
+        if isinstance(node, ast.Name):
+            if variable and node.id == variable:
+                return (variable if scale == 1 else f"({variable}*{scale:g})"), lambda x: x
+            if node.id in ("pi", "e"):
+                v = getattr(math, node.id)
+                return "pi" if node.id == "pi" else repr(v), lambda x: v
+            raise SwError(f"'{text}': {node.id} is not known. The formula takes {f'{variable}, ' if variable else ''}numbers, pi, {', '.join(_KNOWN)}.")
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            s, f = build(node.operand)
+            return (f"(-{s})", lambda x: -f(x)) if isinstance(node.op, ast.USub) else (s, f)
+        if isinstance(node, ast.BinOp) and type(node.op) in ops:
+            (a, f), (b, h), (sign, do) = build(node.left), build(node.right), ops[type(node.op)]
+            return f"({a}{sign}{b})", lambda x: do(f(x), h(x))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+            name = _OTHER_NAMES.get(node.func.id, node.func.id)
+            if name in _KNOWN:
+                args = [build(a) for a in node.args]
+                if len(args) != (2 if name == "hypot" else 1):
+                    raise SwError(f"'{text}': {node.func.id} takes {'two values' if name == 'hypot' else 'one value'}.")
+                do = abs if name == "abs" else getattr(math, name)
+                inner = [a[0] for a in args]
+                return (_MADE_OF[name].format(*inner) if name in _MADE_OF else f"{_IN_SOLIDWORKS.get(name, name)}({inner[0]})"), lambda x: do(*(a[1](x) for a in args))
+            raise SwError(f"'{text}': SolidWorks has no function {node.func.id}; there are {', '.join(_KNOWN)}.")
+        raise SwError(f"'{text}': {type(node).__name__} is not allowed in a formula.")
+
+    written, value = build(tree.body)
+
+    def f(x: float) -> float:
+        try:
+            v = value(x)
+            if isinstance(v, complex) or not math.isfinite(v):
+                raise ValueError
+        except (ValueError, ArithmeticError):
+            raise SwError(f"'{text}' has no value" + (f" at {variable} = {x:g}." if variable else ".")) from None
+        return v
+
+    return written, f
+
+
+def clockwise(direction: object, what: str, default: str = "ccw") -> bool:
+    """Whether a direction as the caller gives it is clockwise: 'cw' or 'ccw', or the word written out."""
+    word = default if direction is None or direction == "" else direction
+    word = re.sub(r"[\s_-]", "", word.lower()) if isinstance(word, str) else None
+    if word in ("cw", "clockwise"):
+        return True
+    if word in ("ccw", "counterclockwise", "anticlockwise"):
+        return False
+    raise SwError(f"{what}: direction is 'ccw' (counterclockwise) or 'cw' (clockwise), not {direction!r}.")
 
 
 def mirrored(e: dict, sx: float, sy: float) -> dict:
@@ -191,16 +410,16 @@ def mirrored(e: dict, sx: float, sy: float) -> dict:
     if t == "circle_grid" and out.get("pitch") is not None:
         out["pitch"] = f(out["pitch"])
     if sx * sy < 0:
-        if t == "arc":
+        if t == "arc" or t == "slot" and e.get("center") is not None:
             out["direction"] = "cw" if (e.get("direction") or "ccw").lower() == "ccw" else "ccw"
-        if t in ("airfoil", "ellipse", "polygon", "bolt_circle"):
+        if t in ("airfoil", "dxf", "ellipse", "polygon", "bolt_circle"):
             key = "start_angle" if t == "bolt_circle" else "angle"
             default = 90 if t == "polygon" else 0
             a = out.get(key, default)
             out[key] = (180 - a) if sx < 0 else -a
-        if t == "airfoil":  # turning alone would put the camber on the wrong side
+        if t in ("airfoil", "dxf"):  # turning alone would put the camber on the wrong side
             out["flip"] = not out.get("flip", False)
-    elif sx < 0 and sy < 0 and t in ("airfoil", "ellipse", "polygon", "bolt_circle"):
+    elif sx < 0 and sy < 0 and t in ("airfoil", "dxf", "ellipse", "polygon", "bolt_circle"):
         key = "start_angle" if t == "bolt_circle" else "angle"
         out[key] = out.get(key, 90 if t == "polygon" else 0) + 180
     return out
@@ -233,15 +452,15 @@ def _marks(e: dict) -> list[tuple[float, ...]]:
         n, a0 = int(e.get("count", 4)), math.radians(e.get("start_angle", 0))
         return polar(e["center"], e["pcd"] / 2, [a0 + 2 * math.pi * k / n for k in range(n)])
     if t == "polygon":
-        n, a0 = int(e.get("sides", 6)), math.radians(e.get("angle", 90))
-        return polar(e["center"], e["radius"], [a0 + 2 * math.pi * k / n for k in range(n)])
+        (n, r), a0 = polygon_radius(e), math.radians(e.get("angle", 90))
+        return polar(e["center"], r, [a0 + 2 * math.pi * k / n for k in range(n)])
     if t == "circle_grid":
         o, (nx, ny), (dx, dy) = e["origin"], e.get("count") or (1, 1), e.get("pitch") or (0, 0)
         return [(o[0] + i * dx, o[1] + j * dy) for i in (0, nx - 1) for j in (0, ny - 1)]
     if t == "ellipse":
         a = math.radians(e.get("angle", 0))
         return [p for r, q in ((e["radius_x"], a), (e["radius_y"], a + math.pi / 2)) for p in polar(e["center"], r, [q, q + math.pi])]
-    if t == "arc":
+    if t == "arc" or t == "slot" and e.get("center") is not None:
         c, s, f = e["center"], e["start"], e["end"]
         if (e.get("direction") or "ccw").lower() == "cw":
             s, f = f, s
@@ -249,7 +468,17 @@ def _marks(e: dict) -> list[tuple[float, ...]]:
         sweep = (math.atan2(f[1] - c[1], f[0] - c[0]) - a) % (2 * math.pi)
         return [tuple(s), tuple(f), *polar(c, math.dist(c, s), [a + sweep / 2])]
     if t == "airfoil":
-        return airfoil_loop(str(e.get("naca", "0012")), e["chord"], tuple(e["origin"]), e.get("angle", 0), 6, bool(e.get("flip")))
+        return airfoil_loop(e.get("_section") or str(e.get("naca", "0012")), e["chord"], tuple(e["origin"]), e.get("angle", 0), 6, bool(e.get("flip")))
+    if t == "dxf":
+        marks = []
+        for c in placed_curves(e["_curves"] + e.get("_broken", []), tuple(e.get("at") or (0, 0)), e.get("angle", 0), bool(e.get("flip"))):
+            # one for each curve, the same whichever way it runs: its points in pairs from both ends, by their sums and by
+            # products of their differences, which do not change when all differences change their sign
+            p, q, mid, r, s = curve_marks(c)
+            ways = (s[0] - p[0], s[1] - p[1], r[0] - q[0], r[1] - q[1])
+            size = math.hypot(*ways) or 1.0
+            marks.append((*mid, p[0] + s[0], p[1] + s[1], q[0] + r[0], q[1] + r[1], *(a * b / size for a in ways for b in ways)))
+        return marks
     return [tuple(e[k]) for k in POINT_KEYS if e.get(k) is not None]  # line, slot, circle, center_rectangle, point
 
 
@@ -275,8 +504,12 @@ def expand_mirror(e: dict) -> list[dict]:
         return [e]
     if (e.get("type") or "").lower() == "text":
         raise SwError("text cannot be mirrored, the copy would not be readable; add a second text entity where it should stand.")
+    if (e.get("type") or "").lower() == "equation":
+        raise SwError("a curve from an equation cannot be mirrored; give the mirror image as an equation of its own, or draw half and use modify_sketch mirror.")
     base = dict(e)
     base.pop("mirror")
+    if base.get("direction") is not None:  # one spelling, for its copies to turn round
+        base["direction"] = "cw" if clockwise(base["direction"], str(e.get("type"))) else "ccw"
     copies = {"left_right": [(-1, 1)], "up_down": [(1, -1)], "both": [(-1, 1), (1, -1), (-1, -1)]}.get(m)
     if copies is None:
         raise SwError("mirror must be 'left_right' (about the sketch Y axis), 'up_down' (about the X axis) or 'both'.")
@@ -348,10 +581,405 @@ def arc_reach(c: tuple[float, float], r: float, start: tuple[float, float] | Non
     return [q for q in quarter if dist_to_arc(q, c, r, start, end, ccw) < 1e-9 * max(r, 1)] + [p for p in (start, end) if p is not None]
 
 
+def _ellipse_run(c: tuple, a: tuple, b: tuple, start: tuple | None = None, end: tuple | None = None, ccw: bool = True) -> tuple[Callable[[float], tuple[float, float]], list[float], float, float]:
+    """An ellipse, or the part of it from start to end, given by its centre and an end of each axis: its points by the angle
+    from the first axis (as a circle before it was pressed flat), the angles where it is upright and level, the angle at
+    its start, and how far it goes from there, below 0 clockwise."""
+    ux, uy = a[0] - c[0], a[1] - c[1]
+    k = math.dist(b, c) / math.hypot(ux, uy)
+    vx, vy = -uy * k, ux * k  # the other axis, on the counterclockwise side whichever of its ends was given
+
+    def angle(p: tuple) -> float:
+        x, y = p[0] - c[0], p[1] - c[1]
+        return math.atan2((x * vx + y * vy) / k**2, x * ux + y * uy)
+
+    at = lambda t: (c[0] + ux * math.cos(t) + vx * math.sin(t), c[1] + uy * math.cos(t) + vy * math.sin(t))  # noqa: E731
+    first, sweep = 0.0, 2 * math.pi
+    if start is not None and end is not None:
+        first, sweep = angle(start), (angle(end) - angle(start)) % (2 * math.pi)
+        if not ccw:
+            sweep -= 2 * math.pi
+    return at, [math.atan2(vx, ux), math.atan2(vy, uy)], first, sweep
+
+
+def ellipse_path(*ellipse, steps: int = 72) -> list[tuple[float, float]]:
+    """Points along an ellipse as `_ellipse_run` takes it, `steps` of them to a whole turn; the middle one is halfway."""
+    at, _, first, sweep = _ellipse_run(*ellipse)
+    n = 2 * max(1, math.ceil(steps * abs(sweep) / (4 * math.pi) - 1e-9))
+    path = [at(first + sweep * k / n) for k in range(n + 1)]
+    if len(ellipse) > 3:  # the ends as they are, for outlines to close there
+        path[0], path[-1] = ellipse[3], ellipse[4]
+    return path
+
+
+def ellipse_reach(*ellipse) -> list[tuple[float, float]]:
+    """Points of an ellipse that its bounding box goes through, like arc_reach."""
+    at, tips, first, sweep = _ellipse_run(*ellipse)
+    way = 1 if sweep > 0 else -1
+    return [at(t) for q in tips for t in (q, q + math.pi) if way * (t - first) % (2 * math.pi) <= abs(sweep)] + list(ellipse[3:5])
+
+
 def dist_to_polyline(p: tuple[float, float], pts: list[tuple[float, float]]) -> float:
     if len(pts) == 1:
         return math.dist(p, pts[0])
     return min(dist_to_line(p, pts[i], pts[i + 1]) for i in range(len(pts) - 1))
+
+
+# ---------------------------------------------------------------------------------------------- faults of an outline
+
+# A segment's shape, as dist_to_line, dist_to_arc and dist_to_polyline take it:
+# ("line", a, b), ("arc", centre, radius, start, end, ccw) with start and end None for a circle, or ("poly", points)
+Shape = tuple
+
+TOUCH = 1e-5  # mm: ends closer than this are one point; SolidWorks joins them too
+
+
+def _ends(shape: Shape) -> list[tuple]:
+    if shape[0] == "line":
+        return [shape[1], shape[2]]
+    if shape[0] == "arc":
+        return [] if shape[3] is None else [shape[3], shape[4]]
+    return [] if math.dist(shape[1][0], shape[1][-1]) < TOUCH else [shape[1][0], shape[1][-1]]
+
+
+def _box(shape: Shape) -> tuple[float, float, float, float]:
+    pts = arc_reach(*shape[1:]) if shape[0] == "arc" else shape[1:] if shape[0] == "line" else shape[1]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _away(p: tuple, shape: Shape) -> float:
+    return {"line": dist_to_line, "arc": dist_to_arc, "poly": dist_to_polyline}[shape[0]](p, *shape[1:])
+
+
+def _line_meets_line(a: tuple, b: tuple, c: tuple, d: tuple) -> list[tuple]:
+    ux, uy, vx, vy = b[0] - a[0], b[1] - a[1], d[0] - c[0], d[1] - c[1]
+    det = ux * vy - uy * vx
+    if abs(det) < 1e-12 * max(math.hypot(ux, uy) * math.hypot(vx, vy), 1e-30):
+        return []
+    t = ((c[0] - a[0]) * vy - (c[1] - a[1]) * vx) / det
+    return [(a[0] + t * ux, a[1] + t * uy)]
+
+
+def _line_meets_circle(a: tuple, b: tuple, c: tuple, r: float) -> list[tuple]:
+    size = math.dist(a, b)
+    if size == 0:
+        return []
+    ux, uy = (b[0] - a[0]) / size, (b[1] - a[1]) / size
+    t = (c[0] - a[0]) * ux + (c[1] - a[1]) * uy
+    foot = (a[0] + t * ux, a[1] + t * uy)
+    d = math.dist(foot, c)
+    if d > r + TOUCH:
+        return []
+    h = math.sqrt(max(r * r - d * d, 0.0))
+    return [(foot[0] + k * ux, foot[1] + k * uy) for k in ((-h, h) if d < r - TOUCH else (0.0,))]
+
+
+def _circles_meet(c: tuple, r: float, k: tuple, q: float) -> list[tuple]:
+    d = math.dist(c, k)
+    if d < TOUCH or d > r + q + TOUCH or d < abs(r - q) - TOUCH:
+        return []
+    ux, uy = (k[0] - c[0]) / d, (k[1] - c[1]) / d
+    t = (d * d + r * r - q * q) / (2 * d)
+    h = math.sqrt(max(r * r - t * t, 0.0))
+    if abs(d - r - q) < TOUCH or abs(d - abs(r - q)) < TOUCH:  # they touch
+        h = 0.0
+    return [(c[0] + t * ux - m * uy, c[1] + t * uy + m * ux) for m in ((-h, h) if h else (0.0,))]
+
+
+def _meet(a: Shape, b: Shape) -> list[tuple]:
+    """Points where two segments cross or touch, their ends included; none for segments that run along each other."""
+    if a[0] == "poly" or b[0] == "poly":
+        if a[0] != "poly":
+            a, b = b, a
+        x0, y0, x1, y1 = _box(b)
+        out = []
+        for p, q in zip(a[1], a[1][1:]):
+            if min(p[0], q[0]) <= x1 + TOUCH and max(p[0], q[0]) >= x0 - TOUCH and min(p[1], q[1]) <= y1 + TOUCH and max(p[1], q[1]) >= y0 - TOUCH:
+                out += _meet(("line", p, q), b)
+        return out
+    if a[0] == b[0] == "line":
+        pts = _line_meets_line(*a[1:], *b[1:])
+    elif a[0] == b[0]:
+        pts = _circles_meet(*a[1:3], *b[1:3])
+    else:
+        a, b = (a, b) if a[0] == "line" else (b, a)
+        pts = _line_meets_circle(*a[1:], *b[1:3])
+    return [p for p in pts if _away(p, a) < TOUCH and _away(p, b) < TOUCH]
+
+
+def _along(a: Shape, b: Shape) -> bool:
+    """Whether two segments lie on each other for part of their length."""
+    if a[0] != b[0]:
+        return False
+    if a[0] == "line":
+        (p, q), (c, d) = a[1:], b[1:]
+        size = math.dist(p, q)
+        if size < TOUCH:
+            return False
+        ux, uy = (q[0] - p[0]) / size, (q[1] - p[1]) / size
+        if max(abs((e[0] - p[0]) * uy - (e[1] - p[1]) * ux) for e in (c, d)) > TOUCH:
+            return False
+        t = sorted((e[0] - p[0]) * ux + (e[1] - p[1]) * uy for e in (c, d))
+        return min(size, t[1]) - max(0.0, t[0]) > 10 * TOUCH
+    if a[0] == "arc":
+        if math.dist(a[1], b[1]) > TOUCH or abs(a[2] - b[2]) > TOUCH:
+            return False
+        (p, u), (q, v) = turn(a), turn(b)
+        shift = (q - p) % (2 * math.pi)
+        both = max(0.0, min(u, shift + v) - shift) + max(0.0, min(u, shift + v - 2 * math.pi))
+        return both * a[2] > 10 * TOUCH
+    return all(dist_to_polyline(p, b[1]) < 1e-3 for p in a[1][:: max(len(a[1]) // 12, 1)])
+
+
+def turn(arc: Shape) -> tuple[float, float]:
+    """Where an arc starts and how far it goes counterclockwise, in radians."""
+    _, c, _, s, e, ccw = arc
+    if s is None:
+        return 0.0, 2 * math.pi
+    if not ccw:
+        s, e = e, s
+    a = math.atan2(s[1] - c[1], s[0] - c[0])
+    return a, (math.atan2(e[1] - c[1], e[0] - c[0]) - a) % (2 * math.pi)
+
+
+def on_both_sides(shapes: list[Shape], a: tuple, b: tuple) -> bool:
+    """Whether segments lie on both sides of the line through a and b, as a profile must not about its axis."""
+    size = math.dist(a, b)
+    nx, ny = (a[1] - b[1]) / size, (b[0] - a[0]) / size
+    far = []
+    for s in shapes:
+        pts = list(s[1:] if s[0] == "line" else _ends(s) if s[0] == "arc" else s[1])
+        if s[0] == "arc":
+            pts += [p for k in (s[2], -s[2]) if _away(p := (s[1][0] + k * nx, s[1][1] + k * ny), s) < TOUCH]
+        far += [(p[0] - a[0]) * nx + (p[1] - a[1]) * ny for p in pts]
+    return min(far, default=0) < -TOUCH and max(far, default=0) > TOUCH
+
+
+def outline_faults(shapes: dict[int, Shape]) -> dict[str, list[dict]]:
+    """Why segments do not make clean outlines (mm): ends that meet nothing, points where more than two ends meet, places
+    where segments cross or touch away from their ends, and segments drawn over each other. Keys are the segments' numbers."""
+    places: list[tuple[tuple, list[int]]] = []  # a point, and the segments with an end there (twice for one that returns)
+    for i, s in shapes.items():
+        for p in _ends(s):
+            here = next((at for at in places if math.dist(at[0], p) < TOUCH), None)
+            if here is None:
+                places.append((p, [i]))
+            else:
+                here[1].append(i)
+    out: dict[str, list[dict]] = {"open_ends": [], "branches": [], "crossings": [], "duplicates": []}
+    for p, who in places:
+        if len(who) == 1:
+            i = who[0]
+            row: dict = {"at": p, "segment": i}
+            # the other end of the same line says nothing, that of a nearly closed arc or spline does
+            if near := [(math.dist(p, q), q) for q, at in places if q is not p and (i not in at or shapes[i][0] != "line")]:
+                row["gap"], row["nearest_end"] = min(near)
+            joined = {k for _, at in places if i in at for k in at}
+            if beside := [(_away(p, s), k) for k, s in shapes.items() if k not in joined]:
+                gap, k = min(beside)
+                if gap < row.get("gap", math.inf) - TOUCH:  # it stops short of the middle of a segment, or on it
+                    row["nearest_segment"], row["segment_gap"] = k, gap
+            out["open_ends"].append(row)
+        elif len(who) > 2:
+            out["branches"].append({"at": p, "segments": who})
+    boxes = {i: _box(s) for i, s in shapes.items()}
+    for i, j in itertools.combinations(shapes, 2):
+        a, b = boxes[i], boxes[j]
+        if a[0] > b[2] + TOUCH or b[0] > a[2] + TOUCH or a[1] > b[3] + TOUCH or b[1] > a[3] + TOUCH:
+            continue
+        if _along(shapes[i], shapes[j]) or _along(shapes[j], shapes[i]):
+            out["duplicates"].append({"segments": [i, j]})
+            continue
+        # an end that lies on the other segment is among the open ends already
+        shared = [p for p, who in places if i in who and j in who or len(who) == 1 and who[0] in (i, j)]
+        seen: list[tuple] = []
+        for p in _meet(shapes[i], shapes[j]):
+            if all(math.dist(p, q) > 0.01 for q in shared + seen):  # segments that meet smoothly come close before they meet
+                seen.append(p)
+                out["crossings"].append({"at": p, "segments": [i, j]})
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- curves of a drawing
+
+Point = tuple[float, float]
+
+# What an outline from a file is made of. Lines and arcs are the shapes above; besides them there are
+# ("ellipse", centre, a, b, start, end, ccw) with a and b from the centre to the ends of its axes, start and end None for all of it,
+# ("spline", degree, knots, points, weights) with weights None for a plain B-spline, and ("through", points)
+Curve = tuple
+
+
+def ellipse_turn(c: Curve) -> tuple[float, float]:
+    """Where an ellipse starts and how far it goes, in the angle t of centre + a cos t + b sin t; below 0 against t."""
+    _, m, a, b, s, e, ccw = c
+    if s is None:
+        return 0.0, 2 * math.pi
+
+    def angle(p: Point) -> float:
+        x, y = p[0] - m[0], p[1] - m[1]
+        return math.atan2((x * b[0] + y * b[1]) / (b[0] ** 2 + b[1] ** 2), (x * a[0] + y * a[1]) / (a[0] ** 2 + a[1] ** 2))
+
+    t0, t1 = angle(s), angle(e)
+    if ccw == (a[0] * b[1] - a[1] * b[0] > 0):
+        return t0, (t1 - t0) % (2 * math.pi)
+    return t0, -((t0 - t1) % (2 * math.pi))
+
+
+def _on_ellipse(c: Curve, t: float) -> Point:
+    _, m, a, b, *_ = c
+    return m[0] + a[0] * math.cos(t) + b[0] * math.sin(t), m[1] + a[1] * math.cos(t) + b[1] * math.sin(t)
+
+
+def _on_spline(s: Curve, u: float) -> Point:
+    """A point of a B-spline (de Boor), rational ones in coordinates multiplied by their weights."""
+    _, deg, knots, pts, w = s
+    k = min(max(bisect.bisect_right(knots, u) - 1, deg), len(pts) - 1)
+    while k > deg and knots[k] == knots[k + 1]:  # the end of the last piece
+        k -= 1
+    d = [(pts[j][0] * q, pts[j][1] * q, q) for j in range(k - deg, k + 1) for q in ((w[j] if w else 1.0),)]
+    for r in range(1, deg + 1):
+        for j in range(deg, r - 1, -1):
+            lo, hi = knots[j + k - deg], knots[j + 1 + k - r]
+            t = (u - lo) / (hi - lo)
+            d[j] = tuple(p + t * (q - p) for p, q in zip(d[j - 1], d[j]))
+    return d[deg][0] / d[deg][2], d[deg][1] / d[deg][2]
+
+
+def curve_ends(c: Curve) -> list[Point]:
+    """The two ends of a curve; none for a circle and a whole ellipse."""
+    if c[0] == "line":
+        return [c[1], c[2]]
+    if c[0] in ("arc", "ellipse"):
+        s, e = (c[3], c[4]) if c[0] == "arc" else (c[4], c[5])
+        return [] if s is None else [s, e]
+    pts = c[3] if c[0] == "spline" else c[1]
+    return [pts[0], pts[-1]]
+
+
+def curve_point(c: Curve, k: float) -> Point:
+    """A point of a curve, k from 0 at its start to 1 at its end; of a curve known only by points it goes through, one of those or between two."""
+    if c[0] == "line":
+        return c[1][0] + k * (c[2][0] - c[1][0]), c[1][1] + k * (c[2][1] - c[1][1])
+    if c[0] == "arc":
+        a, size = turn(c)
+        a = a + k * size if c[5] else a + (1 - k) * size
+        return c[1][0] + c[2] * math.cos(a), c[1][1] + c[2] * math.sin(a)
+    if c[0] == "ellipse":
+        t, size = ellipse_turn(c)
+        return _on_ellipse(c, t + k * size)
+    if c[0] == "spline":
+        lo, hi = c[2][c[1]], c[2][len(c[3])]
+        return _on_spline(c, lo + k * (hi - lo))
+    at = k * (len(c[1]) - 1)
+    i = min(int(at), len(c[1]) - 2)
+    return tuple(p + (at - i) * (q - p) for p, q in zip(c[1][i], c[1][i + 1]))
+
+
+def curve_turn(c: Curve) -> float:
+    """How far an arc or an ellipse goes round, in radians, whichever way it runs."""
+    return turn(c)[1] if c[0] == "arc" else abs(ellipse_turn(c)[1])
+
+
+def curve_marks(c: Curve) -> list[Point]:
+    """Five points that tell a curve from others of its type, in reverse order when it runs the other way: its ends, its middle
+    and two between them, at no simple fraction, where a wave and its mirror image might cross. A circle and a whole ellipse
+    begin anywhere: they are known by the centre and the length of their axes, an ellipse also by both ends of the longer one."""
+    if ends := curve_ends(c):
+        return [ends[0], *(curve_point(c, k) for k in (0.23, 0.5, 0.77)), ends[1]]
+    m = c[1]
+    if c[0] == "arc":
+        return [m, (m[0] + c[2], m[1]), m, (m[0] + c[2], m[1]), m]
+    beside = (m[0] + math.hypot(*c[3]), m[1])
+    return [(m[0] + c[2][0], m[1] + c[2][1]), beside, m, beside, (m[0] - c[2][0], m[1] - c[2][1])]
+
+
+def split_spline(s: Curve, u: float) -> list[Curve]:
+    """A B-spline cut at a parameter: the pieces before and after it, or only one where nothing is left of the other. The curve
+    stays what it is: the knot is put in until the curve goes through one of its points (Boehm)."""
+    _, deg, knots, pts, w = s
+    lo, hi, knots = knots[deg], knots[len(pts)], list(knots)
+    d = [(p[0] * q, p[1] * q, q) for p, q in zip(pts, w or [1.0] * len(pts))]
+    while (n := knots.count(u)) < deg:
+        k = max(i for i, v in enumerate(knots) if v <= u)
+        mixed = []
+        for i in range(k - deg + 1, k - n + 1):
+            t = (u - knots[i]) / (knots[i + deg] - knots[i])
+            mixed.append(tuple(p + t * (q - p) for p, q in zip(d[i - 1], d[i])))
+        d = d[:k - deg + 1] + mixed + d[k - n:]
+        knots.insert(k + 1, u)
+    j = knots.index(u)
+
+    def piece(knots: list[float], d: list[tuple]) -> Curve:
+        return "spline", deg, tuple(knots), tuple((x / q, y / q) for x, y, q in d), tuple(q for *_, q in d) if w else None
+
+    twice = knots.count(u) > deg  # then the pieces need not even meet there
+    before, after = (knots[:j + deg] + [u], d[:j]), ([u] * (not twice) + knots[j:], d[j if twice else j - 1:])
+    return [piece(*x) for x, there in ((before, u > lo), (after, u < hi)) if there]
+
+
+def circle_through(a: Point, b: Point, c: Point) -> Point | None:
+    """The centre of the circle through three points; None when they lie in a line."""
+    ux, uy, vx, vy = b[0] - a[0], b[1] - a[1], c[0] - a[0], c[1] - a[1]
+    det = 2 * (ux * vy - uy * vx)
+    uu, vv = ux * ux + uy * uy, vx * vx + vy * vy
+    if abs(det) < 1e-9 * (uu + vv):
+        return None
+    return a[0] + (vy * uu - uy * vv) / det, a[1] + (ux * vv - vx * uu) / det
+
+
+def curves_box(curves: list[Curve]) -> tuple[float, float, float, float]:
+    """The smallest upright rectangle round curves: x and y of its lower left and its upper right corner."""
+    pts: list[Point] = []
+    for c in curves:
+        pts += curve_ends(c)
+        if c[0] == "arc":
+            pts += arc_reach(*c[1:])
+        elif c[0] == "ellipse":
+            t0, size = ellipse_turn(c)
+            for k in (0, 1):  # where it is upright, and where it is level
+                t = math.atan2(c[3][k], c[2][k])
+                pts += [_on_ellipse(c, q) for q in (t, t + math.pi) if c[4] is None or (q - t0 if size > 0 else t0 - q) % (2 * math.pi) <= abs(size)]
+        elif c[0] == "through":
+            pts += c[1]
+    # a spline stays within its points, so only those with points beyond the rest need a search
+    ways = [lambda p, x=x, y=y: p[0] * x + p[1] * y for x, y in ((1, 0), (-1, 0), (0, 1), (0, -1))]
+    most = [max(map(reach, pts)) for reach in ways]
+    for c in (c for c in curves if c[0] == "spline"):
+        n, on = 8 * len(c[3]), []
+        for k, reach in enumerate(ways):
+            if max(map(reach, c[3])) <= most[k]:
+                continue
+            on = on or [curve_point(c, i / n) for i in range(n + 1)]
+            i = max(range(n + 1), key=lambda i: reach(on[i]))
+            lo, hi = max(i - 1, 0) / n, min(i + 1, n) / n
+            for _ in range(40):
+                p, q = lo + (hi - lo) / 3, hi - (hi - lo) / 3
+                lo, hi = (p, hi) if reach(curve_point(c, p)) < reach(curve_point(c, q)) else (lo, q)
+            pts.append(curve_point(c, (lo + hi) / 2))
+            most[k] = max(most[k], reach(pts[-1]))
+    return min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts), max(p[1] for p in pts)
+
+
+def placed_curves(curves: list[Curve], at: Point, angle_deg: float = 0.0, flip: bool = False) -> list[Curve]:
+    """Curves turned counterclockwise about 0,0 and then moved there; `flip` turns them upside down (y to -y) first, which is what a mirror image needs."""
+    ca, sa, up = math.cos(math.radians(angle_deg)), math.sin(math.radians(angle_deg)), -1 if flip else 1
+    turned = lambda p: (p[0] * ca - up * p[1] * sa, p[0] * sa + up * p[1] * ca)
+    moved = lambda p: None if p is None else (at[0] + p[0] * ca - up * p[1] * sa, at[1] + p[0] * sa + up * p[1] * ca)
+    out = []
+    for c in curves:
+        if c[0] == "line":
+            out.append(("line", moved(c[1]), moved(c[2])))
+        elif c[0] == "arc":
+            out.append(("arc", moved(c[1]), c[2], moved(c[3]), moved(c[4]), c[5] if c[3] is None else c[5] != flip))
+        elif c[0] == "ellipse":
+            out.append(("ellipse", moved(c[1]), turned(c[2]), turned(c[3]), moved(c[4]), moved(c[5]), c[6] if c[4] is None else c[6] != flip))
+        elif c[0] == "spline":
+            out.append((*c[:3], tuple(map(moved, c[3])), c[4]))
+        else:
+            out.append(("through", tuple(map(moved, c[1]))))
+    return out
 
 
 # ---------------------------------------------------------------------------------------------- frames
@@ -373,8 +1001,8 @@ def chains(ends: list[tuple[tuple, tuple]]) -> list[list[int]]:
         while True:
             a, b = ends[seg]
             nxt = b if a == here else a
-            others = [s for s in touching[nxt] if s != seg]  # none for a circle, which meets itself: a chain of its own
-            if len(touching[nxt]) != 2 or not others or others[0] in used:
+            others = [s for s in touching[nxt] if s != seg] if len(touching[nxt]) == 2 else []  # none for a circle, which meets itself: a chain of its own
+            if not others or others[0] in used:
                 return run
             seg, here = others[0], nxt
             used.add(seg)
@@ -545,6 +1173,28 @@ def order_chain(ends: list[tuple[tuple[float, ...], tuple[float, ...]]], tol: fl
     return out
 
 
+def cutting_plan(pieces: list[tuple[str, float]], stock: float, kerf: float) -> tuple[list[dict], list[tuple[str, float]]]:
+    """How to cut pieces (name, length) from bars of one length: the longest first, each from the first bar with room for
+    it. Every cut takes the kerf, a last piece that uses up the bar needs none. Returns the bars, those cut alike as one
+    entry {bars, cuts: [{item, length, quantity}], offcut}, and the pieces longer than a bar."""
+    bars: list[tuple[list[tuple[str, float]], float]] = []  # (pieces, length left after them and their cuts)
+    too_long = [p for p in pieces if p[1] > stock + 1e-6]
+    for piece in sorted((p for p in pieces if p[1] <= stock + 1e-6), key=lambda p: (-p[1], p[0])):
+        i = next((i for i, (_, left) in enumerate(bars) if piece[1] <= left + 1e-6), len(bars))
+        if i == len(bars):
+            bars.append(([], stock))
+        cut, left = bars[i]
+        bars[i] = ([*cut, piece], left - piece[1] - kerf)
+    out: list[dict] = []
+    for cut, left in bars:
+        cuts = [{"item": n, "length": v, "quantity": cut.count((n, v))} for n, v in dict.fromkeys(cut)]
+        if alike := next((b for b in out if b["cuts"] == cuts), None):
+            alike["bars"] += 1
+        else:
+            out.append({"bars": 1, "cuts": cuts, "offcut": max(0.0, round(left, 3))})
+    return out, too_long
+
+
 def _polygon_moments(pts: list[tuple[float, float]]) -> tuple[float, float, float, float, float, float]:
     """Signed area, first moments (Qx about x, Qy about y) and second moments (Ixx, Iyy, Ixy) of a polygon about
     the origin; positive for a counter-clockwise outline."""
@@ -612,7 +1262,43 @@ def section_properties(shape: str, d: list[float]) -> dict:
     imax, imin = mean + half, mean - half
     angle = 0.5 * math.degrees(math.atan2(-2 * ixy, ixx - iyy)) if half > 1e-12 * mean else 0.0
     return {"area": area, "centroid": (cx, cy), "ixx": ixx, "iyy": iyy, "ixy": ixy, "imax": imax, "imin": imin,
-            "principal_angle": angle, "r_min": math.sqrt(imin / area), "fibres": fibres, **_thin_wall_properties(shape, d)}
+            "principal_angle": angle, "r_min": math.sqrt(imin / area), "fibres": fibres, "shear": _peak_shear(shape, d, (cx, cy), ixx, iyy, ixy),
+            **_thin_wall_properties(shape, d)}
+
+
+def _peak_shear(shape: str, d: list[float], centroid: tuple[float, float], ixx: float, iyy: float, ixy: float) -> dict[str, float]:
+    """Highest shear stress per newton of shear force (1/mm2) for a force through the shear centre along x and along y:
+    V Q / (I t), with the walls cut square across, which peaks where the bending stress passes through zero."""
+    if shape in ("round_tube", "round_bar"):
+        r = d[0] / 2
+        ri = r - d[1] if shape == "round_tube" else 0.0
+        both = 2 / 3 * (r ** 3 - ri ** 3) / (ixx * 2 * (r - ri))
+        return {"x": both, "y": both}
+    if shape == "flat_bar":
+        return {"x": 1.5 / (d[0] * d[1]), "y": 1.5 / (d[0] * d[1])}
+    if shape in ("rect_tube", "square_tube"):
+        w, h, t = (d[0], d[1], d[2]) if shape == "rect_tube" else (d[0], d[0], d[1])
+
+        def tube(across: float, along: float, i: float) -> float:  # half of the tube: one wall across the force, two halves along it
+            return (across * t * (along - t) / 2 + t * (along / 2 - t) ** 2) / (i * 2 * t)
+
+        return {"x": tube(h, w, iyy), "y": tube(w, h, ixx)}
+    det = ixx * iyy - ixy * ixy
+
+    def leg(across: float, start: float, tip: float, own: float, other: float) -> float:
+        """Peak in a leg that runs from the corner (`start`) to a free `tip`, `across` off the centroid: the bending stress
+        grows by (own * s + other * across) / det along it, and the shear at a cut balances that of all beyond the cut."""
+        zero = -other * across / own if own else math.inf
+        cuts = [start] + ([zero] if min(start, tip) < zero < max(start, tip) else [])
+        return max(abs(own * (tip * tip - s * s) / 2 + other * across * (tip - s)) / det for s in cuts)
+
+    cx, cy = centroid
+    if shape == "angle":
+        a, b, t = d
+        flat, up = (t / 2 - cy, t / 2 - cx, a - cx), (t / 2 - cx, t / 2 - cy, b - cy)
+        return {"x": max(leg(*flat, ixx, -ixy), leg(*up, -ixy, ixx)), "y": max(leg(*flat, -ixy, iyy), leg(*up, iyy, -ixy))}
+    h, b, t = d  # channel: the flanges share a force along them, the web takes one along it
+    return {"x": leg(0.0, t / 2 - cx, b - cx, ixx, 0.0), "y": (b * t * (h - t) / 2 + t * (h / 2 - t) ** 2 / 2) / (ixx * t)}
 
 
 # Buckling coefficients of a long flat wall in uniform compression: held along both long edges, or along one (nu = 0.3)
@@ -695,7 +1381,7 @@ _WALL_YIELDS_FIRST = 2.5
 
 def member_check(sec: dict, length: float, support: str, load_type: str, load: float, direction: str,
                  axial: float, e: float, fty: float, ftu: float | None, yield_factor: float, ultimate_factor: float,
-                 poisson: float = 0.33) -> dict:
+                 poisson: float = 0.33, fsu: float | None = None) -> dict:
     """Closed-form strength check of a straight prismatic member (mm, N, MPa). load is the transverse load in
     the profile's x or y direction through the shear centre (point load at the tip or mid-span, or the total of a
     uniform load); axial is positive in tension. Bending is unsymmetric (exact for angles), and stresses are summed
@@ -716,11 +1402,14 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     bending = max(abs(s) for s in stress)
     combined = max(max(abs(axial / area + s), abs(axial / area - s)) for s in stress)
     out = {"bending_moment": m, "bending_stress": bending, "axial_stress": axial / area, "max_stress": combined,
-           "shear_force": cv * abs(load), "average_shear_stress": cv * abs(load) / area,
+           "shear_force": cv * abs(load), "average_shear_stress": cv * abs(load) / area, "max_shear_stress": cv * abs(load) * sec["shear"][direction],
            "deflection": cd * abs(load) * length ** 3 * flex / e}
     out["ms_yield"] = fty / (yield_factor * combined) - 1 if combined > 0 else math.inf
     if ftu:
         out["ms_ultimate"] = ftu / (ultimate_factor * combined) - 1 if combined > 0 else math.inf
+    if fsu:
+        out["ms_shear"] = fsu / (ultimate_factor * out["max_shear_stress"]) - 1 if load else math.inf
+
     def allowable(elastic: float) -> float:
         """Johnson's parabola: the elastic buckling stress, reduced for yielding above half the yield stress."""
         return elastic if elastic <= fty / 2 else fty * (1 - fty / (4 * elastic))

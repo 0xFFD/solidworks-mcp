@@ -152,7 +152,7 @@ def test_rounded_path_error_names_the_corners_and_the_room():
 
 @pytest.mark.parametrize("code,thickness", [("0012", 0.12), ("2412", 0.12), ("4415", 0.15)])
 def test_naca4_thickness_and_ends(code, thickness):
-    up, lo = shapes.naca4(code, 80)
+    up, lo = shapes.naca_section(code, 80)
     assert up[0] == pytest.approx((0, 0)) and lo[0] == pytest.approx((0, 0))
     assert up[-1][0] == pytest.approx(1, abs=1e-3)
     t = max(u[1] - v[1] for u, v in zip(up, lo))
@@ -160,16 +160,16 @@ def test_naca4_thickness_and_ends(code, thickness):
 
 
 def test_naca_symmetric_and_cambered():
-    up, lo = shapes.naca4("0012")
+    up, lo = shapes.naca_section("0012")
     assert all(u[1] == pytest.approx(-v[1]) for u, v in zip(up, lo))
-    up, lo = shapes.naca4("4412")
+    up, lo = shapes.naca_section("4412")
     assert max(u[1] for u in up) > -min(v[1] for v in lo)  # camber lifts the section
 
 
 @pytest.mark.parametrize("bad", ["12", "abcd", "0000", "4012"])
 def test_naca_rejects_bad_codes(bad):
     with pytest.raises(SwError):
-        shapes.naca4(bad)
+        shapes.naca_section(bad)
 
 
 def test_airfoil_loop_scale_rotation():

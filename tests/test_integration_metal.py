@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from math import pi
+import csv
+import zipfile
+from math import pi, radians, tan
 from pathlib import Path
 
 import pytest
@@ -29,6 +31,13 @@ async def _sketch(c: Session, on: str, *entities: dict) -> None:
 async def _part(c: Session, on: str, *entities: dict, **document) -> None:
     await c.call("new_document", kind="part", **document)
     await _sketch(c, on, *entities)
+
+
+def raw(fn):
+    """Call SolidWorks from the test itself, for what no tool does: fn gets the session (com.SW)."""
+    from solidworks_mcp.com import SW, on_com
+
+    return on_com(lambda: fn(SW))
 
 
 async def _names(c: Session) -> list[str]:
@@ -275,6 +284,264 @@ def test_caps_and_tee_joints(tmp_path: Path):
             assert await _names(c) == before and await _volume(c) == pytest.approx(volume)
             moved = (await c.call("trim_members", members=posts[:2], to=[beam], corner="end"))["members"]
             assert [m["moved_mm"] for m in moved] == pytest.approx([25, -75])
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_tabs_reliefs_and_bend_schedule(tmp_path: Path):
+    """A tab centred on its edge, one between two points, their reliefs by volume, and every bend listed for the press brake."""
+
+    async def body(c: Session):
+        t = r = 1.6
+        await _part(c, "plane:Top", _rect([-80, -50], [80, 50]))
+        try:
+            plate = (await c.call("sheet_metal_base", thickness=t, bend_radius=r, k_factor=0.42))["volume_mm3"]
+            strip = t * (15 - r) + pi / 4 * ((r + t) ** 2 - r**2) - (r + t) * t  # what 1 mm of a 15 mm flange adds
+            tab = await c.call("edge_flange", edges=["edge@0,0,50"], length=15, width=40)
+            relief = 2 * t / 2 * (r + t + t / 2) * t  # a cut half the thickness wide and past the bend, on either side
+            assert tab["widths_mm"] == [40] and tab["volume_mm3"] == pytest.approx(plate + 40 * strip - relief, abs=0.01)
+            made = await c.call("edge_flange", edges=["edge@0,0,-50"], length=15, between=[[50, 0, -50], [-30, 0, -50]], relief="tear")
+            assert made["widths_mm"] == [80] and made["volume_mm3"] == pytest.approx(tab["volume_mm3"] + 80 * strip, abs=0.01)
+            assert (await c.call("measure", refs=["face@49,8,-50"]))["area_mm2"] == pytest.approx(80 * (15 - r), abs=0.01)
+            assert "away from that point" in await c.fails("measure", refs=["face@-32,8,-50"])
+            assert "shorter than the flange width" in await c.fails("edge_flange", edges=["edge@80,0,0"], length=15, width=120)
+            assert "is not on" in await c.fails("edge_flange", edges=["edge@80,0,0"], length=15, between=[[80, 0, 0], [80, 0, 60]])
+
+            await c.call("edge_flange", edges=["edge@80,0,0"], length=20)
+            await c.call("edge_flange", edges=["edge@-80,-1.6,0"], length=20, angle=60, bend_radius=3, k_factor=0.3)  # down
+            info = await c.call("flat_pattern", bend_schedule=True)
+            bends = {round(b["length"]): b for b in info["bend_schedule"] if b["length"] < 99}
+            sides = [b for b in info["bend_schedule"] if b["length"] > 99]
+            assert info["bends"] == 4 and len(sides) == 2 and [b["order"] for b in info["bend_schedule"]] == [1, 2, 3, 4]
+            assert set(bends) == {40, 80} and sorted(x for x, _, _ in bends[80]["lines"][0]) == pytest.approx([-30, 50], abs=1e-3)
+            up = "up" if info["up_is"] == [0, 1, 0] else "down"
+            assert {b["direction"] for b in (*bends.values(), sides[0])} == {up} and {up, sides[1]["direction"]} == {"up", "down"}
+            allowance = pi / 2 * (r + 0.42 * t)
+            assert sides[0]["angle"] == 90 and sides[0]["bend_allowance"] == pytest.approx(allowance, abs=1e-3)
+            assert sides[0]["lines"][0][0][0] == pytest.approx(80 - r - t + allowance / 2, abs=1e-3)  # the middle of the bend on the blank
+            assert (sides[1]["angle"], sides[1]["radius"], sides[1]["k_factor"]) == pytest.approx((60, 3, 0.3))
+            assert info["state"] == "formed" and "bend_schedule" not in await c.call("flat_pattern")
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def _gauge_file(path: Path, rows: list[list]) -> None:
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    cells = "".join("<row>" + "".join(f'<c r="{chr(65 + i)}{n}" t="inlineStr"><is><t>{v}</t></is></c>' for i, v in enumerate(row) if v != "") + "</row>"
+                    for n, row in enumerate(rows, 1))
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("xl/worksheets/sheet1.xml", f'<worksheet xmlns="{ns}"><sheetData>{cells}</sheetData></worksheet>')
+
+
+def test_bend_deductions_allowances_and_tables(tmp_path: Path):
+    """The blank is as long as the shop's numbers make it: a deduction is what the legs to the outer virtual sharp are longer."""
+
+    async def body(c: Session):
+        _gauge_file(tmp_path / "shop.xlsx", [["Bend Type:", "Bend Deduction"], ["Unit:", "mm"], ["Gauge No.", "Gauge 14"], ["Thickness:", 2],
+                                             ["Angle", "Radius"], ["", 2, 3], [45, 1.7, 1.9], [90, 3.5, 3.9], [120, 5.6, 6.2]])
+        await _part(c, "plane:Top", _rect([-50, -30], [50, 30]))
+        try:
+            base = await c.call("sheet_metal_base", thickness=2, bend_radius=2, bend_deduction=3.5)
+            assert base["bend_deduction"] == 3.5 and base["k_factor"] is None
+            await c.call("edge_flange", edges=["edge@0,0,30"], length=25)
+            info = await c.call("flat_pattern", bend_schedule=True)
+            assert info["flat_size_mm"] == pytest.approx([100, 60 + 27 - 3.5], abs=0.01) and info["default_bend_deduction"] == 3.5
+            assert info["bend_schedule"][0]["bend_allowance"] == pytest.approx(2 * 4 - 3.5, abs=1e-3)
+            other = await c.call("edge_flange", edges=["edge@0,0,-30"], length=25, bend_allowance=5)
+            assert other["k_factor"] == pytest.approx((5 / (pi / 2) - 2) / 2, abs=1e-4)
+            before = await _volume(c)
+            assert "Give one of" in await c.fails("edge_flange", edges=["edge@50,0,0"], length=25, k_factor=0.4, bend_deduction=3)
+            assert "cannot belong to a 90 degree bend" in await c.fails("edge_flange", edges=["edge@50,0,0"], length=25, bend_deduction=0.35)
+            assert "it goes from 45 to 120" in await c.fails("edge_flange", edges=["edge@50,0,0"], length=25, angle=30, gauge_table="shop.xlsx")
+            assert await _volume(c) == before
+            looked_up = await c.call("edge_flange", edges=["edge@50,0,0"], length=25, angle=105, gauge_table="shop.xlsx")
+            assert looked_up["bend_deduction"] == pytest.approx(4.55) and looked_up["gauge"] == "Gauge 14"
+            size = (await c.call("flat_pattern"))["flat_size_mm"]
+            # material_inside: the flange's outer face goes through the edge that was picked, so leaning back by 15 degrees its
+            # outer virtual sharp, on the other face of the sheet, lies a little outside that edge
+            sharp = 50 + 2 * tan(radians(15))
+            assert (await c.call("measure", refs=[f"face@{50 - 10 * tan(radians(15))},10,0"]))["area_mm2"] > 1000
+            leg = 25 + 2 * tan(radians(105 / 2))  # to the outer virtual sharp, from 25 to the inner one
+            assert size == pytest.approx([50 + sharp + leg - 4.55, 60 + 27 - 3.5 + 27 - (2 * 4 - 5)], abs=0.01)
+            await c.call("close_document")
+
+            # an open section: each bend takes the value of its own angle; drawn along its inside
+            await _part(c, "plane:Front", {"type": "polyline", "points": [[0, 40], [0, 0], [60, 0], [90, 30]]})
+            assert "cannot belong to a 90 degree bend" in await c.fails("sheet_metal_base", thickness=2, bend_radius=2, bend_deduction=0.1, depth=20)
+            made = await c.call("sheet_metal_base", gauge="14", gauge_table="shop.xlsx", bend_radius=3, depth=20)
+            assert {b["angle"]: b["bend_deduction"] for b in made["bends"]} == {45: 1.9, 90: 3.9}
+            outside = 40 + 60 + 30 * 2**0.5 + 2 * 2 * tan(radians(45)) + 2 * 2 * tan(radians(22.5))
+            assert max((await c.call("flat_pattern"))["flat_size_mm"]) == pytest.approx(outside - 1.9 - 3.9, abs=0.01)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_profiles_face_the_right_way(tmp_path: Path):
+    """Angles turned, mirrored and lined up as asked, groups each by their own angle, and gaps for the weld."""
+
+    async def body(c: Session):
+        angle = {"shape": "angle", "size": [60, 40, 5]}
+        await _part(c, "plane:Front", _rect([0, 0], [300, 200]))
+        try:
+            frame = await c.call("structural_member", align_to=[0, 0, 1], **angle)  # leg1 off the plane of the frame, leg2 around it
+            assert (await c.call("bounding_box"))["size"][2] == pytest.approx(60)
+            assert [a["x"] for a in frame["profile_axes"]] == [[0, 0, 1]] * 4 and sum(len(a["members"]) for a in frame["profile_axes"]) == 4
+            box = await c.call("bounding_box")
+            low, high = (0, 300) if box["min"][0] == 0 else (-40, 340)  # leg2 inside or outside the lines, by the way they were drawn
+            assert (box["min"][0], box["max"][0]) == pytest.approx((low, high)) and box["min"][2] == pytest.approx(0)
+            await c.call("close_document")
+
+            # a beam and a post that ends on it: two groups, whose channels open up and to the right
+            await _part(c, "plane:Front", _line([0, 0], [300, 0]), _line([100, 200], [100, 0]))
+            before = await _names(c)
+            channel = {"shape": "channel", "size": [60, 30, 4], "gap": 2}
+            assert "runs along a member" in await c.fails("structural_member", align_to=[1, 0, 0], **channel)
+            assert await _names(c) == before
+            made = await c.call("structural_member", align_to=[1, 1, 0], **channel)
+            assert sorted(a["x"] for a in made["profile_axes"]) == [[0, 1, 0], [1, 0, 0]]
+            assert (await c.call("bounding_box"))["max"] == pytest.approx([300, 200, 30], abs=1e-3)
+            assert (await c.call("measure", refs=["face@100,150,0"]))["area_mm2"] > 0  # the post's web stands on the line
+            assert sorted(i["length_mm"] for i in made["cut_list"]) == pytest.approx([200 - 4 - 2, 300], abs=0.01)
+            await c.call("close_document")
+
+            await _part(c, "plane:Front", {"type": "polyline", "points": [[0, 0], [300, 0], [300, 200]]})
+            tube = await c.call("structural_member", shape="square_tube", size=[40, 3], corner="butt", gap=3, locate=[0, 20])
+            assert tube["volume_mm3"] == pytest.approx((40**2 - 34**2) * (320 + 200 - 20 - 3))
+            box = await c.call("bounding_box")
+            assert (box["min"][2], box["max"][2]) == pytest.approx((-40, 0)) and tube["cut_list"][0]["description"] == "SQUARE TUBE 40 X 40 X 3"
+            await c.call("close_document")
+
+            await _part(c, "3d", _line([0, 0, 0], [300, 0, 0]), _line([300, 0, 0], [300, 200, 0]), _line([300, 200, -250], [300, 200, 0]))
+            chain = await c.call("structural_member", mirror="vertical", angle=30, **angle)
+            assert len(chain["profile_axes"]) == 3 and not any("unknown" in a for a in chain["profile_axes"])
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_profile_file_with_several_sizes(tmp_path: Path):
+    """A size of a profile file by its configuration, described with it, so that a saw plan keeps the sizes apart."""
+
+    def save(SW):  # no tool saves a library feature
+        doc = SW.active("part")
+        doc.ClearSelection2(True)
+        doc.Extension.SelectByID2("Sketch1", "SKETCH", 0, 0, 0, False, 0, None, 0)
+        silent = SW.C.swSaveAsOptions_Silent | SW.C.swSaveAsOptions_Copy
+        assert doc.Extension.SaveAs3(str(tmp_path / "bar.sldlfp"), 0, silent, None, None, 0, 0)[0]
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "center_rectangle", "center": [0, 0], "size": [40, 20]}])
+            await c.call("modify_sketch", operations=[{"op": "dimension", "items": ["seg@0,-10"], "value": 40}, {"op": "dimension", "items": ["seg@20,0"], "value": 20}])
+            await c.call("finish_sketch")
+            for name, (w, h) in {"50x25": (50, 25), "60x30": (60, 30)}.items():  # the last one stays active
+                await c.call("configurations", action="add", name=name)
+                await c.call("set_dimensions", values={"D1@Sketch1": w, "D2@Sketch1": h}, configurations=[name])
+            raw(save)
+            await c.call("close_document")
+
+            await _part(c, "plane:Front", _line([0, 0], [300, 0]))
+            before = await _names(c)
+            assert "It has: Default, 50x25, 60x30" in await c.fails("structural_member", profile="bar.sldlfp", profile_config="70x35")
+            assert "refuses the configuration 'Default'" in await c.fails("structural_member", profile="bar.sldlfp", profile_config="Default")
+            assert await _names(c) == before
+            small = await c.call("structural_member", profile="bar.sldlfp", profile_config="50x25")
+            assert small["volume_mm3"] == pytest.approx(50 * 25 * 300) and small["cut_list"][0]["description"] == "bar 50x25"
+            await _sketch(c, "plane:Front", _line([0, 200], [300, 200]))
+            both = await c.call("structural_member", profile="bar.sldlfp")
+            assert both["volume_mm3"] == pytest.approx((50 * 25 + 60 * 30) * 300)
+            plans = (await c.call("cut_list", stock_length=1000))["saw_plan"]
+            assert sorted((p["profile"], p["bars"]) for p in plans) == [("bar", 1), ("bar 50x25", 1)]
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_cut_list_for_buying_and_sawing(tmp_path: Path):
+    """Plate sizes, masses, a saw plan, and a description for the member that a cut puts into an item of its own."""
+
+    async def body(c: Session):
+        await _part(c, "plane:Front", _line([0, 0], [300, 0]), _line([0, 100], [300, 100]), _line([0, 200], [200, 200]))
+        try:
+            await c.call("structural_member", shape="rect_tube", size=[40, 30, 3])
+            await c.call("end_cap", thickness=4)
+            await c.call("set_material", name="6061-T6 (SS)")
+            await _sketch(c, "plane:Front", {"type": "circle", "center": [100, 100], "diameter": 8})
+            await c.call("extrude", cut=True, end="through_all_both")
+            cut = await c.call("cut_list", stock_length=510, save_as="cuts.csv")
+            assert "warning" not in cut and all(i["material"] == "6061-T6 (SS)" for i in cut["items"])
+            tubes, caps = ([i for i in cut["items"] if ("length_mm" in i) is member] for member in (True, False))
+            assert sorted((i["quantity"], i["length_mm"]) for i in tubes) == [(1, 200), (1, 300), (1, 300)]
+            assert {i["description"] for i in tubes} == {"RECTANGULAR TUBE 40 X 30 X 3"}
+            section = 40 * 30 - 34 * 24
+            masses = sorted(i["mass_kg"] for i in tubes)
+            assert masses[0] == pytest.approx(section * 200 * 2.7e-6, abs=1e-4) and masses[2] == pytest.approx(section * 300 * 2.7e-6, abs=1e-4)
+            assert masses[1] == pytest.approx(masses[2] - 2 * pi * 4**2 * 3 * 2.7e-6, abs=1e-4)
+            assert [(i["quantity"], i["size_mm"], i["mass_kg"]) for i in caps] == [(6, [40, 30, 4], pytest.approx(4800 * 2.7e-6, abs=1e-4))]
+            assert cut["total_mass_kg"] == pytest.approx((section * 800 - 2 * pi * 16 * 3 + 6 * 4800) * 2.7e-6, abs=2e-3)
+            plan, = cut["saw_plan"]
+            assert plan["bars"] == 2 and sorted(b["offcut_mm"] for b in plan["cutting"]) == [4, 207]  # 300 + 200 and two cuts of 3; 300
+            items, saws = (list(csv.reader(open(p, encoding="utf-8-sig"))) for p in cut["saved"])
+            assert len(items) == 5 and items[0][:3] == ["item", "quantity", "description"] and any("40 x 30 x 4" in row for row in items)
+            assert len(saws) == 3 and saws[1][3] == "510"
+            assert "longer than the stock" in (await c.call("cut_list", stock_length=250))["warning"]
+
+            # a member cut after that goes straight to a drawing, where its row is described too
+            await _sketch(c, "plane:Front", {"type": "circle", "center": [50, 0], "diameter": 10})
+            await c.call("extrude", cut=True, end="through_all_both")
+            await c.call("save_document", path="bench.sldprt")
+            d = await c.call("create_drawing", sheet="A3", isometric=False)
+            table = await c.call("drawing_table", kind="cut_list", view=d["views"][0]["name"])
+            assert sorted(row[2] for row in table["rows"][1:]) == ["END CAP 4 THK"] + ["RECTANGULAR TUBE 40 X 30 X 3"] * 3
+            await c.call("close_document")
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_loose_inputs_are_put_right_or_refused(tmp_path: Path):
+    """An open profile needs a depth and a closed outline takes none; a jog's line may lie a little off the face and its
+    fixed point on the other side; a forming tool file is not replaced unasked."""
+
+    async def body(c: Session):
+        await _part(c, "plane:Front", {"type": "polyline", "points": [[0, 30], [0, 0], [50, 0]]})
+        try:
+            before = await _names(c)
+            assert "is an open profile: give depth" in await c.fails("sheet_metal_base", thickness=2, bend_radius=2)
+            assert await _names(c) == before
+            await c.call("close_document")
+            await _part(c, "plane:Top", _rect([-60, -20], [60, 20]))
+            assert "leave out depth" in await c.fails("sheet_metal_base", thickness=2, bend_radius=2, depth=10)
+            await c.call("sheet_metal_base", thickness=2, bend_radius=2)
+            before = await _names(c)
+            assert "off the face" in await c.fails("jog", line=[[0, 0, -20], [0, 0, 20]], fixed=[-30, 5, 0], offset=5, angle=45)
+            assert "did not form" in await c.fails("jog", line=[[59, 0, -20], [59, 0, 20]], fixed=[-30, 0, 0], offset=5, angle=45)
+            assert await _names(c) == before and "No sketch is open" in await c.fails("list_sketch")
+            jogged = await c.call("jog", line=[[0, 0.3, -20], [0, -0.2, 20]], fixed=[-30, -2, 0], offset=5, angle=45)
+            assert jogged["offset"] == pytest.approx(5, abs=0.01)
+            await c.call("close_document")
+
+            await _part(c, "plane:Top", _rect([-20, -20], [20, 20]))
+            await c.call("extrude", depth=5)
+            await _sketch(c, "face@0,5,0", {"type": "circle", "center": [0, 0], "diameter": 16})
+            await c.call("extrude", depth=3)
+            (tmp_path / "punch.sldftp").write_text("the shop's own")
+            tool = {"stopping_face": "face@15,5,15", "save_as": "punch.sldftp"}
+            assert "already exists" in await c.fails("create_forming_tool", **tool)
+            assert (tmp_path / "punch.sldftp").read_text() == "the shop's own"
+            await c.call("create_forming_tool", overwrite=True, **tool)
+            assert (tmp_path / "punch.sldftp").stat().st_size > 1000
         finally:
             await c.call("close_document")
 

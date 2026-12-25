@@ -6,6 +6,7 @@ optional download, so profiles are generated here from their dimensions and kept
 
 from __future__ import annotations
 
+import csv
 import math
 import re
 from collections.abc import Iterator
@@ -16,13 +17,13 @@ from pydantic import Field
 
 from . import geometry as g
 from . import shapes
-from .com import SW, mm, to_deg, to_mm
+from .com import SW, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import TEMPLATE_PREFS
+from .tools_doc import TEMPLATE_PREFS, write_property
 from .tools_features import _dispatch_array, _sketch_ref, result
-from .tools_sheetmetal import _all_or_nothing, _is_plane, _span
-from .tools_sketch import _add, last_sketch
+from .tools_sheetmetal import _all_or_nothing, _blank_size, _cross, _dot, _is_plane, _span, _sub_features, _unit
+from .tools_sketch import SketchFrame, _add, last_sketch
 
 SHAPES = {
     "rect_tube": ("width", "height", "wall"),
@@ -33,7 +34,7 @@ SHAPES = {
     "angle": ("leg1", "leg2", "thickness"),
     "channel": ("height", "flange", "thickness"),
 }
-_GENERATOR = "2"  # bump when generated profiles change, so cached ones are rebuilt
+_GENERATOR = "3"  # bump when generated profiles change, so cached ones are rebuilt
 _CORNERS = {"miter": "swEndConditionMiter", "butt": "swEndConditionButt1", "butt_other": "swEndConditionButt2"}
 
 
@@ -66,9 +67,16 @@ def _profile_entities(shape: str, d: list[float]) -> list[dict]:
     return [{"type": "polyline", "closed": True, "points": pts}]
 
 
-def _profile_file(shape: str, size: list[float]) -> Path:
+def _shifted(e: dict, at: list[float]) -> dict:
+    """A profile entity moved so that the point `at` of the profile comes to the origin."""
+    move = lambda p: [p[0] - at[0], p[1] - at[1]]  # noqa: E731
+    return e | ({"points": [move(p) for p in e["points"]]} if "points" in e else {"center": move(e["center"])})
+
+
+def _profile_file(shape: str, size: list[float], at: list[float] | None = None) -> Path:
     """Library feature part for a profile, generated once and kept in <workspace>/profiles/generated (profiles itself is
-    the user's: files there are neither replaced nor taken for generated ones)."""
+    the user's: files there are neither replaced nor taken for generated ones). `at` is the point of the profile that
+    follows the sketch line instead of its origin."""
     names = SHAPES.get(shape)
     if names is None:
         raise SwError(f"Unknown profile shape '{shape}'. Use one of {', '.join(SHAPES)}.")
@@ -78,14 +86,15 @@ def _profile_file(shape: str, size: list[float]) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     stamp = folder / ".generator"
     if not stamp.exists() or stamp.read_text().strip() != _GENERATOR:
-        # profiles from an older generator may be wrong (rectangular tubes before 2: inner wall distorted)
+        # profiles from an older generator may be wrong (rectangular tubes before 2: inner wall distorted; before 3: some
+        # rectangles came out square)
         for old in folder.glob("*.sldlfp"):
             old.unlink(missing_ok=True)
         stamp.write_text(_GENERATOR)
-    path = folder / f"{shape}_{'x'.join(f'{v:g}' for v in size)}.sldlfp"
+    path = folder / f"{shape}_{'x'.join(f'{v:g}' for v in size)}{'_at_{:g}_{:g}'.format(*at) if at and any(at) else ''}.sldlfp"
     if path.exists():
         return path
-    entities = _profile_entities(shape, [float(v) for v in size])
+    entities = [_shifted(e, at or [0.0, 0.0]) for e in _profile_entities(shape, [float(v) for v in size])]
     sw, C = SW.app, SW.C
     active = sw.ActiveDoc
     tpl = sw.GetUserPreferenceStringValue(getattr(C, TEMPLATE_PREFS["part"]))
@@ -140,6 +149,147 @@ def _segment_ends(seg: Any) -> tuple[tuple, tuple]:
     return key(a), key(b)
 
 
+_MIRROR = {"horizontal": "swMirrorProfileOrAlignmentAxis_Horizontal", "vertical": "swMirrorProfileOrAlignmentAxis_Vertical"}
+_Frame = tuple[list[float], list[float]]  # the profile's x and y in the model
+
+
+def _turned(v: list[float], a: list[float], b: list[float]) -> list[float]:
+    """A vector turned with the shortest turn that brings the unit vector a onto b."""
+    c = 1 + _dot(a, b)
+    if c < 1e-9:  # straight back: half a turn about the x axis
+        return [v[0], -v[1], -v[2]]
+    s = [x + y for x, y in zip(a, b)]
+    k, m = _dot(s, v) / c, 2 * _dot(a, v)
+    return [x - k * y + m * z for x, y, z in zip(v, s, b)]
+
+
+def _spun(v: list[float], about: list[float], degrees: float) -> list[float]:
+    """A vector turned right-handed about a unit vector."""
+    c, s, side = math.cos(math.radians(degrees)), math.sin(math.radians(degrees)), _cross(about, v)
+    k = _dot(about, v) * (1 - c)
+    return [x * c + y * s + z * k for x, y, z in zip(v, side, about)]
+
+
+def _profile_frame(along: list[float], normal: list[float] | None, mirror: str, angle: float) -> _Frame:
+    """The profile's x and y on a member along a unit vector, as SolidWorks places it (measured): in a 2D sketch y is the
+    sketch's normal, in a 3D sketch the profile is turned the short way from the model's x-y plane. Then it is mirrored,
+    then turned."""
+    if normal:
+        x, y = _cross(normal, along), list(normal)
+    else:
+        x, y = (_turned(v, [0.0, 0.0, 1.0], along) for v in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+    x, y = [-c for c in x] if mirror == "vertical" else x, [-c for c in y] if mirror == "horizontal" else y
+    return _spun(x, along, angle), _spun(y, along, angle)
+
+
+def _line_ends(seg: Any) -> _Frame | None:
+    """Start and end (m) of a sketch line in the model, None for a curve."""
+    if seg.GetType() != SW.C.swSketchLINE:
+        return None
+    line, frame = SW.cast(seg, "ISketchLine"), SketchFrame(SW.cast(seg.GetSketch(), "ISketch"))
+    a, b = (frame.to_model([p.X, p.Y, p.Z]) for p in (SW.cast(line.GetStartPoint2(), "ISketchPoint"), SW.cast(line.GetEndPoint2(), "ISketchPoint")))
+    return a, b
+
+
+def _round_corner(was: tuple[_Frame, _Frame], line: _Frame) -> _Frame:
+    """The profile's x and y on a line that goes on from the one before, `was` (its ends, x and y there): it takes the
+    corner by the shortest turn, whichever way the lines were drawn."""
+    (a, b), frame = was
+    p, q = line
+    into = min((math.dist(b, p), a, b, p, q), (math.dist(b, q), a, b, q, p), (math.dist(a, p), b, a, p, q), (math.dist(a, q), b, a, q, p))[1:]
+    d0, d1 = (_unit([y - x for x, y in zip(u, v)]) for u, v in (into[:2], into[2:]))
+    return _turned(frame[0], d0, d1), _turned(frame[1], d0, d1)
+
+
+def _facing(doc: Any, feat: Any, groups: list[list[Any]], normal: list[float] | None, mirror: str,
+            angles: list[float]) -> tuple[list[tuple[list[float], _Frame] | None], list[tuple[str, _Frame | None]]]:
+    """How the profile lies on the members of a structural member feature. Returns for each group the direction of its first
+    line and the profile's x and y there, and for each straight member (body name, x and y): what SolidWorks' way of placing
+    a profile gives, checked against how far the body reaches to each side; None where the body does not agree."""
+    feat = SW.cast(feat, "IFeature")
+    data = SW.cast(feat.GetDefinition(), "IStructuralMemberFeatureData")
+    bodies = {tuple(SW.cast(seg, "ISketchSegment").GetID()): b for b in g.bodies(doc) if (seg := data.GetPathSegmentAt(b)) is not None}
+    size: list[float] | None = None  # the profile's own reach to either side in x and y, from the very first member
+    first: list[tuple[list[float], _Frame] | None] = []
+    rows: list[tuple[str, _Frame | None]] = []
+    for segs, angle in zip(groups, angles):
+        was = start = None
+        for seg in segs:
+            line, body = _line_ends(seg), bodies.get(tuple(seg.GetID()))
+            if line is None or body is None:
+                was = None
+                continue
+            along = _unit([y - x for x, y in zip(*line)])
+            options = [(along, _round_corner(was, line))] if was else [(d, _profile_frame(d, normal, mirror, angle)) for d in (along, [-c for c in along])]
+            if size is None and seg is groups[0][0]:  # here SolidWorks put the profile's sketch
+                sketch = next(f for f in _sub_features(feat) if f.GetTypeName2() == "ProfileFeature")
+                placed = SketchFrame(SW.cast(sketch.GetSpecificFeature2(), "ISketch"))
+                at = placed.to_model([0.0, 0.0, 0.0])
+                x, y = ([b - a for a, b in zip(at, placed.to_model(e))] for e in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]))
+                options = [(_cross(x, y) if mirror == "none" else _cross(y, x), (x, y))]
+                size = _reach(body, line[0], (x, y))
+            hit = next((o for o in options if size and all(abs(p - q) < 1e-5 for p, q in zip(_reach(body, line[0], o[1]), size))), None)
+            start = start or hit
+            was = (line, hit[1]) if hit else None
+            rows.append((body.Name, hit[1] if hit else None))
+        first.append(start)
+    return first, rows
+
+
+def _reach(body: Any, at: list[float], frame: _Frame) -> list[float]:
+    """How far (m) a member reaches to either side of a point of its line, along the profile's x and y."""
+    return [v - _dot(at, u) for u in frame for v in _span(body, u)]
+
+
+def _angles_towards(first: list[tuple[list[float], _Frame] | None], target: list[float], angle: float) -> list[float]:
+    """The angle for each group that turns the profile's x, now at `angle`, towards a direction and on from there by `angle`."""
+    out = []
+    for start in first:
+        if start is None:
+            raise SwError("Could not tell how the profile lies on these members, so align_to cannot turn it; use angle and look at the result.")
+        along, (x, _) = start
+        across = [c - _dot(target, along) * d for c, d in zip(target, along)]
+        if math.hypot(*across) < 0.05 * math.hypot(*target):
+            raise SwError(f"align_to {target} runs along a member, so the profile cannot turn to it. Give a direction across the members, or "
+                          "put those that need another one into a sketch of their own.")
+        out.append(angle + angle + math.degrees(math.atan2(_dot(across, _cross(along, x)), _dot(across, x))))
+    return out
+
+
+def _turn_groups(doc: Any, feat: Any, angles: list[float]) -> None:
+    import pythoncom
+    from win32com.client import VARIANT
+
+    feat = SW.cast(feat, "IFeature")
+    data = SW.cast(feat.GetDefinition(), "IStructuralMemberFeatureData")
+    data.AccessSelections(doc, None)  # rolls the part back; ModifyDefinition or ReleaseSelectionAccess rolls it forward
+    done = False
+    try:
+        groups = SW.cast_all(data.Groups, "IStructuralMemberGroup")
+        for grp, a in zip(groups, angles, strict=True):
+            grp.Angle = rad(a)
+        data.Groups = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [grp._oleobj_ for grp in groups])
+        done = feat.ModifyDefinition(data, doc, None)
+    finally:
+        if not done:
+            data.ReleaseSelectionAccess()
+    if not done:
+        raise SwError("SolidWorks could not turn the profile.")
+    SW.rebuild(doc)
+
+
+def _axes_rows(rows: list[tuple[str, _Frame | None]]) -> list[dict]:
+    """Members by the way their profile faces, for the caller."""
+    out: list[dict] = []
+    for name, frame in rows:
+        where = {k: [round(c, 4) + 0.0 for c in v] for k, v in zip("xy", frame)} if frame else {"unknown": True}
+        same = next((r for r in out if {k: v for k, v in r.items() if k != "members"} == where), None)
+        if same is None:
+            out.append(same := where | {"members": []})
+        same["members"].append(name)
+    return out
+
+
 @tool(WRITES)
 def structural_member(
     shape: Annotated[Literal["rect_tube", "square_tube", "round_tube", "round_bar", "flat_bar", "angle", "channel"] | None, Field(description="Standard profile shape, generated from size.")] = None,
@@ -149,16 +299,37 @@ def structural_member(
     profile: Annotated[str | None, Field(description="Or an existing weldment profile file (.sldlfp).")] = None,
     sketch: Annotated[str | None, Field(description="2D or 3D sketch whose lines are the member centrelines; default is the latest sketch.")] = None,
     corner: Annotated[Literal["miter", "butt", "butt_other"], Field(description="Corner treatment where members meet.")] = "miter",
+    align_to: Annotated[list[float] | None, Field(min_length=3, max_length=3, description=(
+        "Model direction [x, y, z] the profile's x axis turns to, as far as the member allows: the width of rect_tube and flat_bar, leg1 of an angle, "
+        "the way a channel opens. Default is SolidWorks' choice (across the line, in the sketch plane)."))] = None,
+    mirror: Annotated[Literal["none", "horizontal", "vertical"], Field(description="Mirror the profile about its x axis (horizontal: y changes sides) or its y axis (vertical: x changes sides).")] = "none",
+    angle: Annotated[float, Field(description="Turn the profile about the member, degrees, right-handed along the line from its start (90 puts a tube on edge); on top of align_to.")] = 0.0,
+    locate: Annotated[list[float] | None, Field(min_length=2, max_length=2, description=(
+        "Point [x, y] of the profile, in its own mm, that follows the sketch line; default [0, 0]: the centre of tubes and bars, the corner of an angle, "
+        "the middle of a channel's back. E.g. [0, 20] runs the line along the +y side of a tube 40 high. With shape and size."))] = None,
+    gap: Annotated[float, Field(ge=0, description="Gap for the weld between members that meet, mm.")] = 0.0,
+    profile_config: Annotated[str | None, Field(description="Size to use from a profile file with several: the name of its configuration. Default is the one the file was saved with.")] = None,
 ) -> dict:
     """Weldment structural members (tubes, bars, angles, channels) along every segment of a sketch: ground
     support equipment, test rigs, equipment racks and frames. The part becomes a weldment with one body per
-    member; set_material and mass_properties give the frame mass."""
+    member; set_material and mass_properties give the frame mass. Returns the way each member faces (profile_axes: the
+    profile's x and y in the model, which are the x and y of member_check); members that must face different ways go
+    into sketches of their own."""
     doc = SW.active("part")
     C = SW.C
+    if align_to is not None and not math.hypot(*align_to):
+        raise SwError("align_to needs a direction, e.g. [0, 0, 1].")
+    if profile_config and not profile:
+        raise SwError("profile_config picks a size of a profile file; give profile=.")
     if profile:
+        if locate:
+            raise SwError("locate works with shape and size: in a profile file the sketch's origin follows the line.")
         path = app().path(profile, must_exist=True, suffixes=(".sldlfp",))
+        sizes = [str(n) for n in SW.app.GetConfigurationNames(str(path)) or []]
+        if profile_config and profile_config not in sizes:
+            raise SwError(f"{path.name} has no configuration '{profile_config}'. It has: {', '.join(sizes)}.")
     elif shape and size:
-        path = _profile_file(shape, size)
+        path = _profile_file(shape, size, locate)
     else:
         raise SwError("Give shape and size, or a profile file.")
     name = _sketch_ref(doc, sketch).removeprefix("sketch:")
@@ -188,12 +359,32 @@ def structural_member(
             grp.Segments = _dispatch_array([segs[i] for i in chain])
             grp.ApplyCornerTreatment = True
             grp.CornerTreatmentType = getattr(C, _CORNERS[corner])
+            grp.GapWithinGroup = grp.GapForOtherGroups = mm(gap)
+            grp.Angle = rad(angle)
+            if mirror != "none":
+                grp.MirrorProfile = True
+                grp.MirrorProfileAxis = getattr(C, _MIRROR[mirror])
             groups.append(grp._oleobj_)
-        feat = fm.InsertStructuralWeldment5(str(path), 1, True, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, groups), "")
-        out = result(doc, feat, "structural member", "The sketch lines must not overlap and the profile must be a closed sketch.")
+        feat = fm.InsertStructuralWeldment5(str(path), 1, True, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, groups), profile_config or "")
+        out = result(doc, feat, "structural member", "The sketch lines must not overlap and the profile must be a closed sketch." + (
+            f" SolidWorks may not offer '{profile_config}' as a size (it refuses the configuration 'Default'); without profile_config the "
+            "member takes the size the file was saved with." if profile_config else ""))
+        paths = [[segs[i] for i in chain] for chain in chains]
+        frame = None if f.GetTypeName2() == "3DProfileFeature" else SketchFrame(SW.cast(f.GetSpecificFeature2(), "ISketch"))
+        normal = frame and [b - a for a, b in zip(frame.to_model([0.0, 0.0, 0.0]), frame.to_model([0.0, 0.0, 1.0]))]
+        first, facing = _facing(doc, feat, paths, normal, mirror, [angle] * len(paths))
+        if align_to is not None:
+            angles = _angles_towards(first, align_to, angle)
+            if any(abs(math.remainder(a - angle, 360)) > 1e-6 for a in angles):
+                _turn_groups(doc, feat, angles)
+                out = result(doc, feat, "structural member")
+                first, facing = _facing(doc, feat, paths, normal, mirror, angles)
+                if any(abs(math.remainder(a - angle, 360)) > 1e-3 for a in _angles_towards(first, align_to, angle)):  # x is now `angle` past it
+                    raise SwError("SolidWorks did not turn the profile as asked; use angle instead.")
     out["members"] = len(g.bodies(doc)) - len(before)
     out["profile"] = str(path)
-    _describe_new(doc, before, path.stem if profile else _DESCRIBE[shape].format(*[float(v) for v in size]))
+    out["profile_axes"] = _axes_rows(facing)
+    _describe_new(doc, before, _profile_description(str(path), profile_config or ""))
     out["cut_list"] = _cut_list(doc)
     return out
 
@@ -344,14 +535,58 @@ def _describe_new(doc: Any, before: set[str], description: str) -> None:
     for f, folder in list(_cut_list_folders(doc)):
         cpm = SW.cast(f.CustomPropertyManager, "ICustomPropertyManager")
         if any(b.Name not in before for b in SW.cast_all(folder.GetBodies() or [], "IBody2")) and not _read_props(cpm).get("DESCRIPTION"):
-            cpm.Add3("DESCRIPTION", SW.C.swCustomInfoText, description, SW.C.swCustomPropertyReplaceValue)
+            write_property(cpm, "DESCRIPTION", description)
 
 
-def _cut_list(doc: Any) -> list[dict]:
-    """Weldment cut list items: quantity, and for members the cut length (mm) and end-cut angles (degrees)."""
+def _makers(body: Any) -> list[Any]:
+    """The weldment features a body comes from: its structural member, end cap or gusset. A cut or a trim keeps them."""
+    return [f for f in SW.cast_all(body.GetFeatures() or [], "IFeature") if f.GetTypeName2() in ("WeldMemberFeat", "EndCap", "Gusset")]
+
+
+def _profile_description(path: str, config: str = "") -> str:
+    """The description of a member by its profile file: of a generated one its shape and size, else the file's name with the
+    configuration that gives the size."""
+    p = Path(path)
+    for shape, names in SHAPES.items():
+        size = p.stem.removeprefix(f"{shape}_").partition("_at_")[0].split("x")
+        if p.parent.name == "generated" and p.stem.startswith(f"{shape}_") and len(size) == len(names):
+            try:
+                return _DESCRIBE[shape].format(*[float(v) for v in size])
+            except ValueError:
+                break
+    return f"{p.stem} {config}".strip()
+
+
+def described_items(doc: Any) -> list[tuple[Any, Any]]:
+    """(feature, body folder) of the cut list items, up to date, after describing those that have no description from where
+    their bodies come from. SolidWorks puts a member, cap or gusset that is cut or trimmed into an item of its own, which has
+    none and would be blank in the cut list of a drawing."""
+    known: dict[str, str] = {}
+    blank = []
+    items = list(_cut_list_folders(doc))
+    for f, folder in items:
+        cpm = SW.cast(f.CustomPropertyManager, "ICustomPropertyManager")
+        makers = _makers(SW.cast_all(folder.GetBodies(), "IBody2")[0])
+        if text := _read_props(cpm).get("DESCRIPTION"):
+            known.update({m.Name: text for m in makers if m.Name not in known})
+        else:
+            blank.append((cpm, makers))
+    for cpm, makers in blank:
+        text = next((known[m.Name] for m in makers if m.Name in known), None)
+        if text is None and (member := next((m for m in makers if m.GetTypeName2() == "WeldMemberFeat"), None)) is not None:
+            data = SW.cast(member.GetDefinition(), "IStructuralMemberFeatureData")
+            text = _profile_description(data.WeldmentProfilePath, data.ConfigurationName or "")
+        if text:
+            write_property(cpm, "DESCRIPTION", text)
+    return items
+
+
+def _cut_list(doc: Any, stock: bool = False) -> list[dict]:
+    """Weldment cut list items: quantity, and for members the cut length (mm) and end-cut angles (degrees); with `stock`
+    also what one piece is made of (_stock). Items that split off another get its description."""
     C = SW.C
     items = []
-    for f, folder in _cut_list_folders(doc):
+    for f, folder in described_items(doc):
         props = _read_props(SW.cast(f.CustomPropertyManager, "ICustomPropertyManager"))
         row: dict[str, Any] = {"item": f.Name, "quantity": folder.GetBodyCount()}
         length = _in_system_units(doc, C.swLengthUnit, props.get("LENGTH", ""))
@@ -367,22 +602,104 @@ def _cut_list(doc: Any) -> list[dict]:
                 row.update(measured)
         if props.get("DESCRIPTION"):
             row["description"] = props["DESCRIPTION"]
-        items.append(row)
+        items.append(row | (_stock(doc, folder, "length_mm" in row) if stock else {}))
     return items
 
 
+def _block_size(body: Any) -> list[float] | None:
+    """[length, width, thickness] in mm of the smallest block around a body that lies on its largest flat face: the plate to
+    cut a cap or a gusset from. None for a body without flat faces."""
+    flat = [f for f in SW.cast_all(body.GetFaces() or [], "IFace2") if _is_plane(f)]
+    if not flat:
+        return None
+    lo, hi = _span(body, _unit(list(max(flat, key=lambda f: f.GetArea()).Normal)))
+    return [*_blank_size(body), round(to_mm(hi - lo), 3)]
+
+
+def _stock(doc: Any, folder: Any, member: bool) -> dict[str, Any]:
+    """Material and mass of one piece of a cut list item, and the size of the plate when it is not a member."""
+    body = SW.cast_all(folder.GetBodies(), "IBody2")[0]
+    out: dict[str, Any] = {}
+    if not member:
+        if body.IsSheetMetal():
+            out["sheet_metal"] = True
+        elif size := _block_size(body):
+            out["size_mm"] = size
+    config = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name  # a body wants its name
+    out["material"] = body.GetMaterialPropertyName(config)[0] or SW.part(doc).GetMaterialPropertyName2("")[0] or None
+    mp = SW.cast(doc.Extension.CreateMassProperty2(), "IMassProperty2")
+    mp.UseSystemUnits = True
+    mp.SelectedItems = _dispatch_array([body])
+    mp.Recalculate()
+    out["mass_kg"] = round(mp.Mass, 4)
+    return out
+
+
+def _saw_plan(members: list[dict], stock: float, kerf: float) -> list[dict]:
+    """The bars to buy and how to cut them, for each profile and material of a cut list."""
+    groups: dict[tuple, list[dict]] = {}
+    for m in members:
+        groups.setdefault((m.get("description") or m["item"], m.get("material")), []).append(m)
+    out = []
+    for (profile, material), rows in groups.items():
+        bars, too_long = shapes.cutting_plan([(m["item"], m["length_mm"]) for m in rows for _ in range(m["quantity"])], stock, kerf)
+        plan: dict[str, Any] = {"profile": profile, "material": material, "bars": sum(b["bars"] for b in bars), "cutting": [
+            {"bars": b["bars"], "cuts": [{"item": c["item"], "length_mm": c["length"], "quantity": c["quantity"]} for c in b["cuts"]],
+             "offcut_mm": b["offcut"]} for b in bars]}
+        if too_long:
+            plan["longer_than_stock"] = [{"item": n, "length_mm": v} for n, v in dict.fromkeys(too_long)]
+        out.append(plan)
+    return out
+
+
+def _plain(v: Any) -> Any:
+    """A value for a list: whole numbers without decimals, nothing for None."""
+    return "" if v is None else int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+def _write_csv(path: Path, columns: list[str], rows: list[list[Any]]) -> None:
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:  # the mark lets Excel see that it is UTF-8
+        csv.writer(f).writerows([columns, *[[_plain(v) for v in row] for row in rows]])
+
+
 @tool(WRITES)  # it rebuilds the model and regroups the cut list
-def cut_list() -> dict:
-    """Weldment cut list of the active part: one row per group of identical bodies with quantity and, for members (cut
-    to length), cut length and end-cut angles, for the fabrication BOM and saw schedule. The totals count members and
-    plates (caps, gussets, other bodies) apart."""
+def cut_list(
+    stock_length: Annotated[float | None, Field(gt=0, description="Length of the bars you buy, mm (e.g. 6000): adds a saw plan, the bars needed of each profile and what to cut from each.")] = None,
+    kerf: Annotated[float, Field(ge=0, description="Saw plan: width of a saw cut, mm.")] = 3.0,
+    save_as: Annotated[str | None, Field(description="Also write the list to this .csv file, and the saw plan to <name>_saw_plan.csv.")] = None,
+) -> dict:
+    """Weldment cut list of the active part: one row per group of identical bodies with quantity, material and mass of one
+    piece (mass_kg), and for members (cut to length) cut length and end-cut angles, for plates (caps, gussets, other
+    bodies) size_mm [length, width, thickness] of the block they are cut from. For the fabrication BOM, buying and the
+    saw. The totals count members and plates apart. The saw plan takes each member at its full (long point) length."""
     doc = SW.active("part")
-    items = _cut_list(doc)
+    path = app().path(save_as, suffixes=(".csv",)) if save_as else None
+    items = _cut_list(doc, stock=True)
     if not items:
         raise SwError("The part has no weldment cut list; add members with structural_member.")
     members = [i for i in items if "length_mm" in i]
-    return {"items": items, "members": sum(i["quantity"] for i in members), "plates": sum(i["quantity"] for i in items if i not in members),
-            "total_length_mm": round(sum(i["length_mm"] * i["quantity"] for i in members), 3)}
+    out = {"items": items, "members": sum(i["quantity"] for i in members), "plates": sum(i["quantity"] for i in items if i not in members),
+           "total_length_mm": round(sum(i["length_mm"] * i["quantity"] for i in members), 3),
+           "total_mass_kg": round(sum(i["mass_kg"] * i["quantity"] for i in items), 3)}
+    if not all(i["material"] for i in items):
+        out["warning"] = "No material assigned; SolidWorks used a default density for the masses. Use set_material."
+    plan = _saw_plan(members, stock_length, kerf) if stock_length else []
+    if stock_length:
+        out["saw_plan"] = plan
+        if long := [x["item"] for p in plan for x in p.get("longer_than_stock", [])]:
+            out["warning"] = " ".join(filter(None, [out.get("warning"), f"{', '.join(long)}: longer than the stock, not in the plan."]))
+    if path:
+        keys = ["item", "quantity", "description", "material", "length_mm", "angle1_deg", "angle2_deg", "size_mm", "mass_kg"]
+        _write_csv(path, [k.replace("size_mm", "size L x W x T mm") for k in keys], [
+            [" x ".join(str(_plain(v)) for v in i[k]) if k == "size_mm" and k in i else i.get(k) for k in keys] for i in items])
+        out["saved"] = [str(path)]
+        if plan:
+            saws = path.with_name(f"{path.stem}_saw_plan.csv")
+            _write_csv(saws, ["profile", "material", "bars", "stock_mm", "cuts", "offcut_mm"], [
+                [p["profile"], p["material"], b["bars"], stock_length, "; ".join(f"{c['quantity']} x {_plain(c['length_mm'])} ({c['item']})" for c in b["cuts"]),
+                 b["offcut_mm"]] for p in plan for b in p["cutting"]])
+            out["saved"].append(str(saws))
+    return out
 
 
 def _open_ends(doc: Any) -> list[Any]:
@@ -652,13 +969,15 @@ def member_check(
     yield_factor: Annotated[float, Field(gt=0, description="Factor on limit load for the yield margin.")] = 1.0,
     ultimate_factor: Annotated[float, Field(gt=0, description="Factor of safety on limit load for the ultimate and buckling margins.")] = 1.5,
     max_deflection: Annotated[float | None, Field(gt=0, description="Allowed deflection in mm, to check against.")] = None,
+    shear_strength: Annotated[float | None, Field(gt=0, description="Shear ultimate allowable Fsu in MPa, for the shear margin (short, heavily loaded members).")] = None,
+    poisson: Annotated[float, Field(ge=0, lt=0.5, description="Poisson's ratio (0.33 aluminium, 0.3 steel); used for wall buckling and torsion.")] = 0.33,
 ) -> dict:
     """Hand-calculation strength check of a structural member (no Simulation licence needed): section
-    properties of the profile, bending, axial and average shear stresses, deflection, buckling and margins of
-    safety MS = allowable / (factor x stress) - 1. The column load is the lowest of flexural (Euler, or Johnson
+    properties of the profile, bending, axial and shear stresses (peak VQ/It and average), deflection, buckling and
+    margins of safety MS = allowable / (factor x stress) - 1; the shear margin needs shear_strength. The column load is the lowest of flexural (Euler, or Johnson
     for short columns), torsional-flexural (angles, channels, flat bars) and wall buckling; thin walls are also
     checked for the compression from bending. Bending of angles is unsymmetric (about both principal axes).
-    Stresses are elastic and sharp-cornered; axial and bending are superposed without beam-column amplification,
+    Stresses are elastic and sharp-cornered, shear apart from the others; axial and bending are superposed without beam-column amplification,
     so keep compression well below the buckling load. Not covered: twist from loads off the shear centre, sideways
     (lateral-torsional) buckling of deep beams without side support, and joints."""
     names = SHAPES[shape]
@@ -666,7 +985,7 @@ def member_check(
         raise SwError(f"A {shape} profile needs size = [{', '.join(names)}] in mm, all above 0.")
     sec = shapes.section_properties(shape, [float(v) for v in size])
     r = shapes.member_check(sec, length, support, load_type, load, direction, axial, e_modulus, yield_strength,
-                            ultimate_strength, yield_factor, ultimate_factor)
+                            ultimate_strength, yield_factor, ultimate_factor, poisson, shear_strength)
 
     def rnd(v: float, n: int = 4) -> float:
         return float(f"{v:.{n}g}") if math.isfinite(v) else v
@@ -678,11 +997,13 @@ def member_check(
                     "principal_angle_deg": round(sec["principal_angle"], 2), "r_min_mm": rnd(sec["r_min"])},
         "bending_moment_Nmm": rnd(r["bending_moment"]), "bending_stress_MPa": rnd(r["bending_stress"]),
         "axial_stress_MPa": rnd(r["axial_stress"]), "max_stress_MPa": rnd(r["max_stress"]),
-        "average_shear_stress_MPa": rnd(r["average_shear_stress"]), "deflection_mm": rnd(r["deflection"]),
+        "average_shear_stress_MPa": rnd(r["average_shear_stress"]), "max_shear_stress_MPa": rnd(r["max_shear_stress"]), "deflection_mm": rnd(r["deflection"]),
         "ms_yield": round(r["ms_yield"], 3) if math.isfinite(r["ms_yield"]) else None,
     }
     if "ms_ultimate" in r:
         out["ms_ultimate"] = round(r["ms_ultimate"], 3) if math.isfinite(r["ms_ultimate"]) else None
+    if "ms_shear" in r:
+        out["ms_shear"] = round(r["ms_shear"], 3) if math.isfinite(r["ms_shear"]) else None
     if "torsion" in sec:
         out["section"]["shear_centre_mm"] = [round(c, 3) for c in sec["torsion"][0]]
     if "ms_wall" in r:
@@ -693,7 +1014,7 @@ def member_check(
                            "critical_load_N": rnd(r["critical_load"]), "ms": round(r["ms_buckling"], 3)}
     if max_deflection is not None:
         out["deflection_ok"] = r["deflection"] <= max_deflection
-    margins = [m for m in (out["ms_yield"], out.get("ms_ultimate"), out.get("buckling", {}).get("ms"), out.get("wall_buckling", {}).get("ms"))
+    margins = [m for m in (out["ms_yield"], out.get("ms_ultimate"), out.get("ms_shear"), out.get("buckling", {}).get("ms"), out.get("wall_buckling", {}).get("ms"))
                if m is not None]
     out["ok"] = all(m >= 0 for m in margins) and out.get("deflection_ok", True)
     if load == 0 and axial == 0:

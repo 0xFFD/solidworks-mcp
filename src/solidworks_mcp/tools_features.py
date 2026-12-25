@@ -219,19 +219,14 @@ ThinSide = Annotated[Literal["middle", "outside", "inside"], Field(description=(
 
 def _outline(sk: Any) -> list[list[float]]:
     """Points on the outline of a 2D sketch, its corners and extremes among them (sketch coordinates, metres)."""
-    from .tools_sketch import _item_points, _reach
+    from .tools_sketch import _reach
 
     out: list[list[float]] = []
     for seg in SW.cast_all(sk.GetSketchSegments(), "ISketchSegment"):
-        t = seg.GetType()
-        if seg.ConstructionGeometry or t == SW.C.swSketchTEXT:
+        if seg.ConstructionGeometry or seg.GetType() == SW.C.swSketchTEXT:
             continue
-        if t == SW.C.swSketchELLIPSE:
-            c, *tips = _item_points(seg)
-            out += [q for p in tips for q in (p, [2 * m - v for m, v in zip(c, p)])]
-        else:
-            pts = _reach(seg)
-            out += pts[::max(1, len(pts) // 10)]
+        pts = _reach(seg)
+        out += pts[::max(1, len(pts) // 10)]
     return out
 
 
@@ -244,7 +239,9 @@ def _outward(sk: Any, axis: tuple[list[float], list[float]] | None = None) -> tu
     ends: list[list[float]] = []
     at = []  # the middle of each segment, and the normal to its right
     for seg in segs:
-        ends += _item_points(seg)[-2:]
+        points = _item_points(seg)
+        if len(points) != (3 if seg.GetType() == SW.C.swSketchELLIPSE else 1):  # circles and whole ellipses have none
+            ends += points[-2:]
         mid = _item_xyz(seg)
         curve = SW.cast(seg.GetCurve(), "ICurve")
         tx, ty = list(curve.Evaluate2(curve.GetClosestPointOn(*mid)[3], 1))[3:5]

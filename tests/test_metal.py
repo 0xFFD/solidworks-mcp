@@ -101,6 +101,35 @@ def test_gauge_table_with_decimal_commas():
     assert [x["bend_radii_mm"] for x in commas["gauges"]] == [[1.0, 2.0, 3.0], [1.0, 1.5], [1.5, 2.5]]
 
 
+def test_bend_values_from_a_gauge_table():
+    """The value for a bend's angle and radius, interpolated inside the grid and refused outside it."""
+    grid = """
+Bend Type: | Bend Deduction
+Unit: | mm
+Gauge No. | Gauge 14
+Thickness: | 2
+Angle | Radius
+ | 2 | 4
+60 | 2 | 3
+90 | 4 | 6
+"""
+    t = gauge.parse_gauge_table(_rows(grid))
+    row = gauge.gauge_of_thickness(t, 2.01)
+    assert gauge.bend_value(t, row, 90, 2) == ("bend_deduction", 4.0)
+    assert gauge.bend_value(t, row, 75, 3)[1] == pytest.approx((2 + 3 + 4 + 6) / 4)  # the middle of the grid
+    assert gauge.bend_value(t, row, 80, 4)[1] == pytest.approx(3 + 3 * 20 / 30)
+    with pytest.raises(SwError, match="bend angle of 120; it goes from 60 to 90"):
+        gauge.bend_value(t, row, 120, 2)
+    with pytest.raises(SwError, match="inside radius of 1; it goes from 2 to 4"):
+        gauge.bend_value(t, row, 90, 1)
+    with pytest.raises(SwError, match=r"no gauge 1.5 mm thick.*Gauge 14 \(2 mm\)"):
+        gauge.gauge_of_thickness(t, 1.5)
+    plain = gauge.parse_gauge_table(_rows("K-Factor | 0.42\nGauge No. | Thickness | Radius\nGauge 5 | 1 | 1; 2\n"))
+    assert gauge.bend_value(plain, plain["gauges"][0], 33, 2) == ("k_factor", 0.42)
+    with pytest.raises(SwError, match=r"allows bend radii \[1.0, 2.0\] mm, not 5"):
+        gauge.bend_value(plain, plain["gauges"][0], 33, 5)
+
+
 def _workbook(path: Path, tabs: list[tuple[str, str, str]], cells: dict[str, str]) -> None:
     """tabs: (name, relationship type, target) in tab order; cells: text of A1 by target."""
     ns, rel = "http://schemas.openxmlformats.org/spreadsheetml/2006/main", "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -213,6 +242,43 @@ def test_member_check_reports_wall_buckling_and_what_is_left_out():
     assert r["ok"] is False and r["ms_yield"] > 0 and r["wall_buckling"]["ms"] < 0 and "note" not in r
     r = tw.member_check(shape="channel", size=[80, 40, 5], length=600, e_modulus=71000, yield_strength=240, load=200)
     assert "shear centre" in r["note"]
+
+
+def test_peak_shear_by_shape():
+    """V Q / (I t) at the neutral axis, over the average V / A."""
+    def over_average(shape: str, size: list[float]) -> tuple[float, float]:
+        sec = shapes.section_properties(shape, size)
+        return sec["shear"]["x"] * sec["area"], sec["shear"]["y"] * sec["area"]
+
+    assert over_average("round_bar", [20]) == pytest.approx((4 / 3, 4 / 3)) and over_average("flat_bar", [40, 5]) == pytest.approx((1.5, 1.5))
+    assert over_average("round_tube", [100, 0.1]) == pytest.approx((2, 2), rel=1e-4)
+    # thin square tube, side a, centrelines: Q = a t a/2 + 2 t a^2/8, I = 2/3 t a^3 -> V Q / (2 t I) = 9/16 V / (a t), 2.25 times V / A
+    assert over_average("square_tube", [100, 0.1]) == pytest.approx((2.25, 2.25), rel=5e-3)
+    # thin equal angle, load along a leg: the stress is zero 0.4 a from the corner and the shear peaks there at 1.35 V / (a t)
+    assert over_average("angle", [100, 100, 0.1]) == pytest.approx((2.7, 2.7), rel=5e-3)
+    # thin channel h = 2 b, along the web: Q = b t b + t b^2/2, I = 8/3 t b^3; along the flanges: centroid b/4 off the web, I = 5/12 t b^3
+    assert over_average("channel", [200, 100, 0.1]) == pytest.approx((4 * 27 / 40, 4 * 9 / 16), rel=5e-3)
+
+    # a short, heavily loaded beam: bending passes, shear does not
+    r = tw.member_check(shape="flat_bar", size=[5, 40], length=40, e_modulus=71000, yield_strength=240, load=30000, shear_strength=150)
+    assert r["max_shear_stress_MPa"] == pytest.approx(1.5 * 15000 / 200, rel=1e-3) and r["average_shear_stress_MPa"] == 75
+    assert r["ms_yield"] > 0 and r["ms_shear"] == pytest.approx(150 / (1.5 * 112.5) - 1, abs=1e-3) and r["ok"] is False
+    r = tw.member_check(shape="flat_bar", size=[5, 40], length=40, e_modulus=71000, yield_strength=240, load=30000)
+    assert "ms_shear" not in r and r["ok"] is True
+    stiff, soft = (tw.member_check(shape="square_tube", size=[100, 1], length=500, e_modulus=71000, yield_strength=240, axial=-100, poisson=nu)
+                   ["wall_buckling"]["critical_stress_MPa"] for nu in (0.33, 0.0))
+    assert stiff == pytest.approx(soft / (1 - 0.33**2), rel=2e-3)
+
+
+def test_cutting_plan():
+    # 2 x 2500 leaves 994 after two 3 mm cuts, room for the 990; 1000 fits only beside 2 x 2000
+    bars, too_long = shapes.cutting_plan([("a", 2500)] * 2 + [("b", 2000)] * 2 + [("c", 1000), ("d", 990), ("e", 7000)], 6000, 3)
+    assert bars == [{"bars": 1, "cuts": [{"item": "a", "length": 2500, "quantity": 2}, {"item": "d", "length": 990, "quantity": 1}], "offcut": 1},
+                    {"bars": 1, "cuts": [{"item": "b", "length": 2000, "quantity": 2}, {"item": "c", "length": 1000, "quantity": 1}], "offcut": 991}]
+    assert too_long == [("e", 7000)]
+    # four pieces and three cuts use up a bar exactly; with a wider cut they do not fit
+    assert shapes.cutting_plan([("a", 100)] * 8, 409, 3)[0] == [{"bars": 2, "cuts": [{"item": "a", "length": 100, "quantity": 4}], "offcut": 0}]
+    assert [b["bars"] for b in shapes.cutting_plan([("a", 100)] * 8, 409, 3.1)[0]] == [2, 1]
 
 
 def test_circle_is_a_chain_of_its_own():
@@ -342,10 +408,11 @@ def _box(lo: tuple, hi: tuple, holes: tuple = ()) -> Obj:
             a, b = [at if i == k else lo[i] for i in range(3)], [at if i == k else hi[i] for i in range(3)]
             faces.append(Obj(GetSurface=lambda: Obj(IsPlane=lambda: True, IsCylinder=lambda: False), Normal=n, GetBox=lambda a=a, b=b: [*a, *b],
                              GetClosestPointOn=lambda x, y, z, a=a, b=b: clamp((x, y, z), a, b), GetLoopCount=lambda n=n: 2 if n in holes else 1,
-                             GetLoops=lambda: [], GetArea=lambda: 1.0))
+                             GetLoops=lambda: [], GetEdges=lambda: [], GetArea=lambda k=k: math.prod(hi[i] - lo[i] for i in range(3) if i != k)))
         p, q = list(lo), [hi[i] if i == k else lo[i] for i in range(3)]
         edges.append(Obj(GetCurve=lambda: line, GetStartVertex=lambda p=p: Obj(GetPoint=lambda: p), GetEndVertex=lambda q=q: Obj(GetPoint=lambda: q)))
-    return Obj(Name="?", GetFaces=lambda: faces, GetEdges=lambda: edges, GetBodyBox=lambda: [*lo, *hi],
+    return Obj(Name="?", GetFaces=lambda: faces, GetEdges=lambda: edges, GetBodyBox=lambda: [*lo, *hi], IsSheetMetal=lambda: False,
+               GetMaterialPropertyName=lambda config: ("", ""), GetFeatures=lambda: [], volume=math.prod(b - a for a, b in zip(lo, hi)),
                GetExtremePoint=lambda x, y, z: (True, *[hi[i] if d > 0 else lo[i] for i, d in enumerate((x, y, z))]))
 
 
@@ -390,6 +457,7 @@ class _Props:
 
     def Add3(self, name, _kind, value, _how):
         self.values[name] = value
+        return 0
 
 
 @pytest.fixture
@@ -414,19 +482,30 @@ def cut_list_part(plain_objects, monkeypatch):
     # GetUserUnit(0) is the length unit, (1) the angle unit; SolidWorks turns the whole text into metres or radians
     units = {0: Obj(ConvertToSystemValue=lambda t, _: (True, float(t) * 0.0254) if t else (False, 0.0)),
              1: Obj(ConvertToSystemValue=lambda t, _: (True, math.radians(float(t))) if t else (False, 0.0))}
-    doc = Obj(ForceRebuild3=lambda top: True, GetUserUnit=lambda kind: units[kind])
+    class Mass:
+        SelectedItems: list = []
+        Recalculate = lambda self: True  # noqa: E731
+        Mass = property(lambda self: sum(b.volume for b in self.SelectedItems) * 2700)
+
+    doc = Obj(ForceRebuild3=lambda top: True, GetUserUnit=lambda kind: units[kind], GetMaterialPropertyName2=lambda config: ("6061", "db"),
+              Extension=Obj(CreateMassProperty2=Mass), ConfigurationManager=Obj(ActiveConfiguration=Obj(Name="Default")))
+    monkeypatch.setattr(tw, "_dispatch_array", list)
     monkeypatch.setattr(tw.g, "iter_features", lambda doc: iter([solids]))
     monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: doc)
-    monkeypatch.setattr(SW, "_C", Obj(swWeldmentCutlist=3, swLengthUnit=0, swAngleUnit=1, swCustomInfoText=30, swCustomPropertyReplaceValue=1))
+    monkeypatch.setattr(SW, "_C", Obj(swWeldmentCutlist=3, swLengthUnit=0, swAngleUnit=1, swCustomInfoText=30, swCustomPropertyReplaceValue=1,
+                                       swCustomInfoAddResult_AddedOrChanged=0, swCustomInfoDate=64))
     return doc, items
 
 
 def test_cut_list_in_mm_whatever_the_documents_units(cut_list_part):
     out = tw.cut_list()
     # 11.81 in is 299.97 mm; the tube is 300, and its text only rounded. Two bodies, whatever the quantity property says
-    assert out["items"][0] == {"item": "Item1", "quantity": 2, "length_mm": 300.0, "angle1_deg": 0.0, "angle2_deg": 45.0, "description": "TUBE"}
+    assert out["items"][0] == {"item": "Item1", "quantity": 2, "length_mm": 300.0, "angle1_deg": 0.0, "angle2_deg": 45.0, "description": "TUBE",
+                               "material": "6061", "mass_kg": 1.296}
+    assert out["items"][1] == {"item": "Item2", "quantity": 1, "size_mm": [300.0, 300.0, 5.0], "material": "6061", "mass_kg": 1.215}
     assert [i["item"] for i in out["items"]] == ["Item1", "Item2", "Item3"]  # not the one without bodies
-    assert out["members"] == 2 and out["plates"] == 2 and out["total_length_mm"] == 600.0
+    assert out["members"] == 2 and out["plates"] == 2 and out["total_length_mm"] == 600.0 and "saw_plan" not in out
+    assert out["total_mass_kg"] == pytest.approx(2 * 1.296 + 1.215 + 0.04 * 0.04 * 0.004 * 2700, abs=1e-3)
 
 
 def test_measured_length_only_when_it_is_the_length(cut_list_part):
@@ -443,6 +522,116 @@ def test_only_new_cut_list_items_are_described(cut_list_part):
     doc, items = cut_list_part
     tw._describe_new(doc, {"tube (1)", "tube (2)", "plate"}, "END CAP 4 THK")
     assert [i.CustomPropertyManager.values.get("DESCRIPTION") for i in items] == ["TUBE", None, "END CAP 4 THK", None]
+
+
+def test_saw_plan_and_csv(cut_list_part, monkeypatch, tmp_path: Path):
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
+    out = tw.cut_list(stock_length=500, save_as="cuts.csv")
+    cuts = [{"bars": 2, "cuts": [{"item": "Item1", "length_mm": 300.0, "quantity": 1}], "offcut_mm": 197.0}]
+    assert out["saw_plan"] == [{"profile": "TUBE", "material": "6061", "bars": 2, "cutting": cuts}]
+    items, saws = (Path(p).read_text(encoding="utf-8-sig").splitlines() for p in out["saved"])
+    assert items[1] == "Item1,2,TUBE,6061,300,0,45,,1.296" and items[2] == "Item2,1,,6061,,,,300 x 300 x 5,1.215"
+    assert saws == ["profile,material,bars,stock_mm,cuts,offcut_mm", "TUBE,6061,2,500,1 x 300 (Item1),197"]
+    tw._write_csv(tmp_path / "x.csv", ["a", "b", "c"], [[1234.567, None, 6000.0]])  # no digit is lost, none is added
+    assert (tmp_path / "x.csv").read_text(encoding="utf-8-sig").splitlines() == ["a,b,c", "1234.567,,6000"]
+    long = tw.cut_list(stock_length=250)
+    assert long["saw_plan"][0]["bars"] == 0 and "Item1: longer than the stock" in long["warning"]
+
+
+def test_items_that_split_off_are_described(cut_list_part):
+    """A cut puts a member into an item of its own without a description: it takes that of the others from the same feature, or
+    the profile's when no item has one left."""
+    doc, items = cut_list_part
+    tube = (r"C:\w\profiles\generated\rect_tube_40x30x3_at_0_15.sldlfp", "")
+    made_of = {"profile": tube}
+    member = Obj(Name="Structural Member1", GetTypeName2=lambda: "WeldMemberFeat",
+                 GetDefinition=lambda: Obj(WeldmentProfilePath=made_of["profile"][0], ConfigurationName=made_of["profile"][1]))
+    for item in items[:2]:
+        for b in item.GetSpecificFeature2().GetBodies():
+            b.GetFeatures = lambda: [Obj(Name="Cut1", GetTypeName2=lambda: "Cut"), member]
+    texts = lambda: [i.CustomPropertyManager.values.get("DESCRIPTION") for i in items]  # noqa: E731
+    tw._cut_list(doc)
+    assert texts() == ["TUBE", "TUBE", None, None]  # the cap comes from no weldment feature here
+    for given, text in ((tube, "RECTANGULAR TUBE 40 X 30 X 3"), ((r"C:\lib\C80x8.sldlfp", ""), "C80x8"), ((r"C:\lib\rhs.sldlfp", "60x30"), "rhs 60x30")):
+        made_of["profile"] = given
+        for i in items[:2]:
+            i.CustomPropertyManager.values.pop("DESCRIPTION", None)
+        tw._cut_list(doc)
+        assert texts() == [text, text, None, None]
+
+
+# ------------------------------------------------------------------------------------------ how a profile lies on its member
+
+
+def _near(frame, x, y) -> bool:
+    return frame[0] == pytest.approx(x, abs=1e-4) and frame[1] == pytest.approx(y, abs=1e-4)
+
+
+def test_profile_frames_as_solidworks_places_them():
+    """x and y of profiles as read from SolidWorks: by the plane of a 2D sketch, by the shortest turn in a 3D sketch."""
+    front = [0.0, 0.0, 1.0]
+    at = lambda d, **k: tw._profile_frame([float(c) for c in d], k.get("normal", front), k.get("mirror", "none"), k.get("angle", 0))  # noqa: E731
+    assert _near(at([1, 0, 0]), [0, 1, 0], [0, 0, 1]) and _near(at([0, 1, 0]), [-1, 0, 0], [0, 0, 1])
+    assert _near(at([1, 0, 0], angle=30), [0, 0.8660, 0.5], [0, -0.5, 0.8660])
+    assert _near(at([1, 0, 0], mirror="horizontal"), [0, 1, 0], [0, 0, -1])
+    assert _near(at([1, 0, 0], mirror="vertical", angle=90), [0, 0, -1], [0, -1, 0])
+    assert _near(at([1, 0, 0], normal=[0.0, 1.0, 0.0]), [0, 0, -1], [0, 1, 0])  # on the Top plane
+    skew = [c / 0.2291288 for c in (0.1, 0.2, 0.05)]
+    assert _near(at(skew, normal=None), [0.8436, -0.3127, -0.4364], [-0.3127, 0.3746, -0.8729])
+    # round the corners of a 3D chain, also with the last line drawn against the others
+    was = ([0, 0, 0], [3, 0, 0]), at([1, 0, 0], normal=None)
+    up = tw._round_corner(was, ([3, 0, 0], [3, 2, 0]))
+    assert _near(up, [0, 0, -1], [-1, 0, 0])
+    for last in (([3, 2, 0], [3, 2, -2]), ([3, 2, -2], [3, 2, 0])):
+        assert _near(tw._round_corner((([3, 0, 0], [3, 2, 0]), up), last), [0, -1, 0], [-1, 0, 0])
+
+
+def test_angles_that_turn_a_profile_towards_a_direction():
+    front = [0.0, 0.0, 1.0]
+    for along in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]):
+        for mirror in ("none", "vertical"):
+            for now, more in ((0.0, 0.0), (20.0, 20.0)):
+                first = [(along, tw._profile_frame(along, front, mirror, now))]
+                angle, = tw._angles_towards(first, [1.0, 1.0, 1.0], more)
+                x, _ = tw._profile_frame(along, front, mirror, angle)
+                goal = tw._unit([c - sum(p * q for p, q in zip([1.0, 1.0, 1.0], along)) * d for c, d in zip([1.0, 1.0, 1.0], along)])
+                assert x == pytest.approx(tw._spun(goal, along, more), abs=1e-9)
+    with pytest.raises(SwError, match="runs along a member"):
+        tw._angles_towards([([1.0, 0.0, 0.0], tw._profile_frame([1.0, 0.0, 0.0], front, "none", 0))], [-2.0, 0.0, 0.0], 0)
+    with pytest.raises(SwError, match="use angle"):
+        tw._angles_towards([None], [1.0, 0.0, 0.0], 0)
+
+
+# ------------------------------------------------------------------------------------------ bends and partial flanges
+
+
+def test_bend_lengths_agree():
+    """The same bend by K-factor, allowance and deduction, against blanks SolidWorks made (2 mm sheet, radius 2)."""
+    for angle, by_allowance, by_deduction in ((90, 84.0, 84.0), (60, 85.381, 82.0), (120, 80.762, 86.619)):  # allowance 5, deduction 3
+        other = gauge.bend_length("bend_deduction", 3, angle, 2, 2)
+        assert other - 5 == pytest.approx(by_deduction - by_allowance, abs=1e-3)
+        k = gauge.as_k_factor("bend_deduction", 3, angle, 2, 2)
+        assert gauge.bend_length("k_factor", k, angle, 2, 2) == pytest.approx(other)
+    assert sm._checked_bend("bend_deduction", 3.5, 90, 2, 2) == pytest.approx((4.5 / (math.pi / 2) - 2) / 2)
+    with pytest.raises(SwError, match=r"cannot belong to a 90 degree bend.*between 1.717 and 4.858 mm"):
+        sm._checked_bend("bend_deduction", 0.14, 90, 2, 2)  # inches
+    with pytest.raises(SwError, match="Give one of.*k_factor and bend_allowance"):
+        sm._one_bend_value(0.4, None, 5)
+
+
+def test_part_of_an_edge_for_a_flange():
+    edge = [([0.0, 0.0, 0.01], [0.1, 0.0, 0.01])]
+    assert sm._flange_spans(edge * 2, ["a", "b"], None, None) == [None, None]
+    (a, b), = sm._flange_spans(edge, ["a"], 40, None)
+    assert a == pytest.approx([0.03, 0, 0.01]) and b == pytest.approx([0.07, 0, 0.01])
+    (a, b), = sm._flange_spans(edge, ["a"], None, [[100.3, 0.1, 10], [20, 0, 10]])  # a point just past the end counts as the end
+    assert a == pytest.approx([0.02, 0, 0.01]) and b == pytest.approx([0.1, 0, 0.01])
+    for bad, text in (({"width": 100.1}, "100 mm long, shorter"), ({"between": [[0, 0, 10], [50, 2, 10]]}, "is not on a"), ({"between": [[5, 0, 10]] * 2}, "are the same"),
+                      ({"width": 5, "between": [[0, 0, 10], [50, 0, 10]]}, "not both")):
+        with pytest.raises(SwError, match=text):
+            sm._flange_spans(edge, ["a"], bad.get("width"), bad.get("between"))
+    with pytest.raises(SwError, match="one edge"):
+        sm._flange_spans(edge * 2, ["a", "b"], None, [[0, 0, 10], [50, 0, 10]])
 
 
 # ------------------------------------------------------------------------------------------ values that would be ignored

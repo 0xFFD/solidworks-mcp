@@ -2698,6 +2698,9 @@ def _cut_list_table(at: tuple, v: Any, template: str | None, made: list) -> Any:
     if doc_kind(model) != "part" or not any(sub.GetTypeName2() == "CutListFolder" for feat in g.iter_features(model)
                                              for sub in _sub_features(feat)):
         raise SwError("A cut list table needs a view of a weldment part (structural_member).")
+    from .tools_weldment import described_items
+
+    described_items(model)  # members that a cut or trim has split off have no description of their own
     tpl = app().path(template, must_exist=True) if template else _table_template("cut list.sldwldtbt")
     t = v.InsertWeldmentTable(*at, "", str(tpl))  # "" is the view's own configuration
     if t is None:

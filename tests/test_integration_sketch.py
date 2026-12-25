@@ -256,3 +256,246 @@ def test_what_starting_and_finishing_a_sketch_report(tmp_path):
             await c.call("close_document")
 
     run(tmp_path, body)
+
+
+def test_check_finds_what_is_wrong_with_a_sketch(tmp_path):
+    """The check names gaps and doubled lines where they are, and a sketch on a face counts its own regions only."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "polyline", "points": [[0, 0], [60, 0], [60, 40], [0, 40], [0, 0.02]]}, {"type": "circle", "center": [15, 20], "radius": 5}])
+            done = await c.call("finish_sketch")
+            ends = done["check"]["open_ends"]
+            assert not done["check"]["usable_for_extrude"] and [(x["at"], x["nearest_end"], x["gap"]) for x in ends] == [([0, 0], [0, 0.02], 0.02), ([0, 0.02], [0, 0], 0.02)]
+            await c.call("edit_sketch", sketch="Sketch1")
+            await c.call("modify_sketch", operations=[{"op": "relation", "type": "merge", "items": ["pt@0,0", "pt@0,0.02"]}])
+            good = (await c.call("list_sketch", check=True))["check"]
+            assert good["usable_for_extrude"] and "problem" not in good and sorted((x["closed"], len(x["segments"])) for x in good["contours"]) == [(True, 1), (True, 4)]
+            await c.call("sketch", entities=[{"type": "line", "from": [60, 0], "to": [60, 40]}])
+            twice = (await c.call("list_sketch", check=True))["check"]
+            assert not twice["usable_for_extrude"] and len(twice["duplicates"]) == 1 and len(twice["duplicates"][0]["segments"]) == 2
+            await c.call("modify_sketch", operations=[{"op": "delete", "items": [f"seg:{max(twice['duplicates'][0]['segments'])}"]}])
+            done = await c.call("finish_sketch")
+            assert done["closed_regions"] == 2 and "check" not in done
+            plate = (await c.call("extrude", depth=10))["volume_mm3"]
+            assert plate == pytest.approx((2400 - math.pi * 25) * 10, rel=1e-3)
+
+            for entities, regions in (([], 0), ([{"type": "rectangle", "corner1": [30, 10], "corner2": [50, 30]}, {"type": "circle", "center": [40, 20], "radius": 3}], 2)):
+                await c.call("start_sketch", on="face@50,10,-35")  # the face has a hole of its own
+                if entities:
+                    await c.call("sketch", entities=entities)
+                done = await c.call("finish_sketch")
+                assert done["closed_regions"] == regions and ("hint" in done) == (not regions)
+            assert (await c.call("extrude", depth=5))["volume_mm3"] == pytest.approx(plate + (400 - math.pi * 9) * 5)
+
+            # a profile on both sides of its centerline cannot be revolved, which SolidWorks' own check does not say
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "circle", "center": [2, 60], "radius": 5}, {"type": "centerline", "from": [0, 50], "to": [0, 70]}])
+            half = (await c.call("list_sketch", check=True))["check"]
+            assert half["usable_for_extrude"] and not half["usable_for_revolve"] and "both sides of the centerline" in half["problem"]
+            assert "feature_action" in await c.fails("modify_sketch", operations=[{"op": "delete", "items": ["feature:Boss-Extrude1"]}])  # not of this sketch
+
+            # what a line cuts off an ellipse is trimmed away, and the half that is left closes with the line
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "ellipse", "center": [0, 120], "radius_x": 20, "radius_y": 10}, {"type": "line", "from": [-20, 120], "to": [20, 120]}])
+            await c.call("modify_sketch", operations=[{"op": "trim", "at": [0, 110]}])
+            left = await c.call("list_sketch", check=True)
+            row = next(x for x in left["segments"] if x["type"] == "ellipse")
+            assert {tuple(row["start"]), tuple(row["end"])} == {(20, 120), (-20, 120)} and left["check"]["usable_for_extrude"] and "problem" not in left["check"]
+            assert (await c.call("finish_sketch"))["closed_regions"] == 1
+            whole = (await c.call("mass_properties"))["volume_mm3"]
+            assert (await c.call("extrude", depth=5, merge=False))["volume_mm3"] - whole == pytest.approx(math.pi * 20 * 10 / 2 * 5, rel=1e-5)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_relations_are_listed_and_removed(tmp_path):
+    """Relations and dimensions are listed with what they hold and deleted one by one; edits say which ones they cost."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            async def edit(*ops):
+                return (await c.call("modify_sketch", operations=list(ops)))["done"]
+
+            async def relations(which=True):
+                return (await c.call("list_sketch", relations=which))["relations"]
+
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [50, 30]}, {"type": "circle", "center": [20, 15], "radius": 4}])
+            await edit({"op": "relation", "type": "coincident", "items": ["pt@0,0", "origin"]}, {"op": "dimension", "items": ["seg@25,0"], "value": 60}, {"op": "dimension", "items": ["seg@24,15"], "value": 9})
+            rows = await relations()
+            kinds = sorted(r["type"] for r in rows)
+            assert kinds == ["coincident", "diameter", "distance", "horizontal", "horizontal", "vertical", "vertical"]
+            assert [r["items"] for r in rows if r["type"] == "coincident"][0].count("origin") == 1
+            assert {(r["dimension"], r["value"]) for r in rows if "dimension" in r} == {("D1@Sketch1", 60), ("D2@Sketch1", 9)}
+            assert await relations("over_defining") == [] == await relations("dangling")
+
+            s = await c.call("list_sketch", relations=True)
+            assert {x["status"] for x in s["segments"]} == {"under_defined"} or "fully_defined" in {x["status"] for x in s["segments"]}
+            top = next(x["i"] for x in s["segments"] if x["type"] == "line" and x["start"][1] == x["end"][1] == 30)
+            assert await edit({"op": "delete_relation", "items": [f"seg:{top}"], "type": "horizontal"}) == [{"op": "delete_relation", "relations_deleted": ["horizontal"]}]
+            assert await edit({"op": "delete", "items": ["dim:D2"]}) == [{"op": "delete", "dimensions_deleted": ["D2@Sketch1"]}]
+            left = await relations()
+            assert sorted(r["type"] for r in left) == ["coincident", "distance", "horizontal", "vertical", "vertical"]
+            held = next(r["r"] for r in left if r["type"] == "coincident")
+            assert await edit({"op": "delete", "items": [f"rel:{held}"]}) == [{"op": "delete", "relations_deleted": ["coincident"]}]
+            assert "the sketch has 4 relations" in await c.fails("modify_sketch", operations=[{"op": "delete_relation", "items": ["rel:99"]}])
+            assert (await c.call("list_sketch"))["segment_count"] == 5  # the geometry stays
+
+            # a turned line is no longer horizontal, and the answer says so
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "line", "from": [0, 0], "to": [20, 0]}])
+            await edit({"op": "relation", "type": "horizontal", "items": ["seg@10,0"]})
+            assert (await edit({"op": "rotate", "items": ["seg@10,0"], "center": [0, 0], "angle": 30}))[0]["relations_removed"] == {"horizontal": 1}
+
+            # a saved block is replaced only when asked
+            await c.call("sketch", entities=[{"type": "circle", "center": [0, 60], "radius": 4}])
+            block = {"op": "block", "items": ["seg@4,60"], "save_as": "hole.sldblk"}
+            await edit(block)
+            saved = (tmp_path / "hole.sldblk").read_bytes()
+            await c.call("sketch", entities=[{"type": "circle", "center": [0, 80], "radius": 6}])
+            block["items"] = ["seg@6,80"]
+            assert "hole.sldblk" in await c.fails("modify_sketch", operations=[block])
+            assert (tmp_path / "hole.sldblk").read_bytes() == saved
+            await edit({**block, "overwrite": True})
+            assert (tmp_path / "hole.sldblk").read_bytes() != saved
+
+            # what is placed from a file is what the file holds
+            await c.call("start_sketch", on="plane:Front")
+            place = {"op": "insert_block", "file": "hole.sldblk", "at": [200, 0]}
+            await edit(place)
+            await c.call("finish_sketch")
+            assert (await c.call("extrude", depth=5))["volume_mm3"] == pytest.approx(math.pi * 6**2 * 5)
+            (tmp_path / "hole.sldblk").write_bytes(saved)
+            await c.call("start_sketch", on="plane:Front")
+            assert "hole.sldblk has changed since" in await c.fails("modify_sketch", operations=[place])
+
+            # a relation that conflicts goes again, and nothing else does
+            await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [60, 40]}])
+            await edit({"op": "dimension", "items": ["seg@30,0"], "value": 60}, {"op": "dimension", "items": ["seg@0,20"], "value": 40})
+            rows = [{k: v for k, v in r.items() if k != "r"} for r in await relations()]
+            assert sum("dimension" in r for r in rows) == 2
+            err = await c.fails("modify_sketch", operations=[{"op": "relation", "type": "equal", "items": ["seg@30,0", "seg@0,20"]}])
+            assert "The equal relation conflicts" in err and "and was not added." in err
+            assert [{k: v for k, v in r.items() if k != "r"} for r in await relations()] == rows
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_airfoils_from_files_and_with_five_digits(tmp_path):
+    """Published coordinates and 5-digit codes give the section they name; a trailing edge is as thick as asked."""
+    k = 0.12 * 5  # NACA 0012 as a coordinate file, from its formula, with the trailing edge the formula has
+    half = [((1 - math.cos(math.pi * i / 40)) / 2) for i in range(41)]
+    y = [k * (0.2969 * x**0.5 - 0.1260 * x - 0.3516 * x**2 + 0.2843 * x**3 - 0.1015 * x**4) for x in half]
+    rows = [*zip(reversed(half), reversed(y)), *zip(half[1:], [-v for v in y[1:]])]
+    (tmp_path / "n0012.dat").write_text("NACA 0012 FROM FILE\n" + "\n".join(f"{a:.6f} {b:.6f}" for a, b in rows))
+    area = 0.0815 * 100**2  # the usual figure for the area of a 12 % section of this family (0.0815 to 0.0825 chord^2)
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Front")
+            made = (await c.call("sketch", entities=[{"type": "airfoil", "chord": 100, "origin": [0, 60 * i], **x} for i, x in enumerate((
+                {"file": "n0012.dat"}, {"naca": "23012"}, {"naca": "0012", "te_thickness": 0}, {"naca": "2412", "te_thickness": 1}))]))["added"]
+            assert made[0]["section"] == "NACA 0012 FROM FILE" and [m["max_thickness"] for m in made] == pytest.approx([12] * 4, abs=0.05)
+            assert [m["te_thickness"] for m in made] == pytest.approx([0.252, 0.252, 0, 1], abs=0.003)
+            assert [m["camber_pct"] for m in made] == pytest.approx([0, 1.84, 0, 2], abs=0.02)
+            assert (made[1]["camber_at_pct"], made[3]["camber_at_pct"]) == (pytest.approx(15, abs=2), pytest.approx(40, abs=2))
+            assert "none.dat" in await c.fails("sketch", entities=[{"type": "airfoil", "file": "none.dat", "chord": 100, "origin": [0, 0]}])
+            assert (await c.call("finish_sketch"))["closed_regions"] == 4
+            assert (await c.call("extrude", depth=1, merge=False))["volume_mm3"] == pytest.approx(4 * area, rel=0.02)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_mirror_images_stay_symmetric(tmp_path):
+    """The mirror operation draws the image and ties it, so that a dimension on one side drives both."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            async def edit(*ops):
+                return (await c.call("modify_sketch", operations=list(ops)))["done"]
+
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "line", "from": [10, 5], "to": [30, 15]}, {"type": "circle", "center": [20, 30], "radius": 4}])
+            out = (await edit({"op": "mirror", "items": ["seg@20,10", "seg@24,30"], "about": "y"}))[0]
+            assert out["segments_added"] == 3 and out["symmetric_relations"] >= 2 and "y axis" in out["centerline"]  # a line, a circle and the centerline
+            s = (await c.call("list_sketch"))["segments"]
+            assert _circles(s) == {(20, 30), (-20, 30)} and _spans(s) >= {((10, 5), (30, 15)), ((-30, 15), (-10, 5))}
+            await edit({"op": "dimension", "items": ["seg@24,30"], "value": 12})
+            assert [x["radius"] for x in (await c.call("list_sketch"))["segments"] if x["type"] == "circle"] == [6, 6]
+            again = (await edit({"op": "mirror", "items": ["seg@26,30", "seg@-26,30"], "about": "x"}))[0]
+            assert again["segments_added"] == 3 and _circles((await c.call("list_sketch"))["segments"]) == {(x, y) for x in (20, -20) for y in (30, -30)}
+
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "line", "from": [0, 0], "to": [40, 40]}, {"type": "arc", "center": [20, 0], "start": [25, 0], "end": [20, 5]},
+                                             {"type": "arc", "center": [60, 0], "start": [65, 0], "end": [60, 5], "direction": "cw"}])
+            s45 = {"op": "mirror", "items": [f"seg@{20 + 5 * 0.5**0.5},{5 * 0.5**0.5}"], "about": "seg@30,30"}
+            assert (await edit(s45))[0]["segments_added"] == 1
+            arc = next(x for x in (await c.call("list_sketch"))["segments"] if x["type"] == "arc" and x["center"] == [0, 20])
+            assert {tuple(arc["start"]), tuple(arc["end"])} == {(0, 25), (5, 20)}
+            # three quarters of a circle, drawn clockwise
+            assert (await edit({**s45, "items": [f"seg@{60 - 5 * 0.5**0.5},{-5 * 0.5**0.5}"]}))[0]["segments_added"] == 1
+            arc = next(x for x in (await c.call("list_sketch"))["segments"] if x["type"] == "arc" and x["center"] == [0, 60])
+            a, b = (math.atan2(p[1] - 60, p[0]) for p in (arc["start"], arc["end"]))
+            assert math.degrees((b - a if arc["direction"] == "ccw" else a - b) % (2 * math.pi)) == pytest.approx(270)
+            assert "among the items" in await c.fails("modify_sketch", operations=[{**s45, "items": ["seg@30,30"]}])
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_slots_hexagons_and_curves_from_equations(tmp_path):
+    """Volumes of what is drawn by overall length, on an arc, across flats and from formulas, against the ones by hand."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            async def area(*entities):
+                await c.call("start_sketch", on="plane:Front")
+                made = (await c.call("sketch", entities=list(entities)))["added"]
+                assert (await c.call("finish_sketch"))["closed_regions"] == 1
+                return (await c.call("extrude", depth=2, merge=False))["volume_mm3"] / 2, made
+
+            total, _ = await area({"type": "slot", "start": [0, 0], "end": [30, 0], "width": 8, "length": "overall"})
+            assert total == pytest.approx(22 * 8 + math.pi * 16)
+            for x, want in (({"type": "slot", "center": [0, 40], "start": [20, 40], "end": [0, 60], "width": 6}, 60 * math.pi + math.pi * 9),
+                            ({"type": "slot", "center": [100, 40], "start": [120, 40], "end": [100, 60], "width": 6, "direction": "cw"}, 180 * math.pi + math.pi * 9),
+                            ({"type": "center_rectangle", "center": [60, 40], "size": [20, 10], "radius": 2}, 200 - (4 - math.pi) * 4),
+                            ({"type": "polygon", "center": [60, 0], "sides": 6, "across_flats": 13}, 169 * math.sqrt(3) / 2)):
+                now, made = await area(x)
+                assert now - total == pytest.approx(want, rel=1e-5)
+                total = now
+            assert (made[0]["across_flats"], made[0]["across_corners"]) == (13, pytest.approx(15.0111, abs=1e-4))
+
+            # a parabola with a chord over it, and an ellipse in two halves
+            now, made = await area({"type": "equation", "y": "0.02*x*x - 100", "range": [-50, 50]}, {"type": "line", "from": [-50, -50], "to": [50, -50]})
+            assert now - total == pytest.approx(100 * 50 * 2 / 3, rel=5e-5)
+            assert (made[0]["start"], made[0]["end"]) == ([-50, -50], [50, -50]) and made[0]["length"] == pytest.approx(50 * 5**0.5 + 25 * math.asinh(2), abs=1e-3)
+            total = now
+            now, _ = await area(*({"type": "equation", "x": "10*cos(t)", "y": "5*sin(t) + 90", "t": t} for t in ([0, "pi"], ["pi", "2*pi"])))
+            assert now - total == pytest.approx(50 * math.pi, rel=5e-5)
+
+            await c.call("start_sketch", on="3d")
+            coil = (await c.call("sketch", entities=[{"type": "equation", "x": "10*cos(t)", "y": "10*sin(t)", "z": "2*t", "t": [0, "4*pi"]}]))["added"][0]
+            assert coil["length"] == pytest.approx(4 * math.pi * 104**0.5, abs=1e-3) and coil["end"] == pytest.approx([10, 0, 8 * math.pi], abs=1e-3)
+            await c.call("finish_sketch")
+            await c.call("start_sketch", on="plane:Front")
+            for x, message in (({"x": "9*cos(t)", "y": "9*sin(t)", "t": [0, "2*pi"]}, "in two parts"), ({"y": "abs(x)", "range": [-5, 5]}, "must be smooth"), ({"y": "1/x", "range": [-5, 5]}, "no value at x = 0")):
+                assert message in await c.fails("sketch", entities=[{"type": "equation", **x}])
+            assert (await c.call("list_sketch"))["segment_count"] == 0
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
