@@ -39,10 +39,11 @@ Typical part workflow:
    sketch X/Y map to model space. sketch(entities=[...]) adds lines, circles, arcs, rectangles, slots,
    polygons, splines, bolt circles, hole grids, NACA airfoils and engraved text in sketch coordinates
    (or model coordinates with coords="model"); polyline with radius draws any rounded outline and
-   mirror:'both' makes symmetric copies. edit_sketch reopens an existing sketch; list_sketch and
+   mirror:'both' makes symmetric copies (2D sketches, not text). A call that fails draws nothing. edit_sketch reopens an existing sketch; list_sketch and
    modify_sketch trim, offset, convert edges, add relations and driving dimensions, move or delete items.
    start_sketch(on="3d") opens a 3D sketch for sweep paths; its relations (along_x/y/z) and dimensions (true length) fully define routes.
-   finish_sketch(fully_define=true) closes it and reports whether it is fully defined.
+   finish_sketch(fully_define=true) closes it and reports whether it is fully defined; after an edit it also returns the new
+   volume and rebuild_errors, the features that fail now.
 3. Features use the latest sketch unless one is named: extrude (boss or cut), revolve, sweep, loft, then
    fillet, chamfer, shell, hole (Hole Wizard: plain, counterbore, countersink, tapped, at exact
    positions), draft, linear_pattern, circular_pattern, driven_pattern (table/sketch/curve), mirror, ref_plane, ref_axis, cosmetic_thread,
@@ -50,29 +51,35 @@ Typical part workflow:
    surface (surface bodies as split tools), knit_surfaces (into a solid when closed), thicken (skins), fill_surface, trim_surface, mould_split (core/cavity
    blocks for layup tools and moulds, flat or along a parting surface), delete_faces and move_faces (direct
    editing, e.g. defeaturing imported STEP parts), 'body:Name' references.
-   edit_feature changes an existing feature's end condition, depth, radius, thickness or pattern count, and re-bases reference planes and axes.
+   edit_feature changes an existing feature's end condition, depth, radius, thickness, pattern count or hole size and thread depth, and re-bases reference planes and axes.
    Sheet metal: sheet_metal_base (closed outline or open profile), edge_flange, miter_flange, jog (joggles), hem, forming_tool (dimples, flanged holes, louvres, ribs), create_forming_tool (custom punches), sketched_bend, closed_corner, convert_to_sheet_metal, flat_pattern (blank size,
    flatten, DXF export); design_guide('sheet_metal') has bend radii and a tray recipe.
 4. Pick faces and edges with list_faces / list_edges (indices change after every feature) or by point:
    "face@x,y,z", "edge@x,y,z". Planes: "plane:Front|Top|Right" or any plane name.
-5. Check the result: screenshot (returns an image), list_features (rebuild errors), mass_properties,
-   bounding_box, check_geometry, measure, tolerance_stack (worst case and RSS clearances; angles or sensitivities for 2D/3D, GD&T zones). Fix with set_dimensions,
+5. Check the result: screenshot (returns an image), list_features (rebuild errors, broken mates), mass_properties,
+   bounding_box, check_geometry, measure (distance_mm is the clearance), tolerance_stack (worst case and RSS clearances; angles or sensitivities for 2D/3D, formulas, GD&T zones). Fix with set_dimensions,
    feature_action, undo.
 6. Engineering data: set_material / list_materials, custom_properties (part number, revision,
-   export-control marking), release (revision, issue files, checksummed release log; no PDM needed), equations, configurations (variants: set_dimensions and feature_action take
-   configurations=[...]; configuration_table builds a dash-number family from rows), document_settings (units, ASME or ISO drafting standard),
-   add_datum, add_datum_target, add_geometric_tolerance (composite frames, projected zones) and
+   export-control marking), release (revision, issue files, checksummed release log; no PDM needed; dry_run=true first lists everything in the way,
+   components='check' or 'pack' for assemblies; one that fails is taken back, so fix the cause and call it again), release_status (what is released,
+   and whether files changed since), equations (values in the document's units, see value_units; write units in expressions: 10mm), configurations (variants: set_dimensions and feature_action take
+   configurations=[...]; configuration_table builds a dash-number family from rows; feature_action(unsuppress) brings back only the named features), document_settings (units, ASME or ISO drafting standard),
+   add_datum, add_datum_target, add_geometric_tolerance (composite frames, projected zones; put the datums it refers to on the model first with add_datum) and
    add_surface_finish (GD&T on part or assembly component faces, carried into drawings); annotation_views groups them by viewing direction; dimxpert applies a
    complete automatic MBD scheme from chosen datum faces.
-7. Output: save_document (native files), export (STEP AP242/AP214/AP203, IGES, Parasolid, STL, 3MF, PDF,
-   DXF, DWG, PNG), create_drawing (standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds the border and title block), section_view, add_note;
+7. Output: save_document (native files; another existing file is only replaced with overwrite=true), export (STEP AP242/AP214/AP203,
+   IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF,
+   DXF, DWG, PNG), create_drawing (standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds the border and title block; ISO formats for A4 are portrait: sheet='A4V'), section_view, add_note;
    detail_view, projected_view, auxiliary_view, broken_view, breakout_section, add_view (incl. flat_pattern), sheets, drawing_dimension, view_dimensions,
    drawing_table (bom with balloons, revision block, hole table, weldment cut list; placed in free space unless given a position).
+   Views take the next free letter unless label is given; a cut that meets no material is refused and leaves nothing behind.
 Weldments: structural_member (tube, bar, angle, channel along sketch lines; frames, rigs, GSE), trim_members (corner trim/extend), end_cap, gusset, cut_list,
 member_check (hand-calc bending, deflection, buckling and margins of safety of a member; no Simulation needed).
 Assemblies: insert_component (origin at position), add_mate (incl. limit_distance/limit_angle travel stops, width,
-symmetric, gear, slot, hinge, rack_pinion, screw, universal_joint, cam), exploded_view (incl. radial steps), subassembly (form,
-dissolve, save_out), motion_study (motors, positions over time), list_components, interference_check, bom (mass budget).
+symmetric, gear, slot, hinge, rack_pinion, screw, universal_joint, cam; a mate that over-defines the assembly is refused and taken out again), exploded_view (incl. radial steps), subassembly (form,
+dissolve, save_out), motion_study (motors up to 120 rpm, positions and whole turns over time), list_components (position, constrained: fully/under/over),
+interference_check (also inside sub-assemblies), bom (mass budget; one line per configuration, top_level_only=false lists the parts of every level).
+A memory_warning in a result means Windows is nearly out of memory: save at once and tell the user.
 Results are proposals for an engineer to review; check every model and drawing before release.
 """
 

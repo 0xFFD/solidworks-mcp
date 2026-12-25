@@ -30,6 +30,7 @@ DEG = math.pi / 180.0
 LOOK_EVERY = 5.0  # seconds between looks for a dialog while a call is running
 DIALOG_PATIENCE = 20.0  # seconds a dialog may wait for its answer before the agent is told
 STARTUP_TIMEOUT = 240.0  # seconds SolidWorks may take from its first answer until it has started
+LOW_MEMORY = 2.0  # GB left in Windows below which results carry a warning
 
 
 def mm(v: float | None) -> float:
@@ -71,6 +72,34 @@ def _windows_directory() -> str:
     except (AttributeError, OSError):  # not on Windows
         return ""
     return buf.value if 0 < n < len(buf) else ""
+
+
+def memory_left() -> float | None:
+    """GB that Windows can still promise to programs: main memory plus the page file, less what is given out. Loading a
+    file fails when it runs out, and SolidWorks can crash in its own warning about it. None when not on Windows."""
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32), *((n, ctypes.c_uint64) for n in (
+            "total_physical", "free_physical", "commit_limit", "commit_left", "total_virtual", "free_virtual", "extended"))]
+
+    status = Status()
+    status.length = ctypes.sizeof(status)
+    try:
+        ok = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    except AttributeError:
+        return None
+    return status.commit_left / 2**30 if ok else None
+
+
+def low_memory() -> str | None:
+    """What to tell the agent when Windows is nearly out of memory."""
+    left = memory_left()
+    if left is None or left >= LOW_MEMORY:
+        return None
+    return (f"Windows has only {left:.1f} GB of memory left for all programs. SolidWorks fails to open files and can crash when "
+            "it runs out: save the open documents now, then close documents or other programs, restart SolidWorks, or "
+            "enlarge the page file.")
 
 
 class Waiting(SwError):
@@ -147,6 +176,14 @@ class SolidWorks:
             self._app.CommandInProgress = True
             self._quick = True
         return self._app
+
+    def alive(self) -> bool:
+        """Whether the session that was connected still answers. Never starts SolidWorks."""
+        try:
+            self._app.RevisionNumber()
+        except Exception:
+            return False
+        return True
 
     @contextlib.contextmanager
     def batch(self) -> Iterator[None]:

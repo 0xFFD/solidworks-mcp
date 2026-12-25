@@ -14,9 +14,10 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from . import __version__
-from .com import SW, const_name, doc_kind, to_deg, to_mm
+from .com import SW, const_name, const_names, doc_kind, memory_left, mm, rad, to_deg, to_mm
 from .errors import SwError
-from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
+from .mesh import read_mesh
+from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, plain_path, tool
 
 NATIVE = {".sldprt": 1, ".sldasm": 2, ".slddrw": 3}
 
@@ -172,6 +173,34 @@ def _view_markings(doc) -> tuple[dict[str, str], list, list[str]]:
             if doc_kind(m) == "assembly":
                 assemblies.append(m)
     return shown, assemblies, list(dict.fromkeys(unread))
+
+
+def missing_files(doc) -> dict[str, list[str]]:
+    """The files a document needs that are not there, with the components or views that show them. SolidWorks opens the
+    document all the same and treats a component without its file as suppressed, so an export goes out without it."""
+    out: dict[str, list[str]] = {}
+    assemblies = [doc] if doc_kind(doc) == "assembly" else []
+    if doc_kind(doc) == "drawing":
+        for v in _drawing_views(doc):
+            path = v.GetReferencedModelName() if v.ReferencedDocument is None else None
+            if path and not Path(path).exists():
+                out.setdefault(path, []).append(v.Name)
+        assemblies = [m for m in _drawing_models(doc) if doc_kind(m) == "assembly"]
+    for asm in assemblies:
+        there: set[str] = set()
+        for c in SW.cast_all(SW.assembly(asm).GetComponents(False) or [], "IComponent2"):
+            path = c.GetPathName()
+            if not path or path in there or c.IsVirtual:
+                continue
+            if path in out or not Path(path).exists():
+                out.setdefault(path, []).append(c.Name2)
+            else:
+                there.add(path)
+    return out
+
+
+def _missing_note(missing: dict[str, list[str]]) -> str:
+    return "; ".join(f"{path} ({', '.join(names[:5])}{f' and {len(names) - 5} more' if len(names) > 5 else ''})" for path, names in missing.items())
 
 
 def _component_markings(doc) -> tuple[dict[str, str], list[str]]:
@@ -334,6 +363,7 @@ def sw_info() -> dict:
         "read_only": a.settings.read_only,
         "require_marking": a.settings.require_marking,
         "audit_log": str(a.settings.audit_path) if a.settings.audit_path else None,
+        "memory_left_gb": round(left, 1) if (left := memory_left()) is not None else None,
         "active": doc_summary(active) if active is not None else None,
         "documents": docs,
     }
@@ -347,7 +377,7 @@ def sw_info() -> dict:
 def new_document(
     kind: Annotated[Literal["part", "assembly", "drawing"], Field(description="Document type.")] = "part",
     units: Annotated[Literal["mmgs", "ips", "cgs", "mks"] | None, Field(description="Unit system shown in SolidWorks: mmgs (mm, g, s) or ips (inch, lb, s); default mmgs for a part or assembly, the template's for a drawing. Tool inputs stay in mm either way.")] = None,
-    template: Annotated[str | None, Field(description="Template file (.prtdot, .asmdot or .drwdot) in the workspace or another allowed folder; default is the SolidWorks default template for this kind.")] = None,
+    template: Annotated[str | None, Field(description="Template file (.prtdot, .asmdot or .drwdot) in the workspace, another allowed folder or a document template folder set in SolidWorks (there its name will do); default is the SolidWorks default template for this kind.")] = None,
     sheet: Annotated[str, Field(description="Drawings only: paper size A4, A4V, A3, A2, A1, A0, A, AV, B, C, D or E.")] = "A3",
 ) -> dict:
     """Create a new part, assembly or drawing and make it active."""
@@ -370,15 +400,34 @@ def new_document(
 
 
 def template_file(kind: str, template: str | None) -> str:
-    """The template for a new document: the one given, which has to be in an allowed folder like every other file, or
-    the default that SolidWorks is set up with, wherever that is."""
+    """The template for a new document: the one given, which has to be in an allowed folder like every other file or in
+    one of the user's template folders, or the default that SolidWorks is set up with, wherever that is."""
     default = SW.app.GetUserPreferenceStringValue(getattr(SW.C, TEMPLATE_PREFS[kind])) or ""
     if template and os.path.normcase(template.strip().strip('"').strip()) != os.path.normcase(default):
-        return str(app().path(template, must_exist=True, suffixes=(TEMPLATE_SUFFIX[kind],)))
+        try:
+            return str(app().path(template, must_exist=True, suffixes=(TEMPLATE_SUFFIX[kind],)))
+        except SwError as e:
+            folders = [f.strip() for f in (SW.app.GetUserPreferenceStringValue(SW.C.swFileLocationsDocumentTemplates) or "").split(";") if f.strip()]
+            if found := _in_folders(template, folders, TEMPLATE_SUFFIX[kind]):
+                return found
+            raise SwError(f"{e}" + (f" It is not in SolidWorks' document template folders either ({', '.join(folders)})." if folders else "")) from None
     if not default or not Path(default).exists():
         raise SwError(f"No default {kind} template is configured in SolidWorks (Tools > Options > Default Templates). "
                       f"Pass template=<path to a {TEMPLATE_SUFFIX[kind]} file in an allowed folder>.")
     return default
+
+
+def _in_folders(path: str, folders: list[str], suffix: str) -> str | None:
+    """The file `path` names in or below one of the folders, a relative one looked for in each. Whether it is inside is
+    told from the text alone: looking up a network path that is not in the list would contact the server it names."""
+    given = Path(plain_path(path.strip().strip('"').strip()))
+    roots = [Path(os.path.abspath(f)) for f in folders]
+    for p in [given] if given.is_absolute() else [r / given for r in roots]:
+        p = Path(os.path.abspath(p))
+        upper = [os.path.normcase(q) for q in p.parents]
+        if p.suffix.lower() == suffix and any(os.path.normcase(r) in upper for r in roots) and p.is_file():
+            return str(p)
+    return None
 
 
 def new_drawing(tpl: str, sheet: str) -> Any:
@@ -412,7 +461,8 @@ def open_document(
     path: Annotated[str, Field(description="Path to a .sldprt, .sldasm or .slddrw file (relative paths are inside the workspace).")],
     read_only: Annotated[bool, Field(description="Open without write access (a server in read-only mode opens documents only this way).")] = False,
 ) -> dict:
-    """Open a SolidWorks document and make it active."""
+    """Open a SolidWorks document and make it active. missing_files names the files of an assembly or a drawing that
+    were not found: it opens without them."""
     a = app()
     p = a.path(path, must_exist=True, suffixes=tuple(NATIVE))
     C = SW.C
@@ -437,18 +487,54 @@ def open_document(
     SW.activate(doc)
     out = doc_summary(doc)
     out["read_only"] = bool(doc.IsOpenedReadOnly())
+    warnings = []
     if read_only and not out["read_only"]:
-        out["warning"] = ("It was already open with write access and keeps it, so changes to it can be saved. "
-                          "Close it and open it again to have it read-only.")
+        warnings.append("It was already open with write access and keeps it, so changes to it can be saved. "
+                        "Close it and open it again to have it read-only.")
     elif out["read_only"] and not read_only:
-        out["warning"] = "It is open read-only: changes can only be saved under another name (save_document path=...)."
+        warnings.append("It is open read-only: changes can only be saved under another name (save_document path=...).")
+    # SolidWorks tells of a missing file when it opens the document (not of one that only a suppressed component needs),
+    # and of nothing when the document was open before
+    if (err & C.swFileNotFoundError or same is not None) and (missing := missing_files(doc)):
+        out["missing_files"] = missing
+        warnings.append(f"Files are missing: {_missing_note(missing)}. What they show is left out of the model, of its mass and of every export. "
+                        "Put them back where they were and open it again.")
+        err &= ~C.swFileNotFoundError
+    if warnings:
+        out["warning"] = " ".join(warnings)
+    if notes := _load_notes(err, warn):
+        out["load_notes"] = notes
     if warn:
         out["warnings_code"] = warn
     return out
 
 
-# mesh formats that do not say what unit their numbers are in, and the option SolidWorks takes it from
-_MESH_UNIT_PREFS = {".stl": "swExportStlUnits", ".wrl": "swExportVrmlUnits"}
+# what SolidWorks can report of a document that it did open; the rest is given by its name
+_LOAD_NOTES = {
+    "swFileLoadWarning_IdMismatch": "a file it uses was replaced by another one of the same name",
+    "swFileLoadWarning_SharingViolation": "another user or program has the file open",
+    "swFileLoadWarning_NeedsRegen": "it needs a rebuild",
+    "swFileLoadWarning_BasePartNotLoaded": "the part it is derived from was not loaded",
+    "swFileLoadWarning_ViewMissingReferencedConfig": "a view shows a configuration that the model no longer has",
+    "swFileLoadWarning_ModelOutOfDate": "the model changed after the drawing was saved",
+    "swFileLoadWarning_ComponentMissingReferencedConfig": "a component uses a configuration that its part no longer has",
+    "swFileLoadWarning_MissingDesignTable": "its design table is missing",
+    "swFileLoadWarning_MissingExternalReferences": "files that it refers to are missing",
+    "swFileLoadWarning_AutomaticRepair": "SolidWorks repaired the file while opening it",
+    "swFileLoadWarning_CriticalDataRepair": "SolidWorks repaired critical data in the file while opening it",
+}
+
+
+def _load_notes(err: int, warn: int) -> list[str]:
+    """What SolidWorks reported while it opened a document all the same."""
+    names = [n for n in const_names("swFileLoadWarning_", warn, bitmask=True)
+             if n not in ("swFileLoadWarning_ReadOnly", "swFileLoadWarning_AlreadyOpen")]  # said in other words, or no news
+    return [f"{_LOAD_NOTES[n]} ({n})" if n in _LOAD_NOTES else n for n in names] + ([f"error code {err}"] if err else [])
+
+
+# the option SolidWorks takes the unit of a mesh file from; only a 3MF file says what unit its numbers are in
+_MESH_UNIT_PREFS = {".stl": "swExportStlUnits", ".3mf": "swExportStlUnits", ".wrl": "swExportVrmlUnits"}
+_UNIT_MM = {"micron": 0.001, "millimeter": 1.0, "centimeter": 10.0, "inch": 25.4, "foot": 304.8, "meter": 1000.0}  # as a 3MF file names them
 _MESH_UNITS = {"mm": "swMM", "cm": "swCM", "m": "swMETER", "in": "swINCHES", "ft": "swFEET"}
 IMPORTS = (".step", ".stp", ".igs", ".iges", ".x_t", ".x_b", ".sat", ".stl", ".3mf")
 
@@ -463,7 +549,7 @@ def import_file(
     overwrite: Annotated[bool, Field(description="save_as: replace a file that already has this name.")] = False,
 ) -> dict:
     """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data).
-    Run check_geometry on the result before using it."""
+    Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry on the result before using it."""
     a = app()
     p = a.path(path, must_exist=True, suffixes=IMPORTS)
     C = SW.C
@@ -495,6 +581,14 @@ def import_file(
     if doc_kind(doc) == "part":
         out["solid_bodies"] = len(SW.part(doc).GetBodies2(0, True) or [])
         out["surface_bodies"] = len(SW.part(doc).GetBodies2(1, True) or [])
+        if out["solid_bodies"] or out["surface_bodies"]:
+            from .tools_inspect import bounding_box
+
+            out["size_mm"] = bounding_box()["size"]
+        elif options:  # a graphics body cannot be measured
+            m = read_mesh(p)
+            unit = _UNIT_MM.get(m.unit, 1.0) if m.unit else {"mm": 1, "cm": 10, "m": 1000, "in": 25.4, "ft": 304.8}[mesh_units]
+            out["size_mm"] = [round(v * unit, 4) for v in m.size]
     if save_as:
         try:
             if suffix and NATIVE[suffix] != doc.GetType():
@@ -600,9 +694,15 @@ def export(
     path: Annotated[str, Field(description="Output file; the extension picks the format: .step/.stp, .igs, .x_t, .x_b, .sat, .stl, .3mf, .pdf, .dxf, .dwg, .png, .jpg, .eprt/.easm/.edrw.")],
     step_ap: Annotated[Literal["auto", "203", "214", "242"], Field(description="STEP application protocol. AP242 (needs a SOLIDWORKS MBD licence) carries PMI and custom properties and is the usual aerospace exchange format; 'auto' uses AP242 when available, otherwise AP214.")] = "auto",
     all_sheets: Annotated[bool, Field(description="Drawings to PDF, DXF and DWG: export every sheet instead of the active one. A picture (.png, .jpg, .tif) shows the active sheet.")] = True,
+    mesh: Annotated[dict[str, Any] | None, Field(description=(
+        "STL and 3MF: how fine the mesh is and where it lies, e.g. {'deviation': 0.02, 'angle': 10}. deviation: largest "
+        "distance between facet and true surface in mm; angle: largest angle between neighbouring facets, 0.5 to 30 degrees; "
+        "or quality: 'coarse' or 'fine' (SolidWorks' presets). keep_position (default true once mesh is given): leave the mesh where the "
+        "model is; an STL can otherwise be moved into positive coordinates. Without mesh the user's SolidWorks options apply."))] = None,
 ) -> dict:
     """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged). An
-    existing file of that name is replaced. Mesh files (.stl) are in mm."""
+    existing file of that name is replaced. Mesh files (.stl, .3mf) are in mm; the result gives the triangles and the size
+    read back from the file, and moved_mm when the mesh does not lie where the model is."""
     doc = SW.active()
     kind = doc_kind(doc)
     p = app().path(path)
@@ -611,9 +711,16 @@ def export(
         raise SwError(f"Unsupported export format '{sfx}'. Supported: {', '.join(sorted(EXPORTS))}.")
     if kind not in EXPORTS[sfx]:
         raise SwError(f"A {kind} cannot be exported to {sfx}.")
+    fineness = _mesh_options(mesh)
+    if fineness and sfx not in (".stl", ".3mf"):
+        raise SwError(f"mesh applies to .stl and .3mf, not to {sfx}.")
     if kind == "drawing":  # a picture shows the active sheet, an eDrawing holds them all
         all_sheets = sfx == ".edrw" or (all_sheets and sfx not in IMAGES)
     mark, warnings = export_marking(doc, sfx, all_sheets)
+    if missing := missing_files(doc):
+        warnings.insert(0, f"Files are missing: {_missing_note(missing)}. " + (
+            "The views that show them may be incomplete or out of date." if kind == "drawing" else
+            "The export goes out without them: SolidWorks treats a component whose file is missing as suppressed."))
     sw, C = SW.app, SW.C
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
@@ -633,20 +740,99 @@ def export(
         if sfx in (".stl", ".3mf") and kind == "assembly":
             # an assembly would otherwise go out as one file per component, none of them at this path
             toggles[C.swSTLComponentsIntoOneFile] = True
-        with _preferences(ints, toggles):
+        if fineness.get("keep_position"):
+            toggles[C.swSTLDontTranslateToPositive] = True
+        with _preferences(ints, toggles), _fineness(fineness) as used:
             ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, data, None, 0, 0)
         if not ok or not p.exists():
             raise SwError(f"Export to {p.name} failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
         if sfx in _MESH_UNIT_PREFS:
             from .tools_inspect import bounding_box
 
+            box = bounding_box()
             out["units"] = "mm"
-            out["size_mm"] = bounding_box()["size"]
+            out["size_mm"] = box["size"]
+            if sfx != ".wrl":
+                out.update(_read_back(p, box), **({"mesh": used} if used else {}))
     out = {"file": str(p), "bytes": p.stat().st_size, **out}
     if mark:
         out["marking"] = mark
     if warnings:
         out["warning"] = " ".join(warnings)
+    return out
+
+
+def _mesh_options(given: dict[str, Any] | None) -> dict[str, Any]:
+    """The mesh argument of export, checked and completed; {} without one."""
+    if not given:
+        return {}
+    names = ("quality", "deviation", "angle", "keep_position")
+    if unknown := [k for k in given if k not in names]:
+        raise SwError(f"mesh does not take {', '.join(map(str, unknown))}; it takes {', '.join(names)}.")
+    out = {"keep_position": True, **{k: v for k, v in given.items() if v is not None}}
+    if not isinstance(out["keep_position"], bool):
+        raise SwError("mesh: keep_position is true or false.")
+    custom = [k for k in ("deviation", "angle") if k in out]
+    quality = out.setdefault("quality", "custom" if custom else None)
+    if quality not in ("coarse", "fine", "custom", None):
+        raise SwError(f"mesh: quality is 'coarse', 'fine' or 'custom', not {quality!r}.")
+    if (quality == "custom") != bool(custom):
+        raise SwError("mesh: give deviation (mm), angle (degrees) or both with quality 'custom', and neither with a preset.")
+    for k, low, high in (("deviation", 0.0001, 1000.0), ("angle", 0.5, 30.0)):
+        v = out.get(k, high)  # the one left out does not limit the mesh
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= high:
+            raise SwError(f"mesh: {k} is a number from {low:g} to {high:g} ({'mm' if k == 'deviation' else 'degrees'}), not {v!r}.")
+        if custom:
+            out[k] = float(v)
+    return out
+
+
+@contextlib.contextmanager
+def _fineness(options: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Set the mesh quality for one export. Gives what SolidWorks made of it."""
+    quality = options.get("quality")
+    if not quality:
+        yield {}
+        return
+    sw, C = SW.app, SW.C
+    limits = (C.swSTLDeviation, C.swSTLAngleTolerance)
+    read = lambda: [sw.GetUserPreferenceDoubleValue(k) for k in limits]
+
+    def custom(values: list[float]) -> None:
+        """These numbers switch SolidWorks to custom quality; setting the quality itself to custom does nothing."""
+        for k, v in zip(limits, values):
+            sw.SetUserPreferenceDoubleValue(k, min(v, 1.0))  # it answers infinity for a deviation that does not limit the mesh
+
+    was, was_quality = read(), sw.GetUserPreferenceIntegerValue(C.swSTLQuality)
+    try:
+        if quality == "custom":
+            custom([mm(options["deviation"]), rad(options["angle"])])
+            deviation, angle = read()
+            yield {"quality": quality, "deviation_mm": round(to_mm(deviation), 4) if deviation < 1 else None, "angle_deg": round(to_deg(angle), 2)}
+        else:
+            sw.SetUserPreferenceIntegerValue(C.swSTLQuality, getattr(C, f"swSTLQuality_{quality.capitalize()}"))
+            yield {"quality": quality}
+    finally:
+        if was_quality == C.swSTLQuality_Custom:
+            custom(was)
+        else:
+            sw.SetUserPreferenceIntegerValue(C.swSTLQuality, was_quality)
+
+
+def _read_back(p: Path, box: dict) -> dict[str, Any]:
+    """What a mesh file holds, and how far it lies from the model it was made of (the model's bounding box)."""
+    m = read_mesh(p)
+    if not m.triangles:
+        raise SwError(f"SolidWorks wrote {p.name} without a single triangle; check that the model has visible bodies.")
+    unit = _UNIT_MM.get(m.unit or "millimeter", 1.0)
+    low, size = [v * unit for v in m.low], [round(v * unit, 4) for v in m.size]
+    out: dict[str, Any] = {"triangles": m.triangles, "size_mm": size}
+    # facets cut off a little of a round shape, on either side
+    moved = [round(a - b, 3) if abs(a - b) > abs(full - got) + 0.01 else 0.0 for a, b, full, got in zip(low, box["min"], box["size"], size)]
+    if any(moved):
+        out["moved_mm"] = moved
+        out["note"] = ("The mesh does not lie where the model is: SolidWorks' options move an STL into positive coordinates. "
+                       "Pass mesh={'keep_position': true} to keep the model's origin.")
     return out
 
 

@@ -73,6 +73,104 @@ def test_mesh_units_and_the_users_options(tmp_path: Path):
         raw(lambda sw: options(sw, *was))
 
 
+def test_mesh_fineness_and_position(tmp_path: Path):
+    """The mesh is as fine as asked and stays where the model is; the user's own mesh options are left alone."""
+
+    def options(sw, *values):
+        C, app = sw.C, sw.app
+        limits = (C.swSTLDeviation, C.swSTLAngleTolerance)
+        was = (app.GetUserPreferenceIntegerValue(C.swSTLQuality), app.GetUserPreferenceIntegerValue(C.swExportStlUnits),
+               app.GetUserPreferenceToggle(C.swSTLDontTranslateToPositive), *(app.GetUserPreferenceDoubleValue(k) for k in limits))
+        if values:
+            app.SetUserPreferenceIntegerValue(C.swExportStlUnits, values[1])
+            app.SetUserPreferenceToggle(C.swSTLDontTranslateToPositive, values[2])
+            if values[0] == C.swSTLQuality_Custom:  # it only becomes custom through these
+                for k, v in zip(limits, values[3:]):
+                    app.SetUserPreferenceDoubleValue(k, v)
+            else:
+                app.SetUserPreferenceIntegerValue(C.swSTLQuality, values[0])
+        return was
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "circle", "center": [50, 30], "radius": 10}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=20)  # x 40 to 60, y 0 to 20, z -40 to -20
+        try:
+            out = await c.call("export", path="a.stl")  # by the user's options, which move it
+            assert out["moved_mm"] == [0, 0, 40] and "keep_position" in out["note"]
+            # n facets round the hole make 2 n triangles on the side and n - 2 on either end: 4 n - 4
+            for mesh, least in (({"angle": 10}, 36), ({"deviation": 0.01}, 71)):  # 360 / 10, and pi / acos(1 - 0.01 / 10)
+                for name in ("b.stl", "b.3mf"):
+                    out = await c.call("export", path=name, mesh=mesh)
+                    assert 4 * least - 4 <= out["triangles"] <= 4.4 * least and "moved_mm" not in out, out
+                    assert out["size_mm"] == pytest.approx([20, 20, 20], abs=0.08) and out["units"] == "mm"
+            coarse, fine = [(await c.call("export", path="c.stl", mesh={"quality": q}))["triangles"] for q in ("coarse", "fine")]
+            assert coarse < fine
+            assert "0.5 to 30" in await c.fails("export", path="d.stl", mesh={"angle": 0}) and "applies to" in await c.fails("export", path="d.step", mesh={"angle": 5})
+        finally:
+            await c.call("close_document")
+        out = await c.call("import_file", path="b.stl", mesh_units="in")
+        await c.call("close_document")
+        assert out["size_mm"] == pytest.approx([508, 508, 508], abs=2)  # a wrong unit shows at once
+
+    was = raw(options)
+    try:
+        raw(lambda sw: options(sw, 3, 3, False, 0.00005, 0.2))  # custom, in inches, moved into positive coordinates
+        before = raw(options)
+        assert before[:3] == (3, 3, False)
+        run(tmp_path, body)
+        assert raw(options) == pytest.approx(before, rel=0.01)
+    finally:
+        raw(lambda sw: options(sw, *was))
+
+
+def test_an_assembly_is_released_with_its_components(tmp_path: Path):
+    """The parts of an assembly are compared with their releases, and a packed set opens without the originals."""
+
+    async def body(c: Session):
+        for name, size in (("plate", 40), ("bolt", 10)):
+            template = raw(lambda sw: sw.app.GetUserPreferenceStringValue(sw.C.swDefaultTemplatePart))
+            await block(c, size, size, 5, **({"template": Path(template).name} if name == "bolt" else {}))  # from SolidWorks' template folder
+            await c.call("custom_properties", set={"PartNo": f"{name.upper()}-1"})
+            await c.call("save_document", path=f"{name}.sldprt")
+            if name == "plate":
+                await c.call("release", revision="A", description="FIRST", approved_by="QA", exports=["step"])
+                assert (await c.call("release_status"))["active"]["state"] == "as released"
+            await c.call("close_document")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("insert_component", path="bolt.sldprt", position=[60, 0, 0])
+            await c.call("custom_properties", set={"PartNo": "TOP-1"})
+            await c.call("save_document", path="top.sldasm")
+            await c.call("create_drawing", sheet="A3", isometric=False, annotations=False, save_as="top.slddrw")
+            what = dict(revision="A", description="FIRST", approved_by="QA")
+            before = {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*.sld*")}
+            dry = await c.call("release", **what, components="check", dry_run=True)
+            assert not dry["ready"] and len(dry["problems"]) == 1 and "bolt.SLDPRT (BOLT-1) is not released" in dry["problems"][0]
+            assert dry["components"] == {"bolt.SLDPRT": "not released", "plate.SLDPRT": "PLATE-1 A"}
+            assert {p: p.stat().st_mtime_ns for p in tmp_path.rglob("*.sld*")} == before and not (tmp_path / "releases" / "TOP-1").exists()
+            assert "is not released" in await c.fails("release", **what, components="check")
+            done = await c.call("release", **what, components="pack")
+            assert (await c.call("release_status", part_no="TOP-1"))["ok"] is True
+            assert (await c.call("release_status"))["active"]["part_no"] == "TOP-1"
+        finally:
+            await c.call("close_document", name="top.slddrw")
+            await c.call("close_document", name="top.sldasm")
+        assert (tmp_path / "plate.sldprt").read_bytes() == (tmp_path / "releases" / "PLATE-1" / "A" / "plate.sldprt").read_bytes()  # the assembly's release left it alone
+
+        await c.call("open_document", path=str(Path(done["folder"]) / "assembly_files" / "top.slddrw"))
+        try:
+            loaded = raw(lambda sw: [d.GetPathName() for d in sw.cast_all(sw.app.GetDocuments(), "IModelDoc2")])
+            assert len(loaded) == 4 and {Path(p).parent.name for p in loaded} == {"assembly_files"}, loaded  # the originals are still there
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
 def test_saving_opening_and_equations(tmp_path: Path):
     """Another file is not replaced unasked, read-only stays read-only, and equations say what unit they answer in."""
 
@@ -239,8 +337,10 @@ def test_assemblies_are_looked_into(tmp_path: Path):
         finally:
             await c.call("close_document")
         (tmp_path / "itar.sldprt").rename(tmp_path / "moved.sldprt")
-        await c.call("open_document", path="itar.sldasm")
+        opened = await c.call("open_document", path="itar.sldasm")
         try:
+            assert [Path(p).name.lower() for p in opened["missing_files"]] == ["itar.sldprt"] and "Files are missing" in opened["warning"]
+            assert "The export goes out without them" in (await c.call("export", path="without.png"))["warning"]
             assert "its file is missing" in await c.fails("release", revision="A", description="FIRST", approved_by="QA", exports=["step"])
         finally:
             await c.call("close_document")

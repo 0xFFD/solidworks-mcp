@@ -1,19 +1,23 @@
 """Documents, exports, markings and releases without SolidWorks: small stand-ins answer like its documents."""
 
 import json
+import shutil
 import stat
+import struct
 import types
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from solidworks_mcp import registry, tools_doc, tools_release
+from solidworks_mcp import cli, mesh, registry, tools_doc, tools_release
 from solidworks_mcp.config import Settings
 from solidworks_mcp.errors import SwError
 
 CONSTANTS = {
     "swSaveAsOptions_Silent": 1, "swSaveAsOptions_Copy": 2, "swUnitSystem": 1, "swUnitSystem_MMGS": 4, "swUnitSystem_IPS": 3,
-    "swDefaultTemplatePart": 8, "swDefaultTemplateAssembly": 9, "swDefaultTemplateDrawing": 10,
+    "swDefaultTemplatePart": 8, "swDefaultTemplateAssembly": 9, "swDefaultTemplateDrawing": 10, "swFileLocationsDocumentTemplates": 6,
+    "swOpenDocOptions_Silent": 1, "swOpenDocOptions_ReadOnly": 2, "swOpenDocOptions_OverrideDefaultLoadLightweight": 64, "swFileNotFoundError": 2,
     "swCustomInfoText": 30, "swCustomInfoDate": 64, "swNote": 6, "swComponentSuppressed": 0, "swCustomPropertyReplaceValue": 2, "swCustomPropertyDeleteAndAdd": 1, "swCustomInfoAddResult_AddedOrChanged": 0,
     "swGenericSaveError": 1, "swReadOnlySaveError": 2, "swFileNameEmpty": 4, "swFileNameContainsAtSign": 8, "swFileLockError": 16,
     "swFileSaveFormatNotAvailable": 32, "swFileSaveWithRebuildError": 64, "swFileSaveAsDoNotOverwrite": 128,
@@ -76,6 +80,7 @@ class Doc:
     GetConfigurationNames = lambda self: [c for c in self.levels if c] or ["Default"]  # noqa: E731
     CustomPropertyManager = lambda self, c: self.levels.setdefault(c, Properties())  # noqa: E731
     ForceRebuild3 = lambda self, top: True  # noqa: E731
+    NeedsRebuild2 = 0
 
     def Save3(self, *_):
         self.saves += 1
@@ -107,17 +112,36 @@ class Doc:
 
 
 def component(name, doc, configuration="", suppressed=False, path=""):
-    return types.SimpleNamespace(Name2=name, GetModelDoc2=lambda: doc, GetPathName=lambda: doc.path if doc else path,
+    return types.SimpleNamespace(Name2=name, GetModelDoc2=lambda: doc, GetPathName=lambda: doc.path if doc else str(path), IsVirtual=False,
                                  ReferencedConfiguration=configuration, GetSuppression2=lambda: 0 if suppressed else 2)
 
 
+class FakeApp(types.SimpleNamespace):
+    ActiveDoc = property(lambda self: next(iter(self.GetDocuments()), None))
+
+
 class FakeSW:
+    launch = True
+
     def __init__(self):
         self.C = types.SimpleNamespace(**CONSTANTS)
         self.docs, self.activated, self.templates = [], [], {}
-        self.app = types.SimpleNamespace(GetFirstDocument=self._first, GetDocuments=lambda: self.docs,
-                                         GetUserPreferenceStringValue=lambda k: self.templates.get(k, ""),
-                                         GetOpenDocumentByName=lambda p: next((d for d in self.docs if d.path.lower() == p.lower()), None))
+        self.app = FakeApp(GetDocumentDependencies2=self._refs, ReplaceReferencedDocument=self._replace, GetFirstDocument=self._first, GetDocuments=lambda: self.docs,
+                           GetUserPreferenceStringValue=lambda k: self.templates.get(k, ""),
+                           GetOpenDocumentByName=lambda p: next((d for d in self.docs if d.path.lower() == p.lower()), None))
+
+    @staticmethod
+    def _refs(path, all_levels, *_):
+        """A stand-in for a model file lists the files it uses, one path in a line."""
+        found = [r for r in Path(path).read_text().splitlines() if "\\" in r]
+        deeper = [x for r in found if all_levels and "^" not in r and Path(r).exists() for x in FakeSW._refs(r, True) or ()]
+        return [x for r in found for x in (Path(r).stem, r)] + deeper or None
+
+    @staticmethod
+    def _replace(path, old, new):
+        text = Path(path).read_text()
+        Path(path).write_text(text.replace(old, new))
+        return old in text
 
     def _first(self):
         for d, following in zip(self.docs, [*self.docs[1:], None]):
@@ -238,6 +262,103 @@ def test_templates_come_from_the_allowed_folders(sw, tmp_path: Path):
     assert tools_doc.template_file("part", "co.prtdot") == str((sw.ws / "co.prtdot").resolve())  # from the workspace
     with pytest.raises(SwError, match="expected one of .drwdot"):
         tools_doc.template_file("drawing", "co.prtdot")
+
+
+def test_templates_from_the_folders_set_in_solidworks(sw, tmp_path: Path, monkeypatch):
+    here, below, beside = tmp_path / "Company", tmp_path / "Company" / "Metric", tmp_path / "Company2"
+    for folder in (below, beside):
+        folder.mkdir(parents=True)
+    for p in (here / "a.prtdot", below / "b.prtdot", beside / "c.prtdot"):
+        p.write_text("")
+    sw.templates[6] = rf"\\server\cad\templates; {here}\ ;"
+    network = []
+    is_file = Path.is_file
+    monkeypatch.setattr(Path, "is_file", lambda p: (network.append(str(p)), False)[1] if str(p).startswith("\\\\") else is_file(p))
+    get = tools_doc.template_file
+    assert get("part", str(here / "a.prtdot")) == get("part", "a.prtdot") == get("part", str(here).upper() + "/A.PRTDOT").replace("COMPANY", "Company").replace(
+        "A.PRTDOT", "a.prtdot").replace(str(tmp_path).upper(), str(tmp_path)) == str(here / "a.prtdot")
+    assert get("part", str(below / "b.prtdot")) == get("part", "Metric/b.prtdot") == str(below / "b.prtdot")
+    (sw.ws / "a.prtdot").write_text("")
+    assert get("part", "a.prtdot") == str((sw.ws / "a.prtdot").resolve())  # the workspace goes first
+    network.clear()
+    for no in (str(beside / "c.prtdot"), str(here / ".." / "Company2" / "c.prtdot"), "../Company2/c.prtdot", r"\\other\cad\templates\a.prtdot"):
+        with pytest.raises(SwError, match="outside the allowed folders.*template folders either .*Company"):
+            get("part", no)
+    assert not [p for p in network if "other" in p]
+    with pytest.raises(SwError, match="expected one of .drwdot"):
+        get("drawing", "a.prtdot")
+
+
+def test_missing_files_are_named(sw):
+    """An assembly without one of its parts opens as if nothing were wrong: only the error code tells."""
+    plate, lost = Doc(sw.ws / "plate.sldprt"), sw.ws / "bolt.sldprt"
+    top = Doc(sw.ws / "top.sldasm", 2)
+    for d in (plate, top):
+        Path(d.path).write_text("")
+    top.components = [component("plate-1", plate), component("bolt-1", None, suppressed=True, path=lost), component("bolt-2", None, suppressed=True, path=lost)]
+    assert tools_doc.missing_files(top) == {str(lost): ["bolt-1", "bolt-2"]}
+    d = _drawing(sw, top)
+    assert tools_doc.missing_files(d) == {str(lost): ["bolt-1", "bolt-2"]}  # through the assembly it shows
+    sw.app.OpenDoc6 = lambda *a: (top, sw.code, 0)
+    sw.code = 2
+    out = tools_doc.open_document("top.sldasm")
+    assert out["missing_files"] == {str(lost): ["bolt-1", "bolt-2"]} and "bolt.sldprt (bolt-1, bolt-2)" in out["warning"] and "load_notes" not in out
+    sw.code = 0  # only a component that the user suppressed needs it
+    assert not {"missing_files", "warning"} & set(tools_doc.open_document("top.sldasm"))
+    sw.code = 4
+    assert tools_doc.open_document("top.sldasm")["load_notes"] == ["error code 4"]
+    lost.write_text("")
+    assert tools_doc.missing_files(top) == {}
+
+
+def _stl(*corners, text=False):
+    if text:
+        return "solid x\n" + "".join(f"facet normal 0 0 0\nouter loop\n{''.join(f'vertex {x} {y} {z}' + chr(10) for x, y, z in t)}endloop\nendfacet\n" for t in corners) + "endsolid"
+    return b"solid but binary".ljust(80) + struct.pack("<I", len(corners)) + b"".join(struct.pack("<12fH", 0, 0, 0, *(v for p in t for v in p), 0) for t in corners)
+
+
+def test_a_mesh_file_is_read_back(tmp_path: Path):
+    facets = [((0, 0, 0), (10, 0, 0), (10, 5, 0)), ((-1, 0, 2.5), (0, 1, 0), (0, 0, 1))] * 15000 + [((0, 0, 0), (1, 1, 1), (0, -7, 0))]
+    for name, data in (("b.stl", _stl(*facets)), ("t.stl", _stl(*facets[-3:], text=True).encode())):
+        (tmp_path / name).write_bytes(data)
+        m = mesh.read_mesh(tmp_path / name)
+        assert (m.triangles, m.low, m.high, m.size, m.unit) == (len(facets) if name == "b.stl" else 3, [-1, -7, 0], [10, 5, 2.5], [11, 12, 2.5], None)
+    model = """<model unit="inch" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources>
+      <object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices>
+        <triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>
+      <object id="2"><components><component objectid="1"/><component objectid="1" transform="0 1 0 -1 0 0 0 0 1 10 0 0"/></components></object>
+      </resources><build><item objectid="2" transform="1 0 0 0 1 0 0 0 1 0 0 3"/></build></model>"""  # the second one turned by 90 degrees
+    with zipfile.ZipFile(tmp_path / "m.3mf", "w") as z:
+        z.writestr("3D/3dmodel.model", model)
+    m = mesh.read_mesh(tmp_path / "m.3mf")
+    assert (m.triangles, m.low, m.high, m.unit) == (2, [0, 0, 3], [10, 2, 3], "inch")
+
+
+def test_mesh_options_are_checked():
+    check = tools_doc._mesh_options
+    assert check(None) == check({}) == {}
+    assert check({"keep_position": False}) == {"keep_position": False, "quality": None}
+    assert check({"quality": "fine"}) == {"keep_position": True, "quality": "fine"}
+    assert check({"deviation": 0.02}) == {"keep_position": True, "quality": "custom", "deviation": 0.02, "angle": 30.0}
+    assert check({"quality": "custom", "angle": 10, "deviation": None}) == {"keep_position": True, "quality": "custom", "deviation": 1000.0, "angle": 10.0}
+    for bad, why in (({"tolerance": 1}, "does not take tolerance; it takes quality, deviation"), ({"quality": "ultra"}, "'coarse', 'fine' or 'custom'"),
+                     ({"quality": "fine", "angle": 5}, "neither with a preset"), ({"quality": "custom"}, "give deviation"), ({"angle": 45}, "from 0.5 to 30"),
+                     ({"deviation": 0}, "from 0.0001 to 1000"), ({"deviation": "0.1"}, "is a number"), ({"keep_position": "no"}, "true or false")):
+        with pytest.raises(SwError, match=why):
+            check(bad)
+
+
+def test_a_moved_mesh_is_told(tmp_path: Path):
+    box = {"min": [-10, 0, 5], "size": [20, 20, 5]}  # a disc whose facets leave out a little on either side
+    disc = [((-9.9, 0, 5), (9.9, 20, 10), (0, 0, 5))]
+    (tmp_path / "a.stl").write_bytes(_stl(*disc))
+    assert tools_doc._read_back(tmp_path / "a.stl", box) == {"triangles": 1, "size_mm": [19.8, 20, 5]}
+    (tmp_path / "b.stl").write_bytes(_stl(*[tuple((x + 9.9, y, z) for x, y, z in t) for t in disc]))
+    out = tools_doc._read_back(tmp_path / "b.stl", box)
+    assert out["moved_mm"] == [10, 0, 0] and "keep_position" in out["note"]
+    (tmp_path / "c.stl").write_bytes(_stl())
+    with pytest.raises(SwError, match="without a single triangle"):
+        tools_doc._read_back(tmp_path / "c.stl", box)
 
 
 def test_a_bad_name_is_refused_before_the_import(sw, monkeypatch):
@@ -437,6 +558,101 @@ def test_the_model_to_release(sw):
 
 
 @pytest.fixture
+def frame(sw, monkeypatch):
+    """An assembly of a plate and a bolt from another folder, with the files on disk; its exports write small files."""
+    plate, bolt = Doc(sw.ws / "plate.sldprt", PartNo="PLT-1"), Doc(sw.ws / "std" / "bolt.sldprt")
+    top = Doc(sw.ws / "top.sldasm", 2, PartNo="TOP-1")
+    Path(bolt.path).parent.mkdir()
+    Path(plate.path).write_text("plate")
+    Path(bolt.path).write_text("bolt")
+    Path(top.path).write_text(f"{plate.path}\n{bolt.path}\nC:\\Temp\\clip^top.sldprt\n")
+    top.components = [component("plate-1", plate), component("bolt-1", bolt), component("bolt-2", bolt), component("x-1", None, suppressed=True, path=sw.ws / "x.sldprt")]
+    sw.docs = [top, plate, bolt]
+    monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
+    monkeypatch.setattr(tools_release, "export", lambda path, step_ap="auto": {"file": str(Path(path).write_text("issued"))})
+    log = sw.ws / "releases" / "release_log.csv"
+    log.parent.mkdir()
+
+    def issued(doc, rev, part_no):
+        row = {k: "x" for k in tools_release._LOG_FIELDS}
+        tools_release._write_log(log, [row | {"part_no": part_no, "revision": rev, "file": f"C:\\old\\releases\\{part_no}\\{rev}\\{Path(doc.path).name}",
+                                              "sha256": tools_release._sha256(Path(doc.path))}])
+
+    return types.SimpleNamespace(top=top, plate=plate, bolt=bolt, issued=issued, release=lambda rev="A", **kw: tools_release.release(rev, "FIRST", "QA", exports=["step"], **kw))
+
+
+def test_an_assembly_is_released_with_released_components(frame):
+    frame.issued(frame.plate, "A", "PLT-1")
+    Path(frame.plate.path).write_text("plate with another hole")
+    with pytest.raises(SwError, match=r": plate.sldprt \(PLT-1\) was saved again after its release A; bolt.sldprt \(bolt\) is not released. Release them first"):
+        frame.release(components="check")
+    assert frame.top.saves == 0
+    frame.issued(frame.plate, "B", "PLT-1")
+    frame.issued(frame.bolt, "A", "bolt")
+    done = frame.release(components="check")
+    assert done["components"] == {"plate.sldprt": "PLT-1 B", "bolt.sldprt": "bolt A"}
+    manifest = json.loads((Path(done["folder"]) / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["components"][1]["sha256"] == tools_release._sha256(Path(frame.bolt.path))
+    assert "components" not in frame.release("B")  # not asked for
+
+
+def test_an_assembly_is_issued_with_its_files(frame, sw):
+    done = frame.release(components="pack")
+    folder = Path(done["folder"]) / "assembly_files"
+    assert sorted(p.name for p in folder.iterdir()) == ["bolt.sldprt", "plate.sldprt", "top.sldasm"]
+    assert (folder / "top.sldasm").read_text().splitlines()[:2] == [str(folder / "plate.sldprt"), str(folder / "bolt.sldprt")]
+    assert (folder / "plate.sldprt").read_text() == "plate" and not (folder / "plate.sldprt").stat().st_mode & stat.S_IWRITE
+    assert done["components"] == {"plate.sldprt": "not released", "bolt.sldprt": "not released"} and done["assembly_files"] == ["bolt.sldprt", "plate.sldprt", "top.sldasm"]
+    assert [f["file"] for f in done["files"]] == ["top.sldasm", "TOP-1_A.step"]
+    assert tools_release.release_status("TOP-1")["ok"]
+    assert tools_release._released_as(tools_release._sha256(folder / "bolt.sldprt"), "bolt", tools_release._log_rows(sw.ws / "releases" / "release_log.csv"))[
+        "state"] == "not released"  # going along with an assembly is no release
+
+    for answer in (False, True):  # it says so, or the references are still the old ones
+        sw.app.ReplaceReferencedDocument = lambda *a, answer=answer: answer
+        sw.docs = [frame.top]
+        with pytest.raises(SwError, match="would still use .*plate.sldprt.*Nothing was released"):
+            frame.release("B", components="pack")
+        assert not Path(done["folder"]).with_name("B").exists()
+    whole = Path(frame.top.path).read_text()
+    Path(frame.top.path).write_text(whole.replace("clip^top.sldprt", "Kit^top.sldasm"))
+    with pytest.raises(SwError, match="sub-assembly Kit is kept inside top.*save_out"):
+        frame.release("B", components="pack")
+    Path(frame.top.path).write_text(whole)
+    (sw.ws / "other").mkdir()
+    (sw.ws / "other" / "plate.sldprt").write_text("")
+    Path(frame.bolt.path).write_text(str(sw.ws / "other" / "plate.sldprt"))
+    with pytest.raises(SwError, match="have the same name"):
+        frame.release("B", components="pack")
+
+
+def test_a_dry_run_lists_everything_and_touches_nothing(frame, sw, monkeypatch):
+    rebuilt = []
+    monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [rebuilt.append(rebuild), "Fillet1"][1:])
+    sw.start(audit_enabled=False, require_marking=True, read_only=True)
+    frame.issued(frame.top, "B", "TOP-1")
+    frame.top.read_only = True
+    before = {p: p.stat().st_mtime_ns for p in sw.ws.rglob("*")}
+    out = frame.release("A", components="check", dry_run=True)
+    assert out["ready"] is False and out["previous"] is None and len(out["problems"]) == 5
+    for said, what in zip(out["problems"], ("read-only", "does not come after", "no 'ExportControl'", "Not every component", "rebuild errors in Fillet1")):
+        assert what in said
+    assert {p: p.stat().st_mtime_ns for p in sw.ws.rglob("*")} == before and rebuilt == [False] and frame.top.saves == 0 and sw.activated == []
+    monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
+    sw.start(audit_enabled=False)
+    frame.top.read_only = False
+    ready = {"ready": True, "problems": [], "part_no": "TOP-1", "revision": "C", "previous": "B"}
+    assert frame.release("C", dry_run=True) == ready
+    tried = []
+    monkeypatch.setattr(tools_release, "_export_step", lambda doc, ext, p, ap: tried.append((ap, p)))
+    frame.top.NeedsRebuild2 = 1
+    assert "top.sldasm needs a rebuild" in frame.release("C", dry_run=True)["warnings"][0]
+    frame.top.NeedsRebuild2 = 0
+    assert frame.release("C", dry_run=True, step_ap="242") == ready and tried[0][0] == "242" and not tried[0][1].parent.exists()
+    assert not (sw.ws / "releases" / "TOP-1").exists()
+
+
+@pytest.fixture
 def shop(sw, monkeypatch):
     """A part and its drawing, ready to release, with exports that write small files."""
     part, drawing = Doc(sw.ws / "brk.sldprt", PartNo="BRK-1", Revision=(3, "7")), Doc(sw.ws / "brk.slddrw", 3)
@@ -458,7 +674,7 @@ def shop(sw, monkeypatch):
         return {"file": path}
 
     monkeypatch.setattr(tools_release, "_add_revision_row", row)
-    monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d: [])
+    monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
     monkeypatch.setattr(tools_release, "export", export)
     monkeypatch.setattr(tools_release, "export_marking", lambda *a: ("", []))
     shop.release = lambda rev, **kw: tools_release.release(rev, "CHANGED", "QA", **kw)
@@ -520,6 +736,77 @@ def test_the_manifest_holds_the_head_of_the_audit_log(sw, shop):
     assert head == a.audit.head() and head["seq"] == 1
 
 
+def test_a_release_is_checked_against_its_checksums(sw, shop, capsys):
+    shop.release("A")
+    folder = Path(shop.release("B")["folder"])
+    status = tools_release.release_status
+    out = status()
+    assert out["parts"][0] | {"date": 0} == {"part_no": "BRK-1", "revision": "B", "date": 0, "approved_by": "QA", "description": "CHANGED", "revisions": ["A", "B"]}
+    sw.docs = [shop.part, shop.drawing]  # the part is active
+    assert status()["active"] == {"document": shop.part.path, "state": "as released", "part_no": "BRK-1", "revision": "B"}
+    Path(shop.part.path).write_text("worked on")
+    assert status()["active"]["state"] == "changed since its release" and status()["active"]["revision"] == "B"
+    both = status("brk-1")
+    assert both["ok"] and [r["files"] for r in both["releases"]] == [
+        {n: "ok" for n in ("brk.sldprt", "brk.slddrw", f"BRK-1_{r}.step", f"BRK-1_{r}.pdf", "manifest.json")} for r in "AB"]
+    cmd = lambda *a: (cli.main(["verify-release", *a, "--workspace", str(sw.ws)]), capsys.readouterr().out)
+    assert cmd()[0] == 0 and "OK: BRK-1 A" in cmd()[1]
+
+    step, pdf = folder / "BRK-1_B.step", folder / "BRK-1_B.pdf"
+    for p in (step, pdf):
+        p.chmod(stat.S_IWRITE)
+    step.write_text("another hole")
+    pdf.unlink()
+    (folder / "BRK-1_B.dxf").write_text("put there")
+    (folder / "~$brk.sldprt").write_text("SolidWorks has it open")
+    bad = status(revision="b")  # of the active part
+    assert not bad["ok"] and bad["releases"][0]["unlogged"] == ["BRK-1_B.dxf"]
+    assert {n for n, s in bad["releases"][0]["files"].items() if s != "ok"} == {"BRK-1_B.step", "BRK-1_B.pdf"} and bad["releases"][0]["files"]["BRK-1_B.pdf"] == "missing"
+    code, text = cmd("BRK-1", "--rev", "B")
+    assert code == 1 and "CHANGED: BRK-1 B" in text and "BRK-1_B.step changed, BRK-1_B.pdf missing, BRK-1_B.dxf was not issued" in text
+    assert cmd("BRK-1", "--rev", "A")[0] == 0 and cmd("BRK-1", "--rev", "C")[0] == 2 and cmd("other")[0] == 2 and cmd("--rev", "A")[0] == 2
+    with pytest.raises(SwError, match="lists no release of other. Released parts: BRK-1"):
+        status("other")
+
+
+def test_a_release_taken_out_of_the_log_and_a_moved_workspace(sw, shop, tmp_path: Path, capsys):
+    a, b = (Path(shop.release(r)["folder"]) for r in "AB")
+    log = shop.releases / "release_log.csv"
+    log.write_text(log.read_text(encoding="utf-8").replace("\n\n", "\n"), encoding="utf-8-sig")  # as Excel writes it
+    moved = tmp_path / "archive" / "releases"
+    shutil.copytree(shop.releases, moved)
+    assert all(r["ok"] for r in tools_release.check_releases(moved)) and tools_release.unlisted_releases(moved) == []
+    (moved / "BRK-1" / "A" / "brk.sldprt").chmod(stat.S_IWRITE)
+    (moved / "BRK-1" / "A" / "brk.sldprt").write_text("x")
+    assert [r["ok"] for r in tools_release.check_releases(moved)] == [False, True]  # the copy was looked at, not the original
+    manifest = b / "manifest.json"
+    manifest.chmod(stat.S_IWRITE)
+    manifest.write_text(manifest.read_text(encoding="utf-8").replace("sha256\": \"", "sha256\": \"0"), encoding="utf-8")
+    assert tools_release.check_releases(shop.releases, "BRK-1", "B")[0]["files"]["manifest.json"] == "changed"
+    log.write_text("".join(x for x in log.read_text(encoding="utf-8-sig").splitlines(True) if ",B," not in x), encoding="utf-8")
+    assert tools_release.release_status()["not_in_log"] == ["BRK-1/B"] and tools_release.release_status("*")["ok"] is False
+    assert cli.main(["verify-release", "--workspace", str(sw.ws)]) == 1 and "NOT IN THE LOG: BRK-1/B" in capsys.readouterr().out
+    assert a.exists()
+
+
+def test_the_audit_log_is_compared_with_what_the_releases_noted(sw, shop, tmp_path: Path, capsys):
+    audit = sw.start().audit
+    verify = lambda *a: (cli.main(["verify-audit", *a, "--workspace", str(sw.ws)]), capsys.readouterr().out)
+    audit.record("extrude", {}, True)
+    shop.release("A")
+    audit.record("release", {}, True)
+    shop.release("B")
+    assert verify()[0] == 0 and "of 2 release(s) are all in it" in verify()[1]
+    lines = audit.path.read_text(encoding="utf-8").splitlines(True)
+    audit.path.write_text(lines[0], encoding="utf-8")  # the chain is still whole
+    code, text = verify()
+    assert code == 1 and "manifest of BRK-1/B (record 2 of" in text and "BRK-1/A" not in text and "cut off" in text
+    other = tmp_path / "other.jsonl"
+    other.write_text("".join(lines), encoding="utf-8")
+    code, text = verify(str(other))
+    assert code == 0 and "were not compared" in text
+
+
 # ------------------------------------------------------------------------------------------ read-only mode
 
 
@@ -533,7 +820,8 @@ def test_mixed_tools_say_when_they_change_something(sw):
                        ("sheets", {"action": "activate", "name": "x"}), ("annotation_views", {"action": "create"}),
                        ("view_dimensions", {"view": "v", "arrange": True}), ("screenshot", {"save_as": "x.png"}),
                        ("configuration_table", {"export_csv": "x.csv"}), ("configuration_table", {"rows": [{"config": "a"}]}),
-                       ("cut_list", {}), ("save_document", {}), ("export", {"path": "x.step"})):
+                       ("cut_list", {}), ("save_document", {}), ("export", {"path": "x.step"}),
+                       ("release", {"revision": "A", "description": "x", "approved_by": "QA"})):
         with pytest.raises(SwError, match="read-only mode"):
             tools[name](**args)
     # these get as far as looking for a document, or the file

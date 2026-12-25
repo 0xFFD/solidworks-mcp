@@ -301,6 +301,7 @@ BEFORE CALLING A PART DONE
 - create_drawing with the right projection (third angle for ASME, first angle for ISO); check the
   views with screenshot, add a section through holes or pockets, and general notes (material,
   finish, edge breaks, unspecified tolerances).
+- release(dry_run=true) lists what is still in the way. For an assembly release the parts first, then the assembly with components='check'.
 - export STEP for suppliers and PDF of the drawing; save everything.
 - Tell the user what an engineer still has to verify.
 """

@@ -19,7 +19,7 @@ from mcp.server.mcpserver import Image
 from mcp_types import ToolAnnotations
 
 from .audit import AuditLog
-from .com import SW, Waiting, on_com
+from .com import SW, Waiting, low_memory, on_com
 from .com import configure as configure_com
 from .config import Settings
 from .errors import SwError
@@ -141,9 +141,10 @@ def _active_title() -> str | None:
         return None
 
 
-# what COM reports when SolidWorks refuses a call because it is busy, and when it is gone
+# what COM reports when SolidWorks refuses a call because it is busy, when it is gone, and when it failed inside the call
 _BUSY = {0x80010001, 0x8001010A}  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
 _GONE = {0x800706BA, 0x800706BE, 0x80010007, 0x80010012, 0x80010108}  # server unavailable, call failed, server died (twice), disconnected
+_FAULT = 0x80010105  # RPC_E_SERVERFAULT; a fault inside SolidWorks can also come back as one of the above
 
 
 def _com_message(e: Exception) -> str:
@@ -153,6 +154,9 @@ def _com_message(e: Exception) -> str:
         if code in _BUSY:
             return ("SolidWorks is busy and refused the call: a command or dialog is open in its window, or it is still "
                     "working. Finish or close that, then call again.")
+        if (code in _GONE or code == _FAULT) and on_com(SW.alive):
+            return ("SolidWorks failed inside this call but is still running. The operation may be partly done: check the model "
+                    "(list_features, screenshot), undo what should not be there, and do not repeat the same call.")
         if code in _GONE:
             return ("SolidWorks closed or crashed during the call. What was not saved is lost; the next call connects to "
                     "SolidWorks again (sw_info shows what is open), then reopen the saved files with open_document.")
@@ -171,6 +175,18 @@ def _explain(name: str, e: BaseException) -> str:
     if isinstance(e, pywintypes.com_error):
         return _com_message(e)
     return f"Internal error in {name}: {type(e).__name__}: {e}"
+
+
+def _with_memory(result: Any) -> Any:
+    """A result with a warning added when Windows is nearly out of memory."""
+    low = low_memory()
+    if low is None:
+        return result
+    if isinstance(result, dict):
+        return {**result, "memory_warning": low}
+    if isinstance(result, list) and any(isinstance(x, Image) for x in result):
+        return [*result, low]
+    return result
 
 
 def _auditable(result: Any) -> Any:
@@ -245,15 +261,18 @@ def tool(annotations: ToolAnnotations, changes: Callable[[dict[str, Any]], bool]
                 raise
             except Exception as e:  # noqa: BLE001 - report and audit unexpected failures instead of an empty error
                 msg = _explain(fn.__name__, e)
+                low = low_memory()
+                if low:
+                    msg = f"{msg} {low}"
                 record(False, error=msg)
-                if isinstance(e, SwError):
+                if isinstance(e, SwError) and not low:
                     raise
                 raise SwError(msg) from e
             try:
                 record(True, result=_auditable(result))
             except OSError as e:
                 raise SwError(f"{fn.__name__} was carried out, but its audit record could not be written ({e}). Do not repeat it.") from None
-            return encode(result)
+            return encode(_with_memory(result))
 
         TOOLS.append((wrapper, annotations))
         return fn

@@ -1,4 +1,4 @@
-"""Command line: `solidworks-mcp [serve|doctor|install|uninstall|config|verify-audit]`."""
+"""Command line: `solidworks-mcp [serve|doctor|install|uninstall|config|verify-audit|verify-release]`."""
 
 from __future__ import annotations
 
@@ -153,9 +153,45 @@ def cmd_verify_audit(ns: argparse.Namespace) -> int:
     if (ns.expect_seq is None) != (ns.expect_hash is None):
         print("Give --expect-seq and --expect-hash together: the number and hash of a record noted earlier.")
         return 2
-    ok, _, msg = verify(path, (ns.expect_seq, ns.expect_hash) if ns.expect_hash else None)
+    heads, unread = {}, []
+    if own := s.audit_path is not None and path.resolve() == s.audit_path:  # what this workspace's releases noted is in its own log
+        from .tools_release import audit_heads
+
+        heads, unread = audit_heads(s.releases)
+    ok, _, msg = verify(path, (ns.expect_seq, ns.expect_hash) if ns.expect_hash else None, heads)
     print(f"{'OK' if ok else 'TAMPERED'}: {path}: {msg}")
-    return 0 if ok else 1
+    if ok and heads:
+        print(f"The records noted in the manifests of {len(heads)} release(s) are all in it.")
+    if unread:
+        print(f"Not checked, because the manifest cannot be read: {', '.join(unread)}.")
+    if not own and s.releases.is_dir():
+        print(f"The releases in {s.releases} were not compared: this is not the audit log of that workspace.")
+    return 0 if ok and not unread else 1
+
+
+def cmd_verify_release(ns: argparse.Namespace) -> int:
+    from .errors import SwError
+    from .tools_release import check_releases, unlisted_releases
+
+    s = _settings(ns)
+    if ns.rev and not ns.part:
+        print("Give the part number with --rev, e.g. solidworks-mcp verify-release BRK-1001 --rev B.")
+        return 2
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")  # a name that the console's code page does not have is no reason to stop
+    try:
+        checked = check_releases(s.releases, ns.part, ns.rev)
+    except SwError as e:
+        print(f"NOT FOUND: {e}")
+        return 2
+    for r in checked:
+        wrong = [f"{name} {state}" for name, state in r["files"].items() if state != "ok"] + [f"{name} was not issued" for name in r.get("unlogged", [])]
+        print(f"{'OK' if r['ok'] else 'CHANGED'}: {r['part_no']} {r['revision']}, released {r['date']} by {r['approved_by']}: "
+              + (", ".join(wrong) if wrong else f"{len(r['files'])} files as issued"))
+    unlisted = [] if ns.part else unlisted_releases(s.releases)
+    for name in unlisted:
+        print(f"NOT IN THE LOG: {name} looks like a release, but the release log does not list it.")
+    return 0 if all(r["ok"] for r in checked) and not unlisted else 1
 
 
 def cmd_install(ns: argparse.Namespace, remove: bool = False) -> int:
@@ -189,6 +225,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--expect-seq", type=int, metavar="N", help="Number of a record noted at an earlier check; it must still be there ...")
     p.add_argument("--expect-hash", metavar="HASH", help="... with this hash (or its first characters). This finds records cut off the end, or a log written anew.")
 
+    p = sub.add_parser("verify-release", help="Compare issued files with the checksums in the release log.")
+    _server_options(p)
+    p.add_argument("part", nargs="?", metavar="PART", help="Part number (default: every release).")
+    p.add_argument("--rev", metavar="REV", help="Only this revision.")
+
     for name, help_ in (("install", "Register the server with detected MCP clients."), ("uninstall", "Remove the server from MCP clients.")):
         p = sub.add_parser(name, help=help_)
         _server_options(p)
@@ -210,6 +251,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_doctor(ns)
     if ns.command == "verify-audit":
         return cmd_verify_audit(ns)
+    if ns.command == "verify-release":
+        return cmd_verify_release(ns)
     if ns.command == "install":
         return cmd_install(ns)
     if ns.command == "uninstall":

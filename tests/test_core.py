@@ -349,3 +349,57 @@ def test_client_files_that_are_not_what_they_should_be(tmp_path: Path):
     codex.path.write_text("a = = 1", encoding="utf-8")
     with pytest.raises(ValueError, match="TOML"):
         install.apply(codex, spec)
+
+
+# ------------------------------------------------------------------------------------------ SolidWorks failing
+
+
+class _Session:
+    def __init__(self, answers: bool):
+        self.answers = answers
+
+    def RevisionNumber(self):  # noqa: N802 - the SolidWorks name
+        if not self.answers:
+            raise OSError("gone")
+        return "34.4.1"
+
+
+@pytest.mark.parametrize("code", [-2147417848, -2147417851])  # disconnected, server fault
+@pytest.mark.parametrize("running", [True, False])
+def test_a_fault_inside_a_call_is_told_from_a_crash(monkeypatch, code, running):
+    pywintypes = pytest.importorskip("pywintypes")
+    monkeypatch.setattr(com.SW, "_app", _Session(running))
+    text = registry._explain("breakout_section", pywintypes.com_error(code, "x", None, None))
+    assert ("still running" in text) == running
+    if code == -2147417848:
+        assert ("closed or crashed" in text) != running
+
+
+def test_low_memory_is_reported_with_results_and_errors(monkeypatch, tmp_path: Path):
+    registered = len(registry.TOOLS)
+    monkeypatch.setattr(registry, "APP", App(Settings(workspace=tmp_path)))
+
+    @registry.tool(READ_ONLY)
+    def look() -> dict:
+        return {"n": 1}
+
+    @registry.tool(READ_ONLY)
+    def load() -> dict:
+        raise SwError("Could not load plate.sldprt.")
+
+    (looked, _), (loaded, _) = registry.TOOLS[registered:]
+    del registry.TOOLS[registered:]
+    monkeypatch.setattr(com, "memory_left", lambda: 8.0)
+    assert json.loads(looked()) == {"n": 1}
+    with pytest.raises(SwError, match=r"plate\.sldprt\.$"):
+        loaded()
+    monkeypatch.setattr(com, "memory_left", lambda: 0.7)
+    out = json.loads(looked())
+    assert out["n"] == 1 and "0.7 GB" in out["memory_warning"]
+    with pytest.raises(SwError, match=r"plate\.sldprt\. Windows has only 0\.7 GB"):
+        loaded()
+
+
+def test_memory_left_is_a_plausible_amount():
+    left = com.memory_left()
+    assert left is None or 0 < left < 100_000

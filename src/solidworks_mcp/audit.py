@@ -194,15 +194,17 @@ def _user() -> str:
         return os.environ.get("USERNAME", "unknown")
 
 
-def verify(path: Path, expect: tuple[int, str] | None = None) -> tuple[bool, int, str]:
+def verify(path: Path, expect: tuple[int, str] | None = None, heads: dict[str, dict] | None = None) -> tuple[bool, int, str]:
     """Check the hash chain. Returns (ok, records checked, message).
 
     `expect` is the number and hash (or its first characters) of a record noted earlier, which must still be there:
-    without it, records cut off the end and a log written anew go unnoticed."""
+    without it, records cut off the end and a log written anew go unnoticed. `heads` are such records as release
+    manifests hold them, by the name of the release."""
     if not path.exists():
         return False, 0, f"{path} does not exist"
     prev, n, last, broken = GENESIS, 0, {}, []
     met = expect is None
+    noted, seen = {head.get("hash") for head in (heads or {}).values()}, set()
     with open(path, "rb") as f:
         for lineno, line in enumerate(f, 1):
             if not line.strip():
@@ -223,11 +225,17 @@ def verify(path: Path, expect: tuple[int, str] | None = None) -> tuple[bool, int
                 if not stored.startswith(expect[1].strip().lower()):
                     return False, n, f"record {expect[0]} is not the one noted: its hash is {stored} (the log was written anew)"
                 met = True
+            if stored in noted:
+                seen.add(stored)
             prev, n, last, end = stored, n + 1, rec, lineno
     if broken and broken[-1] > (end if n else 0):
         return False, n, f"line {broken[-1]}: not valid JSON (an edited line, or a write that was interrupted)"
     if not met:
         return False, n, f"record {expect[0]} is missing: the log ends at record {last.get('seq', 0)} (records were cut off the end)"
+    if lost := {name: head for name, head in (heads or {}).items() if head.get("hash") not in seen}:
+        named = ", ".join(f"{name} (record {head.get('seq')} of {head.get('time')})" for name, head in lost.items())
+        return False, n, (f"the chain is intact and ends at record {last.get('seq', 0)}, but the record noted in the manifest of {named} is "
+                          "not in this log: records were cut off, or the log was written or started anew")
     msg = f"{n} records, chain intact"
     if n:
         msg += f"; last record {last.get('seq')} at {last.get('time')}, hash {prev}"
