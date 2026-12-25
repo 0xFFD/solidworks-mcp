@@ -8,6 +8,7 @@ import math
 import random
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import shapes, tools_inspect
@@ -90,6 +91,7 @@ class Dimension:
     GetAnnotation = lambda s: s.annotation
     GetDimension2 = lambda s, i: s
     IsHoleCallout = lambda s: s.sizes is not None
+    GetPrimaryPrecision2 = lambda s: 2
 
     def __init__(self, name, value, kind="swLinearDimension", tolerance=0, sizes=None, text="80", **drawn):
         self.name, self.value, self.kind, self.sizes = name, value, getattr(C, kind), sizes
@@ -148,6 +150,8 @@ class View:
 
 class Drawing:
     """A drawing of one A3 sheet."""
+
+    Extension = SimpleNamespace(GetUserPreferenceInteger=lambda pref, option: 1)
 
     def __init__(self, views, notes=(), scale=(1, 1)):
         self.views = views
@@ -575,6 +579,42 @@ def test_dimensions_given_on_the_drawing(paper, monkeypatch):
         assert not r.get("not_checked")
     monkeypatch.setattr(tc.callout, "sizes", lambda dd: 1 / 0)
     assert sheet(ref("RD5", 0.01, sizes=[]))["not_checked"][-1].startswith("the sizes in the hole callout RD5")
+
+
+def test_sizes_that_are_text_in_a_hole_callout(paper, monkeypatch):
+    """The callout of a hole that was cut has one size as its value. The others are text: rounded, and nothing a tolerance can go on."""
+    inch, unit = 0.0254, [(1.0, "mm")]
+    monkeypatch.setattr(td, "_written_in", lambda doc, dd, angular: unit[0])
+    monkeypatch.setattr(tc.callout, "sizes", lambda dd: dd.sizes)
+    ref = lambda name, value, **k: Dimension(f"{name}@V1@Draw1.Drawing", value, text="", **k)
+
+    def told_of(marked, texts, value, *more):
+        cut = ref("RD5", value, kind="swDiameterDimension", sizes=[])
+        cut.ShowDimensionValue, cut.GetText = True, dict(zip((C.swDimensionTextPrefix, C.swDimensionTextCalloutAbove, C.swDimensionTextSuffix), texts)).get
+        return paper([View("V1", A4, [cut, *more], model=Part(features=[("Cut", marked, ())]))])
+
+    depth, bore, sink = (Dimension(f"{n}@Cut", value, kind, tolerance=7) for n, value, kind in (("Depth", 0.02, "swLinearDimension"), ("Bore", 0.01, "swDiameterDimension"), ("Sink", 0.0114, "swDiameterDimension")))
+    plain = ("<MOD-DIAM>", "", "<HOLE-DEPTH>20.00"), 0.01
+    chamfered = ("<HOLE-SINK><MOD-DIAM>", "4X <MOD-DIAM>10.00<HOLE-DEPTH>20.00", " X 90°"), 0.0114
+    for marked, callout, remedy in ((depth, plain, "section_view"), (depth, chamfered, "section_view"), (bore, chamfered, "the round edge of the bore], kind='auto'")):
+        r = told_of([marked], *callout)
+        assert told(r) == ["tolerance_missing"] and remedy in r["problems"][0]["fix"] and "RD5" not in r["problems"][0]["fix"]  # there it would go on another size
+        assert r["problems"][0]["what"] == f"{marked.name}@p.Part has a tolerance in the model, and RD5@V1@Draw1.Drawing gives this size as text, which takes none"
+        assert told_of([marked], *callout, ref("RD6", marked.value, tolerance=7, kind="swLinearDimension" if marked is depth else "swDiameterDimension"))["ok"] is True
+    assert told_of([bore], *plain)["problems"][0]["fix"].startswith("view_dimensions(view='V1', tolerance={'RD5@V1@Draw1.Drawing': {type, plus, minus}})")
+    assert "{type, plus, minus, of: 'countersink diameter'}" in told_of([sink], *chamfered)["problems"][0]["fix"]
+
+    unit[0] = 25.4, "in"
+    depths = lambda *values: [Dimension(f"D{i}@Cut", v * inch) for i, v in enumerate(values)]
+    given = ("<MOD-DIAM>", "", "<HOLE-DEPTH>.313"), 0.5 * inch
+    assert told_of(depths(0.3125), *given)["ok"] is True  # 5/16 with three decimals
+    assert told_of([Dimension("Bore@Cut", 0.4375 * inch, "swDiameterDimension")], ("<HOLE-SINK><MOD-DIAM>", "<MOD-DIAM>.438 THRU", " X 90°"), 0.5 * inch)["ok"] is True
+    assert told(told_of(depths(0.312), *given)) == ["missing_dimension"]
+    assert told(told_of(depths(1.02), ("<MOD-DIAM>", "", "<HOLE-DEPTH>1"), 0.5 * inch)) == ["missing_dimension"]  # 1.00 in a document without the zeros
+    r = told_of(depths(0.3125, 0.313), *given)  # one text stands for one of them
+    assert told(r) == ["missing_dimension"] and r["problems"][0]["what"].startswith("1 dimensions")
+    r = told_of(depths(0.3125, 0.313), *given, ref("RD6", 0.3125 * inch))
+    assert r["ok"] is True and [x["given_by"][:3] for x in r["by_reference"]] == ["RD6", "RD5"]  # the nearest
 
 
 def test_dimensions_of_the_configuration_drawn(paper):

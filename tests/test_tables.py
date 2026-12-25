@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import gauge, registry, tables, tools_assembly, tools_doc, tools_drawing

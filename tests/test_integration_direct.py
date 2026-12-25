@@ -269,6 +269,96 @@ def test_holes_and_windows_of_one_wall_stay_in_it(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_holes_that_end_at_the_next_face_beside_other_bodies_and_corners(tmp_path: Path):
+    """A wall that another body touches, the tips of another hole and of an ogive, a box with rounded inside corners, a tube on a core,
+    and a tube from a STEP file, whose bore comes in halves, with its seam in line with the hole: a hole ends where its drill leaves the
+    wall, whole, or is refused."""
+
+    async def body(c: Session):
+        async def bodies() -> list[float]:
+            return sorted(b["volume_mm3"] for b in (await c.call("list_bodies"))["bodies"])
+
+        async def ring() -> None:
+            await c.call("new_document", kind="part")
+            await outline(c, *({"type": "circle", "center": [0, 0], "radius": r} for r in (20, 15)), on="plane:Front")
+            await c.call("extrude", depth=60)
+
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 40, 30, 20)
+            await outline(c, {"type": "rectangle", "corner1": [-12, 20, -8], "corner2": [12, 20, 8]}, on="face@0,20,0", coords="model")
+            await c.call("extrude", depth=8, merge=False)
+            await c.call("hole", size="Ø6.6", fastener="drill", positions=[[-6, 0, 0]], end="up_to_next")
+            await c.call("hole", size="M6", kind="tapped", positions=[[6, 0, 0]], end="up_to_next")
+            assert await bodies() == pytest.approx([24 * 16 * 8, 40 * 30 * 20 - cyl(6.6, 20) - cyl(5, 20)], abs=0.02)
+            await c.call("hole", size="Ø6.6", fastener="drill", positions=[[16, 0, 0]], depth=8)
+            await c.call("hole", size="Ø6.6", fastener="drill", positions=[[16, 20, 0]], end="up_to_next")  # onto its tip, where the cone has no normal
+            assert await bodies() == pytest.approx([24 * 16 * 8, 40 * 30 * 20 - 2 * cyl(6.6, 20) - cyl(5, 20)], abs=0.02)
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:
+            sides = [{"type": "line", "from": a, "to": b} for a, b in (([0, 50], [0, 0]), ([0, 0], [20, 0]), ([20, 0], [20, 10]))]
+            await outline(c, {"type": "centerline", "from": [0, 0], "to": [0, 60]}, *sides, {"type": "spline", "points": [[20, 10], [14, 30], [0, 50]]}, on="plane:Front")
+            await c.call("revolve")
+            out = await c.call("hole", size="Ø4", fastener="drill", positions=[[0, 0, 0]], end="up_to_next")  # out at the tip of an ogive
+            assert "blind and 50.01 mm deep" in out["note"]
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [40, 40]}, on="plane:Front")
+            await c.call("extrude", depth=60)
+            await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [34, 34]}, on="face@0,0,60")
+            await c.call("extrude", cut=True, end="through_all")
+            v = (await c.call("fillet", edges=["edge@17,17,30", "edge@-17,17,30"], radius=3))["volume_mm3"]
+            tree = (await c.call("list_features"))["features"]
+            drill = {"size": "Ø6.6", "fastener": "drill", "end": "up_to_next"}
+            assert "would stay partly closed" in await c.fails("hole", positions=[[13, 20, 15]], **drill)
+            assert "comes out on an edge, where two faces meet" in await c.fails("hole", positions=[[14, 20, 15]], **drill)
+            assert (await c.call("list_features"))["features"] == tree and await volume(c) == v
+            await c.call("hole", positions=[[0, 20, 15]], **drill)
+            out = await c.call("hole", size="Ø6.6", fastener="drill", positions=[[13, 20, 40]], depth=5)  # as the refusal advises, through the rounded corner
+            assert out["volume_mm3"] - v == pytest.approx(-2 * cyl(6.6, 3) - 2.47, abs=0.1)  # its volume is a little off beside the round
+        finally:
+            await c.call("close_document", save=False)
+
+        await ring()
+        try:
+            await outline(c, {"type": "circle", "center": [0, 0], "radius": 15}, on="plane:Front")
+            await c.call("extrude", depth=60, merge=False)
+            before = await bodies()
+            for args in ({"size": "Ø6.6", "fastener": "drill"}, {"size": "M6", "kind": "tapped"}):
+                assert "into another body, which begins at 5.00 mm" in await c.fails("hole", positions=[[0, 20, 15]], end="up_to_next", **args)
+            assert await bodies() == before
+        finally:
+            await c.call("close_document", save=False)
+
+        await ring()
+        await imported(c)
+        try:
+            seams = [e for e in (await c.call("list_edges"))["edges"] if e["type"] == "line"]
+            assert len(seams) == 4  # two in the bore and two outside, in line
+            at = [20 * u / math.hypot(*seams[0]["mid"][:2]) for u in seams[0]["mid"][:2]]
+            out = await c.call("hole", size="M6", kind="tapped", positions=[[*at, 15]], end="up_to_next")
+            assert "blind and 5.22 mm deep" in out["note"] and "rebuild" not in out
+            whole = await volume(c)
+            out = await c.call("edit_feature", feature=out["feature"], depth=8)
+            assert out["volume_mm3"] == whole and "The thread stays 5.21 mm deep" in out["note"] and "warning" not in out
+            await c.call("edit_feature", feature=out["feature"], depth=5.22)
+            out = await c.call("edit_feature", feature=out["feature"], size="M10")
+            assert "came out of the body before" in out["warning"]
+            out = await c.call("edit_feature", feature=out["feature"], depth=5.62, thread_depth=5.62)  # 20 - sqrt(15^2 - 4.25^2) = 5.615
+            assert "warning" not in out and "note" not in out
+            assert [h["through"] for h in (await c.call("recognize_features", kinds=["holes"]))["holes"] if h["diameter"] == 8.5] == [True]
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
 def test_floors_under_points_and_grooves(tmp_path: Path):
     """What is left under the point of a drill, a V groove and the corners of a square pocket in a round bar, before and after a STEP
     file, in which the cones come in halves."""
@@ -400,10 +490,12 @@ def test_webs_between_points_and_grooves(tmp_path: Path):
                 await c.call("close_document", save=False)
 
         await c.call("new_document", kind="part")
-        try:  # 144 openings of 8 with 4 between them: 576 inside edges
+        try:  # 144 openings of 8 with 4 between them: 576 inside edges. A sketch of all of them takes a minute
             await block(c, 160, 160, 6)
-            await outline(c, *({"type": "center_rectangle", "center": [x * 12 - 66, 6, z * 12 - 66], "size": [8, 8]} for x in range(12) for z in range(12)), on="face@78,6,78", coords="model")
-            await c.call("extrude", cut=True, end="through_all")
+            await outline(c, *({"type": "center_rectangle", "center": [x * 12 - 66, 6, -66], "size": [8, 8]} for x in range(12)), on="face@78,6,78", coords="model")
+            row = await c.call("extrude", cut=True, end="through_all")
+            out = await c.call("linear_pattern", features=[row["feature"]], direction="plane:Front", count=12, spacing=12)
+            assert out["volume_mm3"] == pytest.approx(160 * 160 * 6 - 144 * 8 * 8 * 6)
             out = await c.call("dfm_check", process="printed", limits={"overhang_deg": 0, "wall": 3})
             assert out["ok"] is True and "incomplete" not in out and out["checked"]["wall"]["tightest"]["value"] == pytest.approx(4, abs=1e-3)
         finally:

@@ -9,6 +9,7 @@ import math
 import zipfile
 from pathlib import Path
 
+import guard
 import pytest
 from test_sheetx import AREA, MAIN, _tree
 from test_sheetx import _ring as _annulus
@@ -535,6 +536,27 @@ def test_open_ends_are_tube_ends_not_drilled_walls(plain_objects, monkeypatch):
     assert tw._open_ends(None) == []
 
 
+def test_a_cut_member_keeps_its_name(monkeypatch):
+    """SolidWorks drops the name of a body that a feature has as well, and a member drawn by itself has its feature's."""
+    tree, body = [Obj(Name=n, GetTypeName2=lambda k=k: k) for n, k in (("tube (1)", "WeldMemberFeat"), ("tube (1) drawn", "Cut"), ("SurfaceCut1", "SurfCut"))], Obj(Name="SurfaceCut1")
+
+    def rebuild(self, doc):
+        if body.Name in [f.Name for f in tree]:
+            body.Name = tree[-1].Name
+
+    monkeypatch.setattr(tw.g, "feature_by_name", lambda doc, name: next((f for f in tree if f.Name == name), None))
+    monkeypatch.setattr(tw.g, "bodies", lambda doc, hidden=False: [body])
+    monkeypatch.setattr(com.SolidWorks, "rebuild", rebuild)
+    doc = Obj(FeatureManager=Obj(UpdateFeatureTree=lambda: None))
+    for told in ({"feature_renamed": {"tube (1)": "tube (1) drawn 2"}}, {}):  # one end, and then the other
+        tw._give_name(doc, row := {"member": "tube (1)", "renamed": body.Name})
+        assert row == {"member": "tube (1)", **told}
+        assert body.Name == "tube (1)" and [f.Name for f in tree] == ["tube (1) drawn 2", "tube (1) drawn", "SurfaceCut1"]
+        body.Name = "SurfaceCut2"
+    tw._give_name(doc, row := {"member": "tube (1) drawn", "renamed": "SurfaceCut2"})  # a drilled member, named after the user's cut: that is left alone
+    assert row["renamed"] == body.Name == "SurfaceCut2" and tree[1].Name == "tube (1) drawn"
+
+
 def _member(length: float, holes: tuple = ((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)), at: float = 0.0, line: list | None = None) -> Obj:
     """A square tube of 60 x 60 along x, made by a structural member feature on the line given as its direction (default x)."""
     body = _box((at, -30, -30), (at + length, 30, 30), holes=holes)
@@ -855,7 +877,7 @@ class _SheetData:
 
 
 def _sheet_feature(name: str, t: float, r: float) -> Obj:
-    f = Obj(Name=name, GetTypeName2=lambda: "SheetMetal", ModifyDefinition=lambda data, doc, component: True)
+    f = Obj(Name=name, GetID=lambda: name, GetTypeName2=lambda: "SheetMetal", ModifyDefinition=lambda data, doc, component: True)
     data = _SheetData(f, t, r)
     f.GetDefinition = lambda: data
     return f
@@ -877,6 +899,7 @@ def two_sheets(plain_objects, monkeypatch):
     part.ForceRebuild3 = lambda top: True
     part.ClearSelection2 = lambda all_: True
     part.FeatureManager = Obj(GetSheetMetalFolder=lambda: Obj(GetFeature=lambda: template), CreateCustomBendAllowance=_custom)
+    part.template = template.GetDefinition()
     part.default = lambda kind, value: template.GetDefinition().SetCustomBendAllowance(_custom(kind, value))
     monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
     monkeypatch.setattr(sm.g, "iter_features", lambda doc: iter(list(part.features)))
@@ -968,6 +991,20 @@ def test_second_sheet_keeps_its_bend_value_to_itself(two_sheets, monkeypatch):
     assert out["bend_deduction"] == 5.25 and out["k_factor"] is None
     assert sm._default_bends(two_sheets, thick) == ("bend_deduction", 5.25)
     assert sm._default_bends(two_sheets, thin) == sm._default_bends(two_sheets, None) == ("bend_deduction", 1.75)
+    # a base after the only sheet was deleted: SolidWorks gives it the bend radius that the part's folder still has, unless it is told not to
+    def again(data):
+        two_sheets.features[:] = [_sheet_feature("Sheet-Metal3", 1000 * data.Thickness, 1000 * (data.BendRadius if getattr(data, "OverrideDefaultSheetMetalParameters", False) else two_sheets.template.BendRadius))]
+        two_sheets.refs["thin"].obj.GetBody = lambda: Obj(Name="thin", GetFeatures=lambda: two_sheets.features)
+        return Obj(GetFaces=lambda: [two_sheets.refs["thin"].obj])
+
+    two_sheets.FeatureManager.CreateFeature = again
+    two_sheets.features[:] = []
+    assert sm.sheet_metal_base(thickness=1.6, bend_radius=3)["bend_radius"] == 3 == sm._sheet_size(two_sheets.features[0])[1]
+    two_sheets.features[:] = []
+    two_sheets.FeatureManager.CreateFeature = lambda data: again(Obj(Thickness=data.Thickness))
+    with pytest.raises(SwError, match="1.6 mm thick with a bend radius of 1 mm, not 1.6 and 3.*Start a new part"):
+        sm.sheet_metal_base(thickness=1.6, bend_radius=3)
+    two_sheets.FeatureManager.CreateFeature = create
     # a release that does not take the switch: refused, naming both values
     thick.GetDefinition().switch, thick.GetDefinition().SetOverrideDefaultParameter2 = False, lambda parameter, on: 1
     two_sheets.features[:] = [thin]
@@ -1063,9 +1100,29 @@ def test_generated_profiles_leave_the_users_own_alone(monkeypatch, tmp_path: Pat
     old.parent.mkdir(parents=True)
     for f in (*own, old):
         f.write_text("x")
-    with pytest.raises(SwError, match="unit test tried to connect"):  # it goes on to make the profile
+    with pytest.raises(guard.Refused, match="tried to connect"):  # it goes on to make the profile
         tw._profile_file("angle", [50, 50, 5])
     assert all(f.exists() for f in own) and not old.exists()  # a generated one without the current stamp is made again
+
+
+@pytest.mark.parametrize("active, named, given", [("60x30", None, ["60x30", ""]), ("60x30", "50x25", ["50x25"])])
+def test_a_member_keeps_the_size_that_was_taken_for_it(monkeypatch, plain_objects, tmp_path: Path, active, named, given):
+    """Without it, the cut list calls a member that a cut puts into an item of its own just 'bar', whatever its size. One that SolidWorks refuses is left to it."""
+    (tmp_path / "bar.sldlfp").write_text("")
+    line, seen = Obj(ConstructionGeometry=False, GetType=lambda: 0), []
+    fm = Obj(CreateStructuralMemberGroup=lambda: Obj(_oleobj_=None), InsertStructuralWeldment5=lambda *a: seen.append(a[4]))
+    part = Obj(FeatureManager=fm, SketchManager=Obj(ActiveSketch=None), ClearSelection2=lambda all_: None)
+    monkeypatch.setattr(SW, "_C", Obj(swSketchARC=1, swSolidworksWeldmentEndCondition_MiterEndCondition=1, **{v: 1 for v in tw._CORNERS.values()}))
+    monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
+    monkeypatch.setattr(com.SolidWorks, "app", Obj(GetConfigurationNames=lambda p: ["Default", "50x25", "60x30"], GetActiveConfigurationName=lambda p: active))
+    monkeypatch.setattr(tw.g, "feature_by_name", lambda doc, name: Obj(GetTypeName2=lambda: "ProfileFeature", GetSpecificFeature2=lambda: Obj(GetSketchSegments=lambda: [line])))
+    monkeypatch.setattr(tw.g, "iter_features", lambda doc: [Obj(Name="Weldment", GetID=lambda: 1, GetTypeName2=lambda: "Weldment")])
+    for name, new in {"_sketch_ref": lambda *_: "Sketch1", "_segment_ends": lambda s: ((0, 0, 0), (1, 0, 0)), "_dispatch_array": lambda x: x, "app": lambda: Obj(path=lambda p, **_: tmp_path / p)}.items():
+        monkeypatch.setattr(tw, name, new)
+    monkeypatch.setattr(tw.g, "bodies", lambda doc, hidden=False: [])
+    with pytest.raises(SwError, match="could not create the structural member"):
+        tw.structural_member(profile="bar.sldlfp", profile_config=named)
+    assert seen == given
 
 
 # ------------------------------------------------------------------------------------------ folding and unfolding one of several sheets
@@ -1167,12 +1224,14 @@ def _ring(r: float, ccw: bool = True, start: float = -89.0, sweep: float = 358.0
 
 @pytest.fixture
 def loft(monkeypatch, plain_objects):
-    """lofted_bend between two outlines 80 mm apart, whose wall SolidWorks puts on the side that `outer` says (first direction type, then the other; None: it
-    builds nothing), past(outside, direction) mm outside the profiles there. Returns the result and on which side the wall was in each attempt."""
+    """lofted_bend between two outlines 80 mm apart, whose wall SolidWorks puts past(outside, direction) mm outside the profiles there. As measured, direction
+    type 0 is the inside of a formed one and the outside of a bent one, whichever way the profiles were drawn; `outer` says it otherwise (None: that type
+    builds nothing). Returns the result and on which side the wall was in each attempt."""
 
-    def make(one, two, outer, past, reach, **given):
+    def make(one, two, past, reach, outer=None, corners=True, **given):
         side: list[bool] = []
         height = {"Sketch1": 0.0, "Sketch2": 0.08}
+        outer = outer or ((True, False) if given.get("method") == "bent" else (False, True))
 
         def pieces(doc, name, whole=False):
             z = height[name.removeprefix("sketch:")]
@@ -1187,24 +1246,33 @@ def loft(monkeypatch, plain_objects):
             far = (reach(d) + past(side[-1], d)) / 1000
             return (True, *[far * x for x in d])
 
-        body = Obj(GetExtremePoint=extreme)
-        made = Obj(GetFaces=lambda: [Obj(GetBody=lambda: body)], GetTypeName2=lambda: "ProfileFeature")
+        def vertices():  # at the seam: a corner on the end of the profile, and the one through the sheet from it, along its leaning first facet
+            out = []
+            for z, line in ((0.0, one), (0.08, two)):
+                p = [line[0][0][0] / 1000, line[0][0][1] / 1000, z]
+                n = [1.5e-3 * x * (1 if side[-1] else -1) for x in (0.6 * p[1] / 0.05, -0.8, 0.0)] if line[0][0][1] < 0 else [0.0, 0.0, 1.5e-3]
+                k = 1.5e-3 / math.hypot(*n)
+                out += [p, [a + k * b for a, b in zip(p, n)]] if corners else []
+            return [Obj(GetPoint=lambda p=p: p) for p in out]
+
+        # the wall is a new body, and of a rolled cone SolidWorks gives the feature no faces
+        body = Obj(Name="Lofted Bend1", GetExtremePoint=extreme, GetVertices=vertices, GetMassProperties=lambda density: [0.0, 0.0, 0.0, 3e-5])
+        made = Obj(GetFaces=lambda: None, GetTypeName2=lambda: "ProfileFeature")
         part = Obj(SketchManager=Obj(ActiveSketch=None), ClearSelection2=lambda all_: None,
                    FeatureManager=Obj(InsertSheetMetalLoftedBend2=lambda way, *_: side.append(outer[way]) or (made if outer[way] is not None else None)))
         monkeypatch.setattr(SW, "_C", Obj(swSketchLINE=0, swSketchARC=1, swBendsPerTransitionSegment=1))
         monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
         monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: Obj(GetTypeName2=lambda: "ProfileFeature", GetSpecificFeature2=lambda: name) if name in height else made)
-        for name, new in {"iter_features": lambda doc: [], "bodies": lambda doc, hidden=False: [], "select": lambda *_, **__: []}.items():
+        for name, new in {"iter_features": lambda doc: [], "bodies": lambda doc, hidden=False: [body] if side else [], "select": lambda *_, **__: []}.items():
             monkeypatch.setattr(sm.g, name, new)
-
 
         def result(doc, feat, what, hint=""):
             if feat is None:
-                raise SwError(f"SolidWorks could not create the {what}.")
+                raise SwError(f"SolidWorks could not create the {what}. {hint}")
             return {"feature": "Lofted Bend1", "type": "LoftedBend"}
 
         for name, new in {"SketchFrame": lambda name: Obj(to_model=lambda p: [p[0], p[1], p[2] + height[name]]), "_curve_pieces": pieces, "_take_back": lambda doc, before: [],
-                          "result": result, "_sheet_under": lambda doc, face: None, "_sheet_size": lambda sheet: (1.5, 2.0),
+                          "result": result, "_sheet_of": lambda doc, body: None, "_sheet_size": lambda sheet: (1.5, 2.0),
                           "_body_faults": lambda doc: 0, "_flat_of": lambda f: {"flat_size_mm": [200, 100], "bends": 3}, "_volume": lambda doc: 1.0}.items():
             monkeypatch.setattr(sm, name, new)
         return sm.lofted_bend(profiles=["Sketch1", "Sketch2"], thickness=1.5, **given), side
@@ -1218,45 +1286,37 @@ LEAN = 80 / math.hypot(80, 20)  # a wall from radius 50 to 30, 80 high: how much
 @pytest.mark.parametrize("ccw", [True, False])
 @pytest.mark.parametrize("outside", [True, False])
 def test_thickness_on_the_side_that_was_asked_for(loft, ccw, outside):
-    """SolidWorks' outside follows the way the outline was drawn; what counts is where the wall is."""
-    cone, solidworks = (_ring(50, ccw), _ring(30, ccw)), (ccw, not ccw)
-    made, sides = loft(*cone, solidworks, lambda out, d: 1.5 * LEAN if out else 0.0, lambda d: 50.0, outside=outside)
-    assert sides[-1] is outside and made["thickness_side"] == ("outside" if outside else "inside") and len(sides) == (1 if ccw else 2)
-    # three bends round a cone of inside radius 2 cut its corners by 2 (outside) or 3.5 mm (inside), more than the sheet is thick: both sides are made and compared
-    made, sides = loft(*cone, solidworks, lambda out, d: (1.5 - 2 if out else -3.5) * LEAN, lambda d: 50.0, outside=outside, method="bent", bend_radius=2)
-    assert sides[-1] is outside and made["thickness_side"] == ("outside" if outside else "inside") and len(sides) == (3 if ccw else 2)
-    # with a straight line in the outline one look is enough: an L with a rounded corner, its facet on the line
+    """One build is enough whichever way the outline was drawn, and where the wall is gets measured."""
+    cone, said = (_ring(50, ccw), _ring(30, ccw)), "outside" if outside else "inside"
+    made, sides = loft(*cone, lambda out, d: 1.5 * LEAN if out else 0.0, lambda d: 50.0, outside=outside)
+    assert sides == [outside] and made["thickness_side"] == said
+    # bends cut the corners of the rings by more than the sheet is thick, so the side is looked up at the seam
+    made, sides = loft(*cone, lambda out, d: (1.5 - 2 if out else -3.5) * LEAN, lambda d: 50.0, outside=outside, method="bent", bend_radius=2)
+    assert sides == [outside] and made["thickness_side"] == said
+    # an L with a rounded corner, its facet on the line; and should SolidWorks take the types the other way round, it is built again
     ell = [((0, 0), (30, 0)), ((30, 0), (40, 10), (30, 10), 1), ((40, 10), (40, 50))]
     ell = ell if ccw else [(b, a, *([c[0], -1] if c else [])) for a, b, *c in ell]
-    made, sides = loft(ell, ell, solidworks, lambda out, d: 1.5 if out else 0.0, lambda d: max(40 * d[0], 0) + max(50 * d[1], 0), outside=outside, method="bent", bend_radius=2)
-    assert sides[-1] is outside and len(sides) == (1 if ccw else 2)
+    for outer in (None, (False, True)):
+        made, sides = loft(ell, ell, lambda out, d: 1.5 if out else 0.0, lambda d: max(40 * d[0], 0) + max(50 * d[1], 0), outer, outside=outside, method="bent", bend_radius=2)
+        assert sides[-1] is outside and len(sides) == (1 if outer is None else 2) and made["thickness_side"] == said
 
 
 def test_thickness_that_stays_on_one_side_or_has_no_outside(loft):
     cone = _ring(50), _ring(30)
     past = lambda out, d: 1.5 * LEAN if out else 0.0  # noqa: E731
-    assert loft(*cone, (False, False), past, lambda d: 50.0, outside=False)[1] == [False]
     with pytest.raises(SwError, match="same side of these profiles.*Draw both 1.5 mm larger all round and pass outside=false"):
-        loft(*cone, (False, False), past, lambda d: 50.0)
-    # a straight wall, and an arch over a trough: nothing to go by, and the result says so
+        loft(*cone, past, lambda d: 50.0, (False, False))
+    with pytest.raises(SwError, match="could not create the lofted bend.*on the other side"):
+        loft(*cone, past, lambda d: 50.0, (None, False))
+    # bent rings with the thickness inside are what SolidWorks refuses first: one attempt, and what to change
+    with pytest.raises(SwError, match="thickness inside the profiles need larger arcs.*outside=true"):
+        loft(*cone, past, lambda d: 50.0, (True, None), outside=False, method="bent", bend_radius=2)
+    # a straight wall, an arch over a trough, and a wall without a corner at the seam: nothing to go by, and the result says so
     flat = [((0, 0), (40, 0))]
     arch, trough = _ring(50, start=30, sweep=120), _ring(50, start=210, sweep=120)
-    for one, two in ((flat, flat), (arch, trough)):
-        made, sides = loft(one, two, (True, False), lambda out, d: 1.5 if (d[1] > 0) == out else 0.0, lambda d: 50.0)
-        assert len(sides) == 1 and "thickness_side" not in made and "no outside in common" in made["note"] and "first piece" in made["note"]
-
-
-def test_a_transition_that_was_built_is_kept_when_the_other_side_cannot_be(loft):
-    """Bent rings are measured by comparing both sides. When there is only one to be had, it is kept, and the result says that its side is not known."""
-    cone, bent = (_ring(20), _ring(3)), {"method": "bent", "bend_radius": 2}
-    made, sides = loft(*cone, (True, None), lambda out, d: -0.5 * LEAN, lambda d: 20.0, **bent)
-    assert sides == [True, None, True] and "thickness_side" not in made and "does not build it (SolidWorks could not create the lofted bend)" in made["note"]
-    assert "not outside the profiles, draw both 1.5 mm larger" in made["note"]
-    made, sides = loft(*cone, (True, True), lambda out, d: -0.5 * LEAN, lambda d: 20.0, **bent)
-    assert len(sides) == 3 and "thickness_side" not in made and "measures the same" in made["note"]
-    # a rolled wall follows its arcs: it was seen on the wrong side, and stays refused
-    with pytest.raises(SwError, match="could not create the lofted bend.*on the other side"):
-        loft(*cone, (False, None), lambda out, d: 1.5 * LEAN if out else 0.0, lambda d: 20.0)
+    for one, two, how in ((flat, flat, {}), (arch, trough, {}), (*cone, {"corners": False, "method": "bent", "bend_radius": 2})):
+        made, sides = loft(one, two, lambda out, d: 1.5 if (d[1] > 0) == out else 0.0, lambda d: 50.0, **how)
+        assert len(sides) == 1 and "thickness_side" not in made and "no outside in common" in made["note"] and ("first piece" in made["note"]) == (not how)
 
 
 # ------------------------------------------------------------------------------------------ cope templates

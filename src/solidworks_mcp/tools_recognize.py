@@ -453,7 +453,7 @@ def holes(faces: list[Face], edges: dict[Any, Edge]) -> tuple[list[dict], list[d
         if not any(e.open for e in ends.values()):
             skipped.append({"why": "a cavity inside the body, closed at both ends", "face": i, "faces": sorted(own)})
             continue
-        row = _described(parts, ends, p, a)
+        row = _described(parts, ends, p, a, faces)
         if inside is not None:
             row["nearest_wall"] = inside
             _note(row, "Its wall is no full circle, and something flat or curved reaches into it (a D-shaped hole): `nearest_wall` is how near that comes to the axis.")
@@ -522,13 +522,14 @@ def _core(own: set[int], ends: dict[int, _End], faces: list[Face], edges: dict[A
     return core, 0.0 if any(abs(r) < TOL for r in rises) else max(rises)
 
 
-def _described(parts: list[_Part], ends: dict[int, _End], p: Vec, a: Vec) -> dict:
+def _described(parts: list[_Part], ends: dict[int, _End], p: Vec, a: Vec, faces: list[Face]) -> dict:
     """The sizes of one hole as a machinist would give them, seen from its opening."""
     wide = {s: (parts[-1] if s > 0 else parts[0]).radius(ends[s].t) for s in ends}
 
-    def rank(s: int) -> tuple:  # the wider opening; for a plain through hole the upper one, as it would be drilled
+    def rank(s: int) -> tuple:  # the wider opening; for a plain through hole the one outside a tube, or the upper one, as it would be drilled
         down = [-s * c for c in a]
-        return ends[s].open, round(wide[s], 2), -max(down, key=abs)
+        in_a_bore = any(faces[j].concave and faces[j].kind in ("cylinder", "cone", "sphere") for j in ends[s].faces)
+        return ends[s].open, round(wide[s], 2), not in_a_bore, -max(down, key=abs)
 
     top = max(ends, key=rank)
     start, bottom = ends[top], ends[-top]

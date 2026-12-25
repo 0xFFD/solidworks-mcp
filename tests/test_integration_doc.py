@@ -522,13 +522,32 @@ def test_reading_properties_leaves_the_configuration(tmp_path: Path):
 
 
 def test_a_release_tells_what_the_revision_block_leaves_out(tmp_path: Path):
-    """A block without a column for who approved, as company templates have them, on the other sheet of the drawing."""
+    """A block on the other sheet of the drawing with titles and columns of a company's own: ECO NO. before a description under another title, a
+    status, in which revision A is APPROVED, and who checked in the column that was the one for who approved. J. SMITH goes under APPROVED BY
+    with B. Then the block has no such column, as those of some companies, and a hidden one: that is told, and the others stay empty. So is
+    what could be under either of two titles. No tool makes, hides or deletes a column."""
+    table = lambda sw: sw.cast(sw.cast(sw.drawing(sw.active("drawing")).Sheet("Sheet1"), "ISheet").RevisionTable, "ITableAnnotation")
+
+    def add_columns(sw):
+        ta = table(sw)
+        at = ta.ColumnCount - 1
+        ta.SetText(1, at, "CHECKED")
+        ta.SetText(1, 2, "DESCRIPTION OF CHANGE")
+        assert ta.InsertColumn2(sw.C.swTableItemInsertPosition_Last, 0, "APPROVED BY", sw.C.swInsertColumn_DefaultWidth)
+        assert ta.InsertColumn2(sw.C.swTableItemInsertPosition_Before, at, "STATUS", sw.C.swInsertColumn_DefaultWidth)
+        ta.SetText(ta.RowCount - 1, at, "APPROVED")
+        assert ta.InsertColumn2(sw.C.swTableItemInsertPosition_Before, 2, "ECO NO.", sw.C.swInsertColumn_DefaultWidth)
 
     def drop_approved(sw):
-        from solidworks_mcp.tools_drawing import _revision_columns
+        ta = table(sw)
+        at = ta.ColumnCount - 1
+        ta.SetText(1, at, "SIGNATURE")
+        assert ta.DeleteColumn(at - 1)
+        ta.SetColumnHidden(0, True)
 
-        ta = sw.cast(sw.cast(sw.drawing(sw.active("drawing")).GetCurrentSheet(), "ISheet").RevisionTable, "ITableAnnotation")
-        assert ta.DeleteColumn(_revision_columns(ta)["approved"])
+    def last_row(sw):
+        ta = table(sw)
+        return [ta.Text2(ta.RowCount - 1, k, False) for k in range(ta.ColumnCount)]
 
     async def body(c: Session):
         await block(c, 20, 20, 10)
@@ -536,15 +555,23 @@ def test_a_release_tells_what_the_revision_block_leaves_out(tmp_path: Path):
         await c.call("save_document", path="brk.sldprt")
         try:
             await c.call("create_drawing", sheet="A3", isometric=False, annotations=False, save_as="brk.slddrw")
-            await c.call("drawing_table", kind="revision", revisions=[{"rev": "A", "description": "FIRST"}])
-            raw(drop_approved)
+            await c.call("drawing_table", kind="revision", revisions=[{"rev": "A", "description": "FIRST", "approved": "QA"}])
+            raw(add_columns)
+            assert raw(last_row)[1:4] + raw(last_row)[5:] == ["A", "", "FIRST", "APPROVED", "QA", ""]
             await c.call("sheets", action="add", name="Sheet2")
             await c.call("save_document")
-            what = dict(revision="B", description="HOLE WAS 6.0", approved_by="J. SMITH", exports=["pdf"])
+            what = dict(description="HOLE WAS 6.0", approved_by="J. SMITH", exports=["pdf"])
+            done = await c.call("release", revision="B", **what)
+            assert done["revision_table"] == "added" and not [w for w in done.get("warnings", []) if "column" in w or "could not be checked" in w], done
+            assert raw(last_row)[1:4] + raw(last_row)[5:] == ["B", "", "HOLE WAS 6.0", "", "", "J. SMITH"]
+            raw(drop_approved)
             lost = "The revision block of brk.SLDDRW has no column for approved, so that is not shown."
-            assert lost in (await c.call("release", dry_run=True, **what))["warnings"]
-            done = await c.call("release", **what)
+            assert lost in (await c.call("release", dry_run=True, revision="C", **what))["warnings"]
+            done = await c.call("release", revision="C", **what)
             assert done["revision_table"] == "added" and lost in done["warnings"] and not [w for w in done["warnings"] if "could not be checked" in w]
+            assert raw(last_row)[:3] + raw(last_row)[4:] == ["C", "", "HOLE WAS 6.0", "", ""]
+            raw(lambda sw: table(sw).SetText(1, 2, "REMARK"))
+            assert any("could be the one for description (REMARK, SIGNATURE), so none" in w for w in (await c.call("release", dry_run=True, revision="D", **what))["warnings"])
             assert raw(lambda sw: sw.cast(sw.drawing(sw.active("drawing")).GetCurrentSheet(), "ISheet").GetName()) == "Sheet2"
         finally:
             close_all(tmp_path)

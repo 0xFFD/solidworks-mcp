@@ -48,7 +48,9 @@ All notable changes to this project are documented here. The format follows
 - **Fillets.** `fillet` makes asymmetric (`distance2`), conic (`conic_rho`), variable (`radii`, `vertex_radii`,
   `control_points`, `transition`), face and full round fillets and setback corners (`setback`).
 - **Holes.** `hole` drills several faces in one call and curved ones square to the surface, takes sizes of your own
-  (`diameter`, `head_diameter`, `head_depth`, `head_angle`), and with `end='up_to_next'` goes through one wall only.
+  (`diameter`, `head_diameter`, `head_depth`, `head_angle`), and with `end='up_to_next'` goes through one wall only
+  (behind a curved wall as a blind hole that is just deep enough, which `note` says). It is refused, with the reason,
+  where it would stay partly closed or its tip would go into another body.
 - **Editing features.** `edit_feature` changes ends, depths, radii, thicknesses, angles, counts and other sizes of
   most kinds of feature, the sketches of lofts and sweeps, what patterns and mirrors copy, body moves, flanges and
   bends, and the references of planes and axes. Values read back from SolidWorks are under `now`.
@@ -82,15 +84,18 @@ All notable changes to this project are documented here. The format follows
 - **Blanks.** `flat_pattern(bend_schedule=true)` lists every bend for the press brake; `action='unfold'` and `'fold'`
   allow cuts across bends. `extrude(cut=true, normal_to_sheet=true)` cuts square to an inclined sheet.
 - **Weldments.** `structural_member` builds tubes, bars, angles and channels along sketch lines without the profile
-  library, placed by `angle`, `mirror`, `align_to`, `locate` and `gap`. `end_cap` and `gusset` add plates.
-  `trim_members` joins corners and T-joints, cuts to slanted walls and copes round tubes, with a cutting `template`.
+  library, placed by `angle`, `mirror`, `align_to`, `locate` and `gap`. The result names the size it took from a profile
+  file with several (`profile_config`). `end_cap` and `gusset` add plates.
+  `trim_members` joins corners and T-joints, cuts to slanted walls and copes round tubes, with a cutting `template`. A
+  call that fails leaves every member, feature and name as it was.
 - **Cut lists.** `cut_list` gives quantities, cut lengths, end angles, plate sizes, material and mass, a saw plan for
   bars of `stock_length`, and CSV files. Members and plates describe themselves ('SQUARE TUBE 40 X 40 X 3').
 - **Mates.** `add_mate` makes limit, width, symmetric, gear, slot, hinge, rack and pinion, screw, universal joint, cam
   and path mates. A path mate keeps a vertex on an edge or a chain of sketch curves; `path_orientation` `'tangent'` or
   `'two_point'` turns the component with the path (`forward`, `up`, `reverse`).
-- **Components.** `list_mates` lists mates with values, limits and errors and what can still move. `edit_component`
-  moves, turns, fixes, hides, reconfigures and replaces components. `insert_component` takes `configuration`,
+- **Components.** `list_mates` lists mates with values, limits and errors, what can still move, and in `within_limits`
+  the parts that limit mates may let travel, which SolidWorks calls fully constrained. `edit_component` moves, turns,
+  fixes, hides, reconfigures and replaces components. `insert_component` takes `configuration`,
   `rotation` and `positions`. `subassembly` forms, dissolves and saves out sub-assemblies.
 - **Exploded views.** `exploded_view` steps run along the axes, an edge or axis, square to a face, or radially; the
   result gives the measured travel and turn. `add_view` and `edit_view` show them on drawings (`exploded=true`).
@@ -101,8 +106,9 @@ All notable changes to this project are documented here. The format follows
   `coordinate_system`, principal axes and the share of each component (`by_component`).
 - **Mechanisms.** `motion_range` takes a mechanism through its travel by a mate, or by turning or pushing a component,
   and gives exact positions, ratios, clearances, overlaps, where the travel ends (`blocked_at`) and where a part
-  jumps. A component that does not come back is named. `motion_study` runs motors in
-  Basic Motion, at constant speed or with `move`, `oscillate`, `table` or `formula`.
+  jumps. A component that does not come back is named. A limit angle leads from 0 deg up only; a limit mate that others
+  stop part way ends the travel there, and one that cannot move its parts says what holds them. `motion_study` runs
+  motors in Basic Motion, at constant speed or with `move`, `oscillate`, `table` or `formula`.
 - **Tolerance stacks.** `tolerance_stack` gives worst case and RSS for 1D to 3D stacks with GD&T zones, from model
   dimensions or numbers. `expression` takes a formula and adds a Monte Carlo run, `result` measures the gap in the
   model with its dimensions at their limits, and `lower` and `upper` give limits on one side of nominal.
@@ -116,8 +122,9 @@ All notable changes to this project are documented here. The format follows
   for any cut and ordinate rows (`kind`). `view_dimensions` lists, moves and arranges dimensions and sets decimals,
   `text` such as 4X or TYP, tolerances and fits, also of single sizes in a hole callout (`of`). ISO fits are checked,
   with their limits in `fit_limits_mm`. A hole reads its depth or THRU from whichever edge or face it is called out,
-  also with chamfers or a groove inside, where SolidWorks writes something else. Added text leaves the sizes in a
-  callout, and is drawn on as many lines as it has.
+  also with chamfers, steps, a groove or a relief inside, where SolidWorks writes something else; counterbores and
+  bearing seats made with cuts have the depth or THRU of each bore. Added text leaves the sizes in a callout, and is
+  drawn on as many lines as it has.
 - **Tables in drawings.** `drawing_table` makes parts lists with balloons (`bom_type`), revision blocks that take
   further rows and symbols, hole, general, dash-number and cut list tables, and bend tables (`kind='bend'`).
 - **Weld symbols, notes and a check of the sheet.** `add_weld_symbol` (ISO 2553 or AWS); `add_note` with a leader
@@ -126,8 +133,9 @@ All notable changes to this project are documented here. The format follows
   dimensions, fits in hole callouts with the limits of another size, empty title block fields.
 - **GD&T.** Composite frames, projected zones, all-around, all-over (SOLIDWORKS 2026 SP2), between and `unequal`
   profiles, and datum targets (`add_datum_target`, also on the `far_side`), on assembly components too. `dimxpert`
-  applies an automatic scheme with your `values`, changes single tolerances, lists the `spacing` within hole patterns
-  and writes an inspection list (`action='export_list'`). `annotation_views` makes and names views.
+  applies an automatic scheme with your `values`, changes single tolerances, also of sizes that share one text and with
+  both limits on one side (`upper`, `lower`), lists the `spacing` within hole patterns and writes an inspection list
+  (`action='export_list'`). `annotation_views` makes and names views.
 - **Tolerances on the model.** `set_dimensions(tolerances=...)` puts tolerances and fits on model dimensions.
 - **Configurations.** `configurations` manages them, `set_dimensions` and `feature_action` change only those named,
   and `configuration_table` builds dash numbers from rows. `from_file` applies an .xlsx or .csv table in the layout of
@@ -142,7 +150,9 @@ All notable changes to this project are documented here. The format follows
 - **What was released.** `release_status` and `solidworks-mcp verify-release` compare issued files with the log and
   the manifests; `release_status(where_used=...)` lists the files and released assemblies that use a file.
 - **Exports.** `export(mesh=...)` sets how fine STL and 3MF files are and where they lie; `coordinate_system` writes
-  model files in a frame of the model; `pmi_warning` names tolerances that a STEP file lacks.
+  model files in a frame of the model; `pmi_warning` names tolerances that a STEP file lacks, `pmi` says whether an
+  eDrawings file has them (`hidden` when all are hidden in the model), and `pmi_parts` names parts whose tolerances an
+  `.easm` lacks.
 - **Export-control markings.** A drawing takes its model's marking, and sheets that do not show it are flagged, or
   refused under `--require-marking`. Exports name components that are marked differently.
 - **Session.** When SolidWorks stops at a message box, the agent is told what it says. `memory_warning` tells when
@@ -248,22 +258,26 @@ All notable changes to this project are documented here. The format follows
 - **Sketch editing.** Chamfers damaged the corner, circular patterns turned about another point, moves in 3D sketches
   ignored coordinates, and a conflicting relation stayed or cost an older one. Over-defining dimensions could open a
   dialog that blocked the server. `delete` could reach features outside the sketch. `insert_block` placed old versions
-  of changed files.
+  of changed files, and copies of a block with slanted lines came out turned to one of its lines.
 - **Holes.** `fit` was ignored for plain holes, and 'Ø4' or 'Ø5' could drill 0.4 or 47 mm; a hole is kept only in the
   size asked for (`diameter_mm`). Through holes keep `thread_depth`, `edit_feature` keeps the fit, and
   `cosmetic_thread=false` leaves the thread out.
 - **Features.** `edit_feature` changed nothing for a depth on a through-all cut or an angle on a two-distance chamfer.
   A negative plane offset was taken as 0, and `move_body` lost the shift when it also turned. `fillet` warns when a
   radius swallows the face beside it, and takes the start of an edge from its start vertex.
+- **Sizes of holes.** For a hole that ends at a face a new size from `edit_feature(size=...)` was accepted and the hole
+  stayed as it was; a blind tapped hole took the depths of the new size from the table (M6, 12 mm deep, became M10,
+  27.5 mm deep) without a word. It keeps its depths now, and a hole that no longer comes out gets a `warning`.
 - **Imports and direct editing.** `delete_faces` needed every face of a counterbore, or took the hole in the other lug
-  too; `move_faces` opened half of a split bore. STL and 3MF files came in without mass.
+  too; `move_faces` opened half of a split bore and could not offset a split cone. STL and 3MF files came in without mass.
 - **Surfaces and moulds.** `trim_surface` refused trims where the point to keep lies in the bounding boxes of both
   pieces. `fill_surface(knit=true)` failed on a skin that is still open and took in surfaces the patch does not meet.
   Shrinkage moved the base off the parting plane. `knit_surfaces` closed every gap up to 0.1 mm, whatever `tolerance`
   said.
 - **Sheet metal.** `edge_flange` reported flanges without material and made faulty bodies on edges that meet; `jog`
   failed on short landings; `forming_tool` ignored `flip`. `flat_pattern` gave too large a blank for tilted sheets and
-  left out all but the first body. A second `sheet_metal_base` changed the first sheet. `sketched_bend` and `jog` bent
+  left out all but the first body. A second `sheet_metal_base` changed the first sheet, and one made after the first was
+  deleted got its bend radius. `edge_flange` failed on edges of two sheets in one call. `sketched_bend` and `jog` bent
   with K-factor 0.5 instead of the sheet's, `midplane` and the `reverse` of `hem` did nothing, and
   `convert_to_sheet_metal` missed walls in sound trays.
 - **Gauge tables** by bend angle or in inches were misread; fractions (7/64) are read now, and gauges that cannot be
@@ -280,27 +294,32 @@ All notable changes to this project are documented here. The format follows
 - **Tolerance stacks.** With numbers only, `tolerance_stack` no longer needs SolidWorks. The worst case of a formula
   could be missed, model angles were read as mm, and symmetric tolerances counted on one side.
 - **Checks.** Masses, parts lists and body checks could miss hidden or lightweight items or cover only what was
-  selected. `bounding_box` was too large on curved parts. `list_edges` could give points beside the edge.
+  selected. `bounding_box` was too large on curved parts. `list_edges` could give points beside the edge,
+  or the end of an arc as its middle.
 - **Placing in drawings.** Views, tables, balloons and annotations could land on each other, on the title block or
   outside the border; they go to free space now, and a warning says what does not fit. Model dimensions, datums and
   frames are shown once, not in every view.
 - **Views.** `section_view` cut beside the part, `create_drawing` ignored a set scale, `projection='first'` did not
-  reach later views, `auxiliary_view` ignored `position`, and `broken_view` reported breaks that were not made.
+  reach later views, `auxiliary_view` ignored `position`, and `broken_view` reported breaks that were not made;
+  it says now which break is in the way. `breakout_section` accepted one that cut nothing.
 - **Drawing contents.** Dimensions, callouts and threads were missing in some sessions, and tolerances on Hole Wizard
-  callouts did not reach the sheet. In `view_dimensions` a mistyped fit class was accepted, `min` and `max` did not
-  work, and refused changes stayed half done.
+  callouts did not reach the sheet. In `view_dimensions` a mistyped fit class was accepted, a class that SolidWorks has
+  no limits for was printed with 0/0, `min` and `max` did not work, and refused changes stayed half done.
 - **Tables in drawings.** BOM and title block show the part number property instead of the file name. Tabulated tables
-  are in the drawing's unit and take the model of `view`. Unknown revision fields are refused.
+  are in the drawing's unit and take the model of `view`. Unknown revision fields are refused. A parts list from a
+  template with a hidden column could lose its file names although the parts had no part number.
 - **GD&T.** On inch parts frames held mm numbers (0.254 mm read 0.254 in), and `dimxpert` gave tolerances and some
   angles 25.4 times too large; it also deleted the old scheme before it had checked the datum faces. A frame with a
   datum not on the model came out empty, wrong modifiers were dropped, datum letters could be used twice, and drawings
-  lost one of two equal frames.
+  lost one of two equal frames. `document_settings` warns that the numbers in frames stay when the length unit changes.
 - **Exports.** Assemblies failed to export to STL, STEP files could hold wireframe or lack components without a word,
   and exports changed your SolidWorks options. `open_document` and `export` name missing files.
 - **Closing.** `close_document` reported changes as discarded although an open assembly kept the part loaded. A document
   opened through a mapped drive or a junction was not found by its path.
 - **Releases.** A release that failed left the revision stamped, and a retry added a second row; it is taken back now.
-  The first view's model was released whatever was active, and B after A1 was refused.
+  The first view's model was released whatever was active, and B after A1 was refused. In a revision block with columns
+  of your own the description or the name of the approver could go under the wrong one; what could be under several is
+  left empty now, and told.
 - **Properties and equations.** Date, Number and Yes/No properties could end up empty. `equations` flagged SW-Mass and
   custom properties as missing; it names the unit of its values. `set_dimensions` took pattern counts as mm, and
   `set_material` a `database` that does not exist.

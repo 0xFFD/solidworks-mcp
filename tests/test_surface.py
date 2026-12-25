@@ -4,6 +4,7 @@ import contextlib
 import math
 from types import SimpleNamespace as NS
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import geometry, registry

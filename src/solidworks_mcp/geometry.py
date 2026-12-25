@@ -272,17 +272,17 @@ def face_info(face: Any, index: int, xf: Placement | None = None) -> dict:
 
 
 def _edge_mid(edge: Any, curve: Any, u0: float, u1: float, start: list[float], end: list[float], line: bool) -> list[float]:
-    """A point halfway along the edge. The underlying curve can be parameterised against the edge's own
-    direction, so the curve's mid parameter may land off the edge; such a point is rejected."""
+    """A point halfway along the edge. The edge is asked before the curve under it, which counts its parameters another way: for
+    an arc it can answer with an end of the edge, or with a point off the edge. Neither is taken."""
     if line:
         return [(a + b) / 2 for a, b in zip(start, end)]
-    for evaluate in (lambda: curve.Evaluate2((u0 + u1) / 2, 0), lambda: edge.Evaluate2((u0 + u1) / 2, 0)):
+    for evaluate in (lambda: edge.Evaluate2((u0 + u1) / 2, 0), lambda: curve.Evaluate2((u0 + u1) / 2, 0)):
         try:
             p = list(evaluate())[:3]
         except Exception:
             continue
         q = edge.GetClosestPointOn(*p)
-        if q is not None and math.dist(p, list(q)[:3]) < 1e-8:
+        if q is not None and math.dist(p, list(q)[:3]) < 1e-8 and min(math.dist(p, start), math.dist(p, end)) > 1e-8:
             return p
     q = edge.GetClosestPointOn(*[(a + b) / 2 for a, b in zip(start, end)])
     return list(q)[:3] if q is not None else start

@@ -321,6 +321,14 @@ def test_relations_are_listed_and_removed(tmp_path):
     """Relations and dimensions are listed with what they hold and deleted one by one; edits say which ones they cost."""
 
     async def body(c: Session):
+        others = {8: b"", 3: b""}  # block files with a circle of this radius, made in another part
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Front")
+        for r in others:
+            await c.call("sketch", entities=[{"type": "circle", "center": [0, 10 * r], "radius": r}])
+            await c.call("modify_sketch", operations=[{"op": "block", "items": [f"seg@{r},{10 * r}"], "base": [0, 10 * r], "save_as": f"{r}.sldblk"}])
+            others[r] = (tmp_path / f"{r}.sldblk").read_bytes()
+        await c.call("close_document")
         await c.call("new_document", kind="part")
         try:
             async def edit(*ops):
@@ -359,23 +367,29 @@ def test_relations_are_listed_and_removed(tmp_path):
 
             # a saved block is replaced only when asked
             await c.call("sketch", entities=[{"type": "circle", "center": [0, 60], "radius": 4}])
-            block = {"op": "block", "items": ["seg@4,60"], "save_as": "hole.sldblk"}
+            block = {"op": "block", "items": ["seg@4,60"], "base": [0, 60], "save_as": "hole.sldblk"}
             await edit(block)
             saved = (tmp_path / "hole.sldblk").read_bytes()
             await c.call("sketch", entities=[{"type": "circle", "center": [0, 80], "radius": 6}])
-            block["items"] = ["seg@6,80"]
+            block |= {"items": ["seg@6,80"], "base": [0, 80]}
             assert "hole.sldblk" in await c.fails("modify_sketch", operations=[block])
             assert (tmp_path / "hole.sldblk").read_bytes() == saved
             await edit({**block, "overwrite": True})
             assert (tmp_path / "hole.sldblk").read_bytes() != saved
 
-            # what is placed from a file is what the file holds
-            await c.call("start_sketch", on="plane:Front")
+            # what is placed from a file is what the file holds: a block that this part saved there, whichever is in it now, or what the file brings
             place = {"op": "insert_block", "file": "hole.sldblk", "at": [200, 0]}
-            await edit(place)
-            await c.call("finish_sketch")
-            assert (await c.call("extrude", depth=5))["volume_mm3"] == pytest.approx(math.pi * 6**2 * 5)
-            (tmp_path / "hole.sldblk").write_bytes(saved)
+            volume = 0
+            for i, (r, content) in enumerate(((6, None), (4, saved), (8, others[8]), (4, saved))):
+                if content:
+                    (tmp_path / "hole.sldblk").write_bytes(content)
+                await c.call("start_sketch", on="plane:Front")
+                assert await edit({**place, "at": [200 + 30 * i, 0]}) == [{"op": "insert_block", "block": "hole.sldblk"}]
+                await c.call("finish_sketch")
+                volume += math.pi * r**2 * 5
+                assert (await c.call("extrude", depth=5))["volume_mm3"] == pytest.approx(volume)
+            # by now SolidWorks has read the file, and reads no other version of it into this part
+            (tmp_path / "hole.sldblk").write_bytes(others[3])
             await c.call("start_sketch", on="plane:Front")
             assert "hole.sldblk has changed since" in await c.fails("modify_sketch", operations=[place])
 

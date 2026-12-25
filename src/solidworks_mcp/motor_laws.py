@@ -17,8 +17,9 @@ from .errors import SwError
 from .shapes import formula
 
 LAWS = ("oscillate", "move", "table", "formula")
-# s between two positions of Basic Motion, whatever the frame rate; a solved pose is the mean of the law at this one and the last. Solved to
-# another time than before it can take much shorter steps, so this is the longest
+# s between two positions of Basic Motion, whatever the frame rate; a solved pose is the mean of the law at this one and the last. This is the
+# longest: a study shorter than a second, or one that is solved to several times, mostly takes much shorter steps. Where the law comes to rest a
+# part that is turned arrives with the next step; one on a linear motor stays where the last step that moved it left it
 STEP = 1 / 16
 _GRID = 1 / 32  # s between two points of a table given to SolidWorks
 _LONGEST = 150  # s of a study with a table
@@ -36,7 +37,10 @@ class Law:
 
     def around(self, t: float) -> tuple[float, float]:
         """The lowest and the highest pose that follows the law at a time: late by up to two steps, and 1 % of the travel off."""
-        near = [self.value(max(0.0, t - 2 * STEP * k / 16)) for k in range(17)]
+        near = [self.value(t)]
+        while self.unit == "mm" and t > 0 and abs(self.value(t) - near[0]) <= 1e-6 * self.travel:  # back to where it last moved
+            t -= STEP / 16
+        near += [self.value(max(0.0, t - 2 * STEP * k / 16)) for k in range(17)]
         slack = max(0.05, 0.01 * self.travel)
         return min(near) - slack, max(near) + slack
 

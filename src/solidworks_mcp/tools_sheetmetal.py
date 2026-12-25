@@ -22,7 +22,6 @@ from .tools_features import (
     LeftBehind,
     _along,
     _curve_pieces,
-    _discard,
     _dispatch_array,
     _free_ends,
     _last_feature,
@@ -145,16 +144,21 @@ def _is_plane(face: Any) -> bool:
     return bool(SW.cast(face.GetSurface(), "ISurface").IsPlane())
 
 
-def _take_back(doc: Any, before: set[str]) -> list[str]:
-    """Delete the features that are not named in `before`, newest first and one at a time (a joint delete misses some),
-    after closing an open sketch. Returns the names of those SolidWorks would not delete. The sketches a deleted feature
-    was built on come back into the tree: those made since then go next, the user's own stay."""
+def _ids(doc: Any) -> dict[int, str]:
+    """The names of the features by their ids, which stay when a feature gets another name."""
+    return {f.GetID(): f.Name for f in g.iter_features(doc)}
+
+
+def _take_back(doc: Any, before: dict[int, str]) -> list[str]:
+    """Delete the features that are not in `before` (_ids), newest first and one at a time (a joint delete misses some), after
+    closing an open sketch, and give the others back the names they had. Returns the names of those SolidWorks would not delete.
+    The sketches a deleted feature was built on come back into the tree: those made since then go next, the user's own stay."""
     if doc.SketchManager.ActiveSketch is not None:
         doc.SketchManager.InsertSketch(True)
     kept: list[str] = []
 
     def made() -> list[Any]:  # folders, sheet metal and flat pattern features come and go with the bodies
-        return [f for f in g.iter_features(doc) if f.Name not in before and f.Name not in kept
+        return [f for f in g.iter_features(doc) if f.GetID() not in before and f.Name not in kept
                 and not f.GetTypeName2().endswith("Folder") and f.GetTypeName2() not in ("SheetMetal", "FlatPattern")]
 
     while new := made():
@@ -164,6 +168,9 @@ def _take_back(doc: Any, before: set[str]) -> list[str]:
         doc.Extension.DeleteSelection2(0)
         if g.feature_by_name(doc, name) is not None:
             kept.append(name)
+    for f in g.iter_features(doc):
+        if before.get(f.GetID(), f.Name) != f.Name and not f.GetTypeName2().endswith("Folder"):
+            f.Name = before[f.GetID()]
     doc.ClearSelection2(True)
     return kept
 
@@ -171,7 +178,7 @@ def _take_back(doc: Any, before: set[str]) -> list[str]:
 @contextlib.contextmanager
 def _all_or_nothing(doc: Any) -> Iterator[None]:
     """Take back every feature made inside when it ends in an error, so that a failed call leaves the part as it was."""
-    before = {f.Name for f in g.iter_features(doc)}
+    before = _ids(doc)
     try:
         yield
     except Exception as e:
@@ -238,7 +245,8 @@ def sheet_metal_base(
     fm = doc.FeatureManager
     data = SW.cast(fm.CreateDefinition(C.swFmBaseFlange), "IBaseFlangeFeatureData")
     earlier = {f.Name for f in g.iter_features(doc) if f.GetTypeName2() == "SheetMetal"}
-    if earlier:  # else it changes the thickness of the bodies already there
+    # else it changes the thickness of the bodies already there, or takes the bend radius of a sheet that was deleted: the part keeps that in its folder
+    if earlier or fm.GetSheetMetalFolder() is not None:
         data.OverrideDefaultSheetMetalParameters = True
     data.Thickness = mm(thickness)
     data.BendRadius = mm(bend_radius)
@@ -258,7 +266,12 @@ def sheet_metal_base(
         if value is None and gauge_row and table.get("k_factor") is not None:
             value = "k_factor", table["k_factor"]
         # the part's default holds for all its bodies, so a further one gets a default of its own
-        own = _sheet_under(doc, SW.cast_all(SW.cast(f, "IFeature").GetFaces(), "IFace2")[0]) if earlier else None
+        sheet = _sheet_under(doc, SW.cast_all(SW.cast(f, "IFeature").GetFaces(), "IFace2")[0])
+        own = sheet if earlier else None
+        size = _sheet_size(sheet)
+        if own is None and max(abs(size[0] - thickness), abs(size[1] - bend_radius)) > 1e-4:
+            raise SwError(f"SolidWorks made the sheet {size[0]:g} mm thick with a bend radius of {size[1]:g} mm, not {thickness:g} and {bend_radius:g}: "
+                          "it keeps those of an earlier sheet of this part. Start a new part.")
         if value is not None and own is not None and own.Name in earlier and value != (now := _default_bends(doc, own)):
             raise SwError(f"The sketch joins a sheet that is there, whose bends take {_NAMES[now[0]]} {now[1]:g}, not {_NAMES[value[0]]} {value[1]:g}. "
                           "Leave the value out, and give single bends theirs with edge_flange.")
@@ -783,7 +796,7 @@ def _swept_flange(doc: Any, refs: list[Any], length: float, angle: float, positi
         plane.Select2(False, 0)
         doc.BlankRefGeom()  # hide the profile plane
         doc.ClearSelection2(True)
-        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+        out |= _flat_of(_body_with(g.feature_by_name(doc, out["feature"])))
     return out | {"flanges": 1, "method": "swept_flange",
                   "note": "Along the arcs the blank is as wide as the bent section is long; that the metal stretches or shrinks there when it is formed is left out, so allow for trimming."}
 
@@ -1392,7 +1405,8 @@ def _skins(body: Any, thickness: float) -> list[Any]:
             prm = list(surf.CylinderParams)
             bent.append((f, prm[:3], _unit(prm[3:6]), prm[6]))
     slack = 1e-7 + 1e-4 * thickness
-    near = lambda a, b: all(a[i] < b[i + 3] + thickness and b[i] < a[i + 3] + thickness for i in range(3))
+    reach = thickness + slack  # the two sides of a wall lie just a thickness apart, and rounding must not decide that
+    near = lambda a, b: all(a[i] < b[i + 3] + reach and b[i] < a[i + 3] + reach for i in range(3))
     behind = lambda n, a, b: _dot([p - q for p, q in zip(_on(a), _on(b))], n)
     out = [f for f, n, box in flat if any(_dot(n, m) < -0.9999 and near(box, other) and abs(behind(n, f, h) - thickness) < slack for h, m, other in flat)]
     for f, p, axis, r in bent:
@@ -1538,8 +1552,9 @@ def convert_to_sheet_metal(
 def _free_corners(body: Any, thickness: float, walls: list[Any]) -> list[dict]:
     """The sharp outside corners of a sheet's outline: the middle of the edge through the thickness, by how many degrees the
     outline turns there, and the two sides it lies between, each with its length. `walls`: only the corners of these faces. Metres."""
-    sides_of = [(f, _unit(list(f.Normal))) for f in _skins(body, thickness) if _is_plane(f)]
-    touches = lambda f, p: math.dist(list(f.GetClosestPointOn(*p))[:3], p) < 1e-7
+    skins = [(f, _is_plane(f)) for f in _skins(body, thickness)]
+    sides_of = [(f, _unit(list(f.Normal))) for f, flat in skins if flat]
+    touches = lambda f, p, off=1e-7: math.dist(list(f.GetClosestPointOn(*p))[:3], p) < off
     out = []
     for e in SW.cast_all(body.GetEdges(), "IEdge"):
         if e.GetStartVertex() is None or not SW.cast(e.GetCurve(), "ICurve").IsLine():
@@ -1557,7 +1572,8 @@ def _free_corners(body: Any, thickness: float, walls: list[Any]) -> list[dict]:
         if turn < 1:
             continue
         step = _unit([x - y for x, y in zip(n1, n2)])
-        if touches(sheet[0], [p + 2e-5 * s for p, s in zip(a, step)]):  # there is sheet beside both sides: the corner of a notch or a cut-out
+        # there is sheet beside its sides: the corner of a notch or a cut-out, or one between two bends, whose round faces are 1e-6 m off the straight step
+        if any(touches(f, [p + way * s for p, s in zip(a, step)], 1e-7 if flat else 1e-6) for way in (2e-5, -2e-5) for f, flat in skins):
             continue
         if walls and not any(touches(w, p) for w in walls for p in (a, b)):
             continue
@@ -1599,7 +1615,7 @@ def _break_corners(doc: Any, body: Any, walls: list[Any], size: float, chamfered
         gone, expected = was - out["volume_mm3"], area * 1e6 * t
         if "rebuild" in out or abs(gone - expected) > 0.01 * expected + 0.001:
             raise SwError(f"SolidWorks broke the corners differently from what was asked ({gone:.3f} mm3 less where {expected:.3f} was expected); give a smaller size, or the walls with faces=.")
-        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+        out |= _flat_of(_body_with(g.feature_by_name(doc, out["feature"])))
     out |= {"corners": len(fit), "removed_mm3": round(gone, 3)}
     if left := [c for c in found if c not in fit]:
         out["left_sharp"] = [[round(to_mm(x), 3) + 0.0 for x in c["at"]] for c in left[:20]]
@@ -1630,11 +1646,9 @@ def _relieve_corners(doc: Any, body: Any, diameter: float) -> dict:
     C = SW.C
     name, was = body.Name, _volume(doc)
     held = _round_walls(doc, name)
-
-    def attempt(width: float) -> tuple[dict, int, list[float]]:
+    with _all_or_nothing(doc):
         data = SW.cast(doc.FeatureManager.CreateDefinition(C.swFmCornerRelief), "ICornerReliefFeatureData")
-        sheets = [b for b in g.bodies(doc) if b.IsSheetMetal()]  # a feature that was taken out again can leave the body with another name
-        scope = next((b for b in sheets if b.Name == name or len(sheets) == 1), None)
+        scope = next((b for b in g.bodies(doc) if b.Name == name), None)
         if not data.Initialize(C.swCornerReliefBendType_TwoBend) or data.SetBodyScope(scope) != C.swCornerReliefError_None:
             raise SwError(f"SolidWorks takes no corner reliefs on {name}.")
         code, corners = data.CollectAllCorners(C.swCornerCircularRelief)  # an error code, 0 for success
@@ -1644,29 +1658,20 @@ def _relieve_corners(doc: Any, body: Any, diameter: float) -> dict:
             c.ReliefType = C.swCornerCircularRelief
             c.RatioToThickness = False
             c.CenterOnBendLines = True
-            c.SlotWidth = mm(width)
-        out = result(doc, doc.FeatureManager.CreateFeature(data), "corner relief", "Try another diameter.")
-        made = SW.cast_all(g.feature_by_name(doc, out["feature"]).GetFaces() or [], "IFace2")
-        radii = _round_walls(doc, SW.cast(made[0].GetBody(), "IBody2").Name if made else name)
+            c.SlotWidth = mm(diameter / 2)  # of a round relief this is the radius (measured)
+        out = result(doc, doc.FeatureManager.CreateFeature(data), "corner relief", "The hole has to reach past both bends where they meet: give a larger diameter.")
+        corners, radii = len(corners), _round_walls(doc, _body_with(g.feature_by_name(doc, out["feature"])).Name)
         for r in held:  # the walls that were round before
             if (k := next((k for k, x in enumerate(radii) if abs(x - r) < 1e-3), None)) is not None:
                 radii.pop(k)
-        return out, len(corners), radii
-
-    right = lambda radii, r: sum(abs(x - r) < 1e-3 for x in radii)
-    with _all_or_nothing(doc):
-        out, corners, radii = attempt(diameter)
-        if not right(radii, diameter / 2) and right(radii, diameter):  # its width was the radius after all
-            _discard(doc, g.feature_by_name(doc, out["feature"]))
-            out, corners, radii = attempt(diameter / 2)
-        if right(radii, diameter / 2) < corners:
+        if sum(abs(r - diameter / 2) < 1e-3 for r in radii) < corners:
             raise SwError(f"SolidWorks did not make {corners} round reliefs of {diameter:g} mm" + (f", but of {', '.join(f'{2 * r:.3f}' for r in sorted(set(radii))[:5])} mm" if radii else "") + ".")
         if "rebuild" in out or not out["volume_mm3"] < was:
             raise SwError(f"The corner relief removes nothing ({out.get('rebuild', 'no change of volume')}).")
         if faults := _body_faults(doc):
             raise SwError(f"The body check finds {faults} faults after the corner relief; give another diameter.")
         gone = was - out["volume_mm3"]
-        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+        out |= _flat_of(_body_with(g.feature_by_name(doc, out["feature"])))
     return out | {"corners": corners, "removed_mm3": round(gone, 3)}
 
 
@@ -1825,13 +1830,18 @@ def _profile_bends(points: list[list[float]], thickness: float, radius: float, i
     return [abs(t) for t in turns]
 
 
-def _flat_of(feat: Any) -> dict:
-    """Blank size and number of bends of the body that a new feature is on; an error when the body no longer flattens."""
+def _flat_of(body: Any) -> dict:
+    """Blank size and number of bends of this body; an error when it no longer flattens."""
+    info = flat_pattern("info", body=body.Name if len(_flat_patterns(SW.active("part"))) > 1 else None)
+    return {k: info[k] for k in ("flat_size_mm", "bends")}
+
+
+def _body_with(feat: Any) -> Any:
+    """The body that a new feature is on."""
     faces = SW.cast_all(feat.GetFaces() or [], "IFace2")
     if not faces:
         raise SwError(f"SolidWorks made {feat.Name} without any material.")
-    info = flat_pattern("info", body=SW.cast(faces[0].GetBody(), "IBody2").Name if len(_flat_patterns(SW.active("part"))) > 1 else None)
-    return {k: info[k] for k in ("flat_size_mm", "bends")}
+    return SW.cast(faces[0].GetBody(), "IBody2")
 
 
 @tool(WRITES)
@@ -1893,7 +1903,7 @@ def miter_flange(
         if profile:
             if faults := _body_faults(doc):
                 raise SwError(f"The flange runs into itself or into another flange (the body check finds {faults} faults); draw a smaller profile.")
-            out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+            out |= _flat_of(_body_with(g.feature_by_name(doc, out["feature"])))
     out = _report(_warn_faults(doc, out, "miter flange"), values[0])
     for value in values[1:]:  # their K-factors differ only when the default is a deduction, which the warning tells
         out = _report(out, {"warning": value["warning"]} if "warning" in value else {})
@@ -1980,6 +1990,18 @@ def _past(body: Any, rims: list[tuple[list[float], float, float, bool]], thickne
     return [(_span(body, d)[1] - reach) / (thickness * share) for d, reach, share, _ in rims]
 
 
+def _outside_at_ends(body: Any, outlines: tuple[_Outline, ...], thickness: float) -> bool | None:
+    """Whether a wall's thickness (m) lies outside the profiles where they end, at the seam: one corner of the wall is on the end of the profile, the
+    next one is through the sheet from it. None when they do not all say the same, or no such corners are there."""
+    corners = [list(v.GetPoint())[:3] for v in SW.cast_all(body.GetVertices() or [], "IVertex")]
+    sides = set()
+    for outline in outlines:
+        for p, d, _ in outline.outer[:1] + outline.outer[-1:]:
+            if any(math.dist(p, q) < 1e-6 for q in corners):
+                sides |= {_dot([a - b for a, b in zip(q, p)], d) > 0 for q in corners if abs(math.dist(p, q) - thickness) < 1e-6}
+    return sides.pop() if len(sides) == 1 else None
+
+
 def _loft_profile(doc: Any, name: str) -> tuple[list[float], list[float], _Outline]:
     """(a point, the normal) of the plane of a sketch for lofted_bend, once it is sure that sheet can be bent along it, and its outline."""
     f = g.feature_by_name(doc, name)
@@ -2048,58 +2070,55 @@ def lofted_bend(
         raise SwError(f"{names[0]} and {names[1]} are on the same plane.")
     earlier = {f.Name for f in g.iter_features(doc) if f.GetTypeName2() == "SheetMetal"}
     others = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True)}
-    before = {f.Name for f in g.iter_features(doc)}
-    rims = _rims(one, two, apart)
-    # facets lie on the straight lines of a profile, but off its arcs, by more than the thickness when they are few: then only the comparison of both sides tells
-    sure = [r for r in rims if r[3] or method == "formed"]
-    seen = sure[::max(1, len(sure) // 24)] or rims
+    before = _ids(doc)
+    # facets lie on the straight lines of a profile, but off its arcs, by more than the thickness when they are few
+    rims = [r for r in _rims(one, two, apart) if r[3] or method == "formed"]
+    rims = rims[::max(1, len(rims) // 24)]
 
-    def make(way: int) -> tuple[dict, list[float]]:
+    def wall() -> Any:
+        """The body of the transition, which is a new one: SolidWorks does not say of a rolled cone which faces belong to the feature."""
+        if new := [b for b in g.bodies(doc, hidden=True) if b.Name not in others]:
+            return new[0]
+        raise SwError("It would join what is in the part already: make the transition in a part of its own.")
+
+    def make(way: int) -> tuple[dict, bool | None]:
+        """Build it with this direction for the thickness, and look whether that lies outside the profiles (None: they do not tell)."""
         doc.ClearSelection2(True)
         for name in names:
             g.select(doc, f"sketch:{name}", mark=1)
         f = doc.FeatureManager.InsertSheetMetalLoftedBend2(way, mm(thickness), method == "formed", mm(bend_radius or 0), True, C.swBendsPerTransitionSegment,
                                                             0.0, bends_per_corner or 3, 0.0, 0.0)
-        out = result(doc, f, "lofted bend", "The gaps of the two profiles must lie on the same side, and the walls between them must not cross.")
-        f = g.feature_by_name(doc, out["feature"])
+        out = result(doc, f, "lofted bend", "The gaps of the two profiles must lie on the same side, and the walls between them must not cross." + (
+            "" if method == "formed" else f" Bends with the thickness {side} the profiles need larger arcs, a smaller bend_radius or more bends_per_corner (up to 30)"
+                                          + (", or profiles drawn for the inside and outside=true." if not outside else ".")))
         if out["type"] != "LoftedBend" or "rebuild" in out:
             raise SwError(f"SolidWorks could not build the lofted bend properly ({out.get('rebuild', out['type'])}).")
-        return out, _past(SW.cast(SW.cast_all(f.GetFaces() or [], "IFace2")[0].GetBody(), "IBody2"), seen, mm(thickness))
+        body = wall()
+        past = _past(body, rims, mm(thickness))
+        if past and not (min(past) < 0.25 and max(past) > 0.5):  # else one profile bulges to where the other is hollow
+            return out, max(past) > 0.5
+        return out, None if past else _outside_at_ends(body, (one, two), mm(thickness))
 
-    def turn() -> None:
-        if left := _take_back(doc, before):
-            raise SwError(f"Could not remove {', '.join(left)} to put the thickness on the other side.")
-
-    way, side = (0, "outside") if outside else (1, "inside")
-    unsure = ""  # why the one that was built could not be compared with the other side
+    # its help says that 0 is the outside; for a formed one it is the inside (measured, whichever way the profiles were drawn)
+    side, way = "outside" if outside else "inside", int(outside == (method == "formed"))
     with _all_or_nothing(doc):
-        out, past = make(way)
-        if sure and min(past) < 0.25 and max(past) > 0.5:  # one profile bulges to where the other is hollow
-            seen = []
-        # what SolidWorks calls outside can be the inside of an open line, as with thin walls: it goes by the way the line was drawn
-        if seen and not (sure and (max(past) > 0.5) == outside):
-            turn()
+        out, found = make(way)
+        if found is not None and found != outside:
+            if left := _take_back(doc, before):
+                raise SwError(f"Could not remove {', '.join(left)} to put the thickness on the other side.")
             try:
                 out, other = make(1 - way)
             except LeftBehind:
                 raise
             except SwError as e:
-                if sure:
-                    raise SwError(f"{e} That was with the thickness on the other side, which SolidWorks takes here to put it {side} the profiles.") from e
-                other, unsure = past, f"with the thickness on the other side SolidWorks does not build it ({str(e).rstrip('.')})"
-            if abs(max(other) - max(past)) < 0.5:
-                if sure:
-                    raise SwError(f"SolidWorks puts the thickness on the same side of these profiles whichever it is told, and not {side} them. Draw both {thickness:g} mm "
-                                  f"{'larger' if outside else 'smaller'} all round and pass outside={str(not outside).lower()}.")
-                unsure = unsure or "it measures the same with the thickness on the other side"
-            if unsure or (max(other) > max(past)) != outside:
-                turn()
-                out, _ = make(way)
-        f = g.feature_by_name(doc, out["feature"])
+                raise SwError(f"{e} That was with the thickness on the other side, which SolidWorks takes here to put it {side} the profiles.") from e
+            if other != outside:
+                raise SwError(f"SolidWorks puts the thickness on the same side of these profiles whichever it is told, and not {side} them. Draw both {thickness:g} mm "
+                              f"{'larger' if outside else 'smaller'} all round and pass outside={str(not outside).lower()}.")
         now = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True)}
         if changed := [b for b, v in others.items() if abs(now.get(b, 0.0) - v) > 1e-6 * v]:
             raise SwError(f"It would change {', '.join(changed)}, which is in the part already: make the transition in a part of its own.")
-        sheet = _sheet_under(doc, SW.cast_all(f.GetFaces() or [], "IFace2")[0])
+        sheet = _sheet_of(doc, wall())
         if abs((t := _sheet_size(sheet)[0]) - thickness) > 1e-4:
             raise SwError(f"SolidWorks made it {t:g} mm thick, as the sheet that is in the part already; make the transition in a part of its own.")
         if k_factor:
@@ -2109,21 +2128,18 @@ def lofted_bend(
                 raise SwError(f"SolidWorks kept {_NAMES[got[0]]} {got[1]:g} instead of K-factor {k_factor:g}.")
         if faults := _body_faults(doc):
             raise SwError(f"The walls of the transition run into each other (the body check finds {faults} faults); draw the two shapes closer in size, or further apart.")
-        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+        out |= _flat_of(wall())
         if method == "bent" and not out["bends"]:
             raise SwError("SolidWorks made the transition without bends.")
         if (v := _volume(doc)) is not None:
             out["volume_mm3"] = v
     out.update(thickness=thickness, method=method)
     notes = []
-    if unsure:
-        notes.append(f"The bends cut the corners of these arcs, so only the other side to compare with shows where the thickness lies, and {unsure}. "
-                     f"Measure an end; if the thickness is not {side} the profiles, draw both {thickness:g} mm {'larger' if outside else 'smaller'} all round.")
-    elif seen:
+    if found is not None:
         out["thickness_side"] = side
     else:
-        notes.append("The profiles have no outside in common (straight or S-shaped lines, or bulges to different sides), so it was not checked on which side of them the "
-                     "thickness lies: look at it, and pass outside the other way round if it is wrong.")
+        notes.append("The profiles have no outside in common (straight or S-shaped lines, or bulges to different sides), or no corner of the wall was found at their ends, so it "
+                     "was not checked on which side of them the thickness lies: look at it, and pass outside the other way round if it is wrong.")
     if method == "formed":
         notes.append("The blank is how SolidWorks unrolls the shape; where the shape curves both ways that is an approximation, so check it on a first piece.")
     if notes:
@@ -2333,7 +2349,7 @@ def jog(
         sheet = SW.cast(g.resolve(doc, "face@{},{},{}".format(*fixed)).obj.GetBody(), "IBody2")
         return made, _landing_offset(SW.cast_all(sheet.GetFaces(), "IFace2"), n, face_pt, spots, rise / 2)
 
-    before = {f.Name for f in g.iter_features(doc)}
+    before = _ids(doc)
     d = flat_bend + (mm(offset) - least) / math.sin(slope)
     with _all_or_nothing(doc):
         for _ in range(4):

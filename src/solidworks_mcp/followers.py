@@ -125,6 +125,11 @@ class Track:
         q, way = piece.on(piece.back(p))
         return q, way if dot(way, s.way) >= 0 else [-c for c in way]
 
+    def behind(self, p: Vec, q: Vec, sense: int) -> bool:
+        """Whether q lies the other way along the path from p than `sense` says."""
+        n, far = len(self.samples), sense * (self.nearest(q) - self.nearest(p))
+        return ((far + n // 2) % n - n // 2 if self.closed else far) < 0
+
     def check_corners(self) -> None:
         for i, turn in self.joints:
             if turn > _CORNER:
@@ -244,9 +249,18 @@ def _mated(doc: Any, asm: Any, kind: int, made: list[str], *picks: Any) -> str:
     return made[-1]
 
 
-def _marked(doc: Any, seg: Any) -> Callable[[], None]:
+def _marked(doc: Any, seg: Any, sketch: str, at: Vec) -> Callable[[], None]:
+    """Selects a curve of a sketch at a point (m). Where the curve has several places for a corner, the solver goes by that point
+    and not by where the corner is, and only a selection by name keeps it: Select4 leaves out the point of its ISelectData, and
+    SetSelectionPoint2 changes nothing."""
     def pick() -> None:
-        data = SW.cast(SW.cast(doc.SelectionManager, "ISelectionMgr").CreateSelectData(), "ISelectData")
+        sel = SW.cast(doc.SelectionManager, "ISelectionMgr")
+        if doc.Extension.SelectByID2(f"{seg.GetName()}@{sketch}", "EXTSKETCHSEGMENT", *at, True, 1, None, 0):
+            n = sel.GetSelectedObjectCount2(-1)
+            if SW.app.IsSame(sel.GetSelectedObject6(n, -1), seg) == 1:
+                return
+            sel.DeSelect2(n, -1)
+        data = SW.cast(sel.CreateSelectData(), "ISelectData")
         data.Mark = 1
         seg.Select4(True, data)
 
@@ -271,6 +285,26 @@ def fitted(track: Track, sense: int, length: float, distance: Callable[[Vec], fl
     return worst
 
 
+def _carrier(doc: Any, owner: str) -> Any:
+    """What has to stand still for a path on a component: the sub-assembly for what is inside it, unless that is flexible."""
+    comp = g.find_component(doc, owner)
+    top = g.find_component(doc, comp.Name2.split("/")[0])
+    return comp if top.Solving == SW.C.swComponentFlexibleSolving else top
+
+
+def _held(doc: Any, comp: Any, made: list[str], carrier: Any) -> list[str]:
+    """What is to be said of mates that hold the follower, and of those that may let the component move whose path its curves
+    were made from (`carrier`)."""
+    limits, out = ta._within_limits(doc), []
+    if ways := limits.get(comp.Name2):
+        out.append(f"{comp.Name2} goes along the path only as far as {', '.join(ways)} lets it, and not at all where another mate holds it too.")
+    elif comp.GetConstrainedStatus() == SW.C.swFullyConstrained:
+        out.append(f"{comp.Name2} cannot move along the path: its other mates hold it ({', '.join(n for n in ta._held_by(doc, comp.Name2) if n not in made)}).")
+    if carrier is not None and (ways := limits.get(name := carrier.Name2)):
+        out.append(f"The path belongs to {name}, which {', '.join(ways)} may let move, and the curves made for the follower would stay behind: fix {name} (edit_component action='fix'), or draw the path in the assembly.")
+    return out
+
+
 def follow(doc: Any, asm: Any, refs: list[str], orientation: str, forward: str | None, up: str | None, reverse: bool, made: list[str]) -> dict[str, Any]:
     """The mates of path_orientation 'tangent' and 'two_point'. What is created is added to `made`."""
     C = SW.C
@@ -292,8 +326,9 @@ def follow(doc: Any, asm: Any, refs: list[str], orientation: str, forward: str |
     up_way = _up_plane(doc, up) if up else None
     path = refs[1].strip()
     pieces, segs, owner = path_pieces(doc, path)
-    if owner and not (carrier := g.find_component(doc, owner)).IsFixed() and carrier.GetConstrainedStatus() != C.swFullyConstrained:
-        raise SwError(f"{path} belongs to {owner}, which can move, and the curve that turns the follower would stay behind. Fix {owner} first (edit_component action='fix'), or draw the path in the assembly.")
+    carrier = _carrier(doc, owner) if owner else None
+    if carrier is not None and not carrier.IsFixed() and carrier.GetConstrainedStatus() != C.swFullyConstrained:
+        raise SwError(f"{path} belongs to {carrier.Name2}, which can move, and the curve that turns the follower would stay behind. Fix {carrier.Name2} first (edit_component action='fix'), or draw the path in the assembly.")
     track = Track(pieces)
     tangent = orientation == "tangent"
     if tangent:
@@ -306,6 +341,7 @@ def follow(doc: Any, asm: Any, refs: list[str], orientation: str, forward: str |
     sense = (1 if dot(now, track.samples[i].way) >= 0 else -1) * (-1 if reverse else 1)
     if tangent:
         p, way = track.samples[i].at, [sense * c for c in track.samples[i].way]
+        q = ahead(p, way, length)
     else:
         i, q = track.spot(i, sense, length)
         p = track.samples[i].at
@@ -328,28 +364,27 @@ def follow(doc: Any, asm: Any, refs: list[str], orientation: str, forward: str |
         own_up = max(axes, key=lambda v: math.hypot(*cross(v, own)) * math.hypot(*cross(place.direction(v), way)))
     turned = turned_to(own, way, own_up, up_way or place.direction(own_up))
     # the solver starts on the solution that is meant: from elsewhere it can turn the follower round
-    ta._placed_at(comp, turned, [p[k] - sum(a[j] * turned[j][k] for j in range(3)) for k in range(3)])
+    meant = [p[k] - sum(a[j] * turned[j][k] for j in range(3)) for k in range(3)]
+    ta._placed_at(comp, turned, meant)
 
     out: dict[str, Any] = {"mate": None, "type": "path", "path_orientation": orientation, "mates": [], "curves": []}
     fit = ahead_fit = 0.0
     if len(segs) > 1:  # one curve closely through the chain, as for the other path mates
-        curve, name = ta._spline_through(doc, [s.at for s in track.samples], made)
-        out["curves"].append(name)
+        curve, on = ta._spline_through(doc, [s.at for s in track.samples], made)
+        out["curves"].append(on)
         chain = SW.cast(curve.GetCurve(), "ICurve")
         fit = fitted(track, sense, 0.0, lambda p: math.dist(p, list(chain.GetClosestPointOn(*p))[:3]))
-        on_path: Any = _marked(doc, curve)
-    else:
-        on_path = _marked(doc, segs[0]) if segs else path
+    elif segs:
+        curve, on = segs[0], g.resolve(doc, path).obj.Name + (f"@{g.find_component(doc, owner).GetSelectByIDString()}" if owner else "")
+    path_at: Callable[[Vec], Any] = (lambda at: _marked(doc, curve, on, at)) if segs else lambda at: path
     if tangent:
-        curve, name = ta._spline_through(doc, ahead_curve(track, sense, length), made)
+        front, name = ta._spline_through(doc, ahead_curve(track, sense, length), made)
         out["curves"].append(name)
-        line = SW.cast(curve.GetCurve(), "ICurve")
+        line = SW.cast(front.GetCurve(), "ICurve")
         ahead_fit = fitted(track, sense, length, lambda p: math.dist(p, list(line.GetClosestPointOn(*p))[:3]))
-        on_ahead: Any = _marked(doc, curve)
-    else:
-        on_ahead = on_path
+    ahead_at = _marked(doc, front, name, q) if tangent else path_at(q)
     corners = [g.Ref(v, "vertex", what) for v, what in ((first, refs[0]), (second, forward))]
-    out["mates"] = [_mated(doc, asm, C.swMateCOINCIDENT, made, corners[0], on_path), _mated(doc, asm, C.swMateCOINCIDENT, made, corners[1], on_ahead)]
+    out["mates"] = [_mated(doc, asm, C.swMateCOINCIDENT, made, corners[0], path_at(p)), _mated(doc, asm, C.swMateCOINCIDENT, made, corners[1], ahead_at)]
     if lateral:
         out["mates"].append(_mated(doc, asm, C.swMatePERPENDICULAR, made, lateral[0], up))
     out["mate"] = out["mates"][0]
@@ -361,8 +396,15 @@ def follow(doc: Any, asm: Any, refs: list[str], orientation: str, forward: str |
     SW.rebuild(doc)
 
     # what came of it, measured on the source curves
-    place = g.Placement(comp)
-    v1, v2 = place.point(a), place.point(b)
+    for again in (True, False):
+        place = g.Placement(comp)
+        v1, v2 = place.point(a), place.point(b)
+        if tangent or not track.behind(v1, v2, sense):
+            break
+        if not again:
+            raise SwError("SolidWorks turned the follower round: its forward corner is on the path behind refs[0]. Nothing was kept. Move it about as it is to stand (edit_component) and try again.")
+        ta._placed_at(comp, turned, meant)  # both corners fit the path that way as well
+        SW.rebuild(doc)
     q, t = track.at(v1)
     beside, turn = math.dist(v1, q), between([y - x for x, y in zip(v1, v2)], [sense * c for c in t])
     if beside > fit + _OFF or (tangent and turn > _TURNED):
@@ -390,8 +432,7 @@ def follow(doc: Any, asm: Any, refs: list[str], orientation: str, forward: str |
     out["roll"] = "held" if up_way else "free"
     if not up_way:
         notes.append("It can still roll about its forward direction; up='plane:Top' (a plane whose normal is up) holds it.")
-    if comp.GetConstrainedStatus() == C.swFullyConstrained:
-        warnings.append(f"{comp.Name2} cannot move along the path: its other mates hold it ({', '.join(n for n in ta._held_by(doc, comp.Name2) if n not in made)}).")
+    warnings += _held(doc, comp, made, carrier if out["curves"] else None)
     notes.append(f"Move it in steps shorter than {to_mm(length) / 2:g} mm, half its forward length: after a longer jump SolidWorks can turn it round."
                  + (" The curves were made from the path as it is now and do not follow when it is changed: delete them with the mates, and add this mate again." if out["curves"] else ""))
     out["note"] = " ".join(notes)

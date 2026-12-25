@@ -10,6 +10,7 @@ import threading
 import types
 from pathlib import Path
 
+import guard
 import pytest
 import tomlkit
 
@@ -18,6 +19,31 @@ from solidworks_mcp.config import Settings
 from solidworks_mcp.dialogs import Dialog, Watch
 from solidworks_mcp.errors import SwError
 from solidworks_mcp.registry import DESTRUCTIVE, READ_ONLY, WRITES, App
+
+# ------------------------------------------------------------------------------------------ no SolidWorks in unit tests
+
+
+def test_no_unit_test_connects(tmp_path: Path):
+    """Not from another folder either, where conftest.py is not read, nor when the code under test puts up with errors."""
+    here = Path(__file__).parent
+    assert [p.name for p in here.glob("test_*.py") if "integration" not in p.name and "\nimport guard" not in p.read_text(encoding="utf-8")] == []
+    with pytest.raises(guard.Refused, match="tried to connect"), contextlib.suppress(Exception):
+        com.SW.app  # noqa: B018
+    (tmp_path / "test_scratch.py").write_text(f"""
+import contextlib, sys
+sys.path.insert(0, {str(here)!r})
+import win32com.client
+from test_doc import RevisionTable
+from solidworks_mcp import com
+win32com.client.GetActiveObject = win32com.client.Dispatch = lambda name: print("REACHED")  # were the guard to fail
+
+def test_it():
+    with contextlib.suppress(Exception):
+        com.SW.C
+""")
+    ran = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(tmp_path)], cwd=tmp_path, capture_output=True, text=True)
+    assert ran.returncode == 1 and "A unit test tried to connect to SolidWorks" in ran.stdout and "REACHED" not in ran.stdout, ran.stdout
+
 
 # ------------------------------------------------------------------------------------------ audit
 

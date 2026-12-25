@@ -4,6 +4,7 @@ import math
 import random
 from collections import Counter
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 from test_sketch import HALF, FakeArc, FakePoint, FakeSegment, fake  # noqa: F401 - fake is a fixture
 

@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import audit, geometry, tools_guide

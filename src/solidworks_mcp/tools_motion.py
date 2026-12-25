@@ -116,11 +116,13 @@ class Drive:
     about: Vec | None = None  # the axis it is turned about
     longest = 30.0  # a longer step is made in parts, as the solver can change to another solution of the mates in it
     astray: list[str] = []  # what did not come back together with parts inside a sub-assembly: it is not led on after that
+    ways: dict[str, bool] = {}  # which way round every limit angle counted at the start
 
     def __init__(self, doc: Any, value: float):
         self.doc = doc
         self.comps = {c.Name2: c for c in g.components(doc) if not g.is_suppressed(c)}
         self.errors = ta._broken_mates(doc)
+        self.ways = _limit_ways(doc)
         self.trail: list[tuple[float, dict[str, Pose], dict[str, tuple[float, float]]]] = [(value, self.poses(), {})]
         self.jumps: list[dict[str, Any]] = []
         self.failed = value  # the position it could not reach last
@@ -254,9 +256,26 @@ class Drive:
         return self.astray
 
     def home(self) -> list[str]:
-        """Back to the start; the names of the components that are not where they were."""
-        self.restore(self.trail[0][0])
-        return self.put(self.trail[0][1])
+        """Back to the start; the names of the components that are not where they were.
+
+        SolidWorks turns a limit angle round when it passes 0 deg, so that its value stays positive, and one that comes back to
+        exactly 0 stays turned: its limits then read mirrored, for the same travel. It is as it was again when it comes back from
+        the other side."""
+        value, poses, _ = self.trail[0]
+        self.restore(value)
+        off = self.put(poses)
+        for by in (1.0, -1.0):
+            if off or not self.mirrored():
+                break
+            for v in (value + by, value):
+                self.restore(v)
+                SW.rebuild(self.doc)
+            off = self.put(poses)
+        return off
+
+    def mirrored(self) -> list[str]:
+        """The limit angles that count the other way round than at the start."""
+        return [n for n, way in _limit_ways(self.doc).items() if way != self.ways.get(n, way)] if self.ways else []
 
     def edge(self, beyond: float) -> float:
         """How far it can go towards a position out of its reach. It is left there."""
@@ -304,6 +323,18 @@ class MateDrive(Drive):
         self.supplement: bool | None = None  # whether the two normals make 180 deg less the value: known once a position tells
         self.sense: tuple[Vec, float] | None = None
         self.checked = len(self.ends) == 2 and (self.limited or not self._off(self.start, self.trail[0][1]))
+
+    def check(self, values: list[float]) -> None:
+        """Refuse what SolidWorks does not take, or takes for something else, before anything moves."""
+        if self.unit == "mm" and not self.limited and min(values) < 0:
+            raise SwError(f"{self.name} is a distance mate, and SolidWorks takes no value below 0 for it. Drive by values from 0 up, or push a component (drive={{component, along, to}}).")
+        if self.unit == "deg" and self.limited and min(self.start, *values) < -1e-6:
+            raise SwError(f"SolidWorks ignores the sign of a limit angle and puts the parts where the positive value has them, so {self.name} cannot lead below 0 deg. Turn the part instead, which goes to both "
+                          f"limits: drive={{component: {' or '.join(map(repr, self.loose()))}, about: (its hinge face or axis), from, to}}, in deg about that axis from where it stands now ({self.start:g} deg of {self.name}).")
+
+    def loose(self) -> list[str]:
+        """The components that the mate ties and that are not fixed, a sub-assembly for what is inside it."""
+        return [n for n in dict.fromkeys(n.split("/")[0] for n in self.names if n) if not self.comps[n].IsFixed()]
 
     def shift_start(self, first: float) -> None:
         """The way from where an angle stands to the first position is the short one: 350 deg is 10 from 0, not 350."""
@@ -374,8 +405,14 @@ class MateDrive(Drive):
             raise SwError(f"SolidWorks did not take {value:g} {self.unit} for {self.dimension} (code {done}; 5: a frozen feature).")
         SW.rebuild(self.doc)
         if abs(self.dim.SystemValue - target) > 1e-9:
-            raise SwError(f"{self.dimension} went back to {self.dim.SystemValue / (1 if self.unit == 'mm' else rad(1)) * (1000 if self.unit == 'mm' else 1):g} {self.unit} "
-                          "by itself: an equation, a design table or a configuration drives it. Drive the mechanism by another mate.")
+            went = f"{self.dimension} went back to {(to_deg if self.unit == 'deg' else to_mm)(self.dim.SystemValue):g} {self.unit} by itself"
+            if not self.limited:
+                raise SwError(f"{went}: an equation, a design table or a configuration drives it. Drive the mechanism by another mate.")
+            others = {m for n in self.loose() for m in ta._held_by(self.doc, n)} - {self.name}
+            why = f"{went}: other mates hold its parts ({', '.join(sorted(others)) or 'those of their partners'}), and the value of a limit mate follows them. Drive by the mate that holds them, or, where that is a limit mate too, by the component itself"
+            if not self.steps():  # not where a travel ends: two limit mates on one slide hold each other, and it can move all the same
+                raise SwError(f"{why}.")
+            return why
         return ""
 
     def missed(self, value: float, poses: dict[str, Pose]) -> str:
@@ -385,6 +422,8 @@ class MateDrive(Drive):
             # an angle of 0 or 180 deg opens either way: go past it from a position that knows its way
             before = next((t for t in reversed(self.trail) if min(_fold(t[0]), 180 - _fold(t[0])) > 1 and abs(t[0] - value) < 90), None)
             why = f"SolidWorks turns {self.name} back at {180 * round(value / 180):g} deg instead of on"
+            if self.limited:
+                return f"{why}, as the value of a limit angle does not take it past that; turn the component itself (drive={{component, about, to}})"
             if before is None:
                 return f"{why}; it can go on from a position more than 1 deg before that, so begin the travel there"
             self.restore(before[0])
@@ -450,12 +489,16 @@ class DragDrive(Drive):
         if "/" in full:
             raise SwError(f"{full} is inside a sub-assembly: drive the sub-assembly, or open it and drive the component there.")
         if g.is_suppressed(comp) or comp.IsFixed():
-            raise SwError(f"{full} is {'suppressed' if g.is_suppressed(comp) else 'fixed'} and cannot be moved; name the part that moves (list_mates: can_move).")
+            raise SwError(f"{full} is {'suppressed' if g.is_suppressed(comp) else 'fixed'} and cannot be moved; name the part that moves (list_mates: can_move, within_limits).")
+        self.held = ""  # why it cannot be moved at all, unless a limit mate gives way
+        self.tried = False  # whether a mate was there to lead it, so that a refusal shows that it is held
         if comp.GetConstrainedStatus() == SW.C.swFullyConstrained:
-            held = [ta._mate_row(f) for f in g.mates(doc)]
-            lead = [r["name"] for r, _ in held if r["type"].removeprefix("limit_") in ("distance", "angle") and "suppressed" not in r]
-            raise SwError(f"{full} is held in every direction by its mates ({', '.join(ta._held_by(doc, full))}). "
-                          + (f"Drive the mechanism by a mate instead: {', '.join(lead)}." if lead else "Suppress the mate that stops the motion you mean (feature_action)."))
+            rows = [r for r, _ in map(ta._mate_row, g.mates(doc)) if "suppressed" not in r]
+            lead = [r["name"] for r in rows if r["type"] in ("distance", "angle")]
+            self.held = (f"{full} is held in every direction by its mates ({', '.join(ta._held_by(doc, full))}). "
+                         + (f"Drive the mechanism by a mate instead: {', '.join(lead)}." if lead else "Suppress the mate that stops the motion you mean (feature_action)."))
+            if not any(r["type"].startswith("limit_") for r in rows):  # with one SolidWorks says so of what can still move
+                raise SwError(self.held)
         self.name = full
         self.dim: Any = None  # of the mate that leads it, where one does
         self.added: list[str] = []
@@ -492,7 +535,7 @@ class DragDrive(Drive):
             b = f"plane:{new[0]}"
             far = list(SW.cast(SW.cast(planes()[new[0]].GetSpecificFeature2(), "IRefPlane").Transform, "IMathTransform").ArrayData)[9:12]
             tries = [(flip, abs(at - to_mm(_dot(far, v)))) for flip in (False, True)]
-        why = ""
+        self.tried, why = True, ""
         for flip, size in tries:
             try:
                 name = ta.add_mate(type="angle" if turn else "distance", refs=[a, b], flip=flip, **{"angle" if turn else "distance": size})["mate"]
@@ -509,6 +552,10 @@ class DragDrive(Drive):
             self._take_out([name])
             self.put(start)
         return why
+
+    def advice(self) -> str:
+        kind, where = ("an angle", "along the axis, well away from 0 and 180 deg to each other") if self.unit == "deg" else ("a distance", "square to the direction")
+        return f"add {kind} mate on it (two flat faces or planes {where}), drive={{mate, to}}, and delete the mate afterwards."
 
     def _take_out(self, names: list[str]) -> list[str]:
         """Delete what was added to lead the component; the names of what SolidWorks keeps."""
@@ -532,6 +579,7 @@ class DragDrive(Drive):
         if self.dim is not None:
             self.restore(0.0)
             SW.rebuild(self.doc)  # with the mate still there: a limit mate keeps the value that the last rebuild gave it
+            super().home()
         self.dim, kept = None, self._take_out(self.added)
         return super().home() + kept
 
@@ -595,6 +643,12 @@ def _planes(doc: Any, component: str = "") -> list[tuple[str, Vec]]:
     """The three default planes of the assembly or of a component, with their normals in the assembly."""
     refs = [f"plane:{component}/{w}" if component else f"plane:{w}" for w in ("Front", "Top", "Right")]
     return [(r, _line_of(doc, r)[1]) for r in refs]
+
+
+def _limit_ways(doc: Any) -> dict[str, bool]:
+    """Whether each limit angle mate is flipped."""
+    limits = {f.Name: SW.try_cast(f.GetSpecificFeature2(), "IMate2") for f in g.mates(doc) if "Limit" in f.GetTypeName2()}
+    return {n: bool(m.Flipped) for n, m in limits.items() if m is not None and m.Type == SW.C.swMateANGLE}
 
 
 class Tie(NamedTuple):
@@ -885,7 +939,7 @@ def _worst(rows: list[dict], what: str) -> dict[tuple[str, ...], dict]:
 def motion_range(
     drive: Annotated[dict[str, Any], Field(description=(
         "What moves the mechanism, and how far. By the value of a distance or angle mate (list_mates): {mate: 'Angle1', from: 0, to: 350, "
-        "steps: 36}. Or by turning a component that is still free to move, from where it stands: {component: 'Crank-1', about: "
+        "steps: 36}, a limit angle only from 0 up. Or by turning a component that is still free to move, from where it stands: {component: 'Crank-1', about: "
         "'face@Pin-1/5,0,2' (a round face, round or straight edge, or axis), to: 360, steps: 72}; or by pushing one: {component: 'Slide-1', "
         "along: 'x' (or an edge, axis, flat face), to: 40}. Degrees or mm; from defaults to where it stands (0 for a component), steps to 12; "
         "or values: [0, 5, 10] instead of from, to and steps."))],
@@ -921,8 +975,7 @@ def motion_range(
         mv = DragDrive(doc, str(drive["component"]), line, "deg" if drive.get("about") else "mm")
     values = _positions(drive, mv.at)
     if isinstance(mv, MateDrive):
-        if mv.unit == "mm" and not mv.limited and min(values) < 0:
-            raise SwError(f"{mv.name} is a distance mate, and SolidWorks takes no value below 0 for it. Drive by values from 0 up, or push a component (drive={{component, along, to}}).")
+        mv.check(values)
         mv.shift_start(values[0])
     if mv.unit == "mm":  # led in parts of the whole way
         mv.longest = max(abs(b - a) for a in (mv.at, *values) for b in values) / 12 or math.inf
@@ -950,6 +1003,8 @@ def motion_range(
     try:
         if tied or limits:
             unled = mv.lead_by_mate(max(map(abs, values)))
+            if unled and mv.held:
+                raise SwError(mv.held if mv.tried else f"SolidWorks calls {mv.name} fully constrained, as it does where a limit mate leaves some way, and no mate could lead it to find out ({unled}): {mv.advice()}")
         rows, stops, left_out = sweep(mv, values, look)
         nearest = []
         for i, p in enumerate(pairs):
@@ -1039,8 +1094,10 @@ def motion_range(
             said.append(f"Both components of {g.some(names)} moved, which other mates can do as well: check that they moved in its ratio.")
         if limits and stops:
             said.append(f"SolidWorks takes a component that was dragged back to the value of its limit mate, so with {g.some(limits)} blocked_at can say that it does not move at all.")
-        warnings.append(f"{' '.join(said)} No mate could lead {mv.name} instead ({unled}): add {'an angle' if mv.unit == 'deg' else 'a distance'} mate on it, drive={{mate, to}}, and delete the mate afterwards.")
+        warnings.append(f"{' '.join(said)} No mate could lead {mv.name} instead ({unled}): {mv.advice()}")
     out["returned_to_start"] = not left
+    if turned := mv.mirrored():
+        notes.append(f"{g.some(turned)} passed 0 deg, and SolidWorks counts it the other way round since: its limits read mirrored in list_mates, for the same travel.")
     if left:
         warnings.append(_not_back(left, mv))
     if notes:

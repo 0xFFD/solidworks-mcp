@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 import pywintypes
 
@@ -70,7 +71,7 @@ class Tree:
             return None
         name = self.names[-1 - i]
         kind = name.split("#")[1] if "#" in name else "Boss"
-        return SimpleNamespace(Name=name, GetTypeName2=lambda: kind, Select2=lambda *a: setattr(self, "picked", name))
+        return SimpleNamespace(Name=name, GetID=lambda: name, GetTypeName2=lambda: kind, Select2=lambda *a: setattr(self, "picked", name))
 
     def GetFeatureCount(self):
         return len(self.names)
@@ -410,7 +411,8 @@ def edit_f1(fake, monkeypatch):
     """Edits a feature F1 with the given type, definition and number of faces."""
     def run(kind, data, faces=0, **args):
         fake(Tree("Box"))
-        feat = SimpleNamespace(Name="F1", GetTypeName2=lambda: kind, GetDefinition=lambda: data, ModifyDefinition=lambda *a: True, GetFaceCount=lambda: faces)
+        feat = SimpleNamespace(Name="F1", GetTypeName2=lambda: kind, GetDefinition=lambda: data, ModifyDefinition=lambda *a: True, GetFaceCount=lambda: faces,
+                               GetFaces=lambda: [SimpleNamespace(GetSurface=lambda s=s: s) for s in getattr(data, "surfaces", list)()])
         seed = SimpleNamespace(GetFaceCount=lambda: 1)
         monkeypatch.setattr(geometry, "feature_by_name", lambda doc, name: feat if name == "F1" else seed)
         monkeypatch.setattr(tf, "result", lambda *a: {"feature": "F1"})
@@ -622,13 +624,63 @@ def test_a_hole_is_asked_for_the_depth_it_never_had(edit_f1, monkeypatch):
     assert edit_f1("HoleWzd", drilled("swEndCondThroughAll"), end="blind", depth=6)["changed"] == ["end", "depth"]
     assert edit_f1("HoleWzd", drilled("swEndCondBlind"), end="blind")["changed"] == ["end"]
     assert edit_f1("HoleWzd", drilled("swEndCondBlind"), size="1/4", standard="ansi_inch", fastener="clearance")["changed"] == ["size"]
-    through_one = drilled("swEndCondUpToSurface")  # a new size out of the table may come with the end of the table
     ends_at = ["inner face"]
-    through_one.GetEndConditionReference = lambda: (ends_at[-1], 2)
-    through_one.SetEndConditionReference = ends_at.append
-    through_one.ChangeStandard = lambda *a: ends_at.append(None) or setattr(through_one, "EndCondition", "swEndCondThroughAll") or True
-    assert edit_f1("HoleWzd", through_one, size="M8", standard="iso", fastener="clearance")["changed"] == ["size"]
-    assert (through_one.EndCondition, ends_at[-1]) == ("swEndCondUpToSurface", "inner face")
+    for end in ("swEndCondUpToSurface", "swEndCondUpToNext"):
+        through_one = drilled(end)
+
+        def change(standard, table, size, hole=through_one):
+            ends_at.append(None)
+            if hole.EndCondition == "swEndCondThroughAll":  # with another end SolidWorks says yes as well, and leaves the size
+                hole.HoleDiameter = float(size[1:]) / 1000
+            return True
+
+        through_one.GetEndConditionReference = lambda: (ends_at[-1], 2)
+        through_one.SetEndConditionReference = ends_at.append
+        through_one.ChangeStandard = change
+        assert edit_f1("HoleWzd", through_one, size="Ø8", standard="iso", fastener="drill")["changed"] == ["size"]
+        assert (through_one.EndCondition, through_one.HoleDiameter) == (end, 0.008)
+        assert ends_at.pop() == ("inner face" if end == "swEndCondUpToSurface" else None)
+        ends_at.append("inner face")
+
+
+@pytest.mark.parametrize("tip", [math.radians(118), 0.0])
+def test_a_blind_hole_that_came_out_of_the_body_is_to_do_so_still(edit_f1, monkeypatch, tip):
+    """A tapped M6 through the curved wall of a tube, 5.22 deep: a drill of 8.5 has to go 5.62 to come out all round."""
+    monkeypatch.setattr(tf, "_used", lambda data, names: [n for n in names if n in ("HoleDepth", "HoleDiameter")])
+    monkeypatch.setattr(tf, "_hole_table", lambda data, standard, fastener: (1, 2, "iso", "tapped"))
+    kind = lambda name: SimpleNamespace(**{f"Is{k}": (lambda k=k: k == name) for k in ("Plane", "Cylinder", "Cone")}, ConeParams=[0.0] * 7 + [math.radians(59)])  # noqa: E731
+
+    def drilled(needs=5.62, end="swEndCondBlind"):
+        data = Definition(EndCondition=end, GetEndConditionReference=lambda: ("face", 2), SetEndConditionReference=lambda face: None, ThreadEndCondition=0, ThreadDepth=0.0052098, HoleDepth=0.00522, HoleDiameter=0.005, DrillAngle=tip, HoleFit=-1)
+        data.ChangeStandard = lambda *a: vars(data).update(HoleDiameter=0.0085, HoleDepth=0.0275, ThreadDepth=0.02) or True  # a thread comes with depths of its own
+        # SolidWorks shows the cone of the drill where some of it is left
+        data.surfaces = lambda: [kind("Cylinder")] + [kind("Cone" if tip else "Plane")] * (2 * (1000 * (data.HoleDepth if end == "swEndCondBlind" else 0.00522) < (needs if data.HoleDiameter > 0.005 else needs - 0.4)))
+        return data
+
+    monkeypatch.setattr(Constants, "swEndThreadTypeBLIND", 0, raising=False)
+    for end in ("swEndCondBlind", "swEndCondUpToSurface"):  # at a face it is an inside corner that the wider one meets
+        data = drilled(end=end)
+        assert "F1 came out of the body before and does not any more, or not all round" in edit_f1("HoleWzd", data, size="M10")["warning"]
+        assert data.ThreadDepth == pytest.approx(0.0052098)
+    out = edit_f1("HoleWzd", drilled(), size="M10", depth=5.7)
+    assert "warning" not in out and out["note"] == "The thread stays 5.21 mm deep; thread_depth takes it further."
+    out = edit_f1("HoleWzd", drilled(), size="M10", depth=5.7, thread_depth=5.7)
+    assert "warning" not in out and "note" not in out
+    assert "warning" not in edit_f1("HoleWzd", drilled(needs=9), size="M10")  # it never came out
+
+
+@pytest.mark.parametrize("end, tip, before, after, args", [
+    ("swEndCondBlind", 118, [("Cone", 0.022)], [("Cone", 0.0115)] * 2, {"depth": 18.5}),
+    ("swEndCondThroughAll", 0, [], [("Plane", 0.0)], {"size": "M5"}),
+])
+def test_a_hole_with_more_faces_but_no_more_bottoms_is_not_warned_about(edit_f1, monkeypatch, end, tip, before, after, args):
+    """Made deeper into a bore across, which cuts its cone in two; and a counterbore through all of a plate, thinner than its head was."""
+    monkeypatch.setattr(tf, "_used", lambda data, names: [n for n in names if n in ("HoleDepth", "HoleDiameter")])
+    monkeypatch.setattr(tf, "_hole_table", lambda data, standard, fastener: (1, 2, "iso", "socket_head"))
+    data = Definition(EndCondition=end, ThreadEndCondition=-1, HoleDepth=0.008, HoleDiameter=0.0055, DrillAngle=math.radians(tip), HoleFit=-1, ChangeStandard=lambda *a: True)
+    faces = iter([before, after])
+    data.surfaces = lambda: [SimpleNamespace(IsPlane=lambda k=k: k == "Plane", IsCone=lambda k=k: k == "Cone", ConeParams=(0.0, y, *[0.0] * 5, math.radians(59))) for k, y in next(faces)]
+    assert "warning" not in edit_f1("HoleWzd", data, **args)
 
 
 def test_an_edited_fillet_warns_like_a_new_one(edit_f1, monkeypatch):
@@ -866,6 +918,9 @@ def test_an_edge_is_measured_from_its_start_vertex(fake):
         assert tf._along(edge, 25) == pytest.approx([-0.015, 0.02, 0])
     for arc in (Arc(0, 90, lambda u: u), Arc(-90, 0, lambda u: -u, against=True), Arc(-90, 0, lambda u: u + 90, against=True)):
         assert tf._along(arc, 25) == pytest.approx([0.01 * math.cos(math.pi / 8), 0.01 * math.sin(math.pi / 8), 0])
+        curve = SimpleNamespace(Evaluate2=lambda u, n: [0.01, 0.0, 0.0, 0.0])  # it can answer with an end of the edge
+        half = [0.01 * math.sqrt(0.5), 0.01 * math.sqrt(0.5), 0]
+        assert geometry._edge_mid(arc, curve, *((p := arc.GetCurveParams3()).UMinValue, p.UMaxValue), p.StartPoint, p.EndPoint, False) == pytest.approx(half)
     ring = SimpleNamespace(GetStartVertex=lambda: None)
     assert geometry.edge_ends(ring, SimpleNamespace(StartPoint=(1, 2, 3), EndPoint=(1, 2, 3))) == ([1, 2, 3], [1, 2, 3])
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -571,13 +572,12 @@ def test_callouts_of_holes_with_grooves_and_gaps(tmp_path: Path):
             async def shown():
                 return {r["name"]: r for r in (await c.call("view_dimensions", view=top))["dimensions"]}
 
-            # behind two numbers SolidWorks would not find the depth of the chamfered one again
+            # behind the 1 of a note SolidWorks does not find the 10.00 of the chamfered one again, and its depth stays the old one
             around = {"prefix": "4X ", "suffix": " TYP", "above": "NOTE 1", "below": "BOTH SIDES"}
             await c.call("view_dimensions", view=top, text={sunk_one: around, plain: around})
             texts = await shown()
             assert texts[sunk_one]["text"] == f"NOTE 1\n4X Ø10.00↧20.00 TYP{sunk}\nBOTH SIDES" and texts[plain]["text"] == "NOTE 1\n4X Ø10.00↧20.00 TYP\nBOTH SIDES"
-            assert "'NOTE 1 4X'" in texts[sunk_one]["warning"] and "warning" not in texts[plain]
-            assert "warning" not in next(r for r in (await c.call("view_dimensions", view=top, text={sunk_one: {"above": "NOTE"}}))["dimensions"] if r["name"] == sunk_one)
+            assert "takes the 1 in front for 10.00" in texts[sunk_one]["warning"] and "warning" not in texts[plain]
             assert "is the chamfer" in await c.fails("view_dimensions", view=top, tolerance={sunk_one: {"type": "fit_with_tolerance", "hole": "H7"}})
 
             async def deepen(depth):
@@ -588,25 +588,75 @@ def test_callouts_of_holes_with_grooves_and_gaps(tmp_path: Path):
 
             await deepen(24)
             texts = await shown()
-            assert texts[sunk_one]["text"] == f"NOTE\n4X Ø10.00↧24.00 TYP{sunk}\nBOTH SIDES" and texts[plain]["text"] == "NOTE 1\n4X Ø10.00↧24.00 TYP\nBOTH SIDES"
+            assert texts[sunk_one]["text"] == f"NOTE 1\n4X Ø10.00↧20.00 TYP{sunk}\nBOTH SIDES" and texts[plain]["text"] == "NOTE 1\n4X Ø10.00↧24.00 TYP\nBOTH SIDES"
+            advised = ast.literal_eval(re.search(r"text=(\{.*\}\})", texts[sunk_one]["warning"])[1].replace("<depth now>", "24.00"))
+            await c.call("view_dimensions", view=top, text=advised)
+            for depth in (24, 22):  # with the present depth it follows again
+                await deepen(depth)
+                texts = await shown()
+                assert texts[sunk_one]["text"] == f"4X Ø10.00↧{depth}.00 TYP{sunk}\nNOTE 1\nBOTH SIDES" and "warning" not in texts[sunk_one], texts
+            await c.call("view_dimensions", view=top, text={sunk_one: {"above": "NOTE 1"}})
+            released = await c.call("view_dimensions", view=top, text={sunk_one: {"above": ""}})
+            assert "is the old one" in next(r for r in released["dimensions"] if r["name"] == sunk_one)["warning"]
             # TYP alone, which SolidWorks would drop with the next change of the depth
             await c.call("view_dimensions", view=top, text={n: {**dict.fromkeys(around, ""), "suffix": " TYP"} for n in (sunk_one, plain)})
-            await deepen(22)
-            texts = await shown()
-            assert texts[sunk_one]["text"] == f"Ø10.00↧22.00 TYP{sunk}" and texts[plain]["text"] == "Ø10.00↧22.00 TYP"
-            await c.call("view_dimensions", view=top, text={n: {"suffix": ""} for n in (sunk_one, plain)})
             await deepen(24)
             texts = await shown()
-            assert texts[sunk_one]["text"] == "Ø10.00↧24.00" + sunk and texts[plain]["text"] == "Ø10.00↧24.00"
+            assert texts[sunk_one]["text"] == f"Ø10.00↧24.00 TYP{sunk}" and texts[plain]["text"] == "Ø10.00↧24.00 TYP"
+            await c.call("view_dimensions", view=top, text={n: {"suffix": ""} for n in (sunk_one, plain)})
+            await deepen(22)
+            texts = await shown()
+            assert texts[sunk_one]["text"] == "Ø10.00↧22.00" + sunk and texts[plain]["text"] == "Ø10.00↧22.00"
             # a fit goes on the diameter of a hole that was cut, and drawing_check finds the depth in its callout
             fitted = await c.call("view_dimensions", view=top, tolerance={plain: {"type": "fit_with_tolerance", "hole": "H7"}})
             row = next(r for r in fitted["dimensions"] if r["name"] == plain)
-            assert row["tolerance"]["plus"] == 0.015 and row["tolerance"]["minus"] == 0 and "0.015" in row["text"] and "↧24.00" in row["text"], row
+            assert row["tolerance"]["plus"] == 0.015 and row["tolerance"]["minus"] == 0 and "0.015" in row["text"] and "↧22.00" in row["text"], row
             by = {r["dimension"].split("@")[1]: r["given_by"] for r in (await c.call("drawing_check"))["by_reference"]}
             assert set(depths) <= set(by)
         finally:
             await c.call("close_document")
             await c.call("close_document", name="grooves.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_callouts_of_stepped_and_relieved_holes(tmp_path: Path):
+    """Of a hole that goes on through the floor of a wider one SolidWorks writes the thickness of the part as its depth, and THRU of a
+    seat with a ring groove or a relief. On the sheet each has its own depth or THRU, whichever edge or face is given."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [250, 60]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=40)
+        through, ring, relief = {"end": "through_all"}, {"depth": 1.1, "start_offset": 3}, {"depth": 2, "start_offset": 18}
+        for x, *cuts in ((25, (20, {"depth": 20}), (21, ring), (15, through)), (65, (18, {"depth": 8}), (10, through)), (105, (20, {"depth": 20}), (21, relief), (15, through)),
+                         (145, (20, {"depth": 10}), (20, {"depth": 10, "start_offset": 30}), (15, through)), (185, (10, {"depth": 20}), (11, relief)), (225, (30, {"depth": 15, "start_offset": 10}), (10, {"depth": 10}))):
+            for d, how in cuts:
+                await c.call("start_sketch", on="face@2,40,-2")
+                await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [x, 40, -30], "diameter": d}])
+                await c.call("finish_sketch")
+                await c.call("extrude", cut=True, **how)
+        for x, r, y in ((25, 10, 40), (65, 9, 40), (105, 10, 40), (145, 10, 40), (145, 10, 0)):
+            await c.call("chamfer", distance=0.7, edges=[f"edge@{x + r},{y},-30"])
+        await c.call("save_document", path="steps.sldprt")
+        try:
+            top = (await c.call("create_drawing", sheet="A2", annotations=False, isometric=False, scale="1:1"))["views"][1]["name"]
+            made, seat, blind = {}, "\n⌵Ø21.40 X 90°", "The hole is blind, though SolidWorks wrote THRU"
+            for refs, text, *notes in ((("edge@35.7,40,-30", "face@35,30,-30", "face@33.7,20,-30"), "Ø20.00↧20.00" + seat, blind, "Behind it is a hole of Ø15.00"), (("face@32.5,10,-30",), "Ø15.00 THRU"),
+                                       (("edge@74.7,40,-30", "face@74,35,-30", "face@72,32,-30"), "Ø10.00 THRU\n⌴Ø18.00↧8.00", "wrote the depth 39.30 for Ø10.00; THRU", "depth 7.30 for Ø18.00"),
+                                       (("edge@115.7,40,-30", "face@115,30,-30", "face@115.5,21,-30"), "Ø20.00↧20.00" + seat, blind), (("edge@155.7,40,-30", "face@155,35,-30"), "Ø15.00 THRU\nØ20.00↧10.00" + seat),
+                                       (("edge@190,40,-30", "face@190,30,-30"), "Ø10.00↧20.00", blind), (("edge@230,40,-30", "face@230,35,-30"), "Ø10.00 THRU", "opens into a wider space that ends 25.00")):
+                for ref in refs:
+                    out = await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout")
+                    assert out["text"] == text and all(n in out["note"] for n in notes) and bool(notes) == ("note" in out), (ref, out)
+                    made[out["dimension"]] = text
+            await c.call("rebuild", force=True)  # with which SolidWorks writes several lines above a chamfer anew
+            assert {r["name"]: r["text"] for r in (await c.call("view_dimensions", view=top))["dimensions"]} == made
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="steps.SLDPRT")
 
     run(tmp_path, body)
 
@@ -697,6 +747,7 @@ def test_holes_called_out_and_marked(tmp_path: Path):
         await circle("face@42,30,-30", [30, 30, -30], 10, cut=True, end="through_all")
         await circle("face@50,20,-5", [80, 20, -30], 6, cut=True, depth=10)
         await circle("face@100,10,-30", [100, 10, -50], 8, cut=True, depth=20)
+        await circle("face@50,20,-5", [60, 20, -50], 12, cut=True, end="through_all_both")
         await c.call("add_datum", face="face@50,20,-5", label="A")
         await c.call("add_datum", face="face@0,10,-30", label="B")
         views = (await c.call("annotation_views"))["views"]
@@ -711,7 +762,9 @@ def test_holes_called_out_and_marked(tmp_path: Path):
                 assert (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"] == "Ø6.00↧10.00", ref
             for ref in ("face@42,30,-30", "edge@35,30,-30", "face@35,15,-30", "edge@35,0,-30"):  # SolidWorks calls it 30 deep from below
                 assert (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"] == "Ø10.00 THRU", ref
-            assert solidworks(lambda SW: sum(bool(SW.cast(d, "IDisplayDimension").IsHoleCallout()) for d in drawing_view(SW, top).GetDisplayDimensions() or [])) == 8
+            for ref in ("edge@66,20,-50", "face@66,10,-50", "edge@66,0,-50"):  # the rim where the cut starts is no circle to SolidWorks
+                assert (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"] == "Ø12.00 THRU", ref
+            assert solidworks(lambda SW: sum(bool(SW.cast(d, "IDisplayDimension").IsHoleCallout()) for d in drawing_view(SW, top).GetDisplayDimensions() or [])) == 11
             assert (await c.call("drawing_dimension", view=right, refs=["face@90,14,-50"], kind="hole_callout"))["text"] == "Ø8.00↧20.00"
             for ref in ("edge@45,30,-30", "face@45,25,-30"):
                 assert "not a hole" in await c.fails("drawing_dimension", view=top, refs=[ref], kind="hole_callout")

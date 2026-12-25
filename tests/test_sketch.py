@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import shapes
@@ -310,7 +311,7 @@ class FakeSegment(FakePoint):
         self.picked = False
 
     def GetType(self):
-        return {"line": FakeSW.C.swSketchLINE, "circle": FakeSW.C.swSketchARC}[self.kind]
+        return {"line": FakeSW.C.swSketchLINE, "circle": FakeSW.C.swSketchARC, "text": FakeSW.C.swSketchTEXT}[self.kind]
 
     def GetStartPoint2(self):
         return self.pts[0]
@@ -325,6 +326,9 @@ class FakeSegment(FakePoint):
 
     def IsCircle(self):
         return True
+
+    def GetLength(self):
+        return 2 * math.pi * self.radius
 
 
 class FakeArc(FakeSegment):
@@ -1244,15 +1248,29 @@ def test_all_operations_are_looked_at_before_the_first_is_done(fake):
 class FakeBlock(Thing):
     """A block definition and its feature in one object; it has no `Definition`, as an instance would."""
 
+    kind, center, turned = "circle", (0, 0), 0.0
+
     def __init__(self, name, file="", content=b""):
         super().__init__(name)
-        self.FileName, self.content, self.LinkToFile, self.placed = file, content, False, 0
+        self.FileName, self.content, self.LinkToFile, self.placed, self.radius = file, content, False, 0, 0.004
 
     def GetInstanceCount(self):
         return self.placed
 
+    def GetInstances(self):
+        c, s = math.cos(self.turned), math.sin(self.turned)
+        return [SimpleNamespace(BlockToSketchTransform=SimpleNamespace(ArrayData=[c, s, 0, -s, c, 0, 0, 0, 1, 0, 0, 0, 1]))]
+
+    def GetSketch(self):
+        sk = FakeSketch()
+        if self.kind == "point":
+            sk.points.append(FakePoint(0, *self.center))
+        else:
+            sk._new(self.kind, self.center, radius=self.radius)
+        return sk
+
     def Save(self, file):
-        self.FileName = file
+        """As in SolidWorks the definition does not learn where it was saved."""
         Path(file).write_bytes(self.content)
         return True
 
@@ -1279,7 +1297,7 @@ def blocks(fake, monkeypatch, tmp_path):
     sk.GetPathName, sk.GetTitle = lambda: "", lambda: "Part1"
     sk.GetSketchBlockDefinitions = lambda: defs
     sk.InsertSketchBlockInstance = place
-    sk.MakeSketchBlockFromFile = lambda at, file, linked, *a: make(Path(file).stem, file, Path(file).read_bytes())
+    sk.MakeSketchBlockFromFile = lambda at, file, linked, *a: make(Path(file).stem, file, Path(file).read_bytes())  # which it does once per file
     sk.MakeSketchBlockFromSelected = lambda at: make(f"Block{len(defs) + 1}", "", b"made here")
     ts.SW.GetMathUtility = lambda: type("Math", (), {"CreatePoint": staticmethod(lambda p: p)})
     ts.sketch([{"type": "circle", "center": [0, 0], "radius": 4}])
@@ -1302,6 +1320,62 @@ def test_a_block_file_that_changed_is_not_placed_in_its_old_form(blocks):
     # a block saved over the file is what the file holds now
     ts.modify_sketch([{"op": "block", "items": ["seg:0"], "save_as": "hole.sldblk", "overwrite": True}, go])
     assert [d.placed for d in defs] == [3, 2]
+
+
+def test_a_block_saved_here_is_placed_as_long_as_it_is_what_the_file_holds(blocks, monkeypatch):
+    ts, sk, defs, folder = blocks
+    file, go = folder / "hole.sldblk", {"op": "insert_block", "file": "hole.sldblk", "at": [10, 0]}
+    save = {"op": "block", "items": ["seg:0"], "save_as": "hole.sldblk", "overwrite": True}
+
+    def placed(*ops):
+        """How often each block is in the sketch after these operations and the insertion; those read from the file by their content."""
+        ts.modify_sketch([*ops, go])
+        return [(d.content.decode() if d.FileName else d.Name, d.placed) for d in defs]
+
+    def afresh():
+        defs.clear()
+        ts._BLOCK_FILES.clear()
+        ts.modify_sketch([save])
+
+    assert placed(save) == [("Block1", 2)]
+    file.write_bytes(b"6 mm")  # by another program: SolidWorks has not read it in this document
+    assert placed() == [("Block1", 2), ("6 mm", 1)]
+    file.write_bytes(b"made here")  # the older version comes back, and is that block
+    assert placed() == [("Block1", 3), ("6 mm", 1)]
+    file.write_bytes(b"8 mm")
+    with pytest.raises(SwError, match="hole.sldblk has changed since this document took it in"):
+        ts.modify_sketch([go])
+    # the part is closed without saving, and a new block gets the name of the one that was saved
+    afresh()
+    defs.clear()
+    assert placed({"op": "block", "items": ["seg:0"]}) == [("Block1", 1), ("made here", 1)]
+    # it is made in SolidWorks itself, or the block is edited there
+    for kind, change in (("circle", {"radius": 0.005}), ("point", {"center": (0.001, 0)})):
+        monkeypatch.setattr(FakeBlock, "kind", kind)
+        afresh()
+        vars(defs[0]).update(change)
+        assert placed() == [("Block1", 1), ("made here", 1)]
+    # a text can be another one without a sign of it
+    monkeypatch.setattr(FakeBlock, "kind", "text")
+    afresh()
+    assert placed() == [("Block1", 1), ("made here", 1)]
+    # SolidWorks links only what it reads from the file
+    afresh()
+    ts.modify_sketch([{**go, "linked": True}])
+    assert [bool(d.FileName) for d in defs] == [False, True]
+
+
+def test_copies_of_a_block_are_turned_as_its_items_are(blocks, monkeypatch):
+    """SolidWorks lays the axes of a block along one of its lines, here at 7.6 degrees, and counts the angle of an instance from them."""
+    ts, sk, defs, folder = blocks
+    angles, put = [], sk.InsertSketchBlockInstance
+    sk.InsertSketchBlockInstance = lambda d, at, scale, angle: angles.append(round(math.degrees(angle), 6)) or put(d)
+    go = {"op": "block", "items": ["seg:0"], "copies": [[20, 0], [40, 0]], "angle": 30, "save_as": "a.sldblk"}
+    assert "note" not in ts.modify_sketch([go])["done"][0] and angles == [30, 30]
+    monkeypatch.setattr(FakeBlock, "turned", math.radians(-7.594643))
+    done = ts.modify_sketch([{**go, "save_as": "b.sldblk"}])["done"][0]
+    assert angles[2:] == [22.405357, 22.405357] and "insert_block needs angle=-7.594643 to place it like this" in done["note"]
+    assert "note" not in ts.modify_sketch([{**go, "save_as": None}])["done"][0]
 
 
 def test_a_block_in_the_document_is_linked_when_asked(blocks):

@@ -2381,9 +2381,9 @@ def _check_op(op: dict, is3d: bool) -> None:
         raise SwError("pattern takes spacing:[dx, dy] (rows) or center:[x, y] (round a circle), not both.")
 
 
-# for each block taken from a file or saved to one, by document and name: the file and its content then. The definition
-# itself knows only the path.
-_BLOCK_FILES: dict[tuple[str, str], tuple[str, str]] = {}
+# for each block taken from a file or saved to one, by document and name: the file and its content then, and of one that was
+# saved what is in it as well. The definition itself knows only the path it was read from, and nothing of one it was saved to.
+_BLOCK_FILES: dict[tuple[str, str], tuple] = {}
 
 
 def _block_key(doc: Any, defn: Any) -> tuple[str, str]:
@@ -2395,14 +2395,27 @@ def _stamp(path: Any) -> tuple[str, str]:
     return str(path).lower(), hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _block_from(doc: Any, path: Any) -> tuple[Any, str]:
+def _drawn(defn: Any) -> tuple:
+    """The lines and points of a block, to know whether it is still the one that was saved: it can be edited, or be another one of
+    that name. A text is not told apart, so a block with one is never the same: its file is read again."""
+    sk = SW.cast(defn.GetSketch(), "ISketch")
+    points = sorted([round(to_mm(v), 4) for v in _xyz(p)] for p in _points(sk))
+    return *_signature(sk), points, round(to_mm(sum(math.nan if s.GetType() == SW.C.swSketchTEXT else s.GetLength() for s in _segments(sk))), 4)
+
+
+def _block_from(doc: Any, path: Any, linked: bool) -> tuple[Any, str]:
     """The definition a document already has of a block file, and what to say about it; None when the file is still to be read.
-    SolidWorks reads a file once per document, and places that first version ever after."""
-    was = [(d, _BLOCK_FILES.get(_block_key(doc, d))) for d in SW.cast_all(doc.SketchManager.GetSketchBlockDefinitions() or [], "ISketchBlockDefinition")
-           if (d.FileName or "").lower() == str(path).lower()]
+    SolidWorks reads a file once per document, and places that first version ever after. A block that was saved to the file here
+    is what it holds, too, but SolidWorks does not link it."""
+    was, now = [], _stamp(path)
+    for d in SW.cast_all(doc.SketchManager.GetSketchBlockDefinitions() or [], "ISketchBlockDefinition"):
+        file, stamp = (d.FileName or "").lower(), _BLOCK_FILES.get(_block_key(doc, d))
+        if file == now[0]:
+            was.append((d, stamp and stamp[:2]))
+        elif not file and not linked and stamp and stamp[:2] == now and stamp[2:] == _drawn(d):
+            return d, ""
     if not was:
         return None, ""
-    now = _stamp(path)
     for d, stamp in was:
         if stamp == now:
             return d, ""
@@ -2473,7 +2486,7 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
         where = mu.CreatePoint(_doubles([mm(c) for c in at]))
         scale, ang = float(op.get("scale", 1.0)), math.radians(float(op.get("angle", 0)))
         # a block file already in the document is placed again from its definition (a second load fails)
-        defn, note = _block_from(doc, path)
+        defn, note = _block_from(doc, path, bool(op.get("linked")))
         if defn is not None:
             if op.get("linked") is not None and bool(defn.LinkToFile) != bool(op["linked"]):
                 defn.LinkToFile = bool(op["linked"])
@@ -2552,17 +2565,23 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
             raise SwError("SolidWorks could not make a block of those items.")
         defn = SW.cast(defn, "ISketchBlockDefinition")
         key = _block_key(doc, defn)
+        _BLOCK_FILES.pop(key, None)  # of one that had this name before
         stays = lambda n: f" The items are a block now{' (' + key[1] + ')' if key[1] else ''}, with {n} of {len(copies)} copies placed; that stays in the sketch."  # noqa: E731
+        # SolidWorks lays the block's own axes along one of its lines and counts the angle of an instance from those, but gives 0 for this first one
+        own = SW.cast(SW.cast_all(defn.GetInstances(), "ISketchBlockInstance")[0].BlockToSketchTransform, "IMathTransform").ArrayData
+        turned = math.atan2(own[1], own[0])
         for k, at in enumerate(copies):
-            if sm.InsertSketchBlockInstance(defn, mu.CreatePoint(_doubles([mm(c) for c in at])), 1.0, ang) is None:
+            if sm.InsertSketchBlockInstance(defn, mu.CreatePoint(_doubles([mm(c) for c in at])), 1.0, ang + turned) is None:
                 raise SwError(f"SolidWorks could not place a block instance at {at[:2]}.{stays(k)}")
         out["block"] = key[1] or None
         out["instances"] = defn.GetInstanceCount()
         if target is not None:
             if not defn.Save(str(target)) or not target.exists():
                 raise SwError(f"SolidWorks could not save the block to {target}.{stays(len(copies))}")
-            _BLOCK_FILES[key] = _stamp(target)
+            _BLOCK_FILES[key] = (*_stamp(target), *_drawn(defn))
             out["saved"] = str(target)
+            if abs(turned) > 1e-7:
+                out["note"] = f"SolidWorks saves a block along one of its own lines, not as it is turned here: insert_block needs angle={math.degrees(turned):.6f} to place it like this."
     elif kind == "rotate":
         c = [mm(v) for v in _where(op, "center", is3d, [0, 0, 0])]
         axis = _where(op, "axis", True, [0, 0, 1]) if is3d else [0.0, 0.0, 1.0]
@@ -2704,7 +2723,7 @@ def modify_sketch(
         "{op:'fillet', items:['pt@x,y'], radius}, {op:'chamfer', items:['pt@x,y'], distance}, "
         "{op:'block', items, base:[x, y], copies:[[x, y], ...], angle, save_as:'name.sldblk', overwrite} (make a sketch block and place copies "
         "with their base point at each point, rotated by angle; optionally save it as a block file, over an existing one only with overwrite:true), "
-        "{op:'insert_block', file:'name.sldblk', at:[x, y], angle, scale, linked} (place a saved block; a document reads each file once), "
+        "{op:'insert_block', file:'name.sldblk', at:[x, y], angle, scale, linked} (place a saved block; angle counts from the block's own axes, which SolidWorks lays along one of its lines; a document reads each file once), "
         "{op:'spline_tangent', items:['seg@x,y'], at:[x, y] (a fit point), angle (deg from sketch x), weight (at the ends of the spline: how long the curve keeps to the tangent; SolidWorks' own is about 0.1, above 0.5 it bulges)}, "
         "{op:'picture', file, at:[x, y] (lower-left), width (mm)} (a reference image to trace, e.g. a legacy drawing), {op:'set_point', items:['pt@x,y'], to:[x, y]} (put a point at exact coordinates; a spline fit point reshapes the spline "
         "through it), {op:'spline_insert', items:['seg@x,y'], at:[x, y]} (add a fit point on a spline), "

@@ -59,13 +59,19 @@ def list_components() -> dict:
     """Components of the active assembly with file, configuration (left out for 'Default'), position, rotation_deg (turns
     about the assembly's X, then Y, then Z axis, left out when not turned), fixed/suppressed/lightweight/hidden state and mate
     status: constrained is 'fully' when the mates leave a component no movement, 'under' when it can still move, 'over' when
-    they contradict each other. Components of a sub-assembly are placed by it and have none. file_missing marks one that
-    SolidWorks left out because it did not find its file."""
+    they contradict each other. limit_mates beside 'fully' names mates that may still let it travel between their limits.
+    Components of a sub-assembly are placed by it and have none. file_missing marks one that SolidWorks left out because it did
+    not find its file."""
     doc = SW.active("assembly")
     exploded = bool(doc.IsExploded())
     rows = [_component_row(c, exploded) for c in g.components(doc)]
     out: dict[str, Any] = {"assembly": doc.GetTitle(), "components": rows}
     notes = []
+    if within := _within_limits(doc):
+        for r in rows:
+            if r["name"] in within:
+                r["limit_mates"] = within[r["name"]]
+        notes.append(f"limit_mates: {_WITHIN}")
     if exploded:
         out["exploded"] = True
         notes.append("origin_mm is where a component is shown in the exploded view, and assembled_mm where its mates hold it; "
@@ -132,6 +138,18 @@ def _ties(tied: set[str], name: str) -> bool:
     return any(g.belongs(n, [name]) for n in tied)
 
 
+_WITHIN = ("SolidWorks calls these components fully constrained, but the limit mates named let them travel between their limits, with what is "
+           "fastened to them, unless another mate holds them too: motion_range shows how far.")
+
+
+def _within_limits(doc: Any) -> dict[str, list[str]]:
+    """The limit mates of each component that SolidWorks calls fully constrained: it says so where a limit mate leaves some way as
+    well as where another mate holds the component besides."""
+    limits = [(f.Name, _mate_row(f)[1]) for f in g.mates(doc) if "Limit" in f.GetTypeName2() and not f.IsSuppressed()]
+    held = [c.Name2 for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsFixed() and c.GetConstrainedStatus() == SW.C.swFullyConstrained] if limits else []
+    return {n: names for n in held if (names := [m for m, tied in limits if _ties(tied, n)])}
+
+
 @tool(READ_ONLY)
 def list_mates(
     component: Annotated[str | None, Field(description="Only the mates that hold this component, e.g. 'Bracket-1'; default all.")] = None,
@@ -139,7 +157,8 @@ def list_mates(
     """Mates of the active assembly: name (for feature_action), type, the components it ties and what of each (face, plane,
     axis ...; 'assembly' for its own planes and sketches), value in mm or degrees with the dimension that drives it (for
     set_dimensions), the limits of a limit mate, alignment, and the error of a mate that is broken or contradicts others.
-    can_move names the components that the mates still leave free. The mates inside a sub-assembly are listed with that open."""
+    can_move names the components that the mates still leave free, within_limits those that limit mates may let travel. The
+    mates inside a sub-assembly are listed with that open."""
     doc = SW.active("assembly")
     name = g.find_component(doc, component.removeprefix("comp:").strip()).Name2 if component else None
     rows = [row for row, tied in map(_mate_row, g.mates(doc)) if name is None or _ties(tied, name)]
@@ -148,6 +167,8 @@ def list_mates(
         out["in_error"] = broken
     top = [c for c in g.components(doc) if "/" not in c.Name2 and not g.is_suppressed(c) and not c.IsFixed()]
     out["can_move"] = sorted(c.Name2 for c in top if c.GetConstrainedStatus() == SW.C.swUnderConstrained and name in (None, c.Name2))
+    if within := {n: m for n, m in _within_limits(doc).items() if name in (None, n)}:
+        out["within_limits"], out["note"] = within, f"within_limits: {_WITHIN}"
     return out
 
 
@@ -328,8 +349,12 @@ def _advanced_mate(doc, asm, type: str, refs: list[str], distance: float | None,
             data = SW.cast(asm.CreateMateData(C.swMateDISTANCE), "IDistanceMateFeatureData")
             data.Distance, data.MinimumDistance, data.MaximumDistance = mm(_start_value(distance, minimum, maximum, "distance")), mm(minimum), mm(maximum)
         else:
+            start = _start_value(angle, minimum, maximum, "angle")
+            if start < 0:
+                raise SwError("SolidWorks makes no limit angle that starts below 0 deg. An angle opens to the side where the part stands now, and with flip to the other one, so for the same range give "
+                              f"flip={str(not flip).lower()}, angle={-start:g}, minimum={-maximum + 0.0:g}, maximum={-minimum + 0.0:g}.")
             data = SW.cast(asm.CreateMateData(C.swMateANGLE), "IAngleMateFeatureData")
-            data.Angle, data.MinimumAngle, data.MaximumAngle = rad(_start_value(angle, minimum, maximum, "angle")), rad(minimum), rad(maximum)
+            data.Angle, data.MinimumAngle, data.MaximumAngle = rad(start), rad(minimum), rad(maximum)
         data.IsAdvancedMate = True
         data.FlipDimension = flip
         data.MateAlignment = getattr(C, ALIGN[alignment])
@@ -634,7 +659,7 @@ def add_mate(
     angle: Annotated[float | None, Field(description="Angle in degrees (needed by angle mates; for limit_angle where it starts, default 0 or the limit nearest to it).")] = None,
     alignment: Annotated[Literal["aligned", "anti_aligned", "closest"], Field(description=(
         "Whether the normals or axes point the same way or against each other; closest takes what is nearer. Width, gear, rack_pinion, universal_joint, lock and path mates have none."))] = "closest",
-    flip: Annotated[bool, Field(description="Flip the dimension side (distance/angle mates; a slot at distance or percent counts from its other end) or reverse a gear, rack or screw.")] = False,
+    flip: Annotated[bool, Field(description="Flip the dimension side (distance/angle mates; an angle opens to the side where the part stands before, flipped to the other one; a slot at distance or percent counts from its other end) or reverse a gear, rack or screw.")] = False,
     minimum: Annotated[float | None, Field(description="limit_distance (mm) / limit_angle (deg): lower limit.")] = None,
     maximum: Annotated[float | None, Field(description="limit_distance (mm) / limit_angle (deg): upper limit.")] = None,
     plane: Annotated[str | None, Field(description="symmetric: the symmetry plane, e.g. 'plane:Right' or 'plane:Comp-1/Right'.")] = None,
@@ -731,8 +756,42 @@ def _move(doc: Any, comps: list[Any], position: list[float] | None, offset: list
                               "Move its partners with it, or change the mate: its value with set_dimensions, or suppress it with feature_action.")
 
 
-def _replace(doc: Any, comps: list[Any], path: str | None, configuration: str | None, all_instances: bool) -> list[Any]:
-    """Another file in the place of components; returns the components that hold it now."""
+def _anew(doc: Any, old: Any, path: Path, configuration: str | None) -> tuple[Any, list[str]]:
+    """Another component of a file in the place of one; returns it and the mates that went with the old one."""
+    (rows, origin), fixed, name, number = _pose(old), bool(old.IsFixed()), old.Name2, old.GetID()
+    held = _held_by(doc, name)
+    new = g.find_component(doc, insert_component(path=str(path), configuration=configuration)["component"])
+    _placed_at(new, rows, origin)
+    _set_fixed(doc, new, fixed)
+    doc.ClearSelection2(True)
+    old.Select4(False, None, False)
+    doc.Extension.DeleteSelection2(SW.C.swDelete_Absorbed)
+    doc.ClearSelection2(True)
+    if any(c.GetID() == number for c in g.components(doc) if "/" not in c.Name2):
+        raise SwError(f"{new.Name2} stands where {name} was to be replaced, but SolidWorks did not delete {name}: delete one of the two with feature_action.")
+    return new, [n for n in held if g.feature_by_name(doc, n) is None]
+
+
+@contextlib.contextmanager
+def _awake(doc: Any, ids: set[int]) -> Iterator[None]:
+    """Suppressed components loaded while their file is exchanged. SolidWorks knows files by a number, and a component that sleeps through it
+    keeps the number of the old one: once it is brought back, SolidWorks would ask for that file in a dialog."""
+    asleep = lambda: [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() in ids and g.is_suppressed(c) and not g.is_missing(c)]
+    numbers = {c.GetID() for c in asleep()}
+    try:
+        for c in asleep():
+            c.SetSuppression2(SW.C.swComponentFullyResolved)
+        if left := asleep():
+            raise SwError(f"{', '.join(c.Name2 for c in left)} is suppressed, and SolidWorks does not load it, which it has to be to get another file. Nothing was replaced.")
+        yield
+    finally:
+        for c in g.components(doc):
+            if "/" not in c.Name2 and c.GetID() in numbers:
+                c.SetSuppression2(SW.C.swComponentSuppressed)
+
+
+def _replace(doc: Any, comps: list[Any], path: str | None, configuration: str | None, all_instances: bool) -> tuple[list[Any], str]:
+    """Another file in the place of components; returns the components that hold it now, and what it cost, if anything."""
     if not path:
         raise SwError("replace needs path (the part or sub-assembly file to put there).")
     p = known_as(app().path(path, must_exist=True, suffixes=(".sldprt", ".sldasm")))
@@ -744,28 +803,41 @@ def _replace(doc: Any, comps: list[Any], path: str | None, configuration: str | 
         model = SW.cast(c.GetModelDoc2(), "IModelDoc2")
         if model is not None and model.GetSaveFlag() and not c.IsVirtual:
             raise SwError(f"{old.name} has changes that are not saved, and SolidWorks closes it when it is replaced: save it first.")
-    ids = {c.GetID() for c in comps}
+    ids, names = {c.GetID() for c in comps}, ", ".join(c.Name2 for c in comps)
     missing = {c.GetID() for c in comps if g.is_missing(c)}
     same = {c.GetPathName().lower() for c in comps}
     if all_instances:
         ids |= {c.GetID() for c in g.components(doc) if "/" not in c.Name2 and c.GetPathName().lower() in same}
     C = SW.C
-    with _loaded(doc, p) as model, _keeping_configuration(model):
+    anew, gone = [], []
+    with _loaded(doc, p) as model, _keeping_configuration(model), _awake(doc, ids):
+        known = list(model.GetConfigurationNames() or [])
         if configuration:
-            _check_configuration(configuration, model.GetConfigurationNames(), p.name)
+            _check_configuration(configuration, known, p.name)
         doc.ClearSelection2(True)
         for c in comps:
             c.Select4(True, None, False)
         done = SW.assembly(doc).ReplaceComponents2(str(p), configuration or "", all_instances, C.swReplaceComponentsConfiguration_MatchName, True)
         doc.ClearSelection2(True)
-    now = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() in ids]
-    for c in now:  # what SolidWorks left out for want of its file stays suppressed when it gets one
-        if g.is_suppressed(c) and (c.GetID() in missing or all_instances and missing):
-            c.SetSuppression2(C.swComponentFullyResolved)
+        now = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() in ids]
+        # What was left out for want of its file stays suppressed when it gets one, and comes back only with that file under another name:
+        # SolidWorks knows files by a number that they keep. For one of another number it would ask for the right file in a dialog when it
+        # is loaded, but not while the file is open; so that is tried here, and what stays suppressed is inserted anew.
+        for i, c in enumerate(now):
+            if done and g.is_suppressed(c) and (c.GetID() in missing or all_instances and missing):
+                c.SetSuppression2(C.swComponentFullyResolved)
+                if g.is_suppressed(c):
+                    was = c.ReferencedConfiguration
+                    now[i], lost = _anew(doc, c, p, configuration or (was if was in known else None))
+                    anew.append(now[i].Name2)
+                    gone += [n for n in lost if n not in gone]
     SW.rebuild(doc)
     if not done or len(now) != len(ids) or any(not same_file(c.GetPathName(), p) for c in now):
-        raise SwError(f"SolidWorks did not replace {', '.join(c.Name2 for c in comps)} by {p.name}; list_components shows what is there now.")
-    return now
+        raise SwError(f"SolidWorks did not replace {names} by {p.name}; list_components shows what is there now.")
+    if not anew:
+        return now, ""
+    return now, (f"{p.name} is not the missing file under another name, and SolidWorks takes no other one in its place: {', '.join(anew)} was inserted anew where {names} stood."
+                 + (f" The mates of the missing component went with it ({', '.join(gone)}): add them again." if gone else ""))
 
 
 @tool(WRITES)
@@ -794,7 +866,7 @@ def edit_component(
     if gone := [c.Name2 for c in comps if g.is_suppressed(c)] if action != "replace" else []:
         why = "its file is missing" if any(g.is_missing(c) for c in comps) else "bring it back first with feature_action(action='unsuppress')"
         raise SwError(f"{', '.join(gone)} is not loaded: {why}. Nothing was changed.")
-    C = SW.C
+    C, cost = SW.C, ""
     start = {c.GetID(): _pose(c) for c in g.components(doc) if "/" not in c.Name2}
     broken = _broken_mates(doc)
     if action == "move":
@@ -826,7 +898,7 @@ def edit_component(
         if stuck := [c.Name2 for c in comps if c.ReferencedConfiguration != configuration]:
             raise SwError(f"SolidWorks did not switch {', '.join(stuck)} to '{configuration}'.")
     elif action == "replace":
-        comps = _replace(doc, comps, path, configuration, all_instances)
+        comps, cost = _replace(doc, comps, path, configuration, all_instances)
     else:
         for c in comps:
             c.SetSuppression2(C.swComponentFullyResolved)
@@ -845,12 +917,12 @@ def edit_component(
     top = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() not in ids]  # the ids of a sub-assembly's components start again at 1
     if moved := [c.Name2 for c in top if (was := start.get(c.GetID())) and not _is_at(c, *was)]:
         out["also_moved"] = sorted(moved)
-    warnings = []
+    warnings = [cost] if cost else []
     if errors := {n: e for n, e in _broken_mates(doc).items() if n not in broken}:
         out["mate_errors"] = errors
         warnings.append("The mates in mate_errors no longer find what they held, or contradict others: delete them with feature_action and add them again.")
     if action == "replace" and (asleep := [c.Name2 for c in comps if g.is_suppressed(c)]):
-        warnings.append(f"{', '.join(asleep)} has its new file but is still suppressed; try feature_action(action='unsuppress').")
+        warnings.append(f"{', '.join(asleep)} has its new file and is suppressed as before; feature_action(action='unsuppress') brings it back.")
     if warnings:
         out["warning"] = " ".join(warnings)
     return out
@@ -1522,8 +1594,9 @@ def motion_study(
     calculates it and reports how far every component has moved and turned at the given times, to check travel,
     ratios and clearances. turned_deg counts whole turns: 450 is a turn and a quarter about axis. The study stays in the
     assembly for playback and video; one that fails is taken out again. For a motor with a move, oscillate, table or formula each
-    time also gives its law and what the solved pose reached, which lags it by up to 1/32 s. For exact positions, ratios and
-    clearances without a time (and with limit mates on) use motion_range."""
+    time also gives its law and what the solved pose reached, which lags it by up to 1/32 s (a part on
+    a linear motor also stays that far short of the end of its law). For exact positions, ratios and clearances without
+    a time (and with limit mates on) use motion_range."""
     doc = SW.active("assembly")
     C = SW.C
     for t in times or []:
@@ -1741,7 +1814,7 @@ def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start:
     """Law and reached travel of every motor that has a law, in the row of each time; what the study says about them."""
     info: list[dict] = []
     held: list[str] = []
-    late = False
+    late: set[str] = set()
     for i, law in laws.items():
         name = driven.get(i)
         about: dict[str, Any] = {"motor": i, "component": name, "unit": law.unit, "travel": round(law.travel, 4), "fastest_per_s": round(law.fastest, 2)}
@@ -1757,7 +1830,7 @@ def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start:
             rows[k].setdefault("motors", []).append({"motor": i, f"law_{law.unit}": round(want, 3) + 0.0, f"reached_{law.unit}": None if got is None else round(got, 3) + 0.0})
             if got is None:
                 continue
-            late = late or abs(got - want) > 0.01 * law.travel
+            late |= {law.unit} if abs(got - want) > 0.005 * law.travel else set()
             low, high = law.around(solved)
             if off is None and not low <= got <= high:
                 off = f"motors[{i}] had taken {name} to {got:.1f} {law.unit} at {t:g} s, where its law asks for {want:.1f}"
@@ -1770,8 +1843,9 @@ def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start:
         info.append(about)
     out: dict[str, Any] = {"motor_laws": info}
     if late:
-        out["law_note"] = ("Basic Motion moves in steps of up to 1/16 s and gives the mean of two of them, so a pose lags the law, by up to 1/32 s. The same motion over a longer "
-                           "duration comes closer to it; motion_range gives exact positions.")
+        out["law_note"] = ("Basic Motion moves in steps of up to 1/16 s and gives the mean of two of them, so a pose lags the law, by up to 1/32 s"
+                           + (", and a part on a linear motor stays that far behind where its law comes to rest" if "mm" in late else "")
+                           + ". The same motion over a longer duration comes closer to it; motion_range gives exact positions.")
     if held:
         out["motor_note"] = "; ".join(held) + "."
     return out

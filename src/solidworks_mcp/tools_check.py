@@ -654,6 +654,7 @@ class _Given:
     toleranced: bool
     of: str = ""  # which size of a hole callout
     holes: frozenset[str] = frozenset()  # the features whose hole that callout is on
+    rounded: float = 0.0  # by how much it can be, for a size that is text in the callout of a hole made with a cut: that takes no tolerance
 
 
 def _size(dd: Any, value: float) -> tuple[str, float]:
@@ -696,7 +697,8 @@ def _given_sizes(doc: Any, views: list[Any], not_checked: list[str]) -> list[_Gi
             if SW.cast(dd.GetAnnotation(), "IAnnotation").Visible == SW.C.swAnnotationHidden:
                 continue
             if dd.IsHoleCallout() and dd.ShowDimensionValue:  # of a hole that was cut: its sizes are the value and what is text around it
-                out += [_Given(name, v.Name, configuration, kind, value, _toleranced(dim) and i == 0) for i, (kind, value) in enumerate(td.sizes_written(doc, dd, dim))]
+                out += [_Given(name, v.Name, configuration, kind, value, not rounded and _toleranced(dim), "" if rounded else td._value_of(dd), rounded=rounded)
+                        for kind, value, rounded in td.sizes_written(doc, dd, dim)]
             elif dd.IsHoleCallout():
                 try:
                     holes = _called_out(dd)
@@ -714,7 +716,7 @@ def _is_same(size: tuple[str, float] | None, given: _Given, of_profile: bool) ->
     """Whether a size there is the one of the model (see _size); in the profile of a hole, half a section, a diameter is a length."""
     if size is None or size[0] != given.kind and not (of_profile and "angle" not in (size[0], given.kind)):
         return False
-    return abs(size[1] - given.value) < (1e-5 if given.kind == "angle" else 1e-6)
+    return abs(size[1] - given.value) < (1e-5 if given.kind == "angle" else 1e-6 + given.rounded)
 
 
 def _given_instead(missing: dict[str, _Marked], given: list[_Given]) -> dict[str, tuple[_Given, bool]]:
@@ -735,7 +737,7 @@ def _given_instead(missing: dict[str, _Marked], given: list[_Given]) -> dict[str
         if by_callout and not same:  # what it does not write out: the depth of a hole that goes through, the angle of the drill
             same = [x for x in left if toleranced and x.toleranced and not x.holes and _is_same(sizes.get(x.configuration), x, True)] or [replace(by_callout[0], of="", toleranced=False)]
         if same:
-            best = min(same, key=lambda x: x.toleranced != toleranced)
+            best = min(same, key=lambda x: (x.toleranced != toleranced, abs(sizes.get(x.configuration, ("", 0.0))[1] - x.value), x.rounded))  # a rounded text can fit several
             if best in left:
                 left.remove(best)
             out[name] = best, toleranced
@@ -779,9 +781,11 @@ def _model_dimensions(doc: Any, drw: Any, wanted: list[str]) -> tuple[list[dict]
         for name, (size, toleranced) in instead.items():
             what = f"the {size.of} in the hole callout {size.name}" if size.of else f"the hole callout {size.name}" if size.holes else size.name
             by_reference.append({"dimension": name, "given_by": what, "view": size.view})
-            if toleranced and not size.toleranced and size.holes and not size.of:
-                out.append({"kind": "tolerance_missing", "sheet": wanted[0], "view": size.view, "what": f"{name} has a tolerance in the model, and {what} does not write this size",
-                            "fix": "section_view through the hole, drawing_dimension(view=..., refs=[...]) for this size there, and view_dimensions(view=..., tolerance={...}) on it with the tolerance of the model"})
+            if toleranced and not size.toleranced and (size.rounded or size.holes and not size.of):
+                there = "drawing_dimension(view=..., refs=[the round edge of the bore], kind='auto')" if size.rounded and size.kind == "diameter" else "section_view through the hole, drawing_dimension(view=..., refs=[...]) for this size there,"
+                out.append({"kind": "tolerance_missing", "sheet": wanted[0], "view": size.view,
+                            "what": f"{name} has a tolerance in the model, and {what} {'gives this size as text, which takes none' if size.rounded else 'does not write this size'}",
+                            "fix": f"{there} and view_dimensions(view=..., tolerance={{...}}) on it with the tolerance of the model"})
             elif toleranced and not size.toleranced:
                 of = f", of: '{size.of}'" if size.of else ""
                 out.append({"kind": "tolerance_missing", "sheet": wanted[0], "view": size.view, "what": f"{name} has a tolerance in the model, and {what}, which gives that size on the drawing, has none",

@@ -273,8 +273,9 @@ def test_dimxpert_values_and_single_changes(tmp_path: Path):
 
 def test_dimxpert_angles_are_degrees(tmp_path: Path):
     """A block with a face at 45 degrees, a countersink of 82 and a chamfer of 45: DimXpert's angles in degrees on a mm and on
-    an inch part, in the table for an inspection too, and tolerances set on them. A cone is no datum, and asking for it
-    leaves the scheme alone."""
+    an inch part, and in the table for an inspection too. The sizes of the countersink are shown in one text, and so are those
+    of the chamfer and of a blind hole as deep as it is wide: each takes a tolerance of its own, and all stay in the file. A
+    cone is no datum, and asking for it leaves the scheme alone."""
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
@@ -284,6 +285,10 @@ def test_dimxpert_angles_are_degrees(tmp_path: Path):
             await c.call("finish_sketch", fully_define=True)
             await c.call("extrude", depth=60)
             await c.call("hole", size="M5", kind="countersink", positions=[[80, 30, 30]], diameter=6, head_diameter=12, head_angle=82)
+            await c.call("start_sketch", on="face@60,30,5")
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [100, 30, 15], "diameter": 9}])
+            await c.call("finish_sketch", fully_define=True)
+            await c.call("extrude", cut=True, depth=9)
             await c.call("chamfer", distance=2, edges=["edge@120,15,60"])
             datums = ["face@60,0,20", "face@120,10,20", "face@60,10,0"]
             for units in ("mmgs", "ips"):
@@ -296,12 +301,19 @@ def test_dimxpert_angles_are_degrees(tmp_path: Path):
                 assert all(min(abs(a["nominal"] - v) for v in (45, 82, 90, 135)) < 1e-3 and 0 < a["plus"] <= 5 for a in angles.values()), angles
                 assert not [n for k, n in kinds.items() if "Angle" in k and k not in {a["kind"] for a in angles.values()}], kinds
                 assert any(a["unit"] == "mm" and a["nominal"] == pytest.approx(12, abs=1e-3) for a in out["annotations"] if "nominal" in a), kinds  # the head
-                new = await c.call("dimxpert", action="set_tolerance", tolerances={n: {"plus": 2, "minus": 0.5} for n in angles})
-                assert all((a["plus"], a["minus"]) == (2, -0.5) for a in new["annotations"] if a["name"] in angles)
+                sizes = {a["name"]: (a["plus"], a["minus"]) for a in out["annotations"] if "nominal" in a}
+                shared = sorted(n for n in sizes if re.search("Sink|Chamfer|Simple", n) and not n.startswith("Distance"))
+                assert [re.sub(r"\d+@.*", "", n) for n in shared] == ["ChamferAngle", "ChamferDepth", "CounterSinkAngle", "CounterSinkDiameter", "Depth", "Diameter", "Diameter"], shared
+                changed = {n: (round(0.1 * i, 1), -0.05) for i, n in enumerate(shared, 1)}
+                new = await c.call("dimxpert", action="set_tolerance", tolerances={n: {"plus": plus, "minus": 0.05} for n, (plus, _) in changed.items()})
+                assert {a["name"]: (a["plus"], a["minus"]) for a in new["annotations"] if "nominal" in a} == {**sizes, **changed}  # the locations keep theirs
                 rows = (await c.call("dimxpert", action="export_list", path="angles.csv", overwrite=True))["rows"]
                 got = {(r["nominal"], r["lower"], r["upper"]) for r in rows if r.get("unit") == "deg"}
-                assert got == {(a["nominal"], round(a["nominal"] - 0.5, 4), round(a["nominal"] + 2, 4)) for a in angles.values()}
+                assert got == {(a["nominal"], round(a["nominal"] + low, 4), round(a["nominal"] + high, 4)) for n, a in angles.items() for high, low in [changed.get(n, sizes[n])]}
             assert "is not a planar or cylindrical face" in await c.fails("dimxpert", datums=["face@84.5,28.2744,30"])
+            await c.call("save_document", path="angles.sldprt")
+            await c.call("close_document")
+            await c.call("open_document", path="angles.sldprt")
             assert (await c.call("dimxpert", action="list"))["annotations"] == new["annotations"]
         finally:
             await c.call("close_document")
@@ -311,7 +323,8 @@ def test_dimxpert_angles_are_degrees(tmp_path: Path):
 
 def test_dimxpert_gives_the_spacing_of_a_pattern(tmp_path: Path):
     """Holes at x 15 and 65, z -15 and -35: the pattern stands 15 from two sides, and its holes are 50 and 20 apart, on a mm
-    and on an inch part. A tolerance set on the distance leaves that of the spacing."""
+    and on an inch part. A tolerance set on the distance is on the dimensions of the spacing too, and what the table gives is
+    what they show. The dimensions that repeat a location are not named as missing in it."""
 
     async def body(c: Session):
         await plate(c, HOLES)
@@ -323,17 +336,99 @@ def test_dimxpert_gives_the_spacing_of_a_pattern(tmp_path: Path):
                 assert sorted(a["nominal"] for a in rows.values()) == pytest.approx([15, 15], abs=1e-3), made
                 assert sorted(a["spacing"]["nominal"] for a in rows.values()) == pytest.approx([20, 50], abs=1e-3)
                 assert all(a["spacing"]["plus"] > 0 > a["spacing"]["minus"] for a in rows.values())
-                name, was = next(iter(rows.items()))
+                name = next(iter(rows))
                 out = await c.call("dimxpert", action="set_tolerance", tolerances={name: {"plus": 0.4, "minus": 0.3}})
                 now = next(a for a in out["annotations"] if a["name"] == name)
-                assert (now["plus"], now["minus"], now["spacing"]) == (0.4, -0.3, was["spacing"]) and "keeps its own" in out["note"]
+                assert (now["plus"], now["minus"]) == (now["spacing"]["plus"], now["spacing"]["minus"]) == (0.4, -0.3) and "same tolerance now" in out["note"], out
                 listed = await c.call("dimxpert", action="export_list", path="pattern.csv", overwrite=True)
                 spaced = [r for r in listed["rows"] if ", spacing in the direction of No. " in r["type"]]
                 assert sorted(r["nominal"] for r in spaced) == pytest.approx([20, 50], abs=1e-3) and all(r["lower"] < r["nominal"] < r["upper"] for r in spaced)
                 by_number = {r["No."]: r["feature"] for r in listed["rows"]}
                 sides = {by_number[int(r["type"].rsplit(" ", 1)[1])] for r in spaced}
                 assert len(sides) == 2 and all(re.fullmatch(r"\S.* to Hole Pattern\d+", s) for s in sides), sides  # from two different sides
-                assert "without_limits" not in listed
+                assert "without_limits" not in listed and "not_listed" not in listed, listed
+                assert (now["spacing"]["nominal"] - 0.3, now["spacing"]["nominal"] + 0.4) in [(r["lower"], r["upper"]) for r in spaced], spaced
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_dimxpert_tolerances_on_blind_holes(tmp_path: Path):
+    """A countersink 12 wide in a hole 12 deep, a counterbore 10 wide in one 10 deep, a tapped hole: each size takes a tolerance of
+    its own and the others keep theirs, in the file too. Limits on one side of the size go in with their sign. Holes of two depths,
+    which SolidWorks takes for one pattern, have no depth in the scheme that would be true for both."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [160, 60]}])
+            await c.call("finish_sketch", fully_define=True)
+            await c.call("extrude", depth=30)
+            await c.call("hole", size="M5", kind="countersink", head_diameter=12, depth=12, positions=[[20, 30, -20]])
+            await c.call("hole", size="M5", kind="counterbore", head_diameter=10, head_depth=4, depth=10, positions=[[50, 30, -40]])
+            await c.call("hole", size="M6", kind="tapped", depth=15, positions=[[80, 30, -20]])
+            await c.call("hole", size="Ø9", positions=[[110, 30, -40]])
+            for x, z, depth in ((130, -20, 10), (145, -40, 16)):
+                await c.call("hole", size="Ø8", depth=depth, positions=[[x, 30, z]])
+            made = (await c.call("dimxpert", datums=["face@3,0,-3", "face@3,10,0", "face@0,10,-3"], tolerance="plus_minus"))["annotations"]
+            want = {a["name"]: a for a in made}
+
+            def named(kind, feature, nominal):
+                return next(n for n, a in want.items() if a["kind"] == kind and feature in n and a["nominal"] == pytest.approx(nominal, abs=1e-3))
+
+            sizes = [named("CounterSinkDiameter", "@CounterSink", 12), named("Depth", "@CounterSink", 12), named("CounterBore", "@CounterBore", 10),
+                     named("Depth", "@CounterBore", 10), named("Depth", "@CounterBore", 4), next(n for n, a in want.items() if a["kind"] == "Depth" and "Simple Hole" in n)]
+            bore = named("Diameter", "@Simple Hole", 9)
+            asked = [(n, {"plus": round(0.05 * i, 2), "minus": 0.01 * i}, (round(0.05 * i, 2), -0.01 * i)) for i, n in enumerate(sizes, 1)]
+            for name, spec, (plus, minus) in [*asked, (bore, {"upper": 0.028, "lower": 0.007}, (0.028, 0.007)), (bore, {"upper": -0.02, "lower": -0.041}, (-0.02, -0.041))]:
+                out = await c.call("dimxpert", action="set_tolerance", tolerances={name: spec})
+                want[name] = {**want[name], "plus": plus, "minus": minus}
+                assert {a["name"]: a for a in out["annotations"]} == want
+            assert "both limits on one side" in await c.fails("dimxpert", action="set_tolerance", tolerances={bore: {"plus": 0.03, "minus": 0.007}})
+            uneven = next(a for a in made if a["kind"] == "Depth" and "Pattern" in a["name"])
+            assert uneven["nominal"] is None and "plus" not in uneven and "not of one depth" in uneven["note"], uneven
+            listed = await c.call("dimxpert", action="export_list", path="blind.csv")
+            assert listed["without_values"] == [uneven["name"]] and "not_listed" not in listed, listed
+            await c.call("save_document", path="blind.sldprt")
+            await c.call("close_document")
+            await c.call("open_document", path="blind.sldprt")
+            assert {a["name"]: a for a in (await c.call("dimxpert", action="list"))["annotations"]} == want
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_dimxpert_pocket_and_blind_slot(tmp_path: Path):
+    """The profile of a pocket has the tolerance of its frame, in the table for an inspection too. The width of a blind slot shows in
+    no dimension that takes a tolerance; the radius that shows it is not named as missing in the table."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [120, 80]}])
+            await c.call("finish_sketch", fully_define=True)
+            await c.call("extrude", depth=20)
+            for cut, depth in (({"type": "rounded_rectangle", "corner1": [20, 20, -30], "corner2": [50, 20, -50], "radius": 4}, 12),
+                               ({"type": "slot", "start": [70, 20, -20], "end": [85, 20, -20], "width": 6}, 10)):
+                await c.call("start_sketch", on="face@3,20,-3")
+                await c.call("sketch", coords="model", entities=[cut])
+                await c.call("finish_sketch")
+                await c.call("extrude", cut=True, depth=depth)
+            datums = ["face@3,0,-3", "face@3,10,0", "face@0,10,-3"]
+            made = await c.call("dimxpert", datums=datums, values={"profile": 0.4})
+            name, got = next((a["name"], a["tolerance"]) for a in made["annotations"] if "Profile" in a["name"] and "@Pocket" in a["name"])
+            assert got == pytest.approx(0.4)
+            await c.call("dimxpert", action="set_tolerance", tolerances={name: {"tolerance": 0.25}})
+            listed = await c.call("dimxpert", action="export_list", path="pocket.csv")
+            assert [r["upper"] for r in listed["rows"] if "Pocket" in r["feature"] and "profile" in r["type"]] == [0.25], listed
+            made = (await c.call("dimxpert", datums=datums, tolerance="plus_minus"))["annotations"]
+            width = next(a["name"] for a in made if a["kind"] == "Width" and a["nominal"] == pytest.approx(6))
+            assert "has no dimension in the model" in await c.fails("dimxpert", action="set_tolerance", tolerances={width: {"plus": 0.1}})
+            assert "not_listed" not in await c.call("dimxpert", action="export_list", path="slot.csv")
         finally:
             await c.call("close_document")
 

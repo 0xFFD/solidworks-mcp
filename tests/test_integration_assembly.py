@@ -408,7 +408,8 @@ def test_clearances_and_masses_of_a_selection(tmp_path: Path):
 
 
 def test_component_whose_file_is_gone(tmp_path: Path):
-    """SolidWorks only shows it as suppressed: the list and the bill say that its file is missing, and another file can take its place."""
+    """SolidWorks only shows it as suppressed: the list and the bill say that its file is missing. The same file under another name takes its
+    place with its mates; another one, open or not, is inserted anew there, as SolidWorks would ask for the right file in a dialog."""
 
     async def body(c: Session):
         await part(c, "block.sldprt", [rectangle((0, 0), (40, 20))], 10)
@@ -429,10 +430,49 @@ def test_component_whose_file_is_gone(tmp_path: Path):
                 out = await c.call(tool, **args)
                 assert out["file_missing"] == ["gone-1"] and "gone-1 is missing" in out["warning"] and out.get("clearance_ok") in (None, False)
             assert "file is missing" in await c.fails("edit_component", components=["gone-1"], action="hide")
-            there = (await c.call("edit_component", components=["gone-1"], action="replace", path="block.sldprt"))["components"][0]
-            assert there["origin_mm"] == [80, 0, 0] and "suppressed" not in there and (await c.call("bom"))["parts"] == 2
+            there = await c.call("edit_component", components=["gone-1"], action="replace", path="block.sldprt")
+            assert there["components"][0]["origin_mm"] == [80, 0, 0] and "suppressed" not in there["components"][0] and (await c.call("bom"))["parts"] == 2
+            assert "inserted anew where gone-1 stood" in there["warning"] and "The mates" not in there["warning"] and len((await c.call("list_components"))["components"]) == 2
         finally:
+            await c.call("close_document", save=False)
+        await part(c, "other.sldprt", [circle(12)], 25)
+        for new, stays in (("moved.sldprt", True), ("other.sldprt", False)):  # one that no document holds open
+            await part(c, "lost.sldprt", [circle(10)], 30)
+            await c.call("new_document", kind="assembly")
+            await c.call("insert_component", path="block.sldprt", fix=True)
+            await c.call("insert_component", path="lost.sldprt", position=[80, 20, 7], rotation=[0, 0, 30])
+            await c.call("add_mate", type="distance", refs=["plane:lost-1/Front", "plane:block-1/Front"], distance=7)
+            stood = (await placed(c, "lost-1"))["origin_mm"]
+            assert [*stood[:2], abs(stood[2])] == [80, 20, 7], stood  # the mate has two sides
+            await c.call("save_document", path=f"kit_{stays}.sldasm")
             await c.call("close_document")
+            (tmp_path / "lost.sldprt").rename(tmp_path / ("moved.sldprt" if stays else "kept.sldprt"))
+            await c.call("open_document", path=f"kit_{stays}.sldasm")
+            try:
+                there = await c.call("edit_component", components=["lost-1"], action="replace", path=new)
+                row = there["components"][0]
+                assert row["origin_mm"] == stood and row["rotation_deg"] == [0, 0, 30] and "suppressed" not in row and row["file"].lower().endswith(new), there
+                mates = (await c.call("list_mates"))["mates"]
+                assert (len(mates), "warning" in there) == ((1, False) if stays else (0, True)) and len((await c.call("list_components"))["components"]) == 2, (there, mates)
+                if stays:
+                    assert mates[0]["value"] == 7 and sorted(mates[0]["components"]) == ["block-1", row["name"]] and "error" not in mates[0], mates
+                else:
+                    assert "went with it (Distance1)" in there["warning"], there
+                await c.call("save_document")
+                await c.call("close_document")  # what is there now is there again
+                await c.call("open_document", path=f"kit_{stays}.sldasm")
+                assert "suppressed" not in await placed(c, row["name"]) and "file_missing" not in await placed(c, row["name"])
+                if stays:  # one that is suppressed, with its file there, gets another file and stays suppressed until it is brought back
+                    await c.call("feature_action", features=[row["name"]], action="suppress")
+                    there = await c.call("edit_component", components=[row["name"]], action="replace", path="other.sldprt")
+                    name = there["components"][0]["name"]
+                    assert there["components"][0]["suppressed"] is True and "is suppressed as before" in there["warning"], there
+                    await c.call("feature_action", features=[name], action="unsuppress")
+                    now, mates = await placed(c, name), (await c.call("list_mates"))["mates"]
+                    assert now["origin_mm"] == stood and now["file"].lower().endswith("other.sldprt") and "suppressed" not in now, now
+                    assert [m["value"] for m in mates] == [7] and sorted(mates[0]["components"]) == ["block-1", name] and "error" not in mates[0], mates
+            finally:
+                await c.call("close_document", save=False)
 
     run(tmp_path, body)
 
@@ -540,6 +580,46 @@ def test_limit_of_a_flap_in_a_sub_assembly(tmp_path: Path):
             assert out["results"][0]["components"][kit]["turned_deg"] == pytest.approx(30, abs=0.1)
         finally:
             await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_limit_angles_on_either_side_of_zero(tmp_path: Path):
+    """SolidWorks makes no limit angle that starts below 0 deg and ignores the sign of its value: both are refused with what does it instead."""
+
+    async def body(c: Session):
+        await part(c, "post.sldprt", [circle(10)], 20)
+        await part(c, "flap.sldprt", [rectangle((-8, -8), (60, 8)), circle(10)], 5)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="post.sldprt", fix=True)
+            await c.call("insert_component", path="flap.sldprt")
+            await c.call("add_mate", type="concentric", refs=["face@flap-1/5,0,2.5", "face@post-1/5,0,10"])
+            await c.call("add_mate", type="coincident", refs=["plane:flap-1/Front", "plane:Front"])
+            limit = {"type": "limit_angle", "refs": ["plane:flap-1/Top", "plane:Top"]}
+
+            async def turned() -> float:
+                return (await placed(c, "flap-1"))["rotation_deg"][2]
+
+            for stands in (3, -3):  # an angle opens to the side where the part is, flipped to the other one
+                for flip in (False, True):
+                    await c.call("edit_component", components=["flap-1"], action="move", rotation=[0, 0, stands])
+                    swing = (await c.call("add_mate", **limit, angle=5, minimum=0, maximum=40, flip=flip))["mate"]
+                    side = await turned()
+                    assert side == pytest.approx(math.copysign(5, -stands if flip else stands)), (stands, flip)
+                    assert "-5 would put the parts where 5 puts them" in await c.fails("set_dimensions", values={f"D1@{swing}": -5}) and await turned() == side
+                    await c.call("feature_action", features=[swing], action="delete")
+            stands = await turned()
+            assert "flip=true, angle=5, minimum=-40, maximum=10" in await c.fails("add_mate", **limit, angle=-5, minimum=-10, maximum=40)
+            await c.call("add_mate", **limit, flip=True, angle=5, minimum=-40, maximum=10)
+            assert await turned() == pytest.approx(-stands)
+            reach = []
+            for to in (60, -60):  # 5 deg are left to the one side and 45 to the other, whichever way the axis points
+                out = await c.call("motion_range", drive={"component": "flap-1", "about": "face@post-1/5,0,10", "to": to, "steps": 6})
+                reach.append(abs(out["blocked_at"][0]["value"]))
+            assert sorted(reach) == pytest.approx([5, 45], abs=0.1), reach
+        finally:
+            await c.call("close_document", save=False)
 
     run(tmp_path, body)
 

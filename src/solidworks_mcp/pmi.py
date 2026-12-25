@@ -26,10 +26,11 @@ def in_step(text: str) -> bool:
     return _STEP_PMI.search(text) is not None
 
 
-def in_edrawings(path: Path) -> bool | None:
+def in_edrawings(path: Path, kinds: str = "34") -> bool | None:
     """Whether annotations of the model are in an eDrawings file (.eprt, .easm). None when it could not be looked at: the
     format is not documented. It is a zip archive whose entry eModel holds a zlib stream, and in there every annotation of
-    a model has an annotdimcategory, which is 3 for datums and tolerances and 2 for the dimensions of a feature."""
+    a model that is not hidden has an annotdimcategory: 3 when it is of a DimXpert scheme, 4 for a datum, tolerance or
+    finish put on by itself, 2 for the dimensions of a feature, 1 for a reference dimension and 0 for a note."""
     try:
         with zipfile.ZipFile(path) as z:
             models = [z.read(i) for i in z.infolist() if "emodel" in i.filename.lower() and i.file_size < _MOST]
@@ -46,7 +47,7 @@ def in_edrawings(path: Path) -> bool | None:
                 continue
             if len(text) > 1000:  # a few bytes can pass for a stream by chance
                 read = True
-                if re.search(rb"annotdimcategory=(?:\d*:)*3\b", text):
+                if re.search(rb"annotdimcategory=(?:\d*:)*[%s]\b" % kinds.encode(), text):
                     return True
     return False if read else None
 
@@ -63,6 +64,14 @@ def annotations(doc: Any) -> list[Any]:
     kinds, dimension = _symbols(), SW.C.swDisplayDimension
     found = SW.cast_all(SW.cast(doc.Extension, "IModelDocExtension").GetAnnotations() or [], "IAnnotation")
     return [a for a in found if (t := a.GetType()) in kinds or t == dimension and not re.fullmatch(r"D\d+", a.GetName() or "")]
+
+
+def _of_scheme(annotation: Any, names: set[str]) -> bool:
+    """Whether an annotation of the model belongs to one of these DimXpert annotations. A pattern's location is shown in several,
+    and the round ends of a slot in one of DimXpert that has no name."""
+    with contextlib.suppress(pywintypes.com_error, AttributeError):
+        return (name := annotation.GetDimXpertName()) in names or not name and annotation.IsDimXpert()
+    return False
 
 
 def label(annotation: Any) -> str:
@@ -134,19 +143,34 @@ def _whose(have: dict[str, int]) -> str:
 
 
 def shown(doc: Any, path: Path) -> dict[str, str]:
-    """What an eDrawings file says of the annotations of its model, {} when that has none."""
-    have = {}
+    """What an eDrawings file says of the annotations of its model, {} when that has none. What it does not have of the parts
+    of an assembly is under pmi_parts."""
+    have, out, seen, hidden = {}, {}, [], []
     with contextlib.suppress(Exception):
         have = carried(doc)
-    own = have.pop(_file_of(doc), 0) if have else 0
-    out, notes = {}, []
-    if own:
-        out["pmi"] = "present" if in_edrawings(path) else "not confirmed"
+        for a in annotations(doc):
+            if a.Visible == SW.C.swAnnotationHidden:
+                hidden.append(label(a))
+            else:
+                seen.append(a.GetType() == SW.C.swDisplayDimension and (a.GetName() or "").startswith("RD"))  # a reference dimension
+    have.pop(_file_of(doc), 0)
+    if seen:
+        out["pmi"] = "present" if in_edrawings(path, "1" if all(seen) else "34") else "not confirmed"
         if out["pmi"] != "present":
-            notes.append(f"The model has annotations ({own}), but whether they are in this file could not be read back. Open it in eDrawings before it goes out.")
-    if have:  # the parts of an assembly
-        notes.append(f"The datums, tolerances and other annotations of {_whose(have)} are not in this file, which has only those of the assembly itself. Export these parts to .eprt as well.")
-    return {**out, **({"pmi_note": " ".join(notes)} if notes else {})}
+            out["pmi_note"] = f"The model has annotations ({len(seen)}), but whether they are in this file could not be read back. Open it in eDrawings before it goes out."
+    if hidden:
+        out.setdefault("pmi", "hidden")
+        names = ", ".join(hidden[:10]) + (" and others" if len(hidden) > 10 else "")
+        out["pmi_note"] = f"{out.get('pmi_note', '')} Hidden in the model, and so not in this file: {names}. Show them and export again if they are to go out.".strip()
+    if have:
+        out["pmi_parts"] = of_parts(have)
+    return out
+
+
+def of_parts(have: dict[str, int]) -> str:
+    """What to say of parts (see carried) whose assembly goes out as an eDrawings file."""
+    inside = " One that is kept inside the assembly needs a file of its own first: subassembly(action='save_out')." if any("^" in name for name in have) else ""
+    return f"The datums, tolerances and other annotations of {_whose(have)} are not in this file, which has only those of the assembly itself. Export these parts to .eprt as well.{inside}"
 
 
 # ------------------------------------------------------------------------------------------ inspection list
@@ -166,8 +190,10 @@ def characteristics(annotated: list[dict], more: dict[str, dict]) -> list[list[A
     def add(*cells: Any) -> None:
         rows.append([len(rows) + 1, *cells, None, None])
 
-    def limits(size: dict) -> list[float | None]:
-        return [round(size["nominal"] + size[k], 4) if k in size else None for k in ("minus", "plus")]
+    def sizes(size: dict) -> list[list[float | None]]:
+        """The nominal and its limits, once for each spacing of a pattern that is not evenly spaced."""
+        nominals = size["nominal"] if isinstance(size["nominal"], list) else [size["nominal"]]
+        return [[n, *(round(n + size[k], 4) if n is not None and k in size else None for k in ("minus", "plus"))] for n in nominals]
 
     for a in annotated:
         extra = more.get(a["name"], {})
@@ -175,9 +201,10 @@ def characteristics(annotated: list[dict], more: dict[str, dict]) -> list[list[A
         feature = f"{extra['from']} to {own}" if extra.get("from") else own
         kind = " ".join(filter(None, (_words(a["kind"]), extra.get("modifiers"))))
         if "nominal" in a:
-            add(feature, kind, None, a["nominal"], *limits(a), a["unit"])
-            if spacing := a.get("spacing"):
-                add(own, f"{kind}, spacing in the direction of No. {len(rows)}", None, spacing["nominal"], *limits(spacing), a["unit"])
+            add(feature, kind, None, *sizes(a)[0], a["unit"])
+            number = len(rows)
+            for size in sizes(a["spacing"]) if "spacing" in a else ():
+                add(own, f"{kind}, spacing in the direction of No. {number}", None, *size, a["unit"])
         elif "tolerance" in a:
             add(feature, kind, extra.get("datums"), None, None, a["tolerance"], "mm")
             if "lower" in a:
@@ -241,11 +268,12 @@ def write_list(doc: Any, part: Any, annotated: list[dict], path: Path, mark: str
         out["marking"] = mark
     if unread:
         out["datums_not_read"] = unread
-    if bare := [a["name"] for a in annotated if not {"nominal", "tolerance", "label"} & a.keys()]:
+    if bare := [a["name"] for a in annotated if not {"nominal", "tolerance", "label"} & a.keys() or None in (a.get("nominal", 0), a.get("spacing", {}).get("nominal", 0))]:
         out["without_values"] = bare
-    if free := [a["name"] for a in annotated if any("nominal" in size and "plus" not in size for size in (a, a.get("spacing", {})))]:
+    if free := [a["name"] for a in annotated if any(size.get("nominal") is not None and "plus" not in size for size in (a, a.get("spacing", {})))]:
         out["without_limits"] = free
-    if other := [a.GetName() for a in annotations(doc) if a.GetName() not in drawn]:
+    names = {a["name"] for a in annotated}
+    if other := [a.GetName() for a in annotations(doc) if a.GetName() not in drawn and not _of_scheme(a, names)]:
         out["not_listed"] = other
     out["note"] = ("These are the DimXpert annotations of the part, in mm and degrees; upper is the zone of a geometric tolerance, and a row for a hole pattern stands for every hole in it. "
                    "Projected zones, notes and general tolerances are not in the list" + ("; nor are the annotations in not_listed, which were placed one by one. Add them." if other else "."))

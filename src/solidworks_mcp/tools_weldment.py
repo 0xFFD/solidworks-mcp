@@ -6,6 +6,7 @@ optional download, so profiles are generated here from their dimensions and kept
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from collections.abc import Iterator
@@ -319,7 +320,7 @@ def structural_member(
         "Point [x, y] of the profile, in its own mm, that follows the sketch line; default [0, 0]: the centre of tubes and bars, the corner of an angle, "
         "the middle of a channel's back. E.g. [0, 20] runs the line along the +y side of a tube 40 high. With shape and size."))] = None,
     gap: Annotated[float, Field(ge=0, description="Gap for the weld between members that meet, mm.")] = 0.0,
-    profile_config: Annotated[str | None, Field(description="Size to use from a profile file with several: the name of its configuration. Default is the one the file was saved with.")] = None,
+    profile_config: Annotated[str | None, Field(description="Size to use from a profile file with several: the name of its configuration. Name it: without it SolidWorks takes the size it used last from this file, at first the one the file was saved with. The result says which.")] = None,
 ) -> dict:
     """Weldment structural members (tubes, bars, angles, channels) along every segment of a sketch: ground
     support equipment, test rigs, equipment racks and frames. The part becomes a weldment with one body per
@@ -332,11 +333,14 @@ def structural_member(
         raise SwError("align_to needs a direction, e.g. [0, 0, 1].")
     if profile_config and not profile:
         raise SwError("profile_config picks a size of a profile file; give profile=.")
+    taken = profile_config or ""
     if profile:
         if locate:
             raise SwError("locate works with shape and size: in a profile file the sketch's origin follows the line.")
         path = app().path(profile, must_exist=True, suffixes=(".sldlfp",))
         sizes = [str(n) for n in SW.app.GetConfigurationNames(str(path)) or []]
+        if len(sizes) > 1 and not profile_config:  # it keeps the file in memory, where each member of another size switches it (measured)
+            taken = str(SW.app.GetActiveConfigurationName(str(path)) or "")
         if profile_config and profile_config not in sizes:
             raise SwError(f"{path.name} has no configuration '{profile_config}'. It has: {', '.join(sizes)}.")
     elif shape and size:
@@ -376,10 +380,13 @@ def structural_member(
                 grp.MirrorProfile = True
                 grp.MirrorProfileAxis = getattr(C, _MIRROR[mirror])
             groups.append(grp._oleobj_)
-        feat = fm.InsertStructuralWeldment5(str(path), 1, True, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, groups), profile_config or "")
+        make = lambda config: fm.InsertStructuralWeldment5(str(path), 1, True, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, groups), config)
+        feat = make(profile_config or taken)  # the feature keeps a size it is given, for when a cut takes the member out of its cut list item
+        if feat is None and taken and not profile_config:  # it refuses some, such as 'Default', and takes the same one when none is given
+            feat = make("")
         out = result(doc, feat, "structural member", "The sketch lines must not overlap and the profile must be a closed sketch." + (
-            f" SolidWorks may not offer '{profile_config}' as a size (it refuses the configuration 'Default'); without profile_config the "
-            "member takes the size the file was saved with." if profile_config else ""))
+            f" SolidWorks may not offer '{profile_config}' as a size (it refuses a configuration that is called 'Default'): give the configuration "
+            "another name in the profile file." if profile_config else ""))
         paths = [[segs[i] for i in chain] for chain in chains]
         frame = None if f.GetTypeName2() == "3DProfileFeature" else SketchFrame(SW.cast(f.GetSpecificFeature2(), "ISketch"))
         normal = frame and [b - a for a, b in zip(frame.to_model([0.0, 0.0, 0.0]), frame.to_model([0.0, 0.0, 1.0]))]
@@ -395,7 +402,11 @@ def structural_member(
     out["members"] = len(g.bodies(doc)) - len(before)
     out["profile"] = str(path)
     out["profile_axes"] = _axes_rows(facing)
-    _describe_new(doc, before, _profile_description(str(path), profile_config or ""))
+    if taken:
+        out["profile_config"] = taken
+        if not profile_config:
+            out["note"] = f"{path.name} has several sizes ({', '.join(sizes)}) and none was named, so SolidWorks took '{taken}'. Give profile_config for another one."
+    _describe_new(doc, before, _profile_description(str(path), taken))
     out["cut_list"] = _cut_list(doc)
     return out
 
@@ -1101,8 +1112,24 @@ def _move_end(doc: Any, name: str, body: Any, n: list[float], c: list[float], d:
     SW.rebuild(doc)
 
 
+def _give_name(doc: Any, row: dict) -> None:
+    """Give a member that was cut (its row of the result) its name back for good: cut lists and frame checks go by it. SolidWorks drops one that a
+    feature has, and the feature of a single member has its body's: that gets another. Any other keeps it, such as the user's cut in a drilled member."""
+    name = row["member"]
+    if (used := g.feature_by_name(doc, name)) is not None:
+        if used.GetTypeName2() != "WeldMemberFeat":
+            return
+        used.Name = next(n for i in range(1, 10000) if g.feature_by_name(doc, n := f"{name} drawn" + (f" {i}" if i > 1 else "")) is None)
+        row["feature_renamed"] = {name: used.Name}
+    next(b for b in g.bodies(doc, hidden=True) if b.Name == row["renamed"]).Name = name
+    doc.FeatureManager.UpdateFeatureTree()
+    SW.rebuild(doc)
+    if any(b.Name == name for b in g.bodies(doc, hidden=True)):
+        del row["renamed"]
+
+
 def _shape_end(doc: Any, end: _End, boundary: str, gap: float) -> dict:
-    """Cut a member's end to the wall it meets, and give its body the name back that it had: cut lists and frame checks go by it."""
+    """Cut a member's end to the wall it meets. Its body goes by another name after that, which the row says for _give_name."""
     others = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True) if b.Name != end.member}
 
     def member() -> Any:  # its name changes with every feature on it
@@ -1142,17 +1169,11 @@ def _shape_end(doc: Any, end: _End, boundary: str, gap: float) -> dict:
     it = pick()
     it.HideBody(True) if round_ else doc.BlankRefGeom()  # the cut depends on it, so it stays
     doc.ClearSelection2(True)
-    now = member().Name
-    if now != end.member:
-        member().Name = end.member
-        doc.FeatureManager.UpdateFeatureTree()
-        SW.rebuild(doc)
-        now = member().Name
     if changed := [n for n, v in others.items() if abs(next((b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True) if b.Name == n), 0.0) - v) > 1e-9 * v]:
         raise SwError(f"SolidWorks changed {', '.join(changed)} as well. No member was changed.")
     out = {"member": end.member, "method": "surface_cut", "angle_deg": round(end.angle, 3), "volume_mm3": round(member().GetMassProperties(1.0)[3] * 1e9, 3)}
-    if now != end.member:
-        out["renamed"] = now
+    if member().Name != end.member:
+        out["renamed"] = member().Name
     if end.overhang > 1e-5:
         out["overhang_mm"] = round(to_mm(end.overhang), 2)
     return out
@@ -1238,6 +1259,10 @@ def _end_trim(doc: Any, members: list[str], to: list[str], gap: float = 0.0, tem
             raise SwError(f"The body check finds {now - faults} faults after the cut. No member was changed.")
         if template:  # a file that cannot be written (open in Excel) leaves the members as they were
             _write_csv(template, ["member", "angle_deg", "around_mm", "back_mm"], [[name, round(angle, 3), x, y] for name, angle, strip, _ in strips for x, y in strip])
+    for row in moved:
+        if "renamed" in row:
+            with contextlib.suppress(Exception):  # all is cut by now: a name that does not come back is told and no reason to fail
+                _give_name(doc, row)
     out: dict[str, Any] = {"members": moved, "cut_list": _cut_list(doc)}
     if not moved:
         out["note"] = "The members already end on the boundary."

@@ -309,11 +309,12 @@ def test_surfaces_knit_within_the_tolerance(tmp_path: Path):
         assert (await c.call("knit_surfaces", tolerance=0.1))["surface_bodies"] == 1
         await c.call("close_document")
         await part(c)
-        made = []
         for x in (0, 40.05, 100):
             sketch = await outline(c, {"type": "line", "from": [x, 0], "to": [x + 40, 0]}, on="plane:Front")
-            made += (await c.call("surface", kind="extrude", sketch=sketch, depth=20))["surfaces"]
-        pair = [f"body:{n}" for n in made[:2]]
+            made = (await c.call("surface", kind="extrude", sketch=sketch, depth=20))["surfaces"]  # all there are by now
+        assert len(set(made)) == 3
+        pair = [f"body:{n}" for n in sorted(made)[:2]]
+        assert "more than once" in await c.fails("knit_surfaces", bodies=[pair[0], pair[0]])
         assert "tolerance=0.1" in await c.fails("knit_surfaces", bodies=pair)
         assert len((await c.call("list_bodies"))["surfaces"]) == 3
         await c.call("knit_surfaces", bodies=pair, tolerance=0.1)

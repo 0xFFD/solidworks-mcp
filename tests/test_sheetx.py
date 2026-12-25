@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import com
@@ -37,7 +38,7 @@ def _tree(*features) -> Obj:
         for a, b in zip(subs, subs[1:]):
             a.GetNextSubFeature = lambda b=b: b
         every |= {s.Name: s for s in subs}
-        made.append(Obj(Name=name, GetTypeName2=lambda k=kind: k, IsSuppressed2=lambda *_, o=off: (o,),
+        made.append(Obj(Name=name, GetID=lambda n=name: n, GetTypeName2=lambda k=kind: k, IsSuppressed2=lambda *_, o=off: (o,),
                         GetFirstSubFeature=lambda s=subs: s[0] if s else None, GetNextFeature=lambda: None,
                         GetParents=lambda p=links, every=every: [every.get(n) or Obj(Name=n, GetTypeName2=lambda: "SMBaseFlange") for n in p]))
     for a, b in zip(made, made[1:]):
@@ -120,6 +121,17 @@ def test_the_two_sides_of_a_sheet_are_told_from_its_cut_edges():
     bend, outside, hole = _round([0.05, 0, 0.0035], [0, 1, 0], 0.002), _round([0.05, 0.01, 0.0035], [0, -1, 0], 0.0035), _round([0, 0, 0], [0, 0, 1], 0.002)
     body = Obj(GetFaces=lambda: [top, under, edge, other_edge, facing, bend, outside, hole])
     assert sm._skins(body, 0.0015) == [top, under, bend, outside]
+
+
+def test_two_sides_of_a_wall_wherever_it_stands():
+    """The boxes of the two sides are just a thickness apart: at 30 and 28.5 mm, or 0 and -1.5, they were not taken for neighbours."""
+    def side(n: int, z: float) -> Obj:
+        return Obj(Normal=[0, 0, n], GetBox=lambda: [-0.05, 0.002, z, 0.05, 0.02, z], GetClosestPointOn=lambda *_: (0.0, 0.011, z, 0, 0),
+                   GetSurface=lambda: Obj(IsPlane=lambda: True, IsCylinder=lambda: False))
+
+    for low, high in ((-0.03, -0.0285), (0.0285, 0.03), (-0.0015, 0.0), (0.0, 0.0015), (0.1, 0.1015)):
+        wall = [side(1, high), side(-1, low)]
+        assert sm._skins(Obj(GetFaces=lambda wall=wall: wall), 0.0015) == wall, (low, high)
 
 
 @pytest.mark.parametrize("lean", [0.0, 3.0, 45.0])
@@ -373,6 +385,37 @@ def test_free_corners_of_an_l_shaped_sheet(monkeypatch):
     assert len(fit) == 3 and area * 1e6 == pytest.approx(3 * 4.5)
     near = Obj(GetClosestPointOn=lambda *p: p if p[0] > 0.05 else (1.0, 1.0, 1.0))  # a wall that only the short side belongs to
     assert len(sm._free_corners(sheet, 1.5e-3, [near])) == 2
+    blunt = _outlined([(0, 0), (60, 0), (60, 40), (30, 40.5), (0, 40)], 1.5)  # the one in the middle turns by 2 degrees only
+    assert len(sm._free_corners(blunt, 1.5e-3, [])) == 5
+
+
+@pytest.mark.parametrize("turned", [False, True])
+@pytest.mark.parametrize("r", [2.0, 0.4])
+def test_a_corner_between_two_bends_is_no_outside_corner(monkeypatch, r, turned):
+    """The corner of a plate at (0, 0), where walls bent outside it begin on both sides: round its edge three quarters are sheet, and only
+    the bends know of two of them. A fillet there adds material."""
+    t, clamp = 1.5, lambda v: min(v, 0.0)
+    plate = [_flat([0, 0, s], [0, 0, z / 1000]) for s, z in ((1, 0.0), (-1, -t))]
+    for f, z in zip(plate, (0.0, -t)):
+        f.GetClosestPointOn = lambda x, y, _, z=z: (clamp(x), clamp(y), z / 1000)
+
+    def bend(k: int, radius: float) -> Obj:
+        """A quarter round about an axis r above the plate's edge; it goes out along k and ends at the corner."""
+        def near(*p):
+            a, q = math.atan2(max(p[k], 0.0), r / 1000 - p[2]), [0.0] * 3
+            q[k], q[1 - k], q[2] = radius / 1000 * math.sin(a), clamp(p[1 - k]), (r - radius * math.cos(a)) / 1000
+            return q
+
+        return Obj(GetSurface=lambda: Obj(IsPlane=lambda: False), GetClosestPointOn=near)
+
+    vertex = [Obj(GetPoint=lambda z=z: [0.0, 0.0, z / 1000]) for z in (0.0, -t)]
+    ends = [Obj(Normal=n, GetSurface=lambda: Obj(IsPlane=lambda: True), GetEdges=lambda: [], GetBox=lambda: [0.0] * 6) for n in ([0, 1, 0], [1, 0, 0])]  # where the two bends stop
+    edge = Obj(GetStartVertex=lambda: vertex[0], GetEndVertex=lambda: vertex[1], GetCurve=lambda: Obj(IsLine=lambda: True), GetTwoAdjacentFaces2=lambda: ends[::-1] if turned else ends)
+    skins = [*plate, *(bend(k, x) for k in (0, 1) for x in (r, r + t))]
+    monkeypatch.setattr(sm, "_skins", lambda body, thickness: skins)
+    assert sm._free_corners(Obj(GetEdges=lambda: [edge]), t / 1000, []) == []
+    del skins[2:]  # the plate alone: a corner like any other
+    assert len(sm._free_corners(Obj(GetEdges=lambda: [edge]), t / 1000, [])) == 1
 
 
 def test_area_lost_at_a_leaning_corner():
@@ -471,6 +514,88 @@ def test_a_square_tube_is_not_taken_for_a_round_one(monkeypatch):
     assert tw._round_member(body) == MAIN and tw._round_member(body, [1.0, 0.0, 0.0]) == MAIN and tw._round_member(body, [0.0, 1.0, 0.0]) is None
     rounded_corner = MAIN._replace(at=[0.0, 0.015, 0.015], radius=0.005)
     assert tw._round_member(Obj(GetFaces=lambda: [side(rounded_corner)])) is None
+
+
+@pytest.fixture
+def frame(monkeypatch):
+    """A chord and two braces, each drawn by itself: its feature has its body's name, and a body that is cut goes by the cut (measured)."""
+    part = Obj(tree=[], wide=None, faults=0)
+
+    def feature(name: str, kind: str, body: Obj | None = None, takes: float = 0.0) -> Obj:
+        f = Obj(Name=name, kind=kind, GetTypeName2=lambda: kind, body=body, takes=takes, was=body and body.Name)
+        f.GetID, f.Select2 = lambda: id(f), lambda *_: setattr(part, "picked", f)
+        part.tree.append(f)
+        return f
+
+    def cut(flip, _a, _b, _c, bodies):
+        takes = 5e-6 if bodies[0].Name == part.wide else 0.9e-6
+        f = feature(f"SurfaceCut{len(part.tree)}", "SurfCut", bodies[0], takes)
+        f.body.size, f.body.Name = f.body.size - takes, f.Name
+        return f, 0
+
+    def delete(options):
+        part.tree.remove(f := part.picked)
+        if f.kind == "WeldMemberFeat":
+            part.bodies.remove(f.body)
+        elif f.kind == "SurfCut":
+            f.body.size, f.body.Name = f.body.size + f.takes, f.was
+
+    part.bodies = [Obj(Name=n, size=35e-6, GetBodyBox=lambda: [0.0] * 6) for n in ("Chord", "A", "B")]
+    for b in part.bodies:
+        b.GetMassProperties = lambda density, b=b: [0.0, 0.0, 0.0, b.size]
+        feature(f"Line of {b.Name}", "3DProfileFeature")
+        feature(b.Name, "WeldMemberFeat", b)
+    part.feature, part.look = feature, lambda: ([(f.Name, f.kind) for f in part.tree], [(b.Name, b.size) for b in part.bodies])
+    part.SketchManager, part.FeatureManager, part.Extension = Obj(ActiveSketch=None), Obj(InsertCutSurface=cut, UpdateFeatureTree=lambda: None), Obj(DeleteSelection2=delete)
+    part.ClearSelection2 = part.BlankRefGeom = lambda *_: None
+    part.FeatureByPositionReverse = lambda i: part.tree[-1 - i]
+    monkeypatch.setattr(SW, "_C", Obj(swDelete_Absorbed=1))
+    for name, new in {"rebuild": lambda self, doc: True, "active": lambda self, kind=None: part}.items():
+        monkeypatch.setattr(com.SolidWorks, name, new)
+    for name, new in {"bodies": lambda doc, hidden=False: list(part.bodies), "iter_features": lambda doc: iter(list(part.tree)),
+                      "feature_by_name": lambda doc, name: next((f for f in part.tree if f.Name == name), None),
+                      "resolve": lambda doc, ref: Obj(obj=next(b for b in part.bodies if b.Name == ref.removeprefix("body:")))}.items():
+        monkeypatch.setattr(tw.g, name, new)
+    wall = tw._Wall([0.0] * 3, [1.0, 0.0, 0.0], 0.0)
+    for name, new in {"_member_lengths": lambda doc: {}, "_flat_ends": lambda *_: [], "_member_axis": lambda *_: [0.0, 1.0, 0.0], "_dispatch_array": lambda x: x, "_cut_list": lambda doc: [],
+                      "_plan_shape": lambda name, *_: tw._End(name, [0.0, -1.0, 0.0], [0.0] * 3, wall, None, 45.0, 0.9e-6, 0.0), "_round_member": lambda *_: MAIN,
+                      "_cope_template": lambda *_: ([(0.0, 0.0)], [0.0] * 3), "_cutter": lambda *_: feature(f"Plane{len(part.tree)}", "RefPlane").Name,
+                      "_body_faults": lambda doc: part.faults * any(f.kind == "SurfCut" for f in part.tree)}.items():
+        monkeypatch.setattr(tw, name, new)
+    return part
+
+
+@pytest.mark.parametrize("wrong", ["second member", "body check", "template"])
+def test_a_refused_cope_takes_no_member_with_it(frame, monkeypatch, wrong):
+    """The first member's feature had got another name by then, so that its body can have the old one, and went as if the call had made it."""
+    was = frame.look()
+
+    def locked(*_):
+        raise SwError("cope.csv is open in another program.")
+
+    monkeypatch.setattr(tw, "_write_csv", locked)
+    frame.wide, frame.faults = "B" if wrong == "second member" else None, 2 if wrong == "body check" else 0
+    with pytest.raises(SwError, match="could not cut the end of B|finds 2 faults|is open in another"):
+        tw._end_trim(frame, ["A", "B"] if wrong == "second member" else ["A"], ["Chord"], 0.0, "cope.csv" if wrong == "template" else None)
+    assert frame.look() == was
+
+
+def test_a_roll_back_goes_by_ids_and_gives_names_back(frame):
+    was = frame.look()
+    with pytest.raises(SwError, match="^no good$"):
+        with sm._all_or_nothing(frame):
+            frame.tree[3].Name = "A drawn"
+            frame.feature("A", "RefPlane")
+            raise SwError("no good")
+    assert frame.look() == was
+
+
+def test_what_a_cope_renames_is_told(frame):
+    drill = frame.feature("Cut-Extrude1", "Cut", frame.bodies[2])
+    frame.bodies[2].Name = drill.Name
+    a, b = tw._end_trim(frame, ["A", "Cut-Extrude1"], ["Chord"])["members"]
+    assert a["feature_renamed"] == {"A": "A drawn"} and "renamed" not in a
+    assert "feature_renamed" not in b and drill.Name == "Cut-Extrude1" and [x.Name for x in frame.bodies] == ["Chord", "A", b["renamed"]]
 
 
 def test_gap_and_template_belong_to_end_trims():

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import zipfile
-from math import cos, pi, radians, sin, sqrt, tan
+from math import asin, cos, hypot, pi, radians, sin, sqrt, tan
 from pathlib import Path
 
 import pytest
@@ -346,7 +346,7 @@ def test_bend_deductions_allowances_and_tables(tmp_path: Path):
 
     async def body(c: Session):
         _gauge_file(tmp_path / "shop.xlsx", [["Bend Type:", "Bend Deduction"], ["Unit:", "mm"], ["Gauge No.", "Gauge 14"], ["Thickness:", 2],
-                                             ["Angle", "Radius"], ["", 2, 3], [45, 1.7, 1.9], [90, 3.5, 3.9], [120, 5.6, 6.2]])
+                                             ["Angle", "Radius"], ["", 2, 3], [45, 1.7, 1.75], [90, 3.5, 3.9], [120, 5.6, 7.2]])
         await _part(c, "plane:Top", _rect([-50, -30], [50, 30]))
         try:
             base = await c.call("sheet_metal_base", thickness=2, bend_radius=2, bend_deduction=3.5)
@@ -379,9 +379,9 @@ def test_bend_deductions_allowances_and_tables(tmp_path: Path):
             await _part(c, "plane:Front", {"type": "polyline", "points": [[0, 40], [0, 0], [60, 0], [90, 30]]})
             assert "cannot belong to a 90 degree bend" in await c.fails("sheet_metal_base", thickness=2, bend_radius=2, bend_deduction=0.1, depth=20)
             made = await c.call("sheet_metal_base", gauge="14", gauge_table="shop.xlsx", bend_radius=3, depth=20)
-            assert {b["angle"]: b["bend_deduction"] for b in made["bends"]} == {45: 1.9, 90: 3.9}
+            assert {b["angle"]: b["bend_deduction"] for b in made["bends"]} == {45: 1.75, 90: 3.9}
             outside = 40 + 60 + 30 * 2**0.5 + 2 * 2 * tan(radians(45)) + 2 * 2 * tan(radians(22.5))
-            assert max((await c.call("flat_pattern"))["flat_size_mm"]) == pytest.approx(outside - 1.9 - 3.9, abs=0.01)
+            assert max((await c.call("flat_pattern"))["flat_size_mm"]) == pytest.approx(outside - 1.75 - 3.9, abs=0.01)
         finally:
             await c.call("close_document")
 
@@ -556,7 +556,10 @@ def test_profile_file_with_several_sizes(tmp_path: Path):
         doc.ClearSelection2(True)
         doc.Extension.SelectByID2("Sketch1", "SKETCH", 0, 0, 0, False, 0, None, 0)
         silent = SW.C.swSaveAsOptions_Silent | SW.C.swSaveAsOptions_Copy
-        assert doc.Extension.SaveAs3(str(tmp_path / "bar.sldlfp"), 0, silent, None, None, 0, 0)[0]
+        for file, name in (("bar", None), ("machined", "Default<As Machined>"), ("plain", "Default")):  # the size that is active in it
+            if name and not doc.ShowConfiguration2(name):
+                SW.cast(doc.GetConfigurationByName("60x30"), "IConfiguration").Name = name
+            assert doc.Extension.SaveAs3(str(tmp_path / f"{file}.sldlfp"), 0, silent, None, None, 0, 0)[0]
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
@@ -574,15 +577,28 @@ def test_profile_file_with_several_sizes(tmp_path: Path):
             await _part(c, "plane:Front", _line([0, 0], [300, 0]))
             before = await _names(c)
             assert "It has: Default, 50x25, 60x30" in await c.fails("structural_member", profile="bar.sldlfp", profile_config="70x35")
-            assert "refuses the configuration 'Default'" in await c.fails("structural_member", profile="bar.sldlfp", profile_config="Default")
+            assert "called 'Default'" in await c.fails("structural_member", profile="bar.sldlfp", profile_config="Default")
             assert await _names(c) == before
-            small = await c.call("structural_member", profile="bar.sldlfp", profile_config="50x25")
-            assert small["volume_mm3"] == pytest.approx(50 * 25 * 300) and small["cut_list"][0]["description"] == "bar 50x25"
-            await _sketch(c, "plane:Front", _line([0, 200], [300, 200]))
-            both = await c.call("structural_member", profile="bar.sldlfp")
-            assert both["volume_mm3"] == pytest.approx((50 * 25 + 60 * 30) * 300)
+            # none named: the size the file was saved with, and once another one was used, that one
+            solid, large, small = 0, 60 * 30 * 300, 50 * 25 * 300
+            for y, (asked, taken, volume) in enumerate(((None, "60x30", large), ("50x25", "50x25", small), (None, "50x25", small), ("60x30", "60x30", large))):
+                if y:
+                    await _sketch(c, "plane:Front", _line([0, 200 * y], [300, 200 * y]))
+                made = await c.call("structural_member", profile="bar.sldlfp", **({"profile_config": asked} if asked else {}))
+                solid += volume
+                assert made["volume_mm3"] == pytest.approx(solid) and made["profile_config"] == taken, (asked, made)
+                assert ("none was named" in made.get("note", "")) == (asked is None)
             plans = (await c.call("cut_list", stock_length=1000))["saw_plan"]
-            assert sorted((p["profile"], p["bars"]) for p in plans) == [("bar", 1), ("bar 50x25", 1)]
+            assert sorted((p["profile"], p["bars"], sum(x["quantity"] for x in p["cutting"][0]["cuts"])) for p in plans) == [("bar 50x25", 1, 2), ("bar 60x30", 1, 2)]
+            for y in (0, 400):  # those of no named size, each cut into an item of its own: the size is still told
+                await _sketch(c, "plane:Front", {"type": "circle", "center": [100, y], "radius": 4})
+                solid = (await c.call("extrude", cut=True, end="through_all_both"))["volume_mm3"]
+            assert sorted(i["description"] for i in (await c.call("cut_list"))["items"]) == ["bar 50x25", "bar 50x25", "bar 60x30", "bar 60x30"]
+            for y, (file, taken, volume) in enumerate((("machined", "Default<As Machined>", large), ("plain", "Default", 40 * 20 * 300)), 4):  # names it may refuse
+                await _sketch(c, "plane:Front", _line([0, 200 * y], [300, 200 * y]))
+                made = await c.call("structural_member", profile=f"{file}.sldlfp")
+                solid += volume
+                assert made["volume_mm3"] == pytest.approx(solid) and made["profile_config"] == taken, made
         finally:
             await c.call("close_document")
 
@@ -704,18 +720,26 @@ def test_lofted_bend_side_does_not_follow_the_drawing_direction(tmp_path: Path):
         wanted = [(*f[:3], "outside" if f[2] else "inside", [83.0, 63.0] if f[2] else [80.0, 60.0]) for f in found]
         assert found == wanted
 
-        # a bent cone has no straight line to measure at: its wall outside the rings is longer, by 2 pi x thickness round the middle
+        def cone(parts: int, outside: bool) -> float:
+            """Volume of a bent cone: flat walls on the chords of equal parts of both rings, and a bend of 2 mm inside radius along each ridge between
+            two of them, which leaves the walls out as far as its tangents reach from the ridge."""
+            big, small = ((pi - asin(0.5 / r)) / parts for r in (50, 30))
+            walls = parts * (50 * sin(big) + 30 * sin(small)) * hypot(80, 50 * cos(big) - 30 * cos(small)) * 1.5
+            return walls + (parts - 1) * hypot(80, 20) * (big * (3.5**2 - 2**2) - 2 * (2 if outside else 3.5) * tan(big) * 1.5)
+
         for ccw in (True, False):
-            solid = {}
-            for outside in (True, False):
-                two = await duct(c, 80, ring(50, ccw), ring(30, ccw))
-                try:
-                    made = await c.call("lofted_bend", profiles=two, thickness=1.5, method="bent", bend_radius=2, outside=outside)
-                    assert made["thickness_side"] == ("outside" if outside else "inside")
-                    solid[outside] = made["volume_mm3"]
-                finally:
-                    await c.call("close_document")
-            assert solid[True] - solid[False] == pytest.approx(2 * pi * 1.5 * 80 * 1.5, rel=0.25), f"ccw={ccw}"
+            two = await duct(c, 80, ring(50, ccw), ring(30, ccw))
+            try:
+                # with the thickness inside, three walls are too few: the hint names what helps, and it does
+                before = await _names(c)
+                assert "more bends_per_corner" in await c.fails("lofted_bend", profiles=two, thickness=1.5, method="bent", bend_radius=2, outside=False)
+                assert await _names(c) == before
+                outside = ccw  # each way round once, on the other side
+                made = await c.call("lofted_bend", profiles=two, thickness=1.5, method="bent", bend_radius=2, bends_per_corner=3 if outside else 15, outside=outside)
+                assert made["thickness_side"] == ("outside" if outside else "inside") and made["bends"] == (2 if outside else 14), made
+                assert made["volume_mm3"] == pytest.approx(cone(3 if outside else 15, outside), rel=2e-3)
+            finally:
+                await c.call("close_document")
 
     run(tmp_path, body)
 

@@ -257,6 +257,11 @@ def dimensions(
     return {"dimensions": out}
 
 
+def _of_a_limit_mate(doc: Any, name: str) -> bool:
+    f = g.feature_by_name(doc, name.split("@")[1]) if doc_kind(doc) == "assembly" and "@" in name else None
+    return f is not None and "Limit" in f.GetTypeName2()
+
+
 @tool(WRITES)
 def set_dimensions(
     values: Annotated[dict[str, float] | None, Field(description="Full dimension name to new value: mm for lengths, degrees for angles, plain numbers for counts, e.g. {'D1@Boss-Extrude1': 12.5}.")] = None,
@@ -275,6 +280,10 @@ def set_dimensions(
     dims = {n: SW.cast(doc.Parameter(n), "IDimension") for n in [*values, *(tolerances or {})]}
     if missing := [n for n, d in dims.items() if d is None]:
         raise SwError(f"No dimension named {', '.join(repr(n) for n in missing)}. Use dimensions() to list them. Nothing was changed.")
+    if below := [n for n, v in values.items() if v < 0 and dims[n].GetType() == C.swDimensionParamTypeDoubleAngular and _of_a_limit_mate(doc, n)]:
+        raise SwError(f"SolidWorks ignores the sign of a limit angle: {below[0]} = {values[below[0]]:g} would put the parts where {-values[below[0]]:g} puts them. Nothing was changed. motion_range takes the part "
+                      "to that side and back (drive={component, about, to}). To leave it there, delete the mate, turn the part to that side with edit_component and add the mate again with a positive angle, which "
+                      "opens to the side where the part stands, and with the limits negated and swapped.")
     undo: list[Any] = []  # what puts the old tolerances back
     if tolerances:
         from .tools_drawing import _set_tolerances, _tolerance_spec

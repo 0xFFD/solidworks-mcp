@@ -11,6 +11,7 @@ import zipfile
 import zlib
 from pathlib import Path
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 import pywintypes
 import test_doc
@@ -346,6 +347,19 @@ def test_a_row_before_the_last_revision_is_not_filled_in(kit):
         tools_release._add_revision_row(kit.drawing, "A", "x", "QA", "3", [])
 
 
+def test_hidden_cells_of_a_revision_block_do_not_count(kit):
+    """The column for the zone and the row of revision A are hidden. SolidWorks counts them only for who asks for their text."""
+    table = RevisionTable()
+    kit.drawing.revision_tables = {"Sheet1": table}
+    kit.pin.levels[""].Add3("Revision", 30, "A", 2)
+    table.cells.append(["B", "SECOND", "1/2/2026"])
+    table.ids.append(2)
+    table.Text2 = lambda r, c, hidden_too: [["", *row] for row in (*table.cells[:2], ["A", "FIRST", "1/1/2026"], *table.cells[2:])][r][c] if hidden_too else table.cells[r][c]
+    assert tools_release._last_in_block(table) == "B" and tools_release._row_to_fill("pin.slddrw", table, "A") is None
+    kit.alone(kit.pin, "B", drawing=kit.drawing.path)
+    assert [r[:2] for r in table.cells[2:]] == [["B", "FIRST"]]
+
+
 class ApprovedTable(RevisionTable):
     """A revision block with a column for who approved."""
     ColumnCount = 4
@@ -354,11 +368,6 @@ class ApprovedTable(RevisionTable):
         super().__init__()
         for row, text in zip(self.cells, ("", "APPROVED")):
             row.append(text)
-
-    def AddRevision(self, rev):
-        new = super().AddRevision(rev)
-        self.cells[self.ids.index(new)].append("")
-        return new
 
 
 def test_an_issued_row_keeps_its_date_and_approver(dashes, monkeypatch):
@@ -943,6 +952,7 @@ def _edrawings(path: Path, *categories: int, entry="Data/eModel", size=2000) -> 
 def test_annotations_in_an_edrawings_file(tmp_path: Path):
     look = lambda *a, **kw: pmi.in_edrawings(_edrawings(tmp_path / "x.eprt", *a, **kw))
     assert look(3, 3) is True and look(2, 2) is False and look() is False  # 2: a dimension of a feature
+    assert look(2, 4) is True and look(2, 0) is False  # a datum put on by itself, and a note
     assert look(3, entry="other") is None  # another layout: no answer, not a no
     (tmp_path / "bad.eprt").write_text("no archive")
     assert pmi.in_edrawings(tmp_path / "bad.eprt") is None and pmi.in_edrawings(tmp_path / "none.eprt") is None
@@ -953,18 +963,12 @@ def test_annotations_in_a_step_file():
     assert not pmi.in_step("#1=MANIFOLD_SOLID_BREP('BOSS_DATUM_FEATURES',#2);#2=PRESENTATION_STYLE_ASSIGNMENT((#3));")
 
 
-def _annotation(kind: int, name: str):
-    return types.SimpleNamespace(GetType=lambda: kind, GetName=lambda: name)
+def _annotation(kind: int, name: str, visible=1):
+    return types.SimpleNamespace(GetType=lambda: kind, GetName=lambda: name, Visible=visible)
 
 
 @pytest.fixture
-def symbols(sw, monkeypatch):
-    monkeypatch.setattr(pmi, "SW", sw)
-    vars(sw.C).update(swDatumTag=2, swDatumTargetSym=3, swDisplayDimension=4, swGTol=5, swSFSymbol=7, swWeldSymbol=8, swAnnotationHidden=3, swTolNONE=0, swTolBASIC=1)
-
-
-@pytest.fixture
-def annotated(sw, symbols):
+def annotated(sw):
     """A part with a datum, a frame and a dimension of its own beside those of its features."""
     part = Doc(sw.ws / "brk.sldprt")
     part.GetAnnotations = lambda: [_annotation(2, "DetailItem1"), _annotation(5, "DetailItem2"), _annotation(4, "D1"), _annotation(4, "D12"), _annotation(4, "TXD1"), _annotation(6, "note")]
@@ -975,18 +979,31 @@ def test_a_step_file_without_the_tolerances_of_its_model_is_told(sw, annotated, 
     said = pmi.left_out(annotated, "AP214")
     assert said.startswith("The datums, tolerances and other annotations of brk.sldprt (3) are not in this file") and "AP214" in said and "(.eprt)" in said
     plain, top = Doc(sw.ws / "pin.sldprt"), Doc(sw.ws / "top.sldasm", 2)
-    plain.GetAnnotations = top.GetAnnotations = lambda: None
     top.components = [component("brk-1", annotated), component("brk-2", annotated), component("pin-1", plain)]
     assert pmi.carried(top) == {"brk.sldprt": 3} and "annotations of brk.sldprt (3) are not" in pmi.left_out(top, "AP203") and "(an .eprt of each part, as an .easm has only" in pmi.left_out(top, "AP203")
     parts = "tolerances and other annotations of brk.sldprt (3) are not in this file, which has only those of the assembly itself"
-    assert parts in pmi.shown(top, _edrawings(tmp_path / "x.easm", 2))["pmi_note"] and "pmi" not in pmi.shown(top, tmp_path / "x.easm")
+    assert parts in pmi.shown(top, _edrawings(tmp_path / "x.easm", 2))["pmi_parts"] and "pmi" not in pmi.shown(top, tmp_path / "x.easm")
     top.GetAnnotations = lambda: [_annotation(2, "DetailItem1")]
-    assert pmi.shown(top, _edrawings(tmp_path / "x.easm", 3))["pmi"] == "present" and parts in pmi.shown(top, tmp_path / "x.easm")["pmi_note"]
+    assert pmi.shown(top, _edrawings(tmp_path / "x.easm", 3))["pmi"] == "present" and parts in pmi.shown(top, tmp_path / "x.easm")["pmi_parts"]
+    assert "could not be read back" in pmi.shown(top, _edrawings(tmp_path / "y.easm", 2))["pmi_note"]
     top.components = top.components[2:]
     assert pmi.shown(top, tmp_path / "x.easm") == {"pmi": "present"} and "(.easm)" in pmi.left_out(top, "AP203")
     assert pmi.left_out(plain, "AP214") is None and pmi.shown(plain, tmp_path / "x.eprt") == {}
     assert pmi.shown(annotated, _edrawings(tmp_path / "x.eprt", 3)) == {"pmi": "present"}
     assert pmi.shown(annotated, _edrawings(tmp_path / "x.eprt", 2))["pmi"] == "not confirmed"
+    file = _edrawings(tmp_path / "x.eprt", 2, 1)  # with a reference dimension
+    dimensions = [_annotation(4, "D1"), _annotation(4, "RD1")]
+    annotated.GetAnnotations = lambda: dimensions
+    assert pmi.shown(annotated, file) == {"pmi": "present"} and pmi.shown(annotated, _edrawings(tmp_path / "y.eprt", 2))["pmi"] == "not confirmed"
+    annotated.GetAnnotations = lambda: [*dimensions, _annotation(5, "DetailItem1")]
+    assert pmi.shown(annotated, file)["pmi"] == "not confirmed"  # the frame is not in it
+    frames = [_annotation(5, f"DetailItem{n}", 3) for n in (2, 3)]
+    annotated.GetAnnotations = lambda: [_annotation(7, "DetailItem1"), *frames]
+    out = pmi.shown(annotated, _edrawings(tmp_path / "x.eprt", 4))
+    assert out["pmi"] == "present" and "Hidden in the model, and so not in this file: feature control frame (DetailItem2), feature control frame (DetailItem3)." in out["pmi_note"]
+    annotated.GetAnnotations = lambda: frames
+    out = pmi.shown(annotated, tmp_path / "x.eprt")
+    assert out["pmi"] == "hidden" and "not in this file" in out["pmi_note"] and "Open it in eDrawings" not in out["pmi_note"]
     annotated.GetAnnotations = lambda: 1 / 0  # a count that fails does not spoil an export that is done
     assert pmi.left_out(annotated, "AP214") is None and pmi.shown(annotated, tmp_path / "x.eprt") == {}
 
@@ -996,7 +1013,7 @@ def _on_sheet(kind, tolerance=0, visible=1):
     return types.SimpleNamespace(GetType=lambda: kind, Visible=visible, GetSpecificAnnotation=lambda: types.SimpleNamespace(GetDimension2=lambda i: dimension))
 
 
-def test_a_release_says_that_the_tolerances_are_missing_unless_something_shows_them(kit, symbols, monkeypatch):
+def test_a_release_says_that_the_tolerances_are_missing_unless_something_shows_them(kit, monkeypatch):
     def export(path, step_ap="auto", mesh=None):
         Path(path).write_text("issued")
         return {"file": path, "step_protocol": "AP214", **({"pmi_warning": "The 3 datums are not in this file"} if path.endswith("step") else {"pmi": "present"})}
@@ -1016,11 +1033,57 @@ def test_a_release_says_that_the_tolerances_are_missing_unless_something_shows_t
     shown[:] = [None]
     assert said()[0].endswith("Whether the drawing shows them could not be read.")
     # those of its parts are on the drawings of these, when the parts are released too
-    drawing, kit.top.GetAnnotations = kit.draw("top", of=kit.top), lambda: None
+    drawing = kit.draw("top", of=kit.top)
     ask = lambda rev, **kw: [w for w in kit.alone(kit.top, rev, exports=["step", "pdf"], drawing=drawing.path, **kw).get("warnings", []) if "datums" in w]
     assert len(ask("C")) == 1 and ask("D", components="check", standard_parts=["*"]) == []
     kit.top.GetAnnotations = lambda: [_annotation(2, "DetailItem1")]
     assert len(ask("E", components="check", standard_parts=["*"])) == 1
+
+
+def test_an_assembly_goes_out_with_the_tolerances_of_its_parts(kit, monkeypatch):
+    """Its .easm has only its own; those of the pin are in the .eprt that the same release issues, those of a standard part in none."""
+    def export(path, step_ap="auto", mesh=None):
+        Path(path).write_text("issued")
+        return {"file": path, **pmi.shown(tools_release.SW.activated[-1], Path(path))}
+
+    monkeypatch.setattr(tools_release, "export", export)
+    monkeypatch.setattr(pmi, "in_edrawings", lambda path, *kinds: path.name != "A-1_C.easm")
+    kit.pin.GetAnnotations = kit.block.GetAnnotations = lambda: [_annotation(2, "DetailItem1")]
+    said = lambda who, file: (f"{file}: The datums, tolerances and other annotations of {who} are not in this file, which has only those of the assembly itself. "
+                              "Export these parts to .eprt as well.")
+    everything = "block.sldprt (1), pin.sldprt (1)"
+    assert tools_release.release("A", "x", "QA", exports=["eprt"])["warnings"] == [said(everything, "A-1_A.easm")]  # which releases no part
+    done = kit.release("B", {"P-1": "A", "S-1": "A"}, exports=["eprt"], standard_parts=["block*"])
+    assert done["warnings"] == [said("block.sldprt (1)", "A-1_B.easm")] and "P-1_A.eprt" in str(done["released"]), done
+    kit.top.GetAnnotations = lambda: [_annotation(5, "DetailItem1")]
+    own = "A-1_C.easm: The model has annotations (1), but whether they are in this file could not be read back. Open it in eDrawings before it goes out."
+    assert tools_release.release("C", "x", "QA", exports=["eprt"], components="check", standard_parts=["block*"])["warnings"] == [own, said("block.sldprt (1)", "A-1_C.easm")]
+
+
+def test_the_tolerances_of_a_part_kept_inside_the_assembly(kit, sw, monkeypatch):
+    """It has no release and no .eprt of its own, so nothing that goes out has them. The datum of the assembly itself is in the .easm."""
+    def export(path, step_ap="auto", mesh=None):
+        Path(path).write_text("issued")
+        model = tools_release.SW.activated[-1]
+        return {"file": path, **({"pmi_warning": said} if path.endswith("step") and (said := pmi.left_out(model, "AP214")) else pmi.shown(model, Path(path)) if path.endswith("m") else {})}
+
+    monkeypatch.setattr(tools_release, "export", export)
+    monkeypatch.setattr(pmi, "in_edrawings", lambda path, *kinds: True)
+    datum = lambda: [_annotation(2, "DetailItem1")]
+    shim = Doc(sw.ws / "Shim^top.sldprt")
+    inside = component("Shim^top-1", shim)
+    shim.levels["Default"], inside.IsVirtual = Properties(), True
+    kit.pin.GetAnnotations = shim.GetAnnotations = kit.top.GetAnnotations = datum
+    kit.top.components.append(inside)
+    drawing = kit.draw("top", of=kit.top)
+    check = lambda rev, given, **kw: tools_release.release(rev, "FIRST", "QA", components="check", **kw)
+    for n, (release, given) in enumerate(((kit.release, ALL), (check, None))):
+        kit.top.GetAnnotations = datum
+        told = [w for w in release("AC"[n], given, exports=["eprt"], drawing=drawing.path)["warnings"] if "not in this file" in w]
+        assert len(told) == 1 and "annotations of Shim^top.sldprt (1) are not in this file" in told[0] and "subassembly(action='save_out')" in told[0], told
+        kit.top.GetAnnotations = lambda: []  # and a STEP file with a drawing that shows none of them
+        told = [w for w in release("BD"[n], None, exports=["step", "pdf"], drawing=drawing.path)["warnings"] if "not in this file" in w]
+        assert len(told) == 1 and "Shim^top.sldprt (1)" in told[0] and told[0].endswith("or finish: put them on it."), told  # 'eprt' would not help
 
 
 BLOCK = [{"name": "Datum11@Plane1(A)", "kind": "Datum", "label": "A"}, {"name": "Flatness1@Plane1", "kind": "Flatness", "tolerance": 0.0508},
@@ -1149,8 +1212,38 @@ class ImportedFace:
         return True
 
 
+class Cut(ImportedFace):
+    """The top with a rectangle gone from it, x from a0 to a1 and z from b0 to b1, which may run over the end of the plate: what a
+    boss covers with the fillet round its foot, or a pocket with the chamfer of its mouth."""
+
+    def __init__(self, length, *box):
+        super().__init__(20, length, gone=())
+        self.box = box
+
+    def edges(self):
+        a0, a1, b0, b1 = self.box
+        end = min(a1, self.length)
+        return [*([((a0, b0), (a0, b1))] if a0 < self.length else []), *([((a1, b0), (a1, b1))] if a1 <= self.length else []), *(((a0, b), (end, b)) for b in (b0, b1) if a0 < end and abs(b) < 40)]
+
+    def beside(self, x, y, z):
+        """The nearest place on what bounds the rectangle."""
+        p = self.on(x, y, z)
+        return min((tuple(min(max(p[i], a[i]), b[i]) for i in (0, 1)) for a, b in self.edges()), key=lambda q: math.dist(p, q), default=(1e6, 1e6))
+
+    def GetClosestPointOn(self, x, y, z):
+        u, v = self.on(x, y, z)
+        a0, a1, b0, b1 = self.box
+        near = min(max(u, 0), self.length), min(max(v, -40), 40)
+        q = self.beside(x, y, z) if a0 < near[0] < a1 and b0 < near[1] < b1 else near
+        return *self.at(q[0], min(max(q[1], -40), 40)), 0, 0
+
+    def walls(self):
+        return [types.SimpleNamespace(GetFeature=lambda: types.SimpleNamespace(Name="own"), GetSurface=lambda: types.SimpleNamespace(IsPlane=lambda: False), info={"type": "cylinder", "feature": "own"},
+                                      GetClosestPointOn=lambda *p: (*self.at(*self.beside(*p)), 0, 0))]
+
+
 @pytest.fixture
-def bought(sw, symbols, monkeypatch):
+def bought(sw, monkeypatch):
     """A saved part with an import that is linked to motor.step: a plate 120 long and 20 high with a bore in its end. On its
     top are a hole and a boss of one's own; there is an old warning, too. b.save puts one of the revisions into the file, and
     reading it makes all its faces anew, so that whatever is on them hangs."""
@@ -1158,17 +1251,18 @@ def bought(sw, symbols, monkeypatch):
         monkeypatch.setattr(module, "SW", sw)
     shapes = {"A": (1000.0, lambda: [ImportedFace(20, 120), ImportedFace()]), "B": (1100.0, lambda: [ImportedFace(20, 120)]), "short": (500.0, lambda: [ImportedFace(20, 80)]),
               "thick": (1300.0, lambda: [ImportedFace(26, 120)]), "noise": None}
-    vars(sw.C).update(swMultiCAD_Enable3DInterconnect=691, swImportNeutralAnalyticalConversion=769, swSelFACES=2, swThisConfiguration=1, swSketchLINE=0, swSketchARC=1)
+    vars(sw.C).update(swMultiCAD_Enable3DInterconnect=691, swImportNeutralAnalyticalConversion=769, swSelFACES=2, swThisConfiguration=1, swSketchLINE=0, swSketchARC=1, swSketchELLIPSE=2, swSketchTEXT=4)
     part = Doc(sw.ws / "bracket.sldprt")
     Path(part.path).write_text("")
     b = types.SimpleNamespace(part=part, linked=True, toggles={691: False, 769: False}, during=[], reopened=0, users=[], uses=["motor.step"], file=sw.ws / "motor.step", chosen=[], errors={},
-                              shapes=shapes, landed=lambda sketch: None, suppressed=set(), more=[])
+                              shapes=shapes, landed=lambda sketch: None, suppressed=set(), more=[], bosses=set())
 
     def segment(aid, *points):
-        """A line by its two ends, an arc by its centre and its ends, a circle by its centre."""
+        """A line by its two ends, an arc by its centre and its ends counterclockwise, a circle by its centre and radius, a text by its place."""
+        *points, r = points if isinstance(points[-1], (int, float)) else (*points, math.dist(*points[:2]) if len(points) > 1 else None)
         at = [types.SimpleNamespace(X=x / 1000, Y=y / 1000, Z=0.0) for x, y in points]
-        return types.SimpleNamespace(ConstructionGeometry=aid, GetType=lambda: 0 if len(at) == 2 else 1, IsCircle=lambda: len(at) == 1, GetCenterPoint2=lambda: at[0],
-                                     GetStartPoint2=lambda: at[-2], GetEndPoint2=lambda: at[-1])
+        return types.SimpleNamespace(ConstructionGeometry=aid, GetType=lambda: 4 if r is None else 0 if len(at) == 2 else 1, IsCircle=lambda: len(at) == 1, GetCenterPoint2=lambda: at[0],
+                                     GetStartPoint2=lambda: at[-2], GetEndPoint2=lambda: at[-1], GetRadius=lambda: r / 1000, GetRotationDir=lambda: 1, GetCoordinates=lambda: (at[0].X, at[0].Y, 0.0))
 
     class Sketch:
         """Its x runs along the face and its y to -z, from the end of the plate."""
@@ -1204,7 +1298,7 @@ def bought(sw, symbols, monkeypatch):
     part.Extension.ChangeSketchPlane = change_plane
     part.ClearSelection2 = lambda everything: b.chosen.clear() or [setattr(f, "selected", False) for f in b.faces]
     monkeypatch.setattr(tools_features, "_dispatch_array", lambda objects: objects)
-    sw.try_cast = lambda obj, iface: obj
+    sw.try_cast = lambda obj, iface: pytest.fail("there is no object to ask") if obj is None else obj
     monkeypatch.setattr(relink.g, "faces", lambda doc: [*b.faces, *(w for f in b.faces for w in f.walls())])
     monkeypatch.setattr(relink.g, "face_info", lambda face, n: face.info)
 
@@ -1240,7 +1334,8 @@ def bought(sw, symbols, monkeypatch):
     feature = types.SimpleNamespace(Name="motor.step<1>", GetImportedFeatureParameters=lambda: pytest.fail("this brings SolidWorks down"), Update3DInterconnectModel=update)
 
     def tree(doc):
-        plain = lambda name, sub=none: types.SimpleNamespace(Name=name, Is3DInterconnectFeature=False, GetTypeName2=lambda: "Feature", GetFirstSubFeature=sub, IsSuppressed=lambda: name in b.suppressed)
+        plain = lambda name, sub=none: types.SimpleNamespace(Name=name, Is3DInterconnectFeature=False, GetTypeName2=lambda: "Feature", GetFirstSubFeature=sub, IsSuppressed=lambda: name in b.suppressed,
+                                                              GetDefinition=lambda: types.SimpleNamespace(IsBossFeature=lambda: True, Merge=True) if name in b.bosses else None)
         return [types.SimpleNamespace(**vars(feature), Is3DInterconnectFeature=b.linked, Is3DInterconnectUpdateAvailable=b.on_disk != b.loaded, GetTypeName2=lambda: "MBimport", GetFirstSubFeature=none),
                 plain("Sketch9"), plain("Hole1", lambda: b.spot), b.outline, plain("Boss1", lambda: b.outline),
                 *(plain(s.owner, lambda s=s: s) for s in b.more)]
@@ -1375,19 +1470,111 @@ def test_a_sketch_that_runs_over_the_edge_is_put_back(bought):
     assert bought.read("B", keep_broken=True)["broken"] == ["Hole1 (hangs where it was)", "Sketch3 (hangs where it was)", "Boss1 (hangs where it was)", f"{ON_IT[3]}: lost its face"]
 
 
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("sketched, off, length, held, fits", [
+    ((40, 80, -10, 10), 0, 80, 4, True), ((40, 80, -10, 10), 0, 79, 4, False),  # a boss, by its corners
+    ((40, 80, -10, 10), 3, 83, 48, True), ((40, 80, -10, 10), 3, 82, 48, None), ((40, 80, -10, 10), 3, 79, 48, False),  # with a fillet of 3 round its foot
+    ((110, 125, -5, 5), 0, 119, 4, True), ((110, 125, -5, 5), 1, 119, 14, True), ((110, 125, -5, 5), 1, 112, 14, True),  # an open slot, with a chamfer round its mouth
+    ((105, 125, -35, 35), 1, 119, 14, True),  # a wide one, whose end line has its other end straight across
+    ((110, 125, -45, 45), 0, 119, 1, True),  # a cut that trims the end: no corner is on the plate
+    ((130, 140, -5, 5), 0, 119, 0, True)])  # nothing of it is
+def test_an_outline_beside_the_edge_of_the_face(bought, sketched, off, length, held, fits, lost):
+    """SolidWorks loses the fillet when it reads the new file. Were it to stay, it would need its place, too (None)."""
+    (a0, a1, b0, b1), fits = sketched, lost if fits is None else fits
+    corners = [(a0, b0), (a1, b0), (a1, b1), (a0, b1)]
+    bought.spot.points, bought.outline.points = [(20, 0)], corners
+    bought.outline.segments = [(False, p, q) for p, q in zip(corners, [*corners[1:], corners[0]])]
+    box = a0 - off, a1 + off, b0 - off, b1 + off
+    plates(bought, Cut(length, *(sketched if lost else box)), old=Cut(120, *box))
+    bought.annotations = []
+    assert len(relink._on_faces(bought.part, "motor.step<1>")[0]["Sketch3"].held) == held
+    out = bought.read("B", keep_broken=True)
+    assert out["reattached"] == ON_IT[:1 + fits] and out.get("broken") == (None if fits else [f"Boss1 ({BEYOND})"])
+    assert ("beyond the edge of its new face was not checked, or not all round, for Boss1: nothing of" in out["note"]) is (held == 0)
+
+
+class Dee(ImportedFace):
+    """The top with a D gone from it: of a disc round x = 60 what is past `flat`."""
+
+    def __init__(self, length, radius, flat):
+        super().__init__(20, length, gone=[(60, 0, radius)])
+        self.flat, self.radius = flat, radius
+
+    def has(self, u, z):
+        return super().has(u, z) or u <= self.flat + 1e-9 and self.start <= u <= self.length and abs(z) <= 40
+
+    def GetClosestPointOn(self, x, y, z):
+        foot = self.at(self.flat, min(max(1000 * z, -self.radius), self.radius))
+        return *min((super().GetClosestPointOn(x, y, z)[:3], foot), key=lambda q: math.dist(q, (x, y, z))), 0, 0
+
+
+@pytest.mark.parametrize("off", [0, 3])  # the width of a fillet round its foot, which SolidWorks loses
+@pytest.mark.parametrize("length, fits", [(81, True), (79, False), (65, False)])
+@pytest.mark.parametrize("outline", [
+    [(False, (60, 0), 20)],  # a round boss, and one that is only round towards the end of the plate, with the middle of its arc on its flat side
+    [(False, (60, 0), (60, -20), (60, 20)), (False, (60, 20), (60, -20))]])
+def test_a_round_outline_beside_the_edge_of_the_face(bought, outline, length, fits, off):
+    bought.spot.points, bought.outline.points, bought.outline.segments = [(20, 0)], [(60, 0), (60, -20), (60, 20)][:4 * len(outline) - 3], outline
+    face = lambda length, off: ImportedFace(20, length, gone=[(60, 0, 20 + off)]) if len(outline) == 1 else Dee(length, 20 + off, 60 - off)
+    plates(bought, face(length, 0), old=face(120, off))
+    bought.annotations = []
+    out = bought.read("B", keep_broken=True)
+    assert out["reattached"] == ON_IT[:1 + fits] and out.get("broken") == (None if fits else [f"Boss1 ({BEYOND})"]) and "not checked" not in out["note"]
+
+
+@pytest.mark.parametrize("length, before, fits", [(120, 0, True), (105, 0, False), (120, 5, True), (115, 5, False)])
+def test_a_boss_over_the_full_width_that_hangs_in_the_air(bought, length, before, fits):
+    """Nothing of the face lies beside its outer line. What hangs over has an underside, which is the boss's own; one that hung over from the start may stay as it was."""
+    def plate(length, over):
+        face, walls = Cut(length, 100, 130, -50, 50), Cut.walls
+        under = types.SimpleNamespace(GetFeature=lambda: types.SimpleNamespace(Name="Boss1"), GetSurface=lambda: types.SimpleNamespace(IsPlane=lambda: True), Normal=(0, -1, 0),
+                                      info={"type": "plane", "feature": "Boss1", "normal": [0, -1, 0], "point": [length, 20, 0]}, GetArea=lambda: over * 80e-6, GetClosestPointOn=lambda x, y, z: (length / 1000, 0.02, z, 0, 0))
+        face.walls = lambda: [*walls(face), *[under] * (over > 0)]
+        return face
+
+    end, old = 120 + before, 120
+    corners = [(100, -40), (end, -40), (end, 40), (100, 40)]
+    bought.spot.points, bought.outline.points = [(20, 0)], corners
+    bought.outline.segments = [(False, p, q) for p, q in zip(corners, [*corners[1:], corners[0]])]
+    plates(bought, plate(length, end - length), old=plate(old, before))
+    bought.annotations = []
+    out = bought.read("B", keep_broken=True)
+    assert out["reattached"] == ON_IT[:1 + fits] and out.get("broken") == (None if fits else [f"Boss1 ({BEYOND})"])
+
+
+def test_an_outline_that_is_not_looked_at_all_round_is_named(bought):
+    """A text is known by its place only. What hangs over of a boss is seen whatever its outline."""
+    bought.outline.segments = [(False, (60, 0), 5), (False, (60, 0))]
+    plates(bought, ImportedFace(20, 119))
+    assert "was not checked, or not all round, for Boss1: " in bought.read("B")["note"]
+    bought.as_saved()
+    bought.bosses = {"Boss1"}
+    assert "not checked" not in bought.read("B")["note"]
+
+
+def test_a_cut_across_the_plate_that_meets_a_new_bore(bought):
+    """It trims the end of the plate, so of its line only the middle is on it. What is left on both sides of a new bore will do."""
+    corners = [(110, -45), (125, -45), (125, 45), (110, 45)]
+    bought.spot.points, bought.outline.points = [(20, 0)], corners
+    bought.outline.segments = [(False, p, q) for p, q in zip(corners, [*corners[1:], corners[0]])]
+    plates(bought, ImportedFace(20, 119, gone=(), bores=[(110, 0, 6)]), old=ImportedFace(20, 120, gone=()))
+    out = bought.read("B")
+    assert out["reattached"] == ON_IT and "not checked" not in out["note"]
+
+
 def test_what_is_no_part_of_a_feature_does_not_count(bought):
     """The hole is placed by a centre line from a bore of the import, which gets wider, to the edge, which comes nearer; the other
     outline has an arc round a point near that edge."""
     old, new = ImportedFace(20, 120, bores=[(20, 0, 6)]), ImportedFace(20, 119, bores=[(20, 0, 7)])
-    line, arc = [(20, 0), (120, 0)], [(119.5, 30), (90, 30), (100, 20)]
+    line, arc = [(20, 0), (120, 0)], [(119.5, 30), (99.5, 30), (119.5 - 200 ** 0.5, 30 - 200 ** 0.5)]
     bought.spot.points, bought.outline.points = [(100, 0), *line], [(60, 0), *arc]
-    bought.spot.segments, bought.outline.segments = [(True, *line)], [(False, (60, 0)), (False, *arc)]
+    bought.spot.segments, bought.outline.segments = [(True, *line)], [(False, (60, 0), 5), (False, *arc)]
     plates(bought, new, old=old)
     out = bought.read("B")
     assert out["reattached"] == ON_IT and "broken" not in out
     bought.as_saved()
     bought.spot.segments.append((False, (120, 0), (120, 9)))  # now a corner stands there, too
-    bought.outline.segments = [(False, (119.5, 30))]
+    bought.outline.segments = [(False, (119.5, 30), 0.4)]
     assert bought.read("B", keep_broken=True)["broken"] == [f"Hole1 ({BEYOND})", f"Boss1 ({BEYOND})"]
 
 

@@ -3,6 +3,7 @@
 import math
 import xml.etree.ElementTree as ET
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 
 from solidworks_mcp import shapes

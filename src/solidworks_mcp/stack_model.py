@@ -233,6 +233,11 @@ class Dial:
             raise SwError(f"{where}: SolidWorks does not say what {self.name} is in this configuration.")
         self.wanted = self.raw
         self.nominal = math.degrees(self.raw) if self.unit == "deg" else 1000.0 * self.raw
+        self.mate = self._angle_mate()
+        low, high = (self.nominal + o for o in self.limits)
+        if self.mate == "limit" and (passed := next((c for c in (0, 360) if low < c - 1e-9 and high > c + 1e-9), None)) is not None:
+            raise SwError(f"{where}: {self.name} is the value of a limit angle and passes {passed} deg on its way from {round(low, 6):g} to {round(high, 6):g}. SolidWorks opens such a mate to the same side "
+                          "before and after that, so the gap would be wrong. Put an angle mate in its place, which goes past that (suppress this one with feature_action, add_mate type='angle'), and vary that.")
 
     def _find(self, doc: Any, where: str) -> Any:
         parts = self.name.split("@")
@@ -265,6 +270,12 @@ class Dial:
             raise SwError(f"{where}: {comp.Name2} has no dimension '{dim}@{feature}' (dimensions lists them with the part open).")
         return SW.cast(found, "IDimension")
 
+    def _angle_mate(self) -> str:
+        """'angle' or 'limit' for the value of such a mate, else ''."""
+        f = g.feature_by_name(self.doc, self.dim.FullName.split("@")[1]) if self.unit == "deg" and self.configuration is None and doc_kind(self.doc) == "assembly" else None
+        mate = SW.try_cast(f.GetSpecificFeature2(), "IMate2") if f is not None else None
+        return "" if mate is None or mate.Type != SW.C.swMateANGLE else "limit" if "Limit" in f.GetTypeName2() else "angle"
+
     @property
     def limits(self) -> tuple[float, float]:
         return -self.minus, self.plus
@@ -279,6 +290,8 @@ class Dial:
     def put(self, offset: float) -> None:
         C = SW.C
         value = self.raw + (rad(offset) if self.unit == "deg" else mm(offset)) if offset else self.raw
+        if offset and self.mate == "angle":  # it takes 0 to 360 deg only
+            value %= math.tau
         if value == self.wanted:
             return
         which = (C.swSetValue_InThisConfiguration, None) if self.configuration is None else (C.swSetValue_InSpecificConfigurations, ti._name_array([self.configuration]))
@@ -447,6 +460,11 @@ def analyse(trial: Trial, others: list[tuple[float, float, float, float, str]], 
     return {**found, "bends": bends, "corners": corners, "names": names, "more": more}
 
 
+def _both_sides(row: dict[str, Any]) -> bool:
+    """Whether the range of a limit angle lies on both sides of 0 deg, which its value does not take it past."""
+    return row["unit"] == "deg" and row["minimum"] < 0 < row["maximum"]
+
+
 def _limit_mates(trial: Trial) -> tuple[list[tuple[dict[str, Any], Dial | None, str]], list[str]]:
     """The limit mates of the assembly that no contributor names, as they stand with every dimension at nominal: the row of
     list_mates, its value as something to move, or why it is none. Then the names of those inside flexible sub-assemblies."""
@@ -458,8 +476,11 @@ def _limit_mates(trial: Trial) -> tuple[list[tuple[dict[str, Any], Dial | None, 
     for r in (ta._mate_row(f)[0] for f in g.mates(trial.doc) if "Limit" in f.GetTypeName2() and not f.IsSuppressed()):
         if "minimum" not in r or r["dimension"] in named:
             continue
+        down, up = r["minimum"] - r["value"], r["maximum"] - r["value"]
+        if _both_sides(r):
+            down, up = (max(down, -r["value"]), up) if r["value"] >= 0 else (down, min(up, -r["value"]))
         try:
-            out.append((r, Dial(trial.doc, {"dimension": r["dimension"], "lower": r["minimum"] - r["value"], "upper": r["maximum"] - r["value"]}, r["name"]), ""))
+            out.append((r, Dial(trial.doc, {"dimension": r["dimension"], "lower": down, "upper": up}, r["name"]), ""))
         except SwError as e:
             out.append((r, None, str(e)))
     return out, [n for n in undragged(trial.doc)[1] if "/" in n]
@@ -492,7 +513,10 @@ def _plays(trial: Trial, mates: list[tuple[dict[str, Any], Dial | None, str]], i
             varied = trial.varied  # restore() says that it is not back
         if follows:
             out.append(f"The gap also depends on where {' and '.join(r['components'])} stand within the limit mate {r['name']} ({r['minimum']:g} to {r['maximum']:g} {r['unit']}): SolidWorks keeps it "
-                       f"at its present value, {r['value']:g}, and so does this stack. To count that play add the contributor {{dimension: '{r['dimension']}', lower: {round(down, 4) + 0.0:g}, upper: {round(up, 4) + 0.0:g}}}.")
+                       f"at its present value, {r['value']:g}, and so does this stack. "
+                       + ("SolidWorks does not take that value past 0 deg: to count the play, put an angle mate in its place (suppress this one) and give that as a contributor, with lower and upper to "
+                          "the ends of the range." if _both_sides(r) else
+                          f"To count that play add the contributor {{dimension: '{r['dimension']}', lower: {round(down, 4) + 0.0:g}, upper: {round(up, 4) + 0.0:g}}}."))
     trial.varied = varied
     if held:
         out.append(f"{g.some(held)} could not be moved within {'its' if len(held) == 1 else 'their'} range (other mates hold the parts, or something else sets the value): if a part can move there, "

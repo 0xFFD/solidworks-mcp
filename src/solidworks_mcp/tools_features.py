@@ -1415,23 +1415,95 @@ def _place_on_plane(doc: Any, sub: Any, sk: Any, pts: list[list[float]], positio
     SW.rebuild(doc)
 
 
-def _way_out(doc: Any, face: Any, p: list[float], raw: list[float]) -> tuple[list[float], list[float], list[float], list[list[float]]]:
+_TRIAL_STAYED = "SolidWorks would not take back the hole that was made only to read the table's diameter."
+_NOT_AT_NEXT = ("SolidWorks did not let the hole end at the next face, so nothing was created. "
+                "Cut it from a sketched circle instead: extrude(cut=true, end='up_to_next').")
+
+
+def _face_at(p: list[float]) -> str:
+    """The reference of the face at a point (m)."""
+    return "face@" + ",".join(f"{to_mm(c):.6f}" for c in p)
+
+
+def _outer_normal(face: Any, p: list[float]) -> list[float]:
+    """The way a face looks at p (m), out of its body; zeros at the tip of a cone or of a turned free form, where SolidWorks tells none."""
+    s = SW.cast(face.GetSurface(), "ISurface")
+    if s.IsPlane():
+        return list(face.Normal)[:3]
+    n = s.EvaluateAtPoint(*p) or [0.0] * 3
+    return [(-c if face.FaceInSurfaceSense() else c) for c in list(n)[:3]]
+
+
+def _leaving(bodies: list[Any], q: list[float], way: list[float]) -> list[Any]:
+    """The faces at q (m) through which something that goes along `way` leaves these bodies. A body that only touches there begins
+    behind it, so its face looks the other way. A tip counts: that of another hole, which the drill meets head-on."""
+    near = [f for b in bodies for f in SW.cast_all(b.GetFaces(), "IFace2") if (n := f.GetClosestPointOn(*q)) is not None and math.dist(q, list(n)[:3]) < 1e-6]
+    return [f for f in near if not any(n := _outer_normal(f, q)) or sum(a * b for a, b in zip(n, way)) > 1e-6]
+
+
+def _way_out(doc: Any, face: Any, p: list[float], raw: list[float]) -> tuple[tuple, Any]:
     """Where a drill that goes into a face at p (m), square to it, comes out of the body first: a point in the material just under
-    p, the direction, the place, and those where it would meet the body again."""
+    p, the direction, the place, and those where it would meet the body again; and the face at that place."""
     from .tools_surface import _LIFT, _hits
 
-    s = SW.cast(face.GetSurface(), "ISurface")
-    way = [-c for c in list(face.Normal)[:3]] if s.IsPlane() else [(c if face.FaceInSurfaceSense() else -c) for c in list(s.EvaluateAtPoint(*p))[:3]]
+    way = [-c for c in _outer_normal(face, p)]
     base = [a + _LIFT * b for a, b in zip(p, way)]
-    met = sorted((q for _, q in _hits(doc, [SW.cast(face.GetBody(), "IBody2")], [base], [way])), key=lambda q: math.dist(q, base))
-    if not met:
-        raise SwError(f"It could not be told where a drill at {raw} comes out. Give depth instead, or leave out end to go through everything.")
-    return base, way, met[0], met[1:]
+    own = [SW.cast(face.GetBody(), "IBody2")]
+    met = sorted((q for _, q in _hits(doc, own, [base], [way])), key=lambda q: math.dist(q, base))
+    for k, q in enumerate(met):
+        # while the faces of a deleted countersink are still held, rays meet its cone too, where there is nothing any more
+        out = _leaving(own, q, way)
+        if any(not _same_surface(_surface_of(f), _surface_of(out[0])) for f in out[1:]):
+            raise SwError(f"A drill at {raw} comes out on an edge, where two faces meet, so there is no one face for the hole to end at. Give depth instead, or move it.")
+        if out:
+            return (base, way, q, met[k + 1:]), out[0]
+        if _leaving(own, q, [-c for c in way]):  # it cannot go in again before it came out
+            break
+    raise SwError(f"It could not be told where a drill at {raw} comes out. Give depth instead, or leave out end to go through everything.")
 
 
-def _stop_at_next(doc: Any, feat: Any, outs: list[tuple]) -> None:
-    """Let a through hole end at the face where its drill first comes out. The Hole Wizard has an end of that name as well, and
-    says that it took it, but then drills through everything."""
+def _depth_through(doc: Any, leaves: Any, out: tuple, r: float) -> float:
+    """How deep (m) a drill of radius r must go to come out of a curved face all round, `out` being its way as _way_out gives it.
+    Refused when part of it comes out elsewhere, or its tip would reach what is behind."""
+    from .tools_surface import _LIFT, _cross, _hits
+
+    base, way, at, _ = out
+    flat = min(range(3), key=lambda k: abs(way[k]))
+    u = _cross(way, [float(k == flat) for k in range(3)])
+    u = [c / math.hypot(*u) for c in u]
+    v = _cross(way, u)
+    turns = [math.radians(5 * k) for k in range(72)]
+    starts = [base, *([b + r * (math.cos(t) * x + math.sin(t) * y) for b, x, y in zip(base, u, v)] for t in turns)]
+    deep = lambda q: sum((a - b) * w for a, b, w in zip(q, base, way)) + _LIFT
+    body, surface = SW.cast(leaves.GetBody(), "IBody2"), _surface_of(leaves)
+    parts = [f for f in SW.cast_all(body.GetFaces(), "IFace2") if _same_surface(_surface_of(f), surface)] or [leaves]  # a bore from a STEP file comes in halves
+    met: list[list[tuple[float, bool]]] = [[] for _ in starts]
+    for n, q in _hits(doc, [body], starts, [way] * len(starts)):
+        met[n].append((deep(q), any((near := f.GetClosestPointOn(*q)) is not None and math.dist(q, list(near)[:3]) < 1e-6 for f in parts)))
+    ends, behind = [], []
+    for places in met:
+        own = [d for d, on in places if on]  # a tube is left where the ray meets its inside first, and entered again there
+        if not own:
+            raise SwError("The face where the drill comes out is curved, and part of the drill comes out beside it, so it could not be told how deep "
+                          "the hole must go. Nothing was created; give depth instead.")
+        ends.append(min(own, key=lambda d: abs(d - deep(at))))
+        behind += [d for d, _ in places if d > ends[-1] + 1e-6]
+    # between two rays it is hardly deeper; then on to the next 0.01 mm, so that no skin is left
+    depth = (math.floor((max(ends) + 0.002 * (max(ends) - min(ends))) * 1e5) + 1) / 1e5
+    others = [b for b in g.bodies(doc) if b.Name != body.Name]
+    touched = [d for n, q in _hits(doc, others, starts, [way] * len(starts)) if (d := deep(q)) > ends[n] - 1e-6] if others else []  # one that touches begins at the end
+    tip = depth + r / math.tan(_DRILL_ANGLE / 2)
+    for what, places in (("another body", touched), ("more of the same body", behind)):
+        if (begins := min(places, default=math.inf)) <= tip:
+            raise SwError(f"The hole comes out of a curved face, where the Hole Wizard makes only a blind one, and its tip would go {to_mm(tip):.2f} mm deep into "
+                          f"{what}, which begins at {to_mm(begins):.2f} mm. Nothing was created. Cut it from a sketched circle on a plane instead: "
+                          "extrude(cut=true, bodies=['body:Name']) has no tip and cuts one body only.")
+    return depth
+
+
+def _stop_at_next(doc: Any, feat: Any, outs: list[tuple], stop: tuple) -> None:
+    """Let a through hole end at the flat face where its drill first comes out, `stop` as _surface_of gives it. The Hole Wizard has
+    an end of that name as well, and says that it took it, but then drills through everything."""
     from .tools_surface import _hits
 
     C = SW.C
@@ -1441,8 +1513,10 @@ def _stop_at_next(doc: Any, feat: Any, outs: list[tuple]) -> None:
     ok = False
     try:
         data.EndCondition = C.swEndCondUpToSurface
-        data.SetEndConditionReference(g.resolve(doc, "face@" + ",".join(f"{to_mm(c):.6f}" for c in outs[0][2])).obj)
-        ok = feat.ModifyDefinition(data, doc, None)
+        face = next((f for f in _leaving(g.bodies(doc), outs[0][2], outs[0][1]) if _same_surface(_surface_of(f), stop)), None)
+        if face is not None:
+            data.SetEndConditionReference(face)
+            ok = feat.ModifyDefinition(data, doc, None)
     finally:
         if not ok:
             data.ReleaseSelectionAccess()
@@ -1451,8 +1525,22 @@ def _stop_at_next(doc: Any, feat: Any, outs: list[tuple]) -> None:
         now.setdefault(n, []).append(q)
     gone = any(not any(math.dist(q, x) < 1e-6 for x in now.get(n, ())) for n, (*_, behind) in enumerate(outs) for q in behind)
     if not ok or gone or _hole_data(feat).EndCondition != C.swEndCondUpToSurface:
-        raise SwError("SolidWorks did not let the hole end at the next face, so nothing was created. "
-                      "Cut it from a sketched circle instead: extrude(cut=true, end='up_to_next').")
+        raise SwError(_NOT_AT_NEXT)
+    left = (stop[0], stop[1], [-c for c in stop[2]], stop[3])  # the bottom of a hole in the plane of the face it is to come out of
+    if stuck := next((f for f in SW.cast_all(feat.GetFaces(), "IFace2") if _same_surface(_surface_of(f), left)), None):
+        at = min((o[2] for o in outs), key=lambda q: math.dist(q, list(stuck.GetClosestPointOn(*q))[:3]))
+        raise SwError(f"Where the drill comes out at {[round(to_mm(c), 3) + 0.0 for c in at]} the wall is thicker under one side of it than under its middle (a fillet or a step "
+                      "behind it), so the hole would stay partly closed. Nothing was created. Give depth instead, enough to come out all round, or move it.")
+
+
+def _floors(feat: Any, data: Any) -> int:
+    """How many bottoms the holes of a feature have: cones of the drill's angle, each once in however many pieces a bore across cuts
+    it, or flat faces where the drill has no angle. A hole that comes out of the body all round has none."""
+    tip = data.DrillAngle
+    surfaces = [SW.cast(f.GetSurface(), "ISurface") for f in SW.cast_all(feat.GetFaces(), "IFace2")]
+    if tip > 0:
+        return len({tuple(round(c, 6) for c in s.ConeParams[:3]) for s in surfaces if s.IsCone() and abs(2 * s.ConeParams[7] - tip) < 1e-4})
+    return sum(s.IsPlane() for s in surfaces)
 
 
 def _own_hole_sizes(feat: Any, countersunk: bool, diameter: float | None, head_diameter: float | None, head_angle: float | None) -> str | None:
@@ -1548,10 +1636,11 @@ def hole(
         curved = not SW.cast(ref.obj.GetSurface(), "ISurface").IsPlane()
         stop = None
         if end == "up_to_next":
-            outs.append(_way_out(doc, ref.obj, p, raw))
-            stop = _surface_of(g.resolve(doc, "face@" + ",".join(f"{to_mm(c):.6f}" for c in outs[-1][2])).obj)
+            out, leaves = _way_out(doc, ref.obj, p, raw)
+            outs.append(out)
+            stop = _surface_of(leaves)
         for other, members, last in groups:
-            if not curved and SW.app.IsSame(other.obj, ref.obj) == 1 and (stop is None or _same_surface(stop, last)):
+            if not curved and SW.app.IsSame(other.obj, ref.obj) == 1 and (stop is None or stop[0] == "plane" and _same_surface(stop, last)):
                 members.append(raw)
                 break
         else:
@@ -1570,6 +1659,25 @@ def hole(
             out["rebuild"] = bad
         if notes := list(dict.fromkeys(d["note"] for d in done if d.get("note"))):
             out["note"] = " ".join(notes)
+        return out
+    if outs and stop[0] != "plane":  # the Hole Wizard ends a hole at a flat face only, so here it is a blind one, just deep enough
+        wide = diameter or want
+        if wide is None:  # the table's, which is known of a hole that is there
+            with _or_nothing(doc):
+                mark = _tree_end(doc)
+                wide = hole(size, positions, kind, standard, fastener, None, fit=fit, cosmetic_thread=False)["diameter_mm"]
+                if _discard_after(doc, mark):
+                    raise SwError(_TRIAL_STAYED)
+            leaves = _way_out(doc, g.resolve(doc, face or _face_at(pts[0])).obj, pts[0], positions[0])[1]  # that from before is dead
+        if not wide:
+            raise SwError(f"SolidWorks does not tell how wide {size} is, and so not how deep the hole must go. Nothing was created; give depth instead.")
+        deep = round(to_mm(_depth_through(doc, leaves, outs[0], mm(wide) / 2)), 2)
+        if thread_depth and thread_depth > deep:
+            raise SwError(f"The thread ({thread_depth:g} mm) is deeper than the wall it is in; leave thread_depth out for a thread all the way through.")
+        out = hole(size, positions, kind, standard, fastener, None, deep, thread_depth or (deep if kind == "tapped" else None), fit, cosmetic_thread, **own)
+        note = (f"SolidWorks ends no Hole Wizard hole at a curved face, so this one is blind and {deep:g} mm deep, just through the wall. "
+                f"When the wall gets thicker or the hole wider, it needs more: edit_feature(depth=...{', thread_depth=...' if kind == 'tapped' else ''}).")
+        out["note"] = " ".join([note, *([out["note"]] if out.get("note") else [])])
         return out
     fm = doc.FeatureManager
 
@@ -1590,6 +1698,7 @@ def hole(
     def fitted() -> float:
         """The table's diameter (m) for another fit. SolidWorks makes every plain hole with the normal fit and only
         tells the diameter of the others on a blind hole that exists, so one is made for the question."""
+        mark = _tree_end(doc)
         pick()
         made = fm.CreateFeature(define(size, C.swEndCondBlind, depth or 1))
         if made is None:
@@ -1600,11 +1709,13 @@ def hole(
             raise SwError(f"SolidWorks did not tell the {fit} fit of {size}; give the diameter as a drill size instead, e.g. 'Ø7'.")
         try:
             data.HoleFit = _FIT[fit]
-            return data.HoleDiameter
+            wide = data.HoleDiameter
         finally:
             data.ReleaseSelectionAccess()
             SW.rebuild(doc)
-            _discard(doc, made)
+        if _discard_after(doc, mark):
+            raise SwError(_TRIAL_STAYED)
+        return wide
 
     def make(size_text: str) -> Any:
         if kind == "simple":
@@ -1663,7 +1774,7 @@ def hole(
         else:
             _place_on_plane(doc, sub, sk, pts, positions)
         if outs:
-            _stop_at_next(doc, feat, outs)
+            _stop_at_next(doc, feat, outs, stop)
         if own and (other := _own_hole_sizes(feat, kind == "countersink", diameter, head_diameter, head_angle)):
             raise SwError(f"SolidWorks did not take these sizes over and made {other}, so nothing was created. Cut the hole from sketched circles instead.")
         if own:  # named after a screw it would mislead
@@ -2819,7 +2930,7 @@ def edit_feature(
     spacing: Annotated[float | None, Field(description="Linear or curve pattern: spacing in mm.")] = None,
     count2: Annotated[int | None, Field(ge=1, description="Linear pattern: instances in direction 2.")] = None,
     spacing2: Annotated[float | None, Field(description="Linear pattern: spacing in direction 2, mm.")] = None,
-    size: Annotated[str | None, Field(description="Hole: new size from the Hole Wizard table, e.g. 'M6' (keeps the hole type and positions, and the fit of a counterbore or countersink; a plain hole gets the normal fit).")] = None,
+    size: Annotated[str | None, Field(description="Hole: new size from the Hole Wizard table, e.g. 'M6' (keeps the hole type, positions and depths, and the fit of a counterbore or countersink; a plain hole gets the normal fit).")] = None,
     thread_depth: Annotated[float | None, Field(gt=0, description="Tapped hole: new thread depth in mm. A new depth= alone shortens a thread that would be deeper than the hole.")] = None,
     standard: Annotated[Literal["iso", "ansi_metric", "ansi_inch"] | None, Field(description="Hole: standard for size= (default: the hole's own).")] = None,
     fastener: Annotated[str | None, Field(description="Hole: table for size= such as clearance, tapped or socket_head (default: the hole's own).")] = None,
@@ -2903,6 +3014,7 @@ def edit_feature(
     checked = iface in (*_MEASURES, *_TURNED_ROUND, *_COPIES[:4], "ICombineBodiesFeatureData") or features is not None  # by what the part looks like afterwards
     was, shape = (_definition_now(f, iface), _shape(doc)) if checked else ({}, [])
     data = SW.cast(f.GetDefinition(), iface)
+    floors = (_floors(f, data), data.EndCondition) if iface == "IWizardHoleFeatureData2" else (0, None)
     new_edges, new_refs, new_stop = _as_points(doc, edges), _as_points(doc, refs), _as_points(doc, [up_to] if up_to else None)
     if iface not in ("IHelixFeatureData", "IFreePointCurveFeatureData") and not data.AccessSelections(doc, None):  # rolls the model back to before the feature
         raise SwError(f"SolidWorks would not open {feature} for editing.")
@@ -3049,6 +3161,9 @@ def edit_feature(
                 data.SkippedItemArray, skip = _skip_array(left_out), _as_skip(left_out)
                 changed.append("skip")
         elif iface == "IWizardHoleFeatureData2":
+            tapped = data.ThreadEndCondition >= 0  # -1 for the other hole types
+            was_deep = _hole_measure(data, _HOLE_DEPTH)
+            was_thread = to_mm(data.ThreadDepth) if tapped and data.ThreadEndCondition == C.swEndThreadTypeBLIND else None
             if size is not None:
                 std_e, fast_e, std, fastener = _hole_table(data, standard, fastener)
                 want, spellings = _drill_size(size)
@@ -3058,6 +3173,8 @@ def edit_feature(
                 if fit is not None:  # a new size comes with the normal diameter, whatever fit is named
                     tip = data.DrillAngle
                     data.HoleFit = _FIT["normal"]
+                if stop not in (C.swEndCondBlind, C.swEndCondThroughAll):  # with any other end the size is taken and stays what it was
+                    data.EndCondition = C.swEndCondThroughAll
                 if not any(data.ChangeStandard(std_e, fast_e, text) and _is_size(data, want) for text in spellings):
                     raise SwError(f"Hole Wizard has no size '{size}' in {std}/{fastener}.")
                 if fit is not None and fastener != "clearance":
@@ -3081,21 +3198,25 @@ def edit_feature(
                 changed.append("end")
             if depth is not None:
                 data.EndCondition = C.swEndCondBlind
-                for n in _used(data, _HOLE_DEPTH):  # which one counts goes by the hole type and by the end it was made with
-                    setattr(data, n, mm(depth))
                 changed.append("depth")
-            tapped = data.ThreadEndCondition >= 0  # -1 for the other hole types
+            deep = depth or (was_deep if size is not None and tapped and data.EndCondition == C.swEndCondBlind else None)
+            if deep is not None:  # a tapped hole takes the depths of its new size from the table unless it is told its own again
+                for n in _used(data, _HOLE_DEPTH):  # which one counts goes by the hole type and by the end it was made with
+                    setattr(data, n, mm(deep))
             thread = thread_depth
             if thread is not None:
                 if not tapped:
                     raise unsupported("thread_depth")
-                deep = _hole_measure(data, _HOLE_DEPTH)
-                if data.EndCondition == C.swEndCondBlind and deep and thread > deep + 1e-6:
-                    raise SwError(f"The thread ({thread:g} mm) would be deeper than the hole ({deep:g} mm); give depth as well.")
+                if data.EndCondition == C.swEndCondBlind and depth is None and was_deep and thread > was_deep + 1e-6:
+                    raise SwError(f"The thread ({thread:g} mm) would be deeper than the hole ({was_deep:g} mm); give depth as well.")
                 changed.append("thread_depth")
-            elif depth is not None and tapped and (data.ThreadEndCondition != C.swEndThreadTypeBLIND or data.ThreadDepth > mm(depth)):
+            elif depth is not None and tapped and (was_thread is None or was_thread > depth):
                 thread = depth
                 notes.append(f"The thread was deeper than the new hole; it is {depth:g} mm deep now, all of the hole. thread_depth sets another depth.")
+            elif was_thread is not None and (depth is not None or size is not None):
+                thread = was_thread
+                if was_deep and depth is not None and depth > was_deep:
+                    notes.append(f"The thread stays {thread:.2f} mm deep; thread_depth takes it further.")
             if thread is not None:
                 data.ThreadEndCondition = C.swEndThreadTypeBLIND
                 data.ThreadDepth = mm(thread)
@@ -3349,6 +3470,8 @@ def edit_feature(
         out["diameter_mm"] = _hole_measure(data, _HOLE_DIAMETER)
         if depth is not None and abs((deep := _hole_measure(data, _HOLE_DEPTH) or 0) - depth) > 1e-3:
             raise SwError(f"SolidWorks took the change of {f.Name} but left it {deep:g} mm deep. Take it back with undo, or delete the hole and make it again.")
+        if data.EndCondition == floors[1] != C.swEndCondThroughAll and _floors(f, data) > floors[0]:  # through all, only a counterbore's floor can be new
+            out["warning"] = f"{f.Name} came out of the body before and does not any more, or not all round: give it a depth= that is enough now, or take the change back with undo."
         if was_through and data.EndCondition == C.swEndCondBlind and data.DrillAngle <= 0:  # and it does not take one afterwards
             flat = "The hole was made through and keeps a flat bottom as a blind one. For a drill tip, delete it and make it with hole(depth=...)."
             out["note"] = f"{out['note']} {flat}" if "note" in out else flat
@@ -3771,6 +3894,9 @@ def _select_bodies(doc: Any, refs: list[str] | None, mark: int) -> list[Any]:
     objs = [g.resolve(doc, r if r.startswith("body:") else f"body:{r}").obj for r in refs] if refs else g.surface_bodies(doc)
     if not objs:
         raise SwError("There are no surface bodies; make them with surface().")
+    names = [SW.cast(b, "IBody2").Name for b in objs]
+    if twice := sorted({n for n in names if names.count(n) > 1}):
+        raise SwError(f"Named more than once: {', '.join(twice)}.")
     doc.ClearSelection2(True)
     sm = SW.cast(doc.SelectionManager, "ISelectionMgr")
     for b in objs:

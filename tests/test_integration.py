@@ -7,10 +7,14 @@ touch documents that were already open.
 from __future__ import annotations
 
 import math
+import re
 from pathlib import Path
 
 import pytest
 from live import Session, needs_solidworks, run
+from test_integration_doc import raw
+
+from solidworks_mcp import tools_drawing
 
 pytestmark = pytest.mark.integration
 needs_solidworks()
@@ -612,6 +616,15 @@ def test_advanced_mates_and_explode(tmp_path: Path):
             cm = await c.call("add_mate", type="path", refs=["vertex@slider-4/-40,870,10", f"sketch:{chain}"], path_orientation="fixed")
             cx, cy, cz = cm["vertex_at_mm"]
             assert cm["fit_deviation_mm"] < 0.01 and cy == pytest.approx(850, abs=1e-3) and cz == pytest.approx(0, abs=1e-3) and -80 <= cx <= 0
+            # the same on the Top plane, whose sketch Y is the assembly's -Z
+            await c.call("insert_component", path="slider.sldprt", position=[-40, 10, 960])
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "line", "from": [-80, -950], "to": [0, -950]},
+                                             {"type": "arc", "center": [0, -900], "start": [0, -950], "end": [50, -900]}])
+            chain = (await c.call("finish_sketch"))["sketch"]
+            tm = await c.call("add_mate", type="path", refs=["vertex@slider-5/-40,10,960", f"sketch:{chain}"], path_orientation="fixed")
+            cx, cy, cz = tm["vertex_at_mm"]
+            assert tm["fit_deviation_mm"] < 0.01 and cy == pytest.approx(0, abs=1e-3) and cz == pytest.approx(950, abs=1e-3) and -80 <= cx <= 0
             # GD&T on assembly components, including one that is not at the origin
             assert (await c.call("add_datum_target", face="face@slotplate-1/-30,-25,10", at=[-30, -25, 10], label="C1"))["datum_target"] == "C1"
             await c.call("add_datum", face="face@rail-1/0,0,0", label="A")
@@ -918,6 +931,8 @@ def test_dimxpert_schemes(tmp_path: Path):
             d = await c.call("create_drawing", sheet="A3", isometric=False)
             shown = [x for v in d["views"] for x in (await c.call("view_dimensions", view=v["name"]))["dimensions"]]
             assert any(x["value"] == pytest.approx(6.6) and (x.get("tolerance") or {}).get("plus") == pytest.approx(0.05) for x in shown)
+            pitch = got[spaced]["spacing"]  # what the list says of the spacing is what the drawing says
+            assert {(x["tolerance"]["plus"], x["tolerance"]["minus"]) for x in shown if x["value"] == pytest.approx(pitch["nominal"])} == {(0.1, 0.1)} == {(pitch["plus"], -pitch["minus"])}, shown
             await c.call("close_document")
             assert (await c.call("dimxpert", action="clear"))["annotations"] == []
             assert "1 to 3 datum faces" in await c.fails("dimxpert")
@@ -1095,6 +1110,20 @@ def test_spline_editing(tmp_path: Path):
             await c.call("finish_sketch")
             assert (await c.call("extrude", depth=5))["volume_mm3"] == pytest.approx(2 * (200 - math.pi * 4) * 5)
             assert (await c.call("bounding_box"))["size"] == pytest.approx([60, 5, 20])
+        finally:
+            await c.call("close_document")
+        # a triangle without a level side, 20 x 30: SolidWorks turns the block to one of its lines, but the copy and what comes from the file lie as it does
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "line", "from": a, "to": b} for a, b in ([[0, 0], [20, 14]], [[20, 14], [4, 30]], [[4, 30], [0, 0]])])
+            blk = (await c.call("modify_sketch", operations=[{"op": "block", "items": ["seg@10,7", "seg@12,22", "seg@2,15"], "copies": [[50, 0]], "save_as": "tri.sldblk"}]))["done"][0]
+            angle = float(re.search(r"insert_block needs angle=(-?[\d.]+)", blk["note"])[1])
+            await c.call("modify_sketch", operations=[{"op": "insert_block", "file": "tri.sldblk", "at": [100, 0], "angle": angle}, {"op": "insert_block", "file": "tri.sldblk", "at": [150, 0], "angle": angle, "linked": True}])
+            await c.call("finish_sketch")
+            assert (await c.call("extrude", depth=5))["volume_mm3"] == pytest.approx(4 * 272 * 5)
+            for at in ([x + dx, y, 2.5] for x in (0, 50, 100, 150) for dx, y in ((0, 0), (20, 14), (4, 30))):
+                assert (await c.call("list_edges", near=at, limit=1))["edges"][0]["distance_mm"] < 1e-3, at
         finally:
             await c.call("close_document")
 
@@ -1956,7 +1985,17 @@ def test_tapped_hole_from_table_name(tmp_path: Path):
 
 
 def test_bom_shows_part_numbers(tmp_path: Path):
-    """A drawing BOM lists the parts' PartNo property, not their file names."""
+    """A drawing BOM lists the parts' PartNo property, not their file names, also from a template with a hidden column before the others."""
+
+    def template(sw):
+        C, doc = sw.C, sw.active("drawing")
+        v = next(sw.cast(v, "IView") for v in list(sw.drawing(doc).GetViews()[0])[1:])
+        standard = str(tools_drawing._table_template("bom-standard.sldbomtbt"))
+        ta = sw.cast(v.InsertBomTable4(False, 0.1, 0.2, C.swBOMConfigurationAnchor_TopLeft, C.swBomType_PartsOnly, "", standard, False, C.swNumberingType_Detailed, False), "ITableAnnotation")
+        assert ta.InsertColumn2(sw.C.swTableItemInsertPosition_Before, 0, "CONFIGURATION", sw.C.swInsertColumn_DefaultWidth)
+        ta.SetColumnHidden(0, True)
+        assert ta.SaveAsTemplate(str(tmp_path / "company.sldbomtbt"))
+        tools_drawing._delete(doc, ta.GetAnnotation())
 
     async def body(c: Session):
         for name, pn, size in (("plate_a", "PLT-100", 60), ("lug_b", "LUG-200", 20)):
@@ -1982,6 +2021,9 @@ def test_bom_shows_part_numbers(tmp_path: Path):
             assert bom["rows"][0][1].upper() == "PART NUMBER"
             ballooned = await c.call("drawing_table", kind="bom", view=d["views"][1]["name"], position=[300, 200])
             assert ballooned["balloons"] == 2 and ballooned["annotations"]["clear"] is True  # balloons kept off views and dimensions
+            raw(template)
+            again = await c.call("drawing_table", kind="bom", view=d["views"][2]["name"], position=[300, 100], template="company.sldbomtbt", balloons=False)
+            assert again["part_number_from"] == "PartNo" and again["rows"] == bom["rows"], again
         finally:
             await c.call("close_document")
             await c.call("close_document", name="pn_asm.SLDASM")

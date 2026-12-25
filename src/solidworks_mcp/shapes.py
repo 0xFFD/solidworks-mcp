@@ -1886,7 +1886,8 @@ def turning_matters(sec: dict) -> bool:
 def yields_before_sideways(sec: dict, elastic: float, fty: float) -> bool:
     """Whether a beam with this elastic lateral buckling stress is so stocky that it does not buckle sideways: up to a slenderness
     sqrt(Fty / stress) of 0.4, or 0.6 for solid bars, whose section does not buckle locally (EN 1999-1-1, 6.3.2.2: 0.6 for
-    classes 1 and 2, 0.4 for 3 and 4; EN 1993-1-1, 6.3.2.3: 0.4). AISC 360, F11, gives flat bars at least their yield moment up to 1."""
+    classes 1 and 2, 0.4 for 3 and 4, not checked against a copy of it; EN 1993-1-1, 6.3.2.3: 0.4). AISC 360, F11, gives flat bars at least
+    their yield moment up to 1."""
     return elastic >= fty / (0.36 if sec["shape"] == "flat_bar" else 0.16)
 
 

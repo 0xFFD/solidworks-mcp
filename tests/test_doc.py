@@ -9,12 +9,14 @@ import types
 import zipfile
 from pathlib import Path
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 import pywintypes
 
 from solidworks_mcp import (
     cli,
     mesh,
+    pmi,
     registry,
     tools_assembly,
     tools_doc,
@@ -27,10 +29,11 @@ from solidworks_mcp.config import Settings
 from solidworks_mcp.errors import SwError
 
 CONSTANTS = {
+    "swDatumTag": 2, "swDatumTargetSym": 3, "swDisplayDimension": 4, "swGTol": 5, "swNote": 6, "swSFSymbol": 7, "swWeldSymbol": 8, "swAnnotationHidden": 3, "swTolNONE": 0, "swTolBASIC": 1,
     "swSaveAsOptions_Silent": 1, "swSaveAsOptions_Copy": 2, "swUnitSystem": 1, "swUnitSystem_MMGS": 4, "swUnitSystem_IPS": 3,
     "swDefaultTemplatePart": 8, "swDefaultTemplateAssembly": 9, "swDefaultTemplateDrawing": 10, "swFileLocationsDocumentTemplates": 6,
     "swOpenDocOptions_Silent": 1, "swOpenDocOptions_ReadOnly": 2, "swOpenDocOptions_OverrideDefaultLoadLightweight": 64, "swFileNotFoundError": 2,
-    "swCustomInfoText": 30, "swCustomInfoDate": 64, "swNote": 6, "swComponentSuppressed": 0, "swCustomPropertyReplaceValue": 2, "swCustomPropertyDeleteAndAdd": 1, "swCustomInfoAddResult_AddedOrChanged": 0,
+    "swCustomInfoText": 30, "swCustomInfoDate": 64, "swComponentSuppressed": 0, "swCustomPropertyReplaceValue": 2, "swCustomPropertyDeleteAndAdd": 1, "swCustomInfoAddResult_AddedOrChanged": 0,
     "swCustomInfoDeleteResult_OK": 0, "swCustomInfoDeleteResult_NotPresent": 1, "swConfiguration_SheetMetal": 3, "swConfiguration_SpeedPak": 4,
     "swThisConfiguration": 1, "swSpecifyConfiguration": 3, "swExportOutputCoordinateSystem": 134,
     "swStepAP": 75, "swStepExportPreference": 142, "swAcisOutputAsSolidAndSurface": 0, "swStepExportAtomicSave": 786,
@@ -108,6 +111,7 @@ class Doc:
     CustomPropertyManager = lambda self, c: self.levels.setdefault(c, Properties())  # noqa: E731
     ForceRebuild3 = lambda self, top: True  # noqa: E731
     FirstFeature = lambda self: None  # noqa: E731
+    GetAnnotations = lambda self: None  # noqa: E731
     IsExploded = lambda self: False  # noqa: E731
     NeedsRebuild2 = 0
 
@@ -202,7 +206,7 @@ class FakeSW:
 @pytest.fixture
 def sw(monkeypatch, tmp_path: Path):
     fake = FakeSW()
-    for module in (tools_doc, tools_release, tools_sheetmetal, tools_assembly, tools_doc.g):
+    for module in (tools_doc, tools_release, tools_sheetmetal, tools_assembly, tools_doc.g, pmi):
         monkeypatch.setattr(module, "SW", fake)
     monkeypatch.setattr(registry, "APP", None)
     fake.start = lambda **kw: registry.configure(Settings(workspace=tmp_path / "ws", **kw))
@@ -470,7 +474,9 @@ def model(sw):
 def test_an_export_says_that_it_replaced_a_file(sw, model):
     assert "replaced" not in tools_doc.export("a.step")
     out = tools_doc.export("a.step")
-    assert out["replaced"] is True and out["step_protocol"] == "AP214" and out["solids"] == 1
+    assert out["replaced"] is True and out["step_protocol"] == "AP214" and out["solids"] == 1 and "pmi_warning" not in out
+    model.GetAnnotations = lambda: [types.SimpleNamespace(GetType=lambda: 2)]
+    assert "annotations of motor.sldprt (1) are not in this file" in tools_doc.export("a.step")["pmi_warning"]
     model.SaveAs3 = lambda *a: (True, 0, 0)  # says so, and leaves the old file
     for name in ("a.step", "a.x_t"):
         (sw.ws / name).write_text("old")
@@ -1235,7 +1241,9 @@ class RevisionTable:
         self.cells, self.ids, self.upwards = [["REVISIONS", "", ""], ["REV", "DESCRIPTION", "DATE"]], [0, 0], False
 
     RowCount = property(lambda self: len(self.cells))
-    GetColumnType = lambda self, c: 0  # noqa: E731 - a template can leave the types out
+    kinds = [0] * 5  # the types of the columns; a template can leave them out
+    GetColumnType = lambda self, c: self.kinds[c]  # noqa: E731
+    GetColumnTitle = lambda self, c: self.cells[-2 if self.upwards else 1][c]  # noqa: E731
     Text2 = lambda self, r, c, shown: self.cells[r][c]  # noqa: E731
     GetColumnWidth, GetRowHeight = lambda self, c: 0.05, lambda self, r: 0.01
     GetAnnotation = lambda self: types.SimpleNamespace(GetPosition=lambda: (0.4, 0.28, 0))  # noqa: E731
@@ -1246,7 +1254,7 @@ class RevisionTable:
     def AddRevision(self, rev):
         """The ids count up, and with the headers at the bottom the block grows upwards."""
         at, new = 0 if self.upwards else len(self.cells), max(self.ids) + 1
-        self.cells.insert(at, [rev, "", "12/24/2026"])
+        self.cells.insert(at, [rev, "", "12/24/2026", "", ""][:self.ColumnCount])
         self.ids.insert(at, new)
         return new
 
@@ -1277,18 +1285,65 @@ def test_what_the_revision_block_does_not_show_is_told(sw, shop, monkeypatch):
     assert "could not be checked; look at the drawing" in shop.release("B")["warnings"][1] and d.sheet == "Sheet1"
 
 
-def test_the_columns_of_a_revision_block_by_its_titles(sw, monkeypatch):
-    """A template can leave the types of the columns out; the titles stand under that of the block, or at the bottom."""
+@pytest.mark.parametrize("columns, named", [
+    ({"REV": 0, "DESCRIPTION": 0, "DATE": 0}, {"rev": 0, "description": 1, "date": 2}),  # a template can leave the types out
+    ({"": 0, "DATE OF ISSUE": 0}, {}),
+    ({"REV.": 302, "ECO": 303, "DESCRIPTION": 303, "DATE": 304, "STATUS": 303, "APPROVED": 305}, {"rev": 0, "description": 2, "date": 3, "approved": 5}),  # as SolidWorks types what is inserted
+    ({"REV.": 302, "DESCRIPTION": 303, "DATE": 304, "CHECKED": 305, "APPROVED": 303}, {"rev": 0, "description": 1, "date": 2, "approved": 4}),  # the title was written over, and the column inserted
+    ({"REV.": 302, "DATE": 303, "BESCHREIBUNG": 303, "Date": 304, "GENEHMIGT": 305}, {"rev": 0, "date": 3, "description": 2, "approved": 4}),
+    # titles of the company's own, of which the types tell nothing
+    ({"REV": 302, "ECO NO.": 303, "DESCRIPTION OF CHANGE": 303, "DATE": 304, "APPROVED": 305}, {"rev": 0, "description": 2, "date": 3, "approved": 4}),
+    ({"REV.": 302, "ÄNDERUNGS-NR.": 303, "BESCHREIBUNG": 303, "DATUM": 304, "GENEHMIGT": 305}, {"rev": 0, "description": 2, "date": 3, "approved": 4}),
+    ({"REV": 302, "DESCRIPTION": 303, "DATE": 304, "CHECKED": 305, "APPROVED BY": 303}, {"rev": 0, "description": 1, "date": 2, "approved": 4}),
+    ({"REV": 302, "TEXT": 303, "APPROVAL DATE": 303, "DATE": 304, "SIGNATURE": 305}, {"rev": 0, "description": 1, "date": 3, "approved": 4}),
+    ({"REV": 302, "ECO NO.": 303, "DATE": 304, "APPROVED": 305}, {"rev": 0, "date": 2, "approved": 3}),  # one without a description
+    ({"REV": 302, "CHANGE": 303, "REASON": 303, "DATE": 304, "APPROVED": 305}, {"rev": 0, "date": 3, "approved": 4}),  # either of two
+    ({"REV": 302, "ÄNDERUNG": 303, "DATUM": 304, "NAME": 305}, {"rev": 0, "description": 1, "date": 2, "approved": 3}),
+    ({"REV": 302, "ECO #": 303, "DATE APPROVED": 304, "APPROVED BY": 305}, {"rev": 0, "date": 2, "approved": 3}),
+    ({"REV": 302, "DESCRIPTION / ECO NO.": 303, "APPROVED / DATE": 305}, {"rev": 0, "description": 1, "approved": 2})])  # two in one
+def test_the_columns_of_a_revision_block(sw, monkeypatch, columns, named):
     monkeypatch.setattr(tools_drawing, "SW", sw)
-    vars(sw.C).update({f"swRevisionTableColumnType_{n}": i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"), 1)})
-    table, rows = RevisionTable(), [["B", "DATE OF ISSUE", "1/2/2026"], ["A", "FIRST", "1/1/2026"]]
-    named = {"rev": 0, "description": 1, "date": 2}
+    vars(sw.C).update({f"swRevisionTableColumnType_{n}": 301 + i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"))})
+    table = RevisionTable()
+    table.ColumnCount, table.kinds, table.cells = len(columns), list(columns.values()), [["REVISIONS", "", "", "", "", ""], list(columns)]
     assert tools_drawing._revision_columns(table) == named
-    for cells in ([*rows, *reversed(table.cells)], [*rows, table.cells[1]], [table.cells[1], *rows], [table.cells[1]]):
-        table.cells = cells
-        assert tools_drawing._revision_columns(table) == named
-    table.cells = [["", "", ""]]
-    assert tools_drawing._revision_columns(table) == {}
+
+
+@pytest.mark.parametrize("typed", [True, False])
+@pytest.mark.parametrize("upwards, own", [(False, True), (True, True), (False, False)])  # the titles at the bottom; a block without an APPROVED column
+def test_who_approved_does_not_go_under_status(sw, shop, monkeypatch, typed, upwards, own):
+    """A revision that reads APPROVED in a column of the company's own does not make that the one for who approved."""
+    monkeypatch.setattr(tools_drawing, "SW", sw)
+    vars(sw.C).update({f"swRevisionTableColumnType_{n}": 301 + i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"))})
+    monkeypatch.setattr(tools_release, "_add_revision_row", shop.add_row)
+    monkeypatch.setattr(tools_drawing, "_view_things", lambda drw: [])
+    monkeypatch.setattr(tools_drawing, "_fixed_things", lambda drw, table: [])
+    table, n = RevisionTable(), 5 if own else 4
+    table.ColumnCount, table.upwards, table.kinds = n, upwards, [302, 303, 304, 0, 305] if typed else [0] * 5
+    rows = [["REVISIONS", "", "", "", ""], ["REV", "DESCRIPTION", "DATE", "STATUS", "APPROVED"], ["A", "FIRST", "1/1/2026", "APPROVED", "QA"], ["B", "DATE", "1/2/2026", "APPROVED", "QA"]]
+    table.cells, table.ids = [r[:n] for r in rows], [0, 0, 1, 2]
+    if upwards:
+        table.cells, table.ids = table.cells[::-1], table.ids[::-1]
+    shop.drawing.revision_tables = {"Sheet1": table}
+    done = shop.release("C")
+    assert table.cells[table.ids.index(3)] == ["C", "CHANGED", done["date"], "", "QA"][:n]
+    assert done.get("warnings") == (None if own else ["The revision block of brk.slddrw has no column for approved, so that is not shown."])
+
+
+def test_a_column_that_could_be_another_one_is_left_empty(sw, shop, monkeypatch):
+    monkeypatch.setattr(tools_drawing, "SW", sw)
+    vars(sw.C).update({f"swRevisionTableColumnType_{n}": 301 + i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"))})
+    monkeypatch.setattr(tools_release, "_add_revision_row", shop.add_row)
+    monkeypatch.setattr(tools_drawing, "_view_things", lambda drw: [])
+    monkeypatch.setattr(tools_drawing, "_fixed_things", lambda drw, table: [])
+    table = RevisionTable()
+    table.ColumnCount, table.kinds, table.cells = 5, [302, 303, 304, 303, 305], [["REVISIONS", "", "", "", ""], ["REV", "CHANGE", "DATUM", "REASON", "NAME"]]
+    shop.drawing.revision_tables = {"Sheet1": table}
+    done = shop.release("A")
+    assert table.cells[2] == ["A", "", done["date"], "", "QA"]
+    assert len(done["warnings"]) == 1 and "several columns that could be the one for description (CHANGE, REASON), so none is filled in. In SolidWorks, write description into its row, or give that column the title DESCRIPTION." in done["warnings"][0]
+    table.cells[1][3] = "BESCHREIBUNG"
+    assert "warnings" not in shop.release("B") and table.cells[3][1:4:2] == ["", "CHANGED"]
 
 
 def test_what_is_shown_flat_is_not_released(family):

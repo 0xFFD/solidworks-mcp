@@ -653,7 +653,7 @@ def _check_on_drawing(ddoc: Any, part_no: str, rev: str, description: str, appro
     if was := next((i for i in issued if i["revision"] == rev and key(i["part_no"]) != key(part_no)), None):
         ta = SW.cast(rt, "ITableAnnotation")
         cols = _revision_columns(ta)
-        there = [(v.strip(), (ta.Text2(r, cols[k], True) or "").strip()) for k, v in (("date", date), ("approved", approved_by)) if k in cols]
+        there = [(v.strip(), (ta.Text2(r, cols[k], False) or "").strip()) for k, v in (("date", date), ("approved", approved_by)) if k in cols]
         if kept := [text for v, text in there if text and text != v]:
             return [f"Row {rev} of the revision block of {name} keeps {', '.join(kept)}, of {was['part_no']} {rev}. The drawing's properties ReleaseDate and ApprovedBy become "
                     f"those of {part_no}, so a title block that shows them differs from the row."]
@@ -671,7 +671,7 @@ def _revisions_in_block(rt: Any) -> list[tuple[int, str]]:
     # The ids count up in the order in which the revisions were added, wherever their rows stand: a block can grow upwards. The title and the
     # headers have none (0). CurrentRevision is no help: it counts letters by the number of rows, whatever these say.
     added = [i for n, i in sorted((rt.GetIdForRowNumber(i), i) for i in range(ta.RowCount)) if n]
-    return [(i, (ta.Text2(i, cols["rev"], True) or "").strip()) for i in added]
+    return [(i, (ta.Text2(i, cols["rev"], False) or "").strip()) for i in added]  # hidden rows and columns count nowhere else either
 
 
 def _last_in_block(rt: Any) -> str | None:
@@ -753,16 +753,14 @@ def _revision_block(drw: Any) -> tuple[Any, Any]:
 def _revision_notes(doc: Any, added: bool) -> list[str]:
     """What is to be said of the revision block of a drawing, as drawing_table does: what it has no column for and, when a row
     has been `added`, what the block covers now."""
-    from .tools_drawing import _fixed_things, _overlap, _revision_columns, _table_box, _view_things
+    from .tools_drawing import _fixed_things, _not_in_block, _overlap, _table_box, _view_things
 
     drw = SW.drawing(doc)
     sheet, rt = _revision_block(drw)
     if rt is None:  # the one that a release makes has them all
         return []
-    ta, notes = SW.cast(rt, "ITableAnnotation"), []
-    cols = _revision_columns(ta)
-    if lost := [k for k in ("rev", "description", "date", "approved") if k not in cols]:
-        notes.append(f"The revision block of {_name(doc)} has no column for {', '.join(lost)}, so that is not shown.")
+    ta = SW.cast(rt, "ITableAnnotation")
+    notes = _not_in_block(ta, ("rev", "description", "date", "approved"), f"The revision block of {_name(doc)}")
     if added:
         on, active = sheet.GetName(), SW.cast(drw.GetCurrentSheet(), "ISheet").GetName()
         try:
@@ -807,7 +805,7 @@ def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date:
     texts = {cols[k]: v for k, v in (("description", description), ("date", date), ("approved", approved)) if k in cols and v}
     rows, r = ta.RowCount, _row_to_fill(_name(doc), rt, rev)
     if r is not None:
-        was = {c: ta.Text2(r, c, True) for c in texts}
+        was = {c: ta.Text2(r, c, False) for c in texts}
         if issued:
             texts = {c: v for c, v in texts.items() if not (was[c] or "").strip()}
 
@@ -1438,8 +1436,9 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
                     SW.activate(ddoc if kind in ("pdf", "dxf") else model)
                     # an STL is not moved into positive coordinates, whatever the user's option is
                     got, made_files = export(path=str(target), step_ap=step_ap, mesh={"keep_position": True} if kind == "stl" else None), [target]
-            lost = _tolerances_lost(got["pmi_warning"], exports, model, ddoc, components) if got.get("pmi_warning") else None
-            warnings += [f"{target.name}: {note}" for note in (*(got.get(k) for k in ("warning", "note", "pmi_note")), lost) if note]
+            lost = _tolerances_lost(got["pmi_warning"], exports, model, ddoc, parts, components) if got.get("pmi_warning") else None
+            of_parts = _parts_not_shown(got["pmi_parts"], model, parts, components) if got.get("pmi_parts") else None
+            warnings += [f"{target.name}: {note}" for note in (*(got.get(k) for k in ("warning", "note", "pmi_note")), of_parts, lost) if note]
             about[target] = {k: got[k] for k in ("step_protocol", "solids", "pmi") if k in got}
             issued += made_files
         put_back()
@@ -1505,7 +1504,14 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
     return out
 
 
-def _tolerances_lost(said: str, exports: list[str], model: Any, ddoc: Any, components: str) -> str | None:
+def _without_release(model: Any, parts: list[dict]) -> dict[str, int]:
+    """The annotations (see pmi.carried) of what an assembly has in it that has no release of its own: standard parts, and those that
+    are kept inside its file. All others are in `parts` and belong to their own release, whatever files went out with that."""
+    released = {Path(p["file"]).name.casefold() for p in parts if p["state"] != _STANDARD} | {pmi._file_of(model).casefold()}
+    return {name: n for name, n in pmi.carried(model).items() if name.casefold() not in released}
+
+
+def _tolerances_lost(said: str, exports: list[str], model: Any, ddoc: Any, parts: list[dict], components: str) -> str | None:
     """What is left to say of the tolerances that a STEP file does not have, when other files go out with it."""
     if "eprt" in exports:  # which says itself whether it has them
         return None
@@ -1514,11 +1520,24 @@ def _tolerances_lost(said: str, exports: list[str], model: Any, ddoc: Any, compo
     try:
         if pmi.on_drawing(ddoc):
             return None
-        if doc_kind(model) == "assembly" and components in ("check", "release") and not pmi.annotations(model):  # those of its parts belong to the releases of these
+        own = doc_kind(model) != "assembly" or bool(pmi.annotations(model))  # an .easm has no others
+        if not own and components in ("check", "release") and not _without_release(model, parts):
             return None
     except Exception:  # noqa: BLE001 - the file is written; a look at the drawing that fails does not change that
         return f"{said} Whether the drawing shows them could not be read."
-    return f"{said} The drawing that goes out shows no datum, tolerance or finish: put them on it, or add 'eprt' to exports."
+    also = ", or add 'eprt' to exports" if own else ""
+    return f"{said} The drawing that goes out shows no datum, tolerance or finish: put them on it{also}."
+
+
+def _parts_not_shown(said: str, model: Any, parts: list[dict], components: str) -> str | None:
+    """What is left to say of the tolerances of its parts that the eDrawings file of an assembly does not have."""
+    if components not in ("check", "release"):
+        return said
+    try:
+        have = _without_release(model, parts)
+    except Exception:  # noqa: BLE001 - the file is written
+        return said
+    return pmi.of_parts(have) if have else None
 
 
 def _key(path: str, part_no: str) -> tuple[str, str]:

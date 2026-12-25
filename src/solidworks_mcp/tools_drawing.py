@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+import itertools
 import math
 import re
 from collections.abc import Iterable, Iterator
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -472,20 +474,84 @@ def _is_angle(a: Any) -> bool:
 
 
 def _shown_as(a: Any, kind: int) -> Any:
-    """The display dimension or frame a DimXpert annotation shows as in the model, None when it has none of this kind."""
+    """The annotation of the model that a DimXpert annotation shows as, None when it has none of this kind."""
     entity = a.GetDisplayEntity()
     ann = SW.try_cast(entity, "IAnnotation") if entity is not None else None
-    return ann.GetSpecificAnnotation() if ann is not None and ann.GetType() == kind else None
+    return ann if ann is not None and ann.GetType() == kind else None
 
 
 def _xpert_dim(a: Any) -> Any:
-    """The model dimension behind a DimXpert size or location, None when none is shown."""
-    shown, angle = _shown_as(a, SW.C.swDisplayDimension), _is_angle(a)
-    for i in (0, 1) if shown is not None else ():  # that of a chamfer has two, a length and an angle
-        dim = SW.cast(SW.cast(shown, "IDisplayDimension").GetDimension2(i), "IDimension")
-        if dim is not None and (dim.GetType() == SW.C.swDimensionParamTypeDoubleAngular) == angle:
-            return dim
+    """The model dimension a DimXpert size or location shows as, None when none is shown."""
+    ann = _shown_as(a, SW.C.swDisplayDimension)
+    return SW.cast(SW.cast(ann.GetSpecificAnnotation(), "IDisplayDimension").GetDimension2(0), "IDimension") if ann is not None else None
+
+
+# What the lengths in the text of a DimXpert hole, slot or chamfer are, by the type of their annotation: ICalloutVariable's
+# VariableType there, 2 for the depth of a hole and 3 for that of a counterbore. Not the numbers of swCalloutVariable_e; seen in SolidWorks 2026.
+_IN_TEXT = {"Diameter": (1,), "Depth": (2, 3), "CounterBore": (4,), "CounterSinkDiameter": (5,), "Width": (9,), "ChamferDimension": (16,)}
+
+
+def _xpert_tolerance(a: Any) -> Any:
+    """Where the tolerance of a DimXpert size or location is set: the IDimensionTolerance of the dimension it shows as, or a size
+    in a callout, None when it shows in neither, as the width of a blind slot with round ends. The sizes of a countersink are shown
+    in one text, and so are those of a counterbore, a blind hole, a slot or a chamfer. The dimension of such a text has the tolerance
+    of the one it names, in radians when that is an angle; the others are found in the text by their value, and by what they are
+    when two are the same."""
+    ann = _shown_as(a, SW.C.swDisplayDimension)
+    if ann is None:
+        return None
+    if ann.GetDimXpertName() in ("", a.Name):
+        return SW.cast(_xpert_dim(a).Tolerance, "IDimensionTolerance")
+    value, angle = SW.cast(a, "IDimXpertDimensionTolerance").GetNominalValue(), _is_angle(a)
+    try:
+        sizes = callout.sizes(SW.cast(ann.GetSpecificAnnotation(), "IDisplayDimension"))
+    except pywintypes.com_error:  # 'Bad variable type.' of a dimension that is no such text
+        return None
+    same = [s for s in sizes if s.angle == angle and abs(s.value - (value if angle else mm(value))) < 1e-7]
+    if not same:
+        return None
+    kinds = next((n for kind, n in _IN_TEXT.items() if a.Type == getattr(SW.C, f"swDimXpertDimTol_{kind}", None)), ())
+    return next((s for s in same if s.what in kinds), same[-1 if kinds == _IN_TEXT["Depth"] else 0])  # of numbers not known here the diameter comes first
+
+
+def _tolerance_now(on: Any) -> tuple[int, float, float]:
+    """swTolType_e, lower and upper deviation (metres, radians) of what _xpert_tolerance gives."""
+    return on.tolerance()[:3] if isinstance(on, callout.Size) else (on.Type, on.GetMinValue(), on.GetMaxValue())
+
+
+def _limits_now(on: Any) -> tuple[float, float]:
+    """Upper and lower deviation of it in mm. A symmetric tolerance has what an earlier one left behind as its lower one."""
+    kind, low, high = _tolerance_now(on)
+    return to_mm(high), to_mm(-high if kind == SW.C.swTolSYMMETRIC else low)
+
+
+def _put_tolerance(on: Any, kind: int, low: float, high: float) -> bool:
+    """Set it, and whether it is there afterwards."""
+    if isinstance(on, callout.Size):
+        on.set_tolerance(kind, (low, high), None)
+    else:
+        on.Type = kind
+        on.SetValues(low, high)
+    now = _tolerance_now(on)
+    return now[0] == kind and abs(now[1] - low) < 1e-12 and abs(now[2] - high) < 1e-12
+
+
+def _depth_limits(a: Any) -> tuple[float, float] | None:
+    """The limits of the depth of a hole as the text has them, None for another size. DimXpert itself has a tolerance set on the
+    depth of a counterbore for that of the hole under it too, and none that is set on the latter."""
+    if a.Type == SW.C.swDimXpertDimTol_Depth:
+        with contextlib.suppress(pywintypes.com_error, SwError, OSError):
+            on = _xpert_tolerance(a)
+            if isinstance(on, callout.Size) and on.what == 2 and (now := _limits_now(on))[0] > now[1]:
+                return now
     return None
+
+
+def _in_frame(doc: Any, a: Any) -> float:
+    """The tolerance in the frame that a DimXpert annotation shows as, in mm; 0 when it has none that can be read."""
+    with contextlib.suppress(pywintypes.com_error, SwError, AttributeError, TypeError, ValueError):
+        return float(SW.cast(_shown_as(a, SW.C.swGTol).GetSpecificAnnotation(), "IGtol").GetFrameValues(1)[0].replace(",", ".")) * _length_unit(doc)[0]
+    return 0.0
 
 
 def _to_degrees(a: Any, nominal: float) -> float:
@@ -494,26 +560,72 @@ def _to_degrees(a: Any, nominal: float) -> float:
     the two sides."""
     shown = 0.0
     with contextlib.suppress(pywintypes.com_error):
-        shown = math.degrees(abs(dim.SystemValue)) if (dim := _xpert_dim(a)) is not None else 0.0
+        dim = _xpert_dim(a)
+        shown = math.degrees(abs(dim.SystemValue)) if dim is not None and dim.GetType() == SW.C.swDimensionParamTypeDoubleAngular else 0.0
     if not shown:
         return math.degrees(1)
     return min((math.degrees(1), 1.0), key=lambda f: min(abs(abs(nominal) * f - s) for s in (shown, abs(180 - shown), 360 - shown)))
 
 
-def _xpert_limits(d: Any, nominal: float, tier: str = "") -> tuple[float, float] | None:
+def _xpert_limits(d: Any, nominal: float) -> tuple[float, float] | None:
     """How far a DimXpert dimension may be above and (negative) below its nominal, None when it has no limits. One that is
-    given by its limits has them as upper and lower size. `tier` is IntraFeature for the spacing within a pattern."""
-    ok, *pair = getattr(d, f"GetPlusAndMinusTolerance{tier}")(0.0, 0.0)
+    given by its limits has them as upper and lower size."""
+    ok, *pair = d.GetPlusAndMinusTolerance(0.0, 0.0)
     if not ok or pair[0] <= pair[1]:
-        ok, *sizes = getattr(d, f"GetUpperAndLowerLimit{tier}")(0.0, 0.0)
+        ok, *sizes = d.GetUpperAndLowerLimit(0.0, 0.0)
         pair = [size - nominal for size in sizes]
     return (pair[0], pair[1]) if ok and pair[0] > pair[1] else None
 
 
-def _dimxpert_annotations(part: Any) -> list[dict]:
+def _dims_shown(doc: Any) -> dict[str, list[Any]]:
+    """The dimensions of the model by the name of the DimXpert annotation they show; the location of a pattern has several."""
+    out: dict[str, list[Any]] = {}
+    for ann in SW.cast_all(SW.cast(doc.Extension, "IModelDocExtension").GetAnnotations() or [], "IAnnotation"):
+        if ann.GetType() == SW.C.swDisplayDimension and (name := ann.GetDimXpertName()):
+            out.setdefault(name, []).append(SW.cast(SW.cast(ann.GetSpecificAnnotation(), "IDisplayDimension").GetDimension2(0), "IDimension"))
+    return out
+
+
+def _spacing_limits(location: Any, dims: list[Any], steps: list[float]) -> dict[str, float]:
+    """The limits of the spacing in a pattern as its dimension shows them, the last of those of the location. DimXpert's own number
+    for them stays what the scheme was made with, also when the location gets a tolerance and the shown spacing with it."""
+    if dims := [d for d in dims if any(abs(to_mm(d.SystemValue) - s) < 1e-3 for s in steps)] or dims:
+        ok, (plus, minus) = True, _limits_now(SW.cast(dims[-1].Tolerance, "IDimensionTolerance"))
+    else:
+        ok, plus, minus = location.GetPlusAndMinusToleranceIntraFeature(0.0, 0.0)
+    return {"plus": round(plus, 4), "minus": round(minus, 4)} if ok and plus > minus else {}
+
+
+def _spacing(a: Any, location: Any, dims: list[Any]) -> dict[str, Any] | None:
+    """The spacing of the holes of a pattern in the direction of its location, which `dims` show, with its tolerance; None when they
+    are in one line across. It is worked out from where the holes are: SolidWorks gives 0 for it, and shows it in dimensions that
+    nothing tells from those of the location when both are of one size. For openings that are not round its nominal is None."""
+    _, *way = location.GetDirectionVector(0.0, 0.0, 0.0)
+    places = []
+    for hole in SW.cast_all(SW.cast(a.Feature, "IDimXpertPatternFeature").GetSubFeatures() or [], "IDimXpertFeature"):
+        at = []
+        for face in SW.cast_all(hole.GetFaces() or [], "IFace2"):
+            surface = SW.cast(face.GetSurface(), "ISurface")
+            if surface.IsCylinder() or surface.IsCone():
+                p = surface.CylinderParams if surface.IsCylinder() else surface.ConeParams  # a point of the axis, and its direction
+                if abs(sum(x * y for x, y in zip(p[3:6], way))) < 1e-6:
+                    at.append(to_mm(sum(x * y for x, y in zip(p[:3], way))))
+        if not at:
+            return {"nominal": None, **_spacing_limits(location, dims, [])}
+        places.append((min(at) + max(at)) / 2)  # of a slot, the middle between its ends
+    places.sort()
+    steps: list[float] = []
+    for step in (round(far - near, 4) for near, far in zip(places, places[1:])):
+        if step > 1e-3 and all(abs(step - s) > 1e-3 for s in steps):
+            steps.append(step)
+    return {"nominal": steps[0] if len(steps) == 1 else steps, **_spacing_limits(location, dims, steps)} if steps else None
+
+
+def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
     """The annotations of a DimXpert scheme with their values: lengths in mm, as DimXpert reports them whatever the unit of
-    the document, angles in degrees. The location of a pattern has the spacing of its holes in that direction with it."""
-    out = []
+    the document, angles in degrees. The location of a pattern has the spacing of its holes in that direction with it, a list
+    where they are not evenly spaced. A depth that holes of one pattern do not share is None."""
+    out, dims = [], None
     for a in part.GetAnnotations() or []:
         a = SW.cast(a, "IDimXpertAnnotation")
         name = a.Name
@@ -523,15 +635,20 @@ def _dimxpert_annotations(part: Any) -> list[dict]:
         if (d := SW.try_cast(a, "IDimXpertDimensionTolerance")) is not None:
             nominal, angle = d.GetNominalValue(), _is_angle(a)
             f = _to_degrees(a, nominal) if angle else 1.0
-
-            def size(v: float, limits: tuple[float, float] | None, f: float = f) -> dict[str, float]:
-                return {"nominal": round(v * f, 4), **({"plus": round(limits[0] * f, 4), "minus": round(limits[1] * f, 4)} if limits else {})}
-            row |= size(nominal, _xpert_limits(d, nominal)) | {"unit": "deg" if angle else "mm"}
-            c = SW.try_cast(a, "IDimXpertCompositeDistanceBetweenDimTol")
-            if c is not None and (pitch := c.GetNominalValueIntraFeature()):
-                row["spacing"] = size(pitch, _xpert_limits(c, pitch, "IntraFeature"))
+            uneven = nominal == 0 and a.Type == SW.C.swDimXpertDimTol_Depth  # what DimXpert has then
+            row["nominal"] = round(nominal * f, 4) if not uneven else None
+            if not uneven and (limits := _depth_limits(a) or _xpert_limits(d, nominal)):
+                row |= {"plus": round(limits[0] * f, 4), "minus": round(limits[1] * f, 4)}
+            row["unit"] = "deg" if angle else "mm"
+            if uneven:
+                row["note"] = "DimXpert made one pattern of holes that are not of one depth. A depth shown for the pattern is not that of every hole; state the depths elsewhere."
+            location = SW.try_cast(a, "IDimXpertCompositeDistanceBetweenDimTol")
+            if location is not None:
+                dims = _dims_shown(doc) if dims is None else dims  # one pass for all patterns: it takes seconds in a large part
+                if spacing := _spacing(a, location, dims.get(name, [])):
+                    row["spacing"] = spacing
         elif (t := SW.try_cast(a, "IDimXpertTolerance")) is not None:
-            row["tolerance"] = round(t.Tolerance, 4)
+            row["tolerance"] = round(t.Tolerance or _in_frame(doc, a), 4)  # DimXpert gives 0 for the profile of a pocket (SolidWorks 2026)
             if (lower := _lower_segment(a)) is not None:
                 row["lower"] = round(lower.ToleranceLowerTier, 4)
         out.append(row)
@@ -546,10 +663,14 @@ def _with_value(xml: str, text: str) -> str:
     return _FRAME_VALUE.sub(lambda m: m.group(1) + text, xml, count=1)
 
 
+_ONE_SIDE = "or both limits with their sign as upper and lower, e.g. {'upper': 0.015, 'lower': 0.002} when both are on one side."
+
+
 def _dimxpert_values(name: str, spec: dict[str, Any], kind: str) -> dict[str, float]:
-    """The checked values for a DimXpert annotation: {tolerance, lower} of a frame, or {plus, minus} of a dimension."""
+    """The checked values for a DimXpert annotation: {tolerance, lower} of a frame, or {plus, minus} of a dimension, with their
+    sign as `list` has them."""
     unit = "mm (degrees for an angle)" if kind == "dimension" else "mm"
-    takes = ("plus", "minus") if kind == "dimension" else ("tolerance", "lower") if kind == "composite" else ("tolerance",)
+    takes = ("plus", "minus", "upper", "lower") if kind == "dimension" else ("tolerance", "lower") if kind == "composite" else ("tolerance",)
     if unknown := sorted(set(spec) - set(takes)):
         what = "a size or location dimension" if kind == "dimension" else "a geometric tolerance"
         example = "{'plus': 0.05, 'minus': 0.02}" if kind == "dimension" else "{'tolerance': 0.1, 'lower': 0.05}" if kind == "composite" else "{'tolerance': 0.1}"
@@ -560,22 +681,34 @@ def _dimxpert_values(name: str, spec: dict[str, Any], kind: str) -> dict[str, fl
         raise SwError(f"{name}: {' and '.join(takes)} are numbers in {unit}.") from None
     if kind == "dimension":
         plus = values.get("plus", 0.0)
-        values = {"plus": plus, "minus": abs(values.get("minus", plus))}
-        if not all(map(math.isfinite, values.values())) or plus < 0 or not any(values.values()):
-            raise SwError(f"{name}: give plus (and minus) in {unit}.")
+        signed = {"upper", "lower"} & set(values)
+        new = {"plus": values.get("upper", math.nan), "minus": values.get("lower", math.nan)} if signed else {"plus": plus, "minus": 0.0 - abs(values.get("minus", plus))}
+        if not all(map(math.isfinite, new.values())) or new["plus"] <= new["minus"] or not signed and plus < 0 or signed and signed != set(values):
+            raise SwError(f"{name}: give plus (and minus), how far the size may go above and below its nominal, in {unit}, {_ONE_SIDE}")
+        return new
     elif not values or not all(math.isfinite(v) and v > 0 for v in values.values()):
         raise SwError(f"{name}: give {' or '.join(takes)} in mm, above 0.")
     return values
 
 
 def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) -> dict:
-    """Change DimXpert annotations by name: plus and minus of sizes and locations through the model dimension each one
-    shows as, the value of a geometric tolerance through its frame. All go back to what they were when one fails."""
+    """Change DimXpert annotations by name: plus and minus of sizes and locations through the model dimension or the size in a
+    callout that each one shows as, the value of a geometric tolerance through its frame. All go back when one fails."""
     C = SW.C
     if not tolerances:
         raise SwError("Give tolerances={annotation name: {plus, minus} or {tolerance}}; dimxpert(action='list') gives the names.")
     unit = _length_unit(doc)
-    by_name = {(a := SW.cast(x, "IDimXpertAnnotation")).Name: a for x in _dimxpert_part(doc).GetAnnotations() or []}
+    part = _dimxpert_part(doc)
+    by_name = {(a := SW.cast(x, "IDimXpertAnnotation")).Name: a for x in part.GetAnnotations() or []}
+    was = {r["name"]: r for r in _dimxpert_annotations(doc, part)}
+
+    def text(a: Any) -> str | None:
+        with contextlib.suppress(pywintypes.com_error, AttributeError):  # the second when no dimension shows it
+            return _shown_as(a, C.swDisplayDimension).GetName()
+        return None
+
+    texts = {text(by_name[name]) for name in tolerances if name in by_name} - {None}
+    beside = [name for name, a in by_name.items() if name not in tolerances and text(a) in texts]
     jobs = []  # everything is checked before anything is changed
     for name, spec in tolerances.items():
         a = by_name.get(name)
@@ -584,14 +717,20 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
         size = SW.try_cast(a, "IDimXpertDimensionTolerance") is not None
         if not size and SW.try_cast(a, "IDimXpertTolerance") is None:
             raise SwError(f"{name} is a datum and has no tolerance.")
-        shown = _xpert_dim(a) if size else _shown_as(a, C.swGTol)
+        shown = _xpert_tolerance(a) if size else _shown_as(a, C.swGTol)
         if shown is None:
             raise SwError(f"{name} has no {'dimension' if size else 'frame'} in the model to carry its tolerance.")
         if size:
-            jobs.append((name, _dimxpert_values(name, spec, "dimension"), shown, None))
+            conv = math.radians if _is_angle(a) else mm
+            values = _dimxpert_values(name, spec, "dimension")
+            now = [was[name].get(k, 0.0) for k in ("plus", "minus")]
+            if now[0] * now[1] > 0 and "upper" not in spec:  # plus and minus cannot say this, and would move one limit to the other side
+                raise SwError(f"{name} has both limits on one side, {now[0]:+g} and {now[1]:+g}: give the new ones with their sign as upper and lower.")
+            kind = C.swTolSYMMETRIC if abs(values["plus"] + values["minus"]) < 1e-12 else C.swTolBILAT
+            jobs.append((name, values, (shown, kind, conv(values["minus"]), conv(values["plus"])), None))
         else:
             values = _dimxpert_values(name, spec, "frame" if _lower_segment(a) is None else "composite")
-            gt = SW.cast(shown, "IGtol")
+            gt = SW.cast(shown.GetSpecificAnnotation(), "IGtol")
             frames = [(gt, i, _length_text(values[k], unit)) for i, k in ((1, "tolerance"), (2, "lower")) if k in values]
             if any(_segment(gt, i) is None for _, i, _ in frames):
                 raise SwError(f"SolidWorks does not give the frame of {name} as data (that needs SOLIDWORKS 2023).")
@@ -599,41 +738,35 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
             jobs.append((name, values, None, frames))
     undo = []
     try:
-        for name, values, dim, frames in jobs:
+        for name, _, tolerance, frames in jobs:
             if frames is not None:
                 for gt, i, text in frames:
                     f = _segment(gt, i)
-                    was = f.GetSymbolXml()
-                    undo.append((name, lambda gt=gt, i=i, was=was: _segment(gt, i).SetSymbolXml(was)))
-                    if not f.SetSymbolXml(_with_value(was, text)):
+                    xml = f.GetSymbolXml()
+                    undo.append((name, lambda gt=gt, i=i, xml=xml: _segment(gt, i).SetSymbolXml(xml)))
+                    if not f.SetSymbolXml(_with_value(xml, text)):
                         raise SwError(f"SolidWorks rejected the tolerance on {name}.")
                 continue
-            conv = math.radians if dim.GetType() == C.swDimensionParamTypeDoubleAngular else mm
-            tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
-
-            def back(tol: Any = tol, kind: int = tol.Type, limits: tuple = (tol.GetMinValue(), tol.GetMaxValue())) -> bool:
-                tol.Type = kind
-                tol.SetValues(*limits)
-                return tol.Type == kind and all(abs(now - was) < 1e-12 for now, was in zip((tol.GetMinValue(), tol.GetMaxValue()), limits))
-
-            undo.append((name, back))
-            tol.Type = C.swTolSYMMETRIC if abs(values["plus"] - values["minus"]) < 1e-12 else C.swTolBILAT
-            if not tol.SetValues(-conv(values["minus"]), conv(values["plus"])):
+            before = _tolerance_now(tolerance[0])
+            undo.append((name, lambda on=tolerance[0], before=before: _put_tolerance(on, *before)))
+            if not _put_tolerance(*tolerance):
                 raise SwError(f"SolidWorks rejected the tolerance on {name}.")
         doc.ForceRebuild3(False)  # DimXpert takes the tolerance over on a rebuild; a changed tolerance alone does not ask for one
-        anns = _dimxpert_annotations(_dimxpert_part(doc))
+        anns = _dimxpert_annotations(doc, _dimxpert_part(doc))
         got = {r["name"]: r for r in anns}
         for name, values, *_ in jobs:
             r = got.get(name, {})
-            if any(abs(abs(r.get(k, math.nan)) - v) > 1e-4 or r.get(k) is None for k, v in values.items()):
+            if any(r.get(k) is None or abs(r[k] - v) > 1e-4 for k, v in values.items()):
                 raise SwError(f"{name} reads back as { {k: r.get(k) for k in values} }, not {values}.")
+        if other := sorted(name for name in beside if got.get(name) != was[name]):  # another one can have waited for this rebuild
+            raise SwError(f"SolidWorks changed {', '.join(other)} with {', '.join(sorted(tolerances))}. If that is meant, give all of them in one call.")
     except Exception as e:
         left = set()
         for name, put_back in reversed(undo):
             try:
                 if not put_back():
                     left.add(name)
-            except pywintypes.com_error:
+            except (pywintypes.com_error, SwError, OSError):  # the last two from a size in a callout
                 left.add(name)
         doc.ForceRebuild3(False)
         if left:
@@ -641,8 +774,7 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
         raise
     out: dict[str, Any] = {"changed": sorted(tolerances), "annotations": anns}
     if spaced := [name for name in out["changed"] if "spacing" in got[name]]:
-        out["note"] = (f"{', '.join(spaced)}: this is the tolerance of the distance to the pattern. The spacing within the pattern keeps its own, "
-                       "which is changed in SolidWorks.")
+        out["note"] = f"{', '.join(spaced)}: the spacing within the pattern in that direction has the same tolerance now, as SolidWorks keeps one for both."
     return out
 
 
@@ -702,7 +834,7 @@ def _scheme_options(doc: Any, values: dict[str, float]) -> Iterator[None]:
 @tool(WRITES, changes=lambda a: a["action"] != "list")
 def dimxpert(
     action: Annotated[Literal["auto", "list", "clear", "set_tolerance", "export_list"], Field(description=(
-        "auto: apply an automatic dimension scheme; list: report the scheme; clear: delete it; set_tolerance: change the "
+        "auto: apply an automatic dimension scheme; list: report the scheme; clear: delete it, which undo does not take back; set_tolerance: change the "
         "tolerances of single annotations by name; export_list: write the scheme as a table for inspection (first article, AS9102 "
         "Form 3): number, feature, type, datums, nominal, limits, and empty columns for the result and the gauge."))] = "auto",
     datums: Annotated[list[str] | None, Field(description="auto: primary, secondary and tertiary datum faces ('face@x,y,z', planar or cylindrical); at least the primary.")] = None,
@@ -711,7 +843,8 @@ def dimxpert(
     pattern: Annotated[Literal["linear", "polar"], Field(description="How hole patterns are located.")] = "linear",
     tolerances: Annotated[dict[str, dict[str, float]] | None, Field(description=(
         "set_tolerance: {annotation name from list: {plus: mm, minus: mm}} for sizes and locations (degrees for angles; minus as a positive number; "
-        "equal values give a symmetric tolerance; of a pattern the distance to it, not the spacing in it), {tolerance: mm} for geometric tolerances (and lower: mm for the second segment of a "
+        "equal values give a symmetric tolerance; {upper, lower} with their sign when both limits are on one side of the size; of a pattern "
+        "for the distance to it and the spacing in it alike), {tolerance: mm} for geometric tolerances (and lower: mm for the second segment of a "
         "composite frame), e.g. {'Diameter1@Hole Pattern1(6.6)': {'plus': 0.05, 'minus': 0}, 'Position1@Hole Pattern1': {'tolerance': 0.1}}."))] = None,
     values: Annotated[dict[str, float] | None, Field(description=(
         "auto, geometric: the tolerances of the new scheme in mm, e.g. {'form': 0.03, 'second_plane': 0.05, 'third_plane': 0.07, 'position': 0.1}: "
@@ -733,7 +866,7 @@ def dimxpert(
         return {"annotations": []}
     if action == "list":
         part = _dimxpert_part(doc, create=False)
-        return {"features": part.GetFeatureCount(), "annotations": _dimxpert_annotations(part)} if part is not None else {"features": 0, "annotations": []}
+        return {"features": part.GetFeatureCount(), "annotations": _dimxpert_annotations(doc, part)} if part is not None else {"features": 0, "annotations": []}
     if action == "set_tolerance":
         return _dimxpert_set_tolerances(doc, tolerances or {})
     if action == "export_list":
@@ -743,7 +876,7 @@ def dimxpert(
         part = _dimxpert_part(doc, create=False)
         if part is None:
             raise SwError("The part has no DimXpert scheme to list; dimxpert(action='auto', datums=[...]) applies one.")
-        return pmi.write_list(doc, part, _dimxpert_annotations(part), target, export_marking(doc, target.suffix)[0])
+        return pmi.write_list(doc, part, _dimxpert_annotations(doc, part), target, export_marking(doc, target.suffix)[0])
     if not datums or len(datums) > 3:
         raise SwError("An automatic scheme needs 1 to 3 datum faces, primary first.")
     given = _scheme_values(values, tolerance)
@@ -768,7 +901,7 @@ def dimxpert(
         part.AutoDimensionScheme(opt)  # returns False even when the scheme is applied; judge by the annotations
         doc.ClearSelection2(True)
         part = _dimxpert_part(doc)
-        anns = _dimxpert_annotations(part)
+        anns = _dimxpert_annotations(doc, part)
         if not anns:
             raise SwError("DimXpert applied no annotations. Pick planar or cylindrical datum faces of the part's main features." + (
                 " The scheme the part had before is gone, with the tolerances changed in it; to have it back, close the part without "
@@ -3380,19 +3513,20 @@ def _bom_part_number_property(asm: Any, bom_type: str = "parts") -> str | None:
 
 def _bom_part_numbers(ta: Any, bt: Any, prop: str) -> dict:
     """Show part numbers from a custom property in the BOM's PART NUMBER column instead of file names, unless most rows
-    would be left without one. The built-in column cannot change type, so a property column takes its place."""
+    would be left without one. The built-in column cannot change type, so a property column takes its place. A template can
+    have hidden columns: nothing here counts them, as long as Text2 is told not to."""
     C = SW.C
     col = next((c for c in range(ta.ColumnCount) if ta.GetColumnType(c) == C.swBomTableColumnType_PartNumber), None)
     if col is None:  # a template whose column is typed differently: go by its (English) title
-        header = [ta.Text2(0, c, True).strip().upper() for c in range(ta.ColumnCount)]
+        header = [ta.Text2(0, c, False).strip().upper() for c in range(ta.ColumnCount)]
         col = next((i for i, h in enumerate(header) if "PART" in h and "NUMBER" in h), None)
     if col is None:
         return {}
-    if not ta.InsertColumn2(C.swTableItemInsertPosition_After, col, ta.Text2(0, col, True), C.swInsertColumn_DefaultWidth):
+    if not ta.InsertColumn2(C.swTableItemInsertPosition_After, col, ta.Text2(0, col, False), C.swInsertColumn_DefaultWidth):
         return {}
     ta.SetColumnType2(col + 1, C.swBomTableColumnType_CustomProperty, False)
     linked = bool(bt.SetColumnCustomProperty(col + 1, prop))
-    rows = [(ta.Text2(r, col, True).strip(), ta.Text2(r, col + 1, True).strip()) for r in range(1, ta.RowCount)]
+    rows = [(ta.Text2(r, col, False).strip(), ta.Text2(r, col + 1, False).strip()) for r in range(1, ta.RowCount)]
     without = [name for name, number in rows if name and not number]
     use = linked and 2 * len(without) < len(rows)
     ta.DeleteColumn2(col if use else col + 1, False)
@@ -3414,26 +3548,51 @@ def _sub_features(f: Any):
         sub = SW.cast(sub.GetNextSubFeature(), "IFeature")
 
 
-def _revision_columns(ta: Any) -> dict[str, int]:
-    """Column index of a revision table's zone, rev, description, date and approved columns, by column type (their
-    titles are translated with SolidWorks' language), or by title for columns a template types differently."""
-    C = SW.C
+_BLOCK_TITLES = {"ZONE": "zone", "REV": "rev", "DESCRIPTION": "description", "DATE": "date", "APPROVED": "approved"}
+_BLOCK_WORDS = {"description": "DESCR|BESCHR", "date": r"\bDATE\b|DATUM", "approved": "APPR|GENEHM|FREIG"}  # not CHANGE, nor its translation: the number of the change order has that, too
+_NEITHER = re.compile(rf"{_BLOCK_WORDS['date']}|STATUS|(\bNO|NR|NUMBER|NUMMER|\b[DE]C[NOR]|#)$")  # titles of what is neither a description nor a name
+
+
+def _revision_candidates(ta: Any) -> dict[str, list[int]]:
+    """Which columns of a revision table, hidden ones not counted, can be those for zone, rev, description, date and approved: one of
+    each when it is clear. The title goes first, as it says to a reader what the text under it is, and then the column type, because
+    titles are translated with SolidWorks' language. The type does not tell two columns apart: one that is inserted has that of a
+    description, and one whose title was written over keeps its own."""
+    C, n = SW.C, ta.ColumnCount
     kinds = {C.swRevisionTableColumnType_Zone: "zone", C.swRevisionTableColumnType_Revision: "rev",
              C.swRevisionTableColumnType_Description: "description", C.swRevisionTableColumnType_Date: "date",
              C.swRevisionTableColumnType_Approved: "approved"}
-    titles = {"ZONE": "zone", "REV": "rev", "DESCRIPTION": "description", "DATE": "date", "APPROVED": "approved"}
-    cols: dict[str, int] = {}
-    heads = {r for r in (0, 1, ta.RowCount - 2, ta.RowCount - 1) if 0 <= r < ta.RowCount}  # under the title of the block, or at the bottom
-    for c in range(ta.ColumnCount):
-        key = kinds.get(ta.GetColumnType(c)) or next((k for r in sorted(heads) if (k := titles.get(ta.Text2(r, c, True).strip().rstrip(".").upper()))), None)
-        if key:
-            cols.setdefault(key, c)
-    return cols
+    typed = [kinds.get(ta.GetColumnType(c)) for c in range(n)]
+    titles = [ta.GetColumnTitle(c).strip().rstrip(".").upper() for c in range(n)]
+    says = [{key for key, words in _BLOCK_WORDS.items() if re.search(words, t)} for t in titles]
+    free, out = [c for c in range(n) if titles[c] not in _BLOCK_TITLES], {}
+    for key in kinds.values():
+        named = sorted((c for c in range(n) if _BLOCK_TITLES.get(titles[c]) == key), key=lambda c: typed[c] != key)
+        own = [c for c in free if typed[c] == key]
+        worded = [c for c in free if key in says[c] and not _NEITHER.search(titles[c])]
+        right = [c for c in worded if c in own]
+        shared = [c for c in own if key in says[c]]  # APPROVED / DATE, and APPROVAL DATE for the date
+        others = [c for c in own if key not in _BLOCK_WORDS or not says[c] and not _NEITHER.search(titles[c])]
+        out[key] = named[:1] or (right if len(right) == 1 else worded) or shared or others
+    return out
+
+
+def _revision_columns(ta: Any) -> dict[str, int]:
+    """Column index of a revision table's zone, rev, description, date and approved columns, those that are clear."""
+    return {key: found[0] for key, found in _revision_candidates(ta).items() if len(found) == 1}
+
+
+def _not_in_block(ta: Any, keys: Iterable[str], block: str) -> list[str]:
+    """What to say of the fields that a revision table has no column for, or several that it could be."""
+    found = _revision_candidates(ta)
+    said = [f"{block} has no column for {', '.join(lost)}, so that is not shown."] if (lost := [k for k in keys if not found[k]]) else []
+    return said + [f"{block} has several columns that could be the one for {k} ({', '.join(ta.GetColumnTitle(c).strip() for c in found[k])}), so none is filled in. "
+                   f"In SolidWorks, write {k} into its row, or give that column the title {next(t for t, key in _BLOCK_TITLES.items() if key == k)}." for k in keys if len(found[k]) > 1]
 
 
 def _table_rows(ta: Any, limit: int = 100) -> dict:
     """The table's text, cut off after `limit` rows, with the number of rows it has."""
-    out: dict[str, Any] = {"rows": [[ta.Text2(r, c, True) for c in range(ta.ColumnCount)] for r in range(min(ta.RowCount, limit))],
+    out: dict[str, Any] = {"rows": [[ta.Text2(r, c, False) for c in range(ta.ColumnCount)] for r in range(min(ta.RowCount, limit))],
                            "row_count": ta.RowCount}
     if ta.RowCount > limit:
         out["rows_truncated"] = True
@@ -3608,7 +3767,7 @@ def _general_table(doc: Any, drw: Any, at: tuple, view: str | None, template: st
         for col in range(ncol):
             ta.SetText(r, col, str(row[col]) if col < len(row) else "")
     doc.GraphicsRedraw2()
-    got = [[ta.DisplayedText2(r, col, True) for col in range(ncol)] for r in range(len(cells))]
+    got = [[ta.DisplayedText2(r, col, False) for col in range(ncol)] for r in range(len(cells))]
     if [[str(v) for v in row] + [""] * (ncol - len(row)) for row in cells] != got:
         raise SwError(f"The table text did not come out as given: {got}")
     out.update(rows=len(cells), columns=ncol, cells=got)
@@ -3706,7 +3865,7 @@ def _revision_table(doc: Any, drw: Any, at: tuple, template: str | None, rows: l
     if out["revision_table"] == "added":
         if not rows:
             raise SwError("The sheet has a revision block already; give revisions=[...] to add rows to it.")
-        there = [ta.Text2(r, cols["rev"], True).strip() for r in range(ta.RowCount)] if "rev" in cols else []
+        there = [ta.Text2(r, cols["rev"], False).strip() for r in range(ta.RowCount)] if "rev" in cols else []
         if again := [row["rev"] for row in rows if row["rev"].upper() in [x.upper() for x in there]]:
             raise SwError(f"Revision {', '.join(again)} is in the sheet's revision block already; give a new revision.")
     added, symbols = [], 0
@@ -3728,8 +3887,8 @@ def _revision_table(doc: Any, drw: Any, at: tuple, template: str | None, rows: l
         raise
     if symbols:
         out["symbols"] = symbols
-    if lost := sorted({k for row in rows for k in _REVISION_FIELDS if row.get(k)} - set(cols)):
-        out["warning"] = f"The revision block has no column for {', '.join(lost)}, so that is not shown."
+    if said := _not_in_block(ta, sorted({k for row in rows for k in _REVISION_FIELDS if row.get(k)}), "The revision block"):
+        out["warning"] = " ".join(said)
     return ta
 
 
@@ -3835,10 +3994,11 @@ def drawing_dimension(
 
 
 def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | None) -> dict:
-    chamfer = floor = None  # the chamfer whose rim or cone was given, as SolidWorks writes it; the end of a blind hole
+    chamfer = None  # the one whose rim or cone was given, as SolidWorks writes it
+    sides: list[_Side] = []
     with _as_shown(v) as model:
         ent = g.resolve(model, ref)
-        edges = _open_ends(ent, ref)
+        edges, hole = _open_ends(ent, ref)
         if of_cone := ent.kind == "face" and SW.cast(ent.obj.GetSurface(), "ISurface").IsCone():
             own = [e for e in edges if any(SW.app.IsSame(f, ent.obj) == 1 for f in _beside(e))]
             wide = max(own or edges, key=lambda e: _circle(e)[6])
@@ -3848,13 +4008,21 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
         asked = chamfered and 0 not in bore and (of_cone or ent.kind == "edge")
         if asked:
             chamfer = _sink(doc, edges[0])
-        goes_through = False
-        if len(bore) > 1:
-            edges, floor, goes_through = _ends(model, edges, bore)
-            bore, goes_through = _bore(edges), goes_through and chamfered
+        with contextlib.suppress(Exception):  # of an odd shape: what SolidWorks writes stays, and the answer says so
+            sides = _sides(model, hole, edges, bore)
+        if sides:
+            edges = [e for e in edges if any(_circle_key(e) in s.rims for s in sides)]
+            bore = _bore(edges)
+        side = sides[0] if sides else None
+        closed, goes_through = bool(side and side.closed), bool(side and side.closed is False)
+        mouth = len(edges)
+        if closed:  # from the bore's own edge farthest in SolidWorks writes the bore alone
+            edges, bore = [*edges, side.hole.alike(side.first, side.step)[-1]], [*bore, mouth]
         xf = g.placement(model, g.component_of(ref))  # the edges of a component are in its own coordinates
-        dd, best = None, (False,)
+        dd, best, found_in = None, (False,), None
         for i, edge in enumerate(edges):  # of the two ends of a hole that goes through, one that can be seen
+            if i == mouth and best[0] and (best[1] or found_in is not None):
+                break
             doc.ClearSelection2(True)
             if not v.SelectEntity(edge, False):
                 continue
@@ -3868,19 +4036,27 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
             # from the other THRU (through a boss and its plate). Under a chamfer the depth begins where the bore does (19.30 for
             # 20.00); from the outer rim it is right and the chamfer is written as well, but a thread is not. The rim at the end
             # where the drill came out gives the chamfer alone, Ø11.40↧0.70. A blind hole with a groove inside reads THRU from
-            # most of them. The callout from the bore's own rim has the bore as its value, which a tolerance goes on.
+            # most of them, and a hole that goes on through the floor of a wider one the thickness of the part. What is right as
+            # written is best, as it follows the model; in a callout of several lines above the value nothing else can be, as SolidWorks
+            # writes its own lines again with the next rebuild. The callout from the bore's own rim has the bore as its value, which
+            # a tolerance goes on.
             text = _shown_text(SW.cast(made.GetAnnotation(), "IAnnotation"))
             wizard, through = not made.ShowDimensionValue, "↧" not in text
             of_hole = wizard or not bore or i in bore or "⌵" in text
             if i == 0 and asked and (found := re.search(r"⌵[^\n]*", text)):
                 chamfer = found[0].strip()
             radius = round(_circle(edge)[6], 7)
-            rank = (True, wizard, of_hole, through is (floor is None), -radius if goes_through else radius) if made.IsHoleCallout() else (False,)
+            called_out, faults = made.IsHoleCallout(), None
+            if called_out and not wizard:
+                with contextlib.suppress(Exception):
+                    faults = _faults(doc, made, next((s for s in sides if _circle_key(edge) in s.rims), side), radius)
+            wrong = sum(text is not None for _, text, _ in faults or ())
+            rank = (True, wizard, of_hole, faults is not None, through is not closed, -wrong, -radius if goes_through else radius) if called_out else (False,)
             if dd is None or rank > best:
-                dd, made, best = made, dd, rank
+                dd, made, best, found_in = made, dd, rank, faults
             if made is not None:
                 _delete(doc, SW.cast(made.GetAnnotation(), "IAnnotation"))
-            if best[0] and through and of_hole and floor is None and (wizard or not goes_through or i in bore):
+            if best[0] and through and of_hole and not closed and not wrong and (wizard or not goes_through or i in bore):
                 break
         doc.ClearSelection2(True)
     if dd is None:
@@ -3890,18 +4066,21 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
     if not dd.IsHoleCallout():
         _delete(doc, ann)
         raise SwError(f"SolidWorks made an ordinary dimension instead of a hole callout of {ref}, so it was taken off again.")
-    depth = _say_through(dd) if goes_through and not best[1] else None
-    deep = _say_depth(doc, dd, floor.depth) if floor and not best[1] else None
+    written = [(part, text) for part, text, _ in found_in or () if text is not None]
+    for part, text in written:
+        dd.SetText(part, text)
+    if any(dd.GetText(part) != text for part, text in written):
+        _delete(doc, ann)
+        raise SwError(f"SolidWorks writes the callout of {ref} wrongly and did not take the right text ({', '.join(_as_shown_text(text).strip() for _, text in written)}), so it was taken off again; "
+                      "dimension the hole with kind='auto' and add that with view_dimensions(text=...).")
     if not position:
         _move_clear(drw, v, name, ann)
     out = {"dimension": name, "hole_callout": True, "text": _shown_text(ann), "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
-    notes = []
-    if depth:
-        notes.append(f"The hole goes through and is chamfered, for which SolidWorks wrote the depth {depth}; THRU stands in its place. Look at it again if the hole is ever made blind.")
-    if deep:
-        notes.append(f"The hole is blind, though SolidWorks wrote THRU, as it does for one with a groove inside; the depth {deep} stands in its place. Look at it again if the depth changes.")
-    elif floor and floor.beyond and not best[1]:
-        notes.append(f"The hole goes on beyond a gap and ends {_figure(doc, dd, floor.depth)} from where it begins; the callout has what SolidWorks writes for the part before the gap.")
+    notes = [says for *_, says in found_in or ()]
+    if written:
+        notes.append("Look at it again whenever the hole changes: that text does not follow the model.")
+    if found_in is None and not best[1]:
+        notes.append("The depth and THRU in this callout were not checked against the hole or could not be put right: compare them with the model.")
     if chamfer and "⌵" not in out["text"]:
         notes.append(f"This callout does not give the chamfer {chamfer}. If no dimension on the sheet does, add it with view_dimensions(text={{name: {{below: ...}}}}); "
                      "that text does not follow the model.")
@@ -3928,128 +4107,246 @@ def _sink(doc: Any, edge: Any) -> str | None:
     return f"⌵Ø{f'{width / 25.4:.3f}' if _in_inches(doc) else f'{width:.2f}'} X {round(angle, 2):g}°"
 
 
-_FIGURE = r"(?:(?:\d+[ -])?\d+/\d+|\d*[.,]?\d+)"  # a number, or a fraction of an inch
-_DEPTH = rf"\s*<HOLE-DEPTH>\s*{_FIGURE}"
+_FIGURE = r"(?:(?:\d+[ -])?\d+/\d+|\d*[.,]?\d+)\"?"  # a number, or a fraction of an inch; with its mark in feet and inches
+_DEPTH = rf"\s*<HOLE-DEPTH>\s*{_FIGURE}(?:\s*\[[^\]\r\n]*\])?"  # and in a second unit
 _THRU = r"\s*\bTHRU(?: ALL)?\b"
 
 
-def _say_instead(dd: Any, what: str, text: str) -> str | None:
-    """Write something else where the callout of a hole made with a cut has its depth or THRU (a pattern), which is plain text
-    there; what it had."""
-    for part in (SW.C.swDimensionTextCalloutAbove, SW.C.swDimensionTextSuffix):  # with a chamfer, the hole is in the text above it
-        old = dd.GetText(part) or ""
-        if found := re.search(what, old):
-            dd.SetText(part, old[:found.start()] + text + old[found.end():])
-            return found[0].replace("<HOLE-DEPTH>", "").strip()
-    return None
+_HOLE_END = re.compile(f"{_DEPTH}|{_THRU}")
+_HOLE_SIZE = re.compile(rf"<MOD-DIAM>\s*(?P<size>{_FIGURE})(?P<end>{_DEPTH}|{_THRU})?")
 
 
-def _say_through(dd: Any) -> str | None:
-    """Write THRU for the depth in the callout of a hole; the depth it gave."""
-    return _say_instead(dd, _DEPTH, " THRU")
+def _length(doc: Any, dd: Any, text: str) -> tuple[float, float]:
+    """A size in the text of a callout, and by how much it can be rounded there (metres)."""
+    text = text.rstrip('"')
+    if unit := _written_in(doc, dd, False):
+        whole = mm(unit[0])
+    else:  # fractions of an inch, as decimals where they do not come out
+        whole = mm(25.4)
+        if "." not in text:
+            own = not dd.GetUseDocUnits()
+            parts = dd.GetFractionValue() if own else SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swUnitsLinearFractionDenominator, 0)
+            return float(sum(Fraction(n) for n in re.split("[ -]", text))) * whole, 0.5 / parts * whole
+    places = len(re.split("[.,]", text + ".")[1])  # of the text: after a change of the dimension's it has the old ones until the next forced rebuild
+    if not places or SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swDetailingDimTrailingZero, 0) == SW.C.swDimRemoveTrailingZeroes:
+        places = max(places, _places(doc, dd))  # 20 is 20.00 there
+    return float(text.replace(",", ".")) * whole, 0.5 / 10**places * whole
 
 
-def _say_depth(doc: Any, dd: Any, depth: float) -> str | None:
-    """Write a depth (metres) for THRU in the callout of a hole; the depth as written, None where it has no THRU."""
-    text = _figure(doc, dd, depth)
-    return text if _say_instead(dd, _THRU, f"<HOLE-DEPTH>{text}") else None
+def _places(doc: Any, dd: Any) -> int:
+    """The decimals of a length in a dimension."""
+    places = dd.GetPrimaryPrecision2()  # below 0 it follows the document
+    return places if places >= 0 else SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swUnitsLinearDecimalPlaces, 0)
 
 
 def _figure(doc: Any, dd: Any, length: float) -> str:
     """A length (metres) as the numbers of a dimension are written."""
-    unit, places = _written_in(doc, dd, False), dd.GetPrimaryPrecision2()
-    if unit is None:
-        return f"{to_mm(length):.2f} mm"
-    if places < 0:  # it follows the document
-        places = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swUnitsLinearDecimalPlaces, 0)
-    return f"{to_mm(length) / unit[0]:.{places}f}"
+    unit = _written_in(doc, dd, False)
+    return f"{to_mm(length) / unit[0]:.{_places(doc, dd)}f}" if unit else f'{to_mm(length) / 25.4:.3f}"'
 
 
 def _circle(edge: Any) -> list[float] | None:
     """Centre, axis and radius of a round edge (metres), None for others."""
     curve = SW.cast(edge.GetCurve(), "ICurve")
-    return list(curve.CircleParams)[:7] if curve.IsCircle() else None
+    if curve is not None and curve.IsCircle():
+        return list(curve.CircleParams)[:7]
+    if curve is None or curve.IsLine():
+        return None
+    # where a cut that goes both ways starts, SolidWorks keeps the rim of a hole as a curve on its wall; it is round where
+    # that is a cylinder square to the plane on the other side
+    beside = [(f, SW.cast(f.GetSurface(), "ISurface")) for f in _beside(edge)]
+    wall, flat = (next((list(getattr(s, params)) for _, s in beside if getattr(s, kind)()), None) for kind, params in (("IsCylinder", "CylinderParams"), ("IsPlane", "PlaneParams")))
+    if wall is None or flat is None:
+        return None
+    on_axis, axis, normal, on_plane = wall[:3], wall[3:6], flat[:3], flat[3:6]
+    along = sum(a * n for a, n in zip(axis, normal))
+    if abs(along) < 1 - 1e-9:
+        return None
+    t = sum((p - q) * n for p, q, n in zip(on_plane, on_axis, normal)) / along
+    return [*(q + a * t for q, a in zip(on_axis, axis)), *axis, wall[6]]
 
 
-def _circle_key(edge: Any) -> tuple[float, ...]:
+def _round_edges(face: Any) -> list[Any]:
+    return [e for e in SW.cast_all(face.GetEdges() or [], "IEdge") if _circle(e)]
+
+
+def _circle_key(edge: Any, circle: list[float] | None = None) -> tuple[float, ...]:
     """The same for the two halves of a round edge that comes in two."""
-    x, y, z, _, _, _, radius = _circle(edge)
+    x, y, z, _, _, _, radius = circle or _circle(edge)
     return tuple(round(c, 7) for c in (x, y, z, radius))
 
 
-def _along_axis(rim: Any, edge: Any) -> float | None:
-    """How far a round edge is from another one along its axis (metres), None when it is on another axis."""
-    x, y, z, *axis, _ = _circle(rim)
-    a, b, c, *other, _ = _circle(edge)
+def _along_axis(rim: list[float], circle: list[float]) -> float | None:
+    """How far a round edge is from another one along its axis (metres), None when it is on another axis; of their _circle."""
+    x, y, z, *axis, _ = rim
+    a, b, c, *other, _ = circle
     way = (a - x, b - y, c - z)
     far = sum(p * q for p, q in zip(way, axis))
     apart = math.dist(way, [far * p for p in axis])
     return far if apart < 1e-7 and abs(sum(p * q for p, q in zip(axis, other))) > 1 - 1e-9 else None
 
 
-def _inside(rim: Any) -> list[Any]:
-    """The round edges on the axis of a hole that its walls, steps and grooves lead to from one of them, which comes first."""
-    out, known = [rim], {_circle_key(rim)}
-    for edge in out:  # it grows
-        for face in _beside(edge):
-            wall, own = _is_wall(face), SW.cast_all(face.GetEdges() or [], "IEdge")
-            if wall is False or wall is None and len(own) > 8:  # a boss; the face around the hole, with all that is in it
-                continue
-            for e in own:
-                if _circle(e) and _circle_key(e) not in known and _along_axis(rim, e) is not None:
-                    known.add(_circle_key(e))
-                    out.append(e)
-    return out
+_SAME = 1e-7  # metres: places and radii that are one
 
 
 @dataclasses.dataclass(frozen=True)
-class _Floor:
-    """The end of a blind hole."""
-    depth: float  # metres, from the open end; to where the wall ends, not to the point of the drill
-    beyond: bool  # it is across a gap, in a part of the hole that its wall does not lead to
+class _Rim:
+    """A round edge on the axis of a hole, and where it is along that (metres); `key` is its _circle_key."""
+    edge: Any
+    at: float
+    radius: float
+    key: tuple[float, ...]
 
 
-def _ends(model: Any, edges: list[Any], bore: list[int]) -> tuple[list[Any], _Floor | None, bool]:
-    """Of the open rims of a hole those at its ends, without the ones at a groove inside: of a blind hole those at its mouth.
-    Then the end of a blind one, and whether it is known to go through. `bore` are the places of the rims of its bore."""
+class _Hole:
+    """A round hole in section, read from one of its round edges (`here`): all on its axis (`rims`) in the order its walls, steps, grooves
+    and chamfers join them, what the faces before, between and behind them are (`over`: '' for one that is no plane, cylinder or
+    cone), and whether it is open at either end (`ends`), None where that cannot be told."""
+
+    def __init__(self, rim: Any):
+        circle = _circle(rim)
+        here = _Rim(rim, 0.0, circle[6], _circle_key(rim, circle))
+        (before, front, start), (after, back, end) = (self._way(here, circle, f) for f in _beside(rim))
+        self.here, self.rims, self.over, self.ends = len(before), [*before[::-1], here, *after], [*front[::-1], *back], (start, end)
+        self.bores = {r.radius for i, r in enumerate(self.rims) if "cylinder" in self.over[i:i + 2]}
+
+    @staticmethod
+    def _way(rim: _Rim, first: list[float], face: Any) -> tuple[list[_Rim], list[str], bool | None]:
+        """The round edges and the faces that a face beside one leads to, and whether the hole is open there."""
+        known, rims, over = {rim.key}, [], []
+        while True:
+            surface, own, centre = SW.cast(face.GetSurface(), "ISurface"), SW.cast_all(face.GetEdges() or [], "IEdge"), [c + rim.at * a for c, a in zip(first, first[3:6])]
+            over.append(kind := next((k for k, yes in (("plane", surface.IsPlane), ("cylinder", surface.IsCylinder), ("cone", surface.IsCone)) if yes()), ""))
+            inside = kind in ("plane", "cone") and math.dist(centre, list(face.GetClosestPointOn(*centre))[:3]) < rim.radius - 1e-6
+            if kind == "cylinder" and not face.FaceInSurfaceSense():  # the inner side of a groove round the hole
+                over[-1] = "boss"
+            around = kind == "plane" and not inside and len(own) > 8  # the face around the hole, with all that is in it: that takes long to read
+            more = {} if around else {k: _Rim(e, at, c[6], k) for e in own if (c := _circle(e)) and (k := _circle_key(e, c)) not in known and (at := _along_axis(first, c)) is not None}
+            if not more:
+                return rims, over, not inside if kind == "plane" else False if inside else None
+            new = min(more.values(), key=lambda r: abs(r.radius - rim.radius))
+            on = [f for f in _beside(new.edge) if SW.app.IsSame(f, face) != 1]
+            if new.radius > rim.radius + _SAME and on and _is_wall(on[0]) is False:  # the outside of a boss or a turned part
+                return rims, over, True
+            if len(on) != 1 or kind != "plane" and len(more) > 1:
+                return rims, over, None
+            rim, face = new, on[0]
+            known.add(new.key)
+            rims.append(new)
+
+    def reach(self, i: int, step: int, radius: float) -> tuple[bool | None, float, float]:
+        """Whether a hole of this radius, from one of the round edges on (step 1 or -1), is open at its end; where along the axis it
+        ends, and how wide the section is there. Where a cone or a rounded corner closes it, that is where its wall ends."""
+        while 0 <= i + step < len(self.rims):
+            now, then = self.rims[i], self.rims[i + step]
+            if then.radius < radius - _SAME:
+                return False, (then if self.over[i + (step > 0)] == "plane" else now).at, now.radius
+            i += step
+        return self.ends[step > 0], self.rims[i].at, self.rims[i].radius
+
+    def alike(self, i: int, step: int) -> list[Any]:
+        """A round edge and those of its radius that a plug of that size comes past from there on: across grooves, not through a step."""
+        radius = self.rims[i].radius
+        return [r.edge for r in itertools.takewhile(lambda r: r.radius > radius - _SAME, self.rims[i::step]) if r.radius < radius + _SAME]
+
+
+@dataclasses.dataclass(frozen=True)
+class _Side:
+    """An end of a hole that it can be called out from."""
+    hole: _Hole
+    rims: set[tuple]  # the keys of its round edges there: of the bore, and of a chamfer
+    first: int  # the place of the bore's in the section
+    step: int  # the way in from there, 1 or -1
+    mouth: float  # where a depth is measured from, along the axis
+    beyond: float | None  # where the hole ends when it goes on in the same size across a gap
+
+    @property
+    def closed(self) -> bool | None:
+        """Whether the bore ends inside; None where that cannot be told."""
+        return True if self.beyond is not None else self.ends(self.hole.rims[self.first].radius)[0]
+
+    def ends(self, radius: float) -> tuple[bool | None, float, float | None]:
+        """Whether a hole of this radius ends inside, how deep, and when it opens into a wider space that is closed, how deep that is."""
+        is_open, at, wide = self.hole.reach(self.first, self.step, radius)
+        deep, chamber = abs(at - self.mouth), is_open is False and wide > 1.5 * radius  # wider than a groove or a relief at its end
+        return None if is_open is None else not is_open and not chamber, deep, deep if chamber else None
+
+
+def _sides(model: Any, hole: _Hole, edges: list[Any], bore: list[int]) -> list[_Side]:
+    """The ends of a hole, of its open rims and the places of those of its bore among them: both when it goes through, none when it
+    cannot be told. The rims at a groove inside are at neither."""
+    keys = [r.key for r in hole.rims]
+    places, radius, out = [keys.index(_circle_key(e)) for e in edges], hole.rims[hole.here].radius, []
+    own = [places[i] for i in bore]
+    for first, step in ((min(own), 1), (max(own), -1)):
+        outside = hole.reach(first, -step, radius)[0]
+        if hole.over[first + (step > 0)] != "cylinder" or outside is False:
+            continue
+        rims = [i for i in places if i * step <= first * step]
+        i = min(rims, key=lambda i: i * step)
+        while 0 <= i - step < len(keys) and not hole.over[i + (step < 0)] and hole.rims[i - step].radius > hole.rims[i].radius:  # a rounded mouth
+            i -= step
+        beyond = _across_gap(model, hole, step, radius) if hole.reach(first, step, radius)[0] else None
+        out.append(((beyond is not None, bool(outside)), _Side(hole, {keys[i] for i in rims}, first, step, hole.rims[i].at, beyond)))
+    return [s for sure, s in out if sure == max(out, key=lambda x: x[0])[0]]
+
+
+def _across_gap(model: Any, hole: _Hole, step: int, radius: float) -> float | None:
+    """Where a hole that is open at its end is closed across a gap by the end of one of the same size, along its axis."""
     from .tools_select import ray_hits
 
-    rim = edges[bore[0]]
-    x, y, z, *axis, radius = _circle(rim)
-    across = min(((1, 0, 0), (0, 1, 0), (0, 0, 1)), key=lambda u: abs(sum(p * q for p, q in zip(u, axis))))
-    off = [p - q * sum(a * b for a, b in zip(across, axis)) for p, q in zip(across, axis)]
-    size = math.hypot(*off)
-    start = [c + 0.05 * radius * o / size for c, o in zip((x, y, z), off)]  # beside the axis, where a drill point has its tip
-    try:
-        hits = ray_hits(model, [SW.cast(rim.GetBody(), "IBody2")], [(start, axis), (start, [-a for a in axis])])
-    except pywintypes.com_error:  # it cannot be told, and SolidWorks' text stays
-        return edges, None, False
-    first: dict[int, tuple[float, Any]] = {}
-    for ray, at, face in hits:
-        far = math.dist(at, start)
-        if far > 1e-7 and (ray not in first or far < first[ray][0]):
-            first[ray] = far, face
-    connected = None
-    ends: dict[int, tuple[float, bool]] = {}  # on which side of the rim: how far from it, and whether across a gap
-    for ray, (_, face) in first.items():
-        around = [e for e in SW.cast_all(SW.cast(face, "IFace2").GetEdges() or [], "IEdge") if _circle(e) and _along_axis(rim, e) is not None and any(map(_is_wall, _beside(e)))]
-        if not around:  # what is behind the hole: the other side of a tube
+    rim, (first, *_, last) = hole.rims[hole.here].edge, [r.at for r in hole.rims[::step]]
+    *centre, i, j, k, _ = circle = _circle(rim)
+    axis, odd = (i, j, k), (1, 1.3, 1.95)  # off the planes of the model, where two halves of a face meet: an edge there tells nothing
+    off = [o - a * sum(p * q for p, q in zip(odd, axis)) for o, a in zip(odd, axis)]
+    start = [c + last * a + 0.95 * radius * o / math.hypot(*off) for c, a, o in zip(centre, axis, off)]  # just inside the wall, where a step is met as well
+    hits = [(far, face) for _, at, face in ray_hits(model, [SW.cast(rim.GetBody(), "IBody2")], [(start, [math.copysign(1, last - first) * a for a in axis])]) if (far := math.dist(at, start)) > _SAME]
+    if not hits:
+        return None
+    face = SW.try_cast(min(hits, key=lambda h: h[0])[1], "IFace2")
+    if face is None:
+        raise SwError("An edge was met, which does not say what is there.")
+    return next((at for e in _round_edges(face) if abs((c := _circle(e))[6] - radius) < 1e-6 and (at := _along_axis(circle, c)) is not None and any(map(_is_wall, _beside(e)))), None)
+
+
+def _faults(doc: Any, dd: Any, side: _Side, radius: float) -> list[tuple[int, str | None, str]] | None:
+    """What is wrong in the callout of a hole made with a cut, which SolidWorks writes as plain text and from the round edge given, not from
+    the hole: in which text, what that should be (None where only something is to be said) and what to say. None when it cannot be
+    told or put right. `radius` is that of the round edge."""
+    C, out, below = SW.C, [], math.inf
+    above, behind = (dd.GetText(part) or "" for part in (C.swDimensionTextCalloutAbove, C.swDimensionTextSuffix))
+    lines = [(C.swDimensionTextCalloutAbove, m.end("size"), m["end"] or "", _length(doc, dd, m["size"])) for m in _HOLE_SIZE.finditer(above)]
+    alone = len(lines) == 1
+    if "<HOLE-SINK>" not in (dd.GetText(C.swDimensionTextPrefix) or ""):  # the value is no chamfer
+        lines.append((C.swDimensionTextSuffix, 0, found[0] if (found := _HOLE_END.match(behind)) else "", (2 * radius, 0.0)))
+    for part, start, was, (width, rounded) in reversed(lines):
+        bore = min(side.hole.bores, key=lambda r: abs(2 * r - width))
+        if abs(2 * bore - width) > rounded + 1e-6 or bore > below - _SAME:  # a size that is not there, or the wide hole on the other side of a narrow one
+            return None
+        name, below = f"Ø{_figure(doc, dd, 2 * bore)}", bore
+        if side.beyond is not None and abs(bore - side.hole.rims[side.first].radius) < _SAME:
+            out.append((part, None, f"The hole goes on beyond a gap and ends {_figure(doc, dd, abs(side.beyond - side.mouth))} from where it begins; "
+                                    "the callout has what SolidWorks writes for the part before the gap."))
             continue
-        if connected is None:
-            connected = set(map(_circle_key, _inside(rim)))
-        widest = max(around, key=lambda e: _circle(e)[6])
-        beyond = _circle_key(widest) not in connected
-        if not beyond or abs(_circle(widest)[6] - radius) < 1e-6:  # a hole of another size across the gap is another hole
-            ends[ray] = _along_axis(rim, widest), beyond
-    if len(ends) > 1:
-        return edges, None, False
-    place = [_along_axis(rim, e) for e in edges]
-    low, high = min(place[i] for i in bore), max(place[i] for i in bore)
-    if not ends:
-        return [e for e, at in zip(edges, place) if at < low + 1e-7 or at > high - 1e-7], None, True
-    (ray, (at_floor, beyond)), = ends.items()
-    kept = [(e, at) for e, at in zip(edges, place) if (at < low + 1e-7 if ray == 0 else at > high - 1e-7)]
-    return [e for e, _ in kept], _Floor(max(abs(at - at_floor) for _, at in kept), beyond), False
+        closed, depth, chamber = side.ends(bore)
+        if closed is None:
+            return None
+        if chamber:
+            out.append((part, None, f"{name} opens into a wider space that ends {_figure(doc, dd, chamber)} from where it begins."))
+        number = re.search(_FIGURE, was)
+        there, near = _length(doc, dd, number[0]) if number else (math.inf, 0.0)
+        if abs(there - depth) > near + 1e-6 if closed else "THRU" not in was:
+            old = above if part == C.swDimensionTextCalloutAbove else behind
+            if part == C.swDimensionTextCalloutAbove and not alone or old[start + len(was):].strip():  # it would not stay, or there is more than was read
+                return None
+            wrote = f"SolidWorks wrote {f'the depth {number[0]}' if number else 'THRU' if was else 'neither a depth nor THRU'} for {name}"
+            though, text = "The hole goes through, though " if not closed else "" if number else "The hole is blind, though ", _figure(doc, dd, depth)
+            out.append((part, old[:start] + (f"<HOLE-DEPTH>{text}" if closed else " THRU") + old[start + len(was):], f"{though}{wrote}; {f'the depth {text}' if closed else 'THRU'} stands in its place."))
+    if more := [r.radius for r in side.hole.rims[side.first::side.step] if r.radius in side.hole.bores and r.radius < below - _SAME]:
+        out.insert(0, (0, None, f"Behind it is a hole of Ø{_figure(doc, dd, 2 * max(more))}, which is not in this callout: call it out from its own edge."))
+    if side.closed and (front := abs(side.hole.rims[::side.step][0].at - side.mouth)) > _SAME:
+        out.insert(0, (0, None, f"The depth is from the floor of the wider hole in front of it, which is {_figure(doc, dd, front)} deep."))
+    return out[::-1]
 
 
 def _beside(edge: Any) -> list[Any]:
@@ -4070,36 +4367,45 @@ def _is_open(edge: Any) -> bool:
     return not any(near and wall for i, (_, near) in enumerate(faces) for j, (wall, _) in enumerate(faces) if i != j)
 
 
-def _open_ends(ent: Any, ref: str) -> list[Any]:
-    """The round edges at the open ends of a hole, whichever edge or face of it is given; an edge given comes first. SolidWorks
-    calls a hole out from any round edge: a blind one as THRU from the edge around its bottom, and a boss or a rounded corner
-    as if it were a hole."""
-    def rims(face: Any) -> list[Any]:
-        return [e for e in SW.cast_all(face.GetEdges() or [], "IEdge") if _circle(e)]
+def _open_ends(ent: Any, ref: str) -> tuple[list[Any], _Hole | None]:
+    """The round edges at the open ends of a hole, whichever edge or face of it is given; an edge given comes first. Then the hole in
+    section, None when it has an odd shape. SolidWorks calls a hole out from any round edge: a blind one as THRU from the edge
+    around its bottom, and a boss or a rounded corner as if it were a hole."""
+    rims = _round_edges
 
     def walls(edge: Any) -> list[Any]:
         return [f for f in _beside(edge) if _is_wall(f)]
 
-    def on(edges: list[Any]) -> list[Any]:
+    def on(edges: list[Any]) -> tuple[list[Any], _Hole | None]:
         """These and all others: from the chamfer over the bore, also across a groove in it, to the one at its other end."""
         edges = list({_circle_key(e): e for e in reversed(edges)}.values())[::-1]  # a wall in two halves has each rim twice
-        known = {_circle_key(e) for e in edges}
+        known, hole, across = {_circle_key(e) for e in edges}, None, []
         for rim in edges:  # it grows
-            width = _circle(rim)[6]
-            across = [e for e in _inside(rim) if abs(_circle(e)[6] - width) < 1e-7 and walls(e)] if any(map(_is_bore, walls(rim))) else []
+            if hole is None and any(map(_is_bore, walls(rim))):
+                with contextlib.suppress(Exception):  # of an odd shape: those that its walls have
+                    hole = _Hole(rim)
+                    across = [e for step in (1, -1) for e in hole.alike(hole.here, step) if walls(e)]
             for e in (e for e in (*(e for f in walls(rim) for e in rims(f)), *across) if _circle_key(e) not in known and _is_open(e)):
                 known.add(_circle_key(e))
                 edges.append(e)
-        return edges
+        return edges, hole
+
+    def narrower(edge: Any) -> list[Any]:
+        """The open rims of the hole that a groove inside it belongs to, of one of its round edges."""
+        with contextlib.suppress(Exception):  # none for an odd shape
+            hole = _Hole(edge)
+            ahead = [r for way in (hole.rims[hole.here::-1], hole.rims[hole.here:]) if (r := next((r for r in way if r.radius < way[0].radius - _SAME), None)) and walls(r.edge) and _is_open(r.edge)]
+            return [r.edge for r in ahead if r.radius == max(r.radius for r in ahead)]  # not the smaller hole behind the floor of a seat
+        return []
 
     no_hole = SwError(f"{ref} is not a hole; give its round edge or the wall inside it.")
     if ent.kind == "edge":
         edge = SW.cast(ent.obj, "IEdge")
         if _circle(edge) is None or not walls(edge) and any(_is_wall(f) is False for f in _beside(edge)):
             raise no_hole
-        if not walls(edge) or _is_open(edge):  # without a round wall beside it, SolidWorks has to know
+        found = walls(edge) or [f for corner in _beside(edge) if not SW.cast(corner.GetSurface(), "ISurface").IsPlane() for e in rims(corner) for f in walls(e)]  # that of a rounded corner
+        if not found or walls(edge) and _is_open(edge):  # without a round wall SolidWorks has to know
             return on([edge])
-        found = walls(edge)
     elif ent.kind == "face" and _is_wall(ent.obj):
         found = [ent.obj]
         if not any(_is_open(e) for e in rims(ent.obj)):  # a drill point: its hole
@@ -4116,12 +4422,12 @@ def _open_ends(ent: Any, ref: str) -> list[Any]:
         raise no_hole
     mouths = [e for f in found for e in rims(f) if _is_open(e)]
     if not mouths and found:  # a groove inside: its hole
-        mouths = [e for e in _inside(rims(found[0])[0]) if walls(e) and _is_open(e)]
-    edges = on(mouths)
+        mouths = [m for e in rims(found[0])[:1] for m in narrower(e)]
+    edges, hole = on(mouths)
     if not edges:
         raise SwError(f"The hole of {ref} has no round edge at an open end, which a hole callout needs; dimension it with kind='auto' and add "
                       "the depth with view_dimensions(text=...).")
-    return edges
+    return edges, hole
 
 
 def _ordinate_place(v: Any, ent: Any, ref: str, xf: Any, axis: int) -> float:
@@ -4130,9 +4436,10 @@ def _ordinate_place(v: Any, ent: Any, ref: str, xf: Any, axis: int) -> float:
     if ent.kind == "vertex":
         points = [list(SW.cast(ent.obj, "IVertex").GetPoint())[:3]]
     elif ent.kind == "edge":
-        curve = SW.cast(SW.cast(ent.obj, "IEdge").GetCurve(), "ICurve")
-        ends = [x for x in (SW.cast(ent.obj, "IEdge").GetStartVertex(), SW.cast(ent.obj, "IEdge").GetEndVertex()) if x is not None]
-        points = ([list(curve.CircleParams)[:3]] if curve.IsCircle() else [list(SW.cast(x, "IVertex").GetPoint())[:3] for x in ends] if curve.IsLine() else [])
+        edge = SW.cast(ent.obj, "IEdge")
+        ends = [x for x in (edge.GetStartVertex(), edge.GetEndVertex()) if x is not None]
+        points = ([circle[:3]] if (circle := _circle(edge)) else [list(SW.cast(x, "IVertex").GetPoint())[:3] for x in ends]
+                  if SW.cast(edge.GetCurve(), "ICurve").IsLine() else [])
     else:
         points = []
     if not points:
@@ -4559,39 +4866,51 @@ def _prefixed(text: str, was: str, round_size: bool) -> str:
     return text if size is None or own.search(text) else text + size.group(0)
 
 
-_HOLE = re.compile(rf"(?:(?P<above>.*?)\r?\n)?(?P<prefix>[^\r\n]*?)(?P<hole><MOD-DIAM>\s*{_FIGURE}(?:{_DEPTH}|{_THRU})?)(?P<suffix>[^\r\n]*)", re.DOTALL)
-_HOLE_END = re.compile(f"{_DEPTH}|{_THRU}")
+_LINE = rf"<MOD-DIAM>\s*{_FIGURE}(?:{_DEPTH}|{_THRU})"
+_HOLE, _BARE_HOLE = (re.compile(rf"(?:(?P<above>.*?)\r?\n)??(?P<prefix>[^\r\n]*?)(?P<hole>{lines})(?P<suffix>.*)", re.DOTALL)
+                     for lines in (rf"{_LINE}(?:\r?\n{_LINE})*", rf"<MOD-DIAM>\s*{_FIGURE}"))  # a stepped hole has several lines
+
+
+def _value_of(dd: Any) -> str:
+    """What the value in the callout of a hole made with a cut is when that has a chamfer or a counterbore: 'countersink diameter' or
+    'counterbore diameter', with the hole as text above it. '' for one that has the hole as its value, and for other dimensions."""
+    if not dd.IsHoleCallout() or not dd.ShowDimensionValue:
+        return ""
+    prefix = dd.GetText(SW.C.swDimensionTextPrefix) or ""
+    return "countersink diameter" if "<HOLE-SINK>" in prefix else "counterbore diameter" if "<HOLE-SPOT>" in prefix else ""
 
 
 def _hole_above(dd: Any) -> re.Match[str] | None:
-    """The line of the hole in the callout of one that was cut with a chamfer or a counterbore: that has the value, and the hole
-    is text above it. None for other dimensions."""
-    if not dd.IsHoleCallout() or not dd.ShowDimensionValue or not re.search("<HOLE-S(?:INK|POT)>", dd.GetText(SW.C.swDimensionTextPrefix) or ""):
-        return None
-    return _HOLE.fullmatch(dd.GetText(SW.C.swDimensionTextCalloutAbove) or "")
+    """The lines of the hole above such a value, with the texts around them; None where there are none."""
+    text = dd.GetText(SW.C.swDimensionTextCalloutAbove) or "" if _value_of(dd) else ""
+    return _HOLE.fullmatch(text) or _BARE_HOLE.fullmatch(text)
 
 
-def sizes_written(doc: Any, dd: Any, dim: Any) -> list[tuple[str, float]]:
-    """The sizes in the callout of a hole that was cut, each 'diameter' or 'length' with its value (metres): the first is that
-    of the dimension, the others are read from the text, with the decimals that has."""
-    C = SW.C
-    out, unit = [("diameter", abs(dim.SystemValue))], _written_in(doc, dd, False)
-    texts = [dd.GetText(C.swDimensionTextCalloutAbove), dd.GetText(C.swDimensionTextSuffix)] if unit else []
-    for kind, tag in (("diameter", "<MOD-DIAM>"), ("length", "<HOLE-DEPTH>")):
-        out += [(kind, float(n.replace(",", ".")) * mm(unit[0])) for text in texts for n in re.findall(rf"{tag}\s*({_NUMBER.pattern})", text or "")]
-    return out
+def sizes_written(doc: Any, dd: Any, dim: Any) -> list[tuple[str, float, float]]:
+    """The sizes in the callout of a hole that was cut: 'diameter' or 'length', the value and by how much it can be rounded (metres).
+    The first is that of the dimension, the others are read from the text."""
+    texts = [dd.GetText(part) or "" for part in (SW.C.swDimensionTextCalloutAbove, SW.C.swDimensionTextSuffix)]
+    return [("diameter", abs(dim.SystemValue), 0.0), *((kind, *_length(doc, dd, n)) for kind, tag in (("diameter", "<MOD-DIAM>"), ("length", "<HOLE-DEPTH>"))
+                                                       for text in texts for n in re.findall(rf"{tag}\s*({_FIGURE})", text))]
 
 
-def _in_callout(dd: Any, part: str, text: str) -> tuple[str, str] | None:
+def _in_callout(name: str, dd: Any, part: str, text: str) -> tuple[str, str] | None:
     """Which part of a cut hole's callout a text goes into and what that part then holds: the size, depth and THRU of the hole
     are text there as well and stay. None where the text is the whole part."""
     if part == "below" or not dd.IsHoleCallout() or not dd.ShowDimensionValue:
         return None
-    if line := _hole_above(dd):
+    if _value_of(dd):
+        if (line := _hole_above(dd)) is None:
+            raise SwError(f"The size of the hole is not found in the callout {name}, so {part} could write over it. Put the text into below.")
+        if part == "prefix" and "\n" in text or re.search(_LINE, text):
+            raise SwError(f"{name}: " + ("the prefix is on the line of the hole; lines above that go into above." if part == "prefix" else
+                                         f"a size with a depth or THRU in {part} would be taken for that of the hole. Put it into below."))
+        if part == "suffix" and "\n" in line["hole"] and _HOLE_END.search(text):
+            raise SwError(f"{name} has the sizes of a stepped hole in several lines, which SolidWorks writes itself: no depth or THRU can be put into them.")
         now = {k: v if v and not v.isspace() else "" for k, v in line.groupdict().items()}
         now[part] = _DIAMETER.sub("", text) if part == "prefix" else text  # the line has its Ø
         if part == "suffix" and _HOLE_END.search(text):  # another depth, or THRU, instead of the one there
-            now["hole"] = _HOLE_END.sub("", now["hole"])
+            now["hole"] = re.sub(rf"(?:{_DEPTH}|{_THRU})\Z", "", now["hole"])
         ahead = f"{now['above']}\r\n" * bool(now["above"]) + now["prefix"]
         # when the model changes SolidWorks writes the line anew, and drops what stands behind it unless something is in front too
         return "above", (ahead or " " * bool(now["suffix"])) + now["hole"] + now["suffix"]
@@ -4600,15 +4919,36 @@ def _in_callout(dd: Any, part: str, text: str) -> tuple[str, str] | None:
     return None
 
 
-def _left_behind(dd: Any) -> str:
-    """What to say of a callout whose sizes SolidWorks leaves as they are when the model changes, measured: it finds them behind
-    one number (4X), not behind two."""
+def _holding(dd: Any) -> list[tuple[str, str]]:
+    """The numbers in front of the hole's line in a callout that keep SolidWorks from bringing that line up to date when the model changes, each
+    with the size it is taken for. Measured: one that is a size of the line without its zeros, 2 for 20.00 and 1 for 10.00."""
     line = _hole_above(dd)
-    ahead = " ".join(f"{line['above'] or ''} {line['prefix']}".split()) if line else ""
-    if len(re.findall(r"\d+(?:[.,]\d+)?", ahead)) < 2:
-        return ""
-    return (f"SolidWorks will not bring the size and depth of this hole up to date when the model changes, because more than one number stands "
-            f"in front of them ('{ahead}'). Move one of the texts below.")
+    if line is None or "\n" in line["hole"]:  # several lines are written anew whatever stands there
+        return []
+    sizes = [n for n in re.findall(rf">\s*({_FIGURE})", line["hole"]) if "/" not in n]
+    return [(n, size) for n in dict.fromkeys(re.findall(r"\d+(?:[.,]\d+)?", f"{line['above'] or ''} {line['prefix']}")) for size in sizes
+            if n == size.rstrip("0.,") and float(n) != float(size.replace(",", "."))]
+
+
+def _present_depth(dd: Any) -> str:
+    """The suffix that writes the depth anew into the hole's line of a callout, with what stands behind it."""
+    line = _hole_above(dd)
+    return f"{' THRU' if 'THRU' in line['hole'] else '↧<depth now>'}{_as_shown_text(line['suffix'])}"
+
+
+def _left_behind(name: str, dd: Any) -> str:
+    """What to say of a callout in which SolidWorks will not keep the sizes, or the texts, when the model changes."""
+    line = _hole_above(dd)
+    if holding := _holding(dd):
+        numbers = {n for n, _ in holding}
+        moved = {part: _as_shown_text(text) for part in ("above", "prefix") if numbers & set(re.findall(r"\d+(?:[.,]\d+)?", text := line[part] or ""))}
+        call = {**dict.fromkeys(moved, ""), "below": "\n".join(t.strip() for t in (*moved.values(), _as_shown_text(dd.GetText(SW.C.swDimensionTextCalloutBelow) or "")) if t), "suffix": _present_depth(dd)}
+        return (f"SolidWorks does not bring the size and depth of this hole up to date when the model changes, because it takes the {' and the '.join(f'{n} in front for {size}' for n, size in holding)}. "
+                f"Move that text below. If the model has changed since it was put there, the depth here is the old one: write the present one in the same call, text={{'{name}': {call}}}. "
+                "If the diameter has changed too, delete the callout in SolidWorks and make a new one.")
+    if line and "\n" in line["hole"] and line["suffix"].strip():
+        return f"SolidWorks drops '{_as_shown_text(line['suffix']).strip()}' behind the lines of this stepped hole with the next rebuild. Put it into prefix, above or below."
+    return ""
 
 
 def _set_texts(texts: list[tuple[str, Any, dict[str, str]]], undo: list[Any]) -> None:
@@ -4617,7 +4957,7 @@ def _set_texts(texts: list[tuple[str, Any, dict[str, str]]], undo: list[Any]) ->
     round_sizes = C.swRadialDimension, C.swDiameterDimension, C.swRadialLinearDimension, C.swDiametricLinearDimension
     for name, dd, parts in texts:
         for part, text in parts.items():
-            inside = _in_callout(dd, part, text)
+            inside = _in_callout(name, dd, part, text)
             part, text = inside or (part, text)
             which = getattr(C, _TEXT_PARTS[part])
             old = dd.GetText(which)
@@ -4698,17 +5038,21 @@ def _sizes_of(dd: Any) -> list[callout.Size]:
         return []
 
 
-def _toleranced(name: str, dd: Any, dim: Any, of: str | None) -> Any:
-    """What a tolerance goes on: the dimension, or the size meant in a hole callout, which SolidWorks keeps apart."""
+def _toleranced(name: str, dd: Any, dim: Any, of: str | None, kind: str) -> Any:
+    """What a tolerance of a kind goes on: the dimension, or the size meant in a hole callout, which SolidWorks keeps apart."""
     sizes = _sizes_of(dd)
     if sizes:
         return sizes[callout.choose([s.name for s in sizes], of)]
     if dd.IsHoleCallout() and not dd.ShowDimensionValue:
         raise SwError(f"{name} is the callout of a Hole Wizard hole whose sizes cannot be read here, and a tolerance on the whole of it does not come onto the "
                       "sheet. Write it with text: {below: ...}, or dimension the hole with drawing_dimension and put it there.")
-    if line := _hole_above(dd):
-        raise SwError(f"The value of {name} is {'the chamfer' if '<HOLE-SINK>' in dd.GetText(SW.C.swDimensionTextPrefix) else 'the counterbore'}, and the hole ({_as_shown_text(line['hole'])}) is text in "
-                      "it, which takes no tolerance. Dimension the hole with drawing_dimension(kind='auto') on the round edge of its bore and put the tolerance there.")
+    if value := _value_of(dd):
+        if kind == "none" or value.startswith(" ".join((of or "").lower().replace("_", " ").split()) or "-"):
+            return dim
+        hole = _as_shown_text((_hole_above(dd) or {"hole": "above it"})["hole"]).replace("\r\n", ", ")
+        raise SwError(f"The value of {name} is {'the chamfer' if 'sink' in value else 'the counterbore'}, and the hole ({hole}) is text in it, which takes no tolerance. "
+                      "Dimension the hole with drawing_dimension(kind='auto') on the round edge of its bore and put the tolerance there. "
+                      f"For a tolerance on the value itself give of: '{value}'.")
     if of:
         raise SwError(f"{name} is not a hole callout with several sizes; leave out 'of'.")
     return dim
@@ -5039,7 +5383,8 @@ def view_dimensions(
         "after the size, no values); block and general, from the tables of the document, are listed but not set here. For two limits on the same side give {type, upper, lower} as signed deviations, e.g. "
         "upper: 0.05, lower: 0.02. ISO fits with {type: fit | fit_with_tolerance | fit_tolerance_only, hole: 'H7', shaft: 'g6'}; the "
         "classes are checked against ISO 286, and the answer gives their limits and the clearance (fit_limits_mm). "
-        "In a hole callout it goes on the first diameter, or on the size named with of: 'counterbore depth' (its sizes are listed)."))] = None,
+        "In a hole callout it goes on the first diameter, or on the size named with of: 'counterbore depth' (its sizes are listed); in that of a "
+        "cut with a chamfer or counterbore only on of: 'countersink diameter' or 'counterbore diameter'."))] = None,
     decimals: Annotated[dict[str, int] | None, Field(description=(
         "Decimal places per dimension, {name: 0 to 8}; the tolerance uses the same. Without it a tolerance set here that needs more than the "
         "sheet has gets them (tolerance_decimals in the answer)."))] = None,
@@ -5064,8 +5409,8 @@ def view_dimensions(
     for n, pos in moves.values():
         if len(pos) < 2:
             raise SwError(f"{n}: the position is [x, y] in sheet mm.")
-    tolerances = [(n := _find_dim(names, given, view), by_name[n][0], _toleranced(given, *by_name[n], spec.get("of")),
-                   _tolerance_spec(given, {k: x for k, x in spec.items() if k != "of"})) for given, spec in (tolerance or {}).items()]
+    tolerances = [(n := _find_dim(names, given, view), by_name[n][0], _toleranced(given, *by_name[n], spec.get("of"), checked[0]), checked)
+                  for given, spec in (tolerance or {}).items() for checked in [_tolerance_spec(given, {k: x for k, x in spec.items() if k != "of"})]]
     for n, _, dim, (_, _, classes) in tolerances:
         if classes and (dim.angle if isinstance(dim, callout.Size) else dim.GetType() == C.swDimensionParamTypeDoubleAngular):
             raise SwError(f"{n} is an angle, and ISO fits are for lengths; use type symmetric or bilateral.")
@@ -5073,6 +5418,7 @@ def view_dimensions(
     for n, dd, parts in texts:
         if dd.IsHoleCallout() and not dd.ShowDimensionValue and {"prefix", "above"} & set(parts):
             raise SwError(f"{n} is the callout of a Hole Wizard hole, which writes its quantity and sizes itself; add suffix or below to it.")
+    held = {_find_dim(names, n, view) for n, dd, parts in texts if _holding(dd) and not _HOLE_END.search(parts.get("suffix", ""))}
     precision = {_find_dim(names, n, view): int(places) for n, places in (decimals or {}).items()}
     for n, places in precision.items():
         if not 0 <= places <= 8:
@@ -5116,10 +5462,13 @@ def view_dimensions(
                 row["sizes"] = sizes
             elif not whole:
                 row["warning"] = "The sizes in this callout cannot be read here, nor the tolerances on them; the text has what the sheet says."
-            elif said := _left_behind(dd):
+            elif said := _left_behind(name, dd):
                 row["warning"] = said
+            elif name in held:
+                row["warning"] = ("SolidWorks did not bring the size and depth of this hole up to date because of the text that stood in front of them. If the model has changed since, the depth here is the old one: "
+                                  f"write the present one, text={{'{name}': {{'suffix': '{_present_depth(dd)}'}}}}. If the diameter has changed too, delete the callout in SolidWorks and make a new one.")
         if whole and (tol := _tolerance_row(doc, dd, _dimension_tolerance(SW.cast(dim.Tolerance, "IDimensionTolerance")), val, angular, shown)):
-            row["tolerance"] = tol
+            row["tolerance"] = {**({"of": of} if (of := _value_of(dd)) else {}), **tol}
         rows.append(row)
     out: dict[str, Any] = {"view": view, "outline_mm": [round(to_mm(c), 2) for c in _outline(v)], "dimensions": rows}
     if written_out:

@@ -6,6 +6,7 @@ import math
 import weakref
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 import pywintypes
 from test_features import FakeSW, Tree, refuses
@@ -200,57 +201,159 @@ def test_hole_refuses_sizes_that_do_not_go_together(monkeypatch, args, says):
         tf.hole(positions=[[0, 0, 0]], **args)
 
 
+class Flat:
+    """A flat face of a bar along z, seen from its end: from a to b (mm), looking to the right of that way."""
+
+    def __init__(self, a, b):
+        self.a, self.d = [c / 1000 for c in a], [(q - p) / 1000 for p, q in zip(a, b)]
+        self.Normal = (self.d[1] / math.hypot(*self.d), -self.d[0] / math.hypot(*self.d), 0.0)
+
+    def GetSurface(self):
+        no = lambda: False  # noqa: E731
+        return SimpleNamespace(IsPlane=lambda: True, IsCone=no, IsCylinder=no, PlaneParams=(*self.Normal, *self.a, 0.0))
+
+    def GetClosestPointOn(self, x, y, z):
+        t = ((x - self.a[0]) * self.d[0] + (y - self.a[1]) * self.d[1]) / (self.d[0] ** 2 + self.d[1] ** 2)
+        return [*(p + min(max(t, 0), 1) * q for p, q in zip(self.a, self.d)), z]
+
+    def deep(self, p, w):
+        """How far it is from p along w to the plane of the face."""
+        return sum((a - b) * n for a, b, n in zip(self.a, p, self.Normal)) / sum(c * n for c, n in zip(w, self.Normal))
+
+    def met(self, p, w):
+        if abs(w[0] * self.Normal[0] + w[1] * self.Normal[1]) > 1e-9:
+            q = [a + self.deep(p, w) * b for a, b in zip(p, w)]
+            if math.dist(q, self.GetClosestPointOn(*q)) < 1e-9:
+                yield self.deep(p, w)
+
+
+class Arc:
+    """A round face of radius r about `at`, from one angle to another; `inside`: that of a bore."""
+
+    def __init__(self, r, inside=False, turn=(0, 360), at=(0, 0)):
+        self.r, self.inside, self.turn, self.at = r / 1000, inside, turn, [c / 1000 for c in at]
+
+    def GetSurface(self):
+        no = lambda: False  # noqa: E731
+        return SimpleNamespace(IsPlane=no, IsCone=no, IsCylinder=lambda: True, CylinderParams=[*self.at, 0, 0, 0, 1, self.r], EvaluateAtPoint=lambda x, y, z: [*self.out(x, y), 0])
+
+    def FaceInSurfaceSense(self):
+        return self.inside
+
+    def out(self, x, y):
+        x, y = x - self.at[0], y - self.at[1]
+        return x / math.hypot(x, y), y / math.hypot(x, y)
+
+    def GetClosestPointOn(self, x, y, z):
+        u, v = self.out(x, y)
+        lo, hi = self.turn
+        if (t := (math.degrees(math.atan2(v, u)) - lo) % 360) > hi - lo + 1e-7:  # beside it: the nearer end
+            a = math.radians(hi if t - (hi - lo) < 360 - t else lo)
+            u, v = math.cos(a), math.sin(a)
+        return [self.at[0] + self.r * u, self.at[1] + self.r * v, z]
+
+    def met(self, p, w):
+        x, y = p[0] - self.at[0], p[1] - self.at[1]
+        half, rest = x * w[0] + y * w[1], x * x + y * y - self.r ** 2
+        for t in ((s * math.sqrt(half * half - rest) - half for s in (1, -1)) if half * half > rest else ()):
+            q = [p[0] + t * w[0], p[1] + t * w[1], 0.0]
+            if math.dist(q, self.GetClosestPointOn(*q)) < 1e-9:
+                yield t
+
+
+class Extruded:
+    def __init__(self, name, *faces):
+        self.Name, self.faces = name, faces
+        for f in faces:
+            f.GetBody = lambda: self
+
+    def GetFaces(self):
+        return self.faces
+
+    def met(self, p, w):
+        """How far a ray goes until it meets each face; an edge is met once."""
+        out = []
+        for t in sorted(t for f in self.faces for t in f.met(p, w) if t > 0):
+            out += [t] if not out or t - out[-1] > 1e-9 else []
+        return out
+
+
+def ring(*points):
+    """Flat faces round a body, against the clock; round an opening in it, with the clock."""
+    return [Flat(a, b) for a, b in zip(points, [*points[1:], points[0]])]
+
+
+def rect(x, y, x2, y2, inside=False):
+    corners = [(x, y), (x2, y), (x2, y2), (x, y2)]
+    return ring(*reversed(corners) if inside else corners)
+
+
+def tube(*seam):
+    """20 outside, 15 inside; with a seam at that angle the bore comes in halves."""
+    return Extruded("tube", Arc(20), *(Arc(15, True, (a, a + 180)) for s in seam for a in (s, s + 180)), *([] if seam else [Arc(15, True)]))
+
+
 @pytest.fixture
 def wizard(monkeypatch):
-    """A Hole Wizard that drills with a wall of this diameter into a wall 10 thick, behind which there is another from 30 to 40. A
-    hole that is told to end at a face does so, unless it `goes_on`; at x = 0.05 and beyond the first wall is 12 thick."""
+    """A Hole Wizard that drills with a wall of this diameter into bars, by default one with a wall 10 thick, 12 from x = 50 on, and
+    another from 30 to 40 behind it. A hole that is told to end at a flat face does so, unless it `goes_on`. `ghost` is a depth where
+    rays end without a face there."""
 
-    def install(wall=6.6, goes_on=False):
+    def install(*bodies, wall=6.6, goes_on=False, ghost=None):
+        bodies = bodies or (Extruded("box", *rect(-100, -40, 100, 0), *ring((90, -30), (-90, -30), (-90, -10), (50, -10), (50, -12), (90, -12))),)
         doc = Tree("Boss1")
-        data = SimpleNamespace(EndCondition=None, ends_at=None, changed=False, AccessSelections=lambda doc, comp: True, ReleaseSelectionAccess=lambda: None)
-        data.SetEndConditionReference = lambda face: setattr(data, "ends_at", face.level)
+        data = SimpleNamespace(EndCondition=None, ends_at=None, HoleDepth=None, AccessSelections=lambda doc, comp: True, ReleaseSelectionAccess=lambda: None)
+        data.SetEndConditionReference = lambda face: setattr(data, "ends_at", face)
 
-        def hits(doc, bodies, base, ways):
-            made, data.changed = data.changed, False  # rays are cast before a hole is made and once its end was changed
-            for n, p in enumerate(base):
-                thick = 0.012 if p[0] >= 0.05 else 0.01
-                ends = [thick, 0.03, 0.04]
-                if made:
-                    ends = ends[1:] if data.ends_at and not goes_on else []
-                yield from ((n, [p[0], -y, p[2]]) for y in reversed(ends))
-        bore = SimpleNamespace(IsCylinder=lambda: True, IsCone=lambda: False, CylinderParams=[0.0] * 6 + [wall / 2000])
-        feat = SimpleNamespace(Name="Hole1", GetDefinition=lambda: data, GetFaces=lambda: [SimpleNamespace(GetSurface=lambda: bore)],
-                               ModifyDefinition=lambda data, doc, comp: setattr(data, "changed", True) or True)
+        at, holes = [], []  # where the last one is drilled, and those that were told to end at a face, with that face
+
+        def hits(doc, asked, base, ways):
+            for n, (p, w) in enumerate(zip(base, ways)):
+                stop = next((face for q, face in holes if math.hypot(p[0] - q[0], p[2] - q[2]) < wall / 2000), None)
+                for places in (b.met(p, w) for b in asked):
+                    if stop:  # nothing is left of a body before that, and behind it what was there
+                        end = stop.deep(p, w)
+                        behind = [t for t in places if t > end + 1e-9]
+                        places = [] if goes_on else [end] * (len(behind) % 2) + behind
+                    elif ghost:
+                        places = [ghost, *places]
+                    yield from ((n, [a + t * b for a, b in zip(p, w)]) for t in reversed(places))
+
+        def walls():
+            """The faces of the hole: a bore, and what is left in the plane of the face it ends at where the body goes on behind that."""
+            yield Arc(wall / 2, True)
+            for q, face in holes:
+                for p in ([q[0] + s * 0.499e-3 * wall, q[1], q[2]] for s in (1, -1)):
+                    end = face.deep(p, [0.0, -1.0, 0.0])
+                    if sum(t > end + 1e-9 for t in bodies[0].met(p, [0.0, -1.0, 0.0])) % 2:
+                        yield Flat(*([1000 * (a + k * d) for a, d in zip((p[0], p[1] - end), face.d)] for k in (0.01, -0.01)))
 
         def initialize(kind, standard, fastener, size, asked):
-            data.EndCondition, data.ends_at = asked, None
-            data.HoleDiameter = float(size[1:]) / 1000
+            data.EndCondition, data.ends_at, data.HoleDiameter = asked, None, wall / 1000
 
         def created(*args):
-            doc.names.append("Hole1")
+            doc.names.append(f"Hole{len(doc.names)}")
             if len(args) > 1:
-                data.EndCondition, data.ends_at, data.thread, data.CosmeticThreadType = args[4], None, args[15], "with callout"  # whatever args[14] says
-            return feat
+                data.EndCondition, data.ends_at, data.HoleDiameter = args[4], None, wall / 1000
+                data.HoleDepth, data.thread, data.CosmeticThreadType = args[6], args[15], "with callout"  # whatever args[14] says
+            return SimpleNamespace(Name=doc.names[-1], GetDefinition=lambda: data, GetFaces=walls,
+                                   ModifyDefinition=lambda data, doc, comp: holes.extend((q, data.ends_at) for q in at if data.ends_at) or True)
 
         data.InitializeHole = initialize
         doc.FeatureManager = SimpleNamespace(CreateDefinition=lambda kind: data, CreateFeature=created, HoleWizard5=created)
-        faces = {}
-
-        def resolve(doc, ref):
-            level = float(ref.split(",")[1])
-            face = faces.setdefault(level, SimpleNamespace(level=level, Normal=(0.0, -1.0 if level else 1.0, 0.0), GetClosestPointOn=lambda *p: p, GetBody=lambda: "body",
-                                                           GetSurface=lambda: SimpleNamespace(IsPlane=lambda: True, PlaneParams=(0, 1, 0, 0, level / 1000, 0))))
-            return SimpleNamespace(kind="face", obj=face, select=lambda *a, **k: None)
-
-        monkeypatch.setattr(tf, "SW", FakeSW(doc))
+        sw = FakeSW(doc)
+        for module in (tf, geometry):
+            monkeypatch.setattr(module, "SW", sw)
         monkeypatch.setattr(ts, "_hits", hits)
-        monkeypatch.setattr(geometry, "bodies", lambda doc: ["body"])
-        monkeypatch.setattr(geometry, "resolve", resolve)
+        monkeypatch.setattr(geometry, "bodies", lambda doc, component=None: list(bodies))
+        monkeypatch.setattr(geometry, "surface_bodies", lambda doc: [])
+        monkeypatch.setattr(geometry.Ref, "select", lambda *a, **k: None)
         monkeypatch.setattr(tf, "_placement_sketch", lambda feat: (None, SimpleNamespace(Is3D=lambda: False)))
-        monkeypatch.setattr(tf, "_place_on_plane", lambda *a: None)
+        monkeypatch.setattr(tf, "_place_on_plane", lambda doc, sub, sketch, pts, positions: at.__setitem__(slice(None), pts))
         monkeypatch.setattr(tf, "const_name", lambda prefix, value: value)
         monkeypatch.setattr(tf, "result", lambda doc, feat, what: {"feature": feat.Name})
-        return SimpleNamespace(doc=doc, data=data, feat=feat)
+        ends = lambda: round(1000 * data.ends_at.a[1], 6) if data.EndCondition == "swEndCondUpToSurface" else data.EndCondition  # noqa: E731
+        return SimpleNamespace(doc=doc, data=data, ends=ends)
 
     return install
 
@@ -258,12 +361,15 @@ def wizard(monkeypatch):
 def test_a_hole_that_is_to_stop_at_the_next_face_does(wizard):
     """SolidWorks takes the end of that name and drills through everything, so the hole gets the face where it comes out as its end."""
     w = wizard()
-    assert tf.hole("Ø6.6", [[0, 0, 0], [20, 0, 0]], end="up_to_next")["feature"] == "Hole1" and (w.data.EndCondition, w.data.ends_at) == ("swEndCondUpToSurface", -10)
+    assert tf.hole("Ø6.6", [[0, 0, 0], [20, 0, 0]], end="up_to_next")["feature"] == "Hole1" and w.ends() == -10
+    w = wizard()
     out = tf.hole("Ø6.6", [[0, 0, 0], [60, 0, 0], [20, 0, 0]], end="up_to_next")  # where the wall is thicker it ends at another face
-    assert out["holes"] == 3 and len(out["features"]) == 2 and w.data.ends_at == -12
+    assert out["holes"] == 3 and len(out["features"]) == 2 and w.ends() == -12
+    w = wizard(ghost=0.006)  # that of the countersink that was there before
+    assert tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")["feature"] == "Hole1" and w.ends() == -10
     w = wizard()
     tf.hole("Ø6.6", [[0, 0, 0]])
-    assert (w.data.EndCondition, w.data.ends_at) == ("swEndCondThroughAll", None)
+    assert (w.ends(), w.data.ends_at) == ("swEndCondThroughAll", None)
     w = wizard(wall=5)
     tf.hole("M6", [[0, 0, 0]], kind="tapped", end="up_to_next")
     assert (w.data.EndCondition, w.data.thread) == ("swEndCondUpToSurface", "swEndThreadTypeTHROUGH_NEXT")
@@ -272,6 +378,112 @@ def test_a_hole_that_is_to_stop_at_the_next_face_does(wizard):
     with pytest.raises(SwError, match="did not let the hole end at the next face, so nothing was created"):
         tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")
     assert w.doc.names == ["Boss1"]
+
+
+@pytest.mark.parametrize("other", [None, (-6, -8, 6, 8), (-6, -5, 6, 8), (-30, -30, 30, 8)])
+def test_a_body_that_touches_the_wall_does_not_hide_its_face(wizard, other):
+    """The lugs of a clevis, 8 to 18 above and below the middle, and a spacer that touches both, one, or the near one all over."""
+    lugs = Extruded("clevis", *rect(-30, 8, 30, 18), *rect(-30, -18, 30, -8))
+    for args in ({"size": "Ø6.6"}, {"size": "M6", "kind": "tapped"}):
+        w = wizard(lugs, *([Extruded("spacer", *rect(*other))] if other else []))
+        tf.hole(positions=[[0, 18, 0]], end="up_to_next", **args)
+        assert w.ends() == 8
+
+
+@pytest.mark.parametrize("x, says", [(10, None), (13, r"comes out at \[13.0, 17.0, 0.0\] the wall is thicker .* stay partly closed"), (14, "comes out on an edge, where two faces meet.*Give depth"), (15.5, "part of the drill comes out beside it")])
+def test_a_hole_beside_an_inside_corner_comes_out_whole_or_not_at_all(wizard, x, says):
+    """A box tube of 40 x 40 x 3 whose inside corner is rounded with 3, from x = 14 on: SolidWorks ends the hole in the plane of the flat
+    inner face and leaves what the wall is thicker beside it."""
+    inner = Flat((-17, 17), (14, 17)), Arc(3, True, (0, 90), at=(14, 14)), Flat((17, 14), (17, -17)), Flat((17, -17), (-17, -17)), Flat((-17, -17), (-17, 17))
+    w = wizard(Extruded("box", *rect(-20, -20, 20, 20), *inner))
+    with pytest.raises(SwError, match=says) if says else contextlib.nullcontext():
+        tf.hole("Ø6.6", [[0, 20, 0], [x, 20, 0]], end="up_to_next")
+    assert w.doc.names == (["Boss1"] if says else ["Boss1", "Hole1"]) and (says or w.ends() == 17)
+
+
+@pytest.mark.parametrize("x, says", [(0, "comes out on an edge"), (1, "stay partly closed"), (5, None)])
+def test_a_hole_into_a_square_bore_that_stands_on_its_corner(wizard, x, says):
+    w = wizard(Extruded("box", *rect(-20, -20, 20, 20), *ring((0, 10), (10, 0), (0, -10), (-10, 0))))
+    with pytest.raises(SwError, match=says) if says else contextlib.nullcontext():
+        tf.hole("Ø6.6", [[x, 20, 0]], end="up_to_next")
+    assert w.doc.names == (["Boss1"] if says else ["Boss1", "Hole1"])
+
+
+def test_a_drill_comes_out_where_solidworks_tells_no_normal(wizard):
+    """That is at the tip of a cone, when a drill meets another hole head-on, and at the tip of an ogive."""
+    pipe = tube()
+    surface = pipe.faces[1].GetSurface()
+    surface.EvaluateAtPoint = lambda x, y, z: None
+    pipe.faces[1].GetSurface = lambda: surface
+    w = wizard(pipe, wall=8)
+    tf.hole("Ø8", [[0, 20, 0]], end="up_to_next")
+    assert 1000 * w.data.HoleDepth == pytest.approx(5.55)
+
+
+def test_a_way_out_that_was_missed_is_not_passed_over(wizard):
+    """The first wall's inner face is a hair beside where the ray leaves it: the hole does not end at the next wall instead."""
+    box = Extruded("box", *rect(-20, -20, 20, 20), *rect(-17, -17, 17, 17, inside=True))
+    top = next(f for f in box.faces if f.a[1] == 0.017 and f.d[1] == 0)
+    top.GetClosestPointOn = lambda x, y, z: [x, y + 2e-6, z]
+    w = wizard(box)
+    with pytest.raises(SwError, match="could not be told where a drill at .* comes out"):
+        tf.hole("Ø6.6", [[0, 20, 0]], end="up_to_next")
+    assert w.doc.names == ["Boss1"]
+
+
+def test_a_blind_hole_comes_out_of_a_curved_face_all_round(wizard):
+    """A tube of 20 outside and 15 inside along z: a drill of radius 4 from outside leaves it at 5 in the middle, and beside that at
+    20 - sqrt(15^2 - 4^2) = 5.543. From inside it leaves at 5, and at sqrt(20^2 - 4^2) - 15 = 4.596 beside it."""
+
+    def deep(d, *bodies, y=20):
+        w = wizard(*bodies, wall=d)
+        out = tf.hole(f"Ø{d}", [[0, y, 0]], end="up_to_next")
+        assert w.data.EndCondition == "swEndCondBlind" and f"blind and {1000 * w.data.HoleDepth:g} mm deep" in out["note"]
+        return pytest.approx(1000 * w.data.HoleDepth)
+
+    assert 5.55 == deep(8, tube()) and 6.26 == deep(12, tube())  # 20 - sqrt(15^2 - 6^2) = 6.252, and a skin of 0.0025 between two rays
+    assert 5.01 == deep(8, tube(), y=15)
+    assert all(5.55 == deep(8, tube(seam)) for seam in (90, 85, 80, 0))  # a bore in halves, whose seam is in line with the drill, in its rim, or elsewhere
+    fine = Extruded("fine", Arc(6), Arc(2, True))  # its other side begins again at 6 + sqrt(2^2 - r^2)
+    assert 4.68 == deep(3, fine, y=6)  # 6 - sqrt(2^2 - 1.5^2) = 4.677; its tip ends at 5.58 and the other side begins at 7.32
+    with pytest.raises(SwError, match="tip would go 6.73 mm deep into more of the same body, which begins at 6.44 mm"):
+        deep(3.9, fine, y=6)  # 5.556
+    with pytest.raises(SwError, match="part of the drill comes out beside it.*give depth"):
+        deep(5, fine, y=6)  # wider than the bore
+
+
+@pytest.mark.parametrize("inside", [[Arc(15)], [Arc(15), Arc(10, True)], [Arc(14.95)]])
+def test_a_blind_hole_leaves_the_body_behind_alone(wizard, inside):
+    """A core or a bushing that touches the bore, or nearly does: it would be drilled into."""
+    w = wizard(tube(), Extruded("core", *inside), wall=5)
+    for args in ({"size": "Ø5"}, {"size": "M6", "kind": "tapped"}):
+        with pytest.raises(SwError, match=r"its tip would go 6.72 mm deep into another body, which begins at 5.0\d mm. Nothing was created"):
+            tf.hole(positions=[[0, 20, 0]], end="up_to_next", **args)
+    assert w.doc.names == ["Boss1"]
+
+
+def test_a_hole_ends_behind_a_curved_face_as_a_blind_one(wizard):
+    w = wizard(tube(), wall=5)
+    out = tf.hole("Ø5", [[0, 20, 0]], end="up_to_next")
+    assert out["note"].endswith("When the wall gets thicker or the hole wider, it needs more: edit_feature(depth=...).") and "just through the wall" in out["note"]
+    out = tf.hole("Ø5", [[0, 20, 0], [0, 20, 20]], end="up_to_next")
+    assert len(out["features"]) == 2 and out["note"].count("blind") == 1
+    out = tf.hole("M6", [[0, 20, 0]], kind="tapped", end="up_to_next")  # how wide the table makes it is seen on one that is taken out again
+    assert (w.data.EndCondition, w.data.thread, w.data.HoleDepth) == ("swEndCondBlind", "swEndThreadTypeBLIND", pytest.approx(0.00522))
+    assert out["note"].endswith("edit_feature(depth=..., thread_depth=...).")
+    with pytest.raises(SwError, match="deeper than the wall"):
+        tf.hole("M6", [[0, 20, 0]], kind="tapped", end="up_to_next", thread_depth=11)
+    assert w.doc.names == ["Boss1", "Hole1", "Hole2", "Hole3", "Hole4"]
+
+
+@pytest.mark.parametrize("args", [{"kind": "tapped", "end": "up_to_next"}, {"fit": "close"}])
+def test_a_hole_made_to_read_the_table_is_gone_or_named(wizard, args):
+    w = wizard(tube(), wall=5)
+    w.data.HoleFit = 1
+    w.doc.stuck = ("Hole1",)
+    with pytest.raises(tf.LeftBehind, match="only to read the table's diameter.*Hole1 is still in the tree; delete it with feature_action"):
+        tf.hole("M6", [[0, 20, 0]], **args)
+    assert w.doc.names == ["Boss1", "Hole1"]
 
 
 def test_a_hole_is_measured_by_its_walls(monkeypatch):
@@ -476,7 +688,7 @@ def test_a_changed_volume_is_not_as_it_was(imported):
     assert tc._not_undone(sw.tree, mark, 1000.0, tf.LeftBehind(SwError("no."), "part of it")) == "part of it is still in the tree"
 
 
-def test_a_hole_with_more_of_the_part_behind_it_stops_at_the_next_face(imported):
+def test_a_hole_with_more_of_the_part_behind_it_stops_at_the_next_face(imported, monkeypatch):
     b = Block()
     bore, m6 = b.hole(0, 0, (20, 3.3), (0, 3.3)), b.hole(40, 0, (20, 5.5), (13.6, 5.5), (13.6, 3.3), (0, 3.3))
     lug = [(0, [0.0, -0.01, 0.0]), (0, [0.0, -0.02, 0.0])]
@@ -487,6 +699,13 @@ def test_a_hole_with_more_of_the_part_behind_it_stops_at_the_next_face(imported)
     sw = imported(b, [990, 990, 990, 1000], behind=lug)
     (row,) = tc.convert_to_features([f"face@{bore[0]},0,0"], "holes")["converted"]
     assert [c[-1].get("end") for c in sw.calls("hole", "extrude")] == ["up_to_next"] * 3 + [None] and "runs on through the opening behind it" in row["note"]
+    imported(b, [980, 990.2, 717, 717], behind=lug)  # where that is wrong too, what counts is why it did not end at the next face
+    with pytest.raises(SwError, match=r"change the volume by -9.800 mm3\.$"):
+        tc.convert_to_features([f"face@{m6[0]},0,0"], "holes", only_these=True)
+    imported(b, behind=lug)
+    good = tc.hole
+    monkeypatch.setattr(tc, "hole", lambda *args, **more: good(*args, **more) | {"note": "This one is blind."})  # behind a curved wall
+    assert tc.convert_to_features([f"face@{bore[0]},0,0"], "holes")["converted"][0]["note"] == "This one is blind."
     sw = imported(b, behind=lug[:1])  # beside a slanted exit a ray leaves the wall of the hole itself
     tc.convert_to_features([f"face@{bore[0]},0,0"], "holes")
     assert sw.calls("hole")[0][-1] == {}

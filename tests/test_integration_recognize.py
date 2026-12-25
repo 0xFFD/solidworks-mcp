@@ -98,7 +98,7 @@ def test_features_of_a_step_file(tmp_path: Path):
             for a, b in zip(native["holes"], moved["holes"]):
                 assert [[p[0] + 100, *p[1:]] for p in a["positions"]] == [pytest.approx(p) for p in b["positions"]]
             ref = moved["holes"][0]["faces"][0]
-            assert ref.startswith("face@plate-2/") and (await c.call("measure", refs=[ref]))["radius_mm"] == pytest.approx(3.3)
+            assert ref.startswith("face@plate-2/") and (await c.call("measure", refs=[ref]))["diameter_mm"] == 6.6
         finally:
             await c.call("close_document", save=False)
 
@@ -280,10 +280,12 @@ def test_picks_in_a_picture_of_a_part(tmp_path: Path):
             pick = lambda *points, kind="face": c.call("selection", action="pick", points=[list(p) for p in points], kind=kind)
             meta, images = await c.call("screenshot", view="top")
             im = picture(images)
-            seen = [x for x in range(im.width) if max(abs(a - b) for a, b in zip(im.getpixel((x, 200)), im.getpixel((1, 200)))) > 12]
-            left, right = seen[0], seen[-1]  # the outline in the picture is where the model begins and ends
+            is_model = lambda x, y: max(abs(a - b) for a, b in zip(im.getpixel((x, y)), im.getpixel((1, y)))) > 12
+            seen, rows = [x for x in range(im.width) if is_model(x, 200)], [y for y in range(im.height) if is_model(500, y)]
+            left, right = seen[0], seen[-1]  # the outline in the picture is where the model begins and ends; it need not be in the middle
+            there = [-50 + 100 * (500 - left) / (right + 1 - left), 20, -30 + 60 * (350 - rows[0]) / (rows[-1] + 1 - rows[0])]
             top, *beside = (await pick((500, 350), (left + 3, 200), (right - 3, 200), (left - 3, 200), (right + 3, 200), (2, 2)))["picks"]
-            assert [top["type"], top["normal"], top["point"][1]] == ["plane", [0, 1, 0], 20] and top["point"] == [pytest.approx(v, abs=0.5) for v in (0, 20, 0)]
+            assert [top["type"], top["normal"], top["point"][1]] == ["plane", [0, 1, 0], 20] and top["point"] == [pytest.approx(v, abs=0.25) for v in there]
             assert [p["hit"] for p in beside] == [True, True, False, False, False]
             assert [beside[0]["point"][0], beside[1]["point"][0]] == [pytest.approx(-50, abs=0.6), pytest.approx(50, abs=0.6)]
             hole, corner, middle = await pixel_of(c, meta["size"], [20, 20, 0], [-50, 20, 30], [0, 20, 30])
@@ -301,7 +303,7 @@ def test_picks_in_a_picture_of_a_part(tmp_path: Path):
             assert len(faces) == 4 and [p["radius"] for p in faces.values() if p["type"] == "cylinder"] == [4]
             assert sorted(p["normal"] for p in faces.values() if p["type"] == "plane") == [[0, 0, 1], [0, 1, 0], [1, 0, 0]]
             for ref, p in faces.items():  # what a pick gives is taken by the other tools
-                assert (await c.call("measure", refs=[ref]))["area_mm2"] == pytest.approx(p["area_mm2"])
+                assert (await c.call("measure", refs=[ref]))["area_mm2"] == pytest.approx(p["area_mm2"], abs=0.006)  # measure gives two decimals
 
             shown = ["face@0,20,20", "edge@0,20,30"]
             await c.call("selection", action="show", refs=shown)

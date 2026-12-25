@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import guard
 import pytest
 
 from solidworks_mcp import registry
@@ -843,7 +844,10 @@ def test_sheet_against_a_gauge_table():
     assert out["ok"] and out["findings"] == [] and out["checked"]["gauge_table"] == {"source": "shop.xlsx", "gauge": "Gauge 14"} and skipped == []
     out, _ = compare(1.6, [1.6, 2.0], 0.5)
     assert [(f["rule"], f["severity"], f["value"], f["limit"]) for f in out["findings"]] == [("gauge_radius", "fail", 2.0, [1.6, 3.2]), ("k_factor", "warn", 0.5, 0.44)] and not out["ok"]
-    assert compare(1.8, [2], 0.44)[0]["findings"][0]["limit"] == [1.6, 2.0] or compare(1.8, [2], 0.44)[0]["findings"][0]["limit"] == [2.0, 1.6]
+    assert compare(1.8, [2], 0.44)[0]["findings"][0]["limit"] == [1.6, 2.0]
+    three = {"gauges": [{"gauge": str(t), "thickness_mm": t, "bend_radii_mm": []} for t in (2.0, 1.5, 1.2)]}
+    dfm._compare_gauge(out := {"ok": True, "findings": [], "checked": {}}, three, 1.6, [], None, "body:B", "shop.xlsx", [])
+    assert out["findings"][0]["limit"] == [1.5, 1.2, 2.0]  # equally near are the thinner ones first, whatever the last digit of a difference is
     (text, rules), = compare(2.0, [2.0], None)[1]
     assert text.startswith("K-factor: the table") and rules == ("k_factor",)
     assert compare(2.0, [], None)[1] == [] and compare(2.0, [], 0.5)[0]["findings"] == []  # nothing is bent
@@ -971,6 +975,5 @@ def test_what_changes_the_model(tmp_path, monkeypatch):
     check = next(f for f, _ in registry.TOOLS if f.__name__ == "dfm_check")
     with pytest.raises(SwError, match="read-only"):
         check(process="sheet_metal", stock=[1000, 500])  # flattens the part for a moment
-    with pytest.raises(Exception, match="(?i)solidworks") as e:  # allowed, and stopped only because there is no SolidWorks here
+    with pytest.raises(guard.Refused, match="tried to connect"):  # allowed: it goes on to SolidWorks
         check(process="machined", stock=[100, 100, 100])
-    assert "read-only" not in str(e.value)

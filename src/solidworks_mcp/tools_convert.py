@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
 
 import pywintypes
@@ -54,6 +54,7 @@ class _Job:
     before: Way | None = None  # what has to be there before the faces go; undoing a way takes it along
     after: Way | None = None  # what follows when it is made
     note: str = ""  # what the user has to know of the feature, whichever way made it
+    last_resort: list[Way] = field(default_factory=list)  # tried when all of `ways` failed; why those did is what the user is told
 
 
 def _clean(v: float) -> float:
@@ -155,11 +156,17 @@ def _hole_job(group: list[dict], thread: str | None, goes_on: bool = False) -> _
     if thread:
         what = f"{thread} tapped hole"
         made, last = [lambda **end: hole(thread, at, kind="tapped", standard="ansi_inch" if re.search(r"[#/-]", thread) else "iso", **end)], []
-    ways: list[Way] = [*(lambda make=make: make(**stop) for make in made), *last]
+
+    def one_wall(make: Callable[..., dict]) -> dict:
+        out = make(**stop)
+        return out | {"told": out["note"]} if goes_on and out.get("note") else out  # how deep it is made to come out of a curved wall
+
+    ways: list[Way] = [*(lambda make=make: one_wall(make) for make in made), *last]
+    last_resort: list[Way] = []
     if goes_on:  # better than none, where an opening behind lets it through
         told = ("It is cut through all, so it runs on through the opening behind it in the same line: made wider, it widens that as well. "
                 "hole(end='up_to_next') or extrude(cut=true, end='up_to_next') make one that stops.")
-        ways += [lambda make=make: make() | {"told": told} for make in made]
+        last_resort = [lambda make=make: make() | {"told": told} for make in made]
     broken = list(_broken_edges(h))
 
     def breaks() -> dict:
@@ -167,7 +174,8 @@ def _hole_job(group: list[dict], thread: str | None, goes_on: bool = False) -> _
         made = [chamfer(_clean(size), edges=[_at("edge", _along(_along(x["at"], h["direction"], place), side, r)) for x in group]) for size, place, r in broken]
         return {"features": [m["feature"] for m in made]}
 
-    return _Job(what + (", through" if h["through"] else f", {_size(h['depth'])} deep"), [x["face"] for x in group], ways, len(group), after=breaks if broken else None)
+    return _Job(what + (", through" if h["through"] else f", {_size(h['depth'])} deep"), [x["face"] for x in group], ways, len(group),
+                after=breaks if broken else None, last_resort=last_resort)
 
 
 # ---------------------------------------------------------------------------------------------- fillets
@@ -334,7 +342,7 @@ def _replace(doc: Any, job: _Job, away: list[str], surfaces: list[tuple]) -> lis
 
     why = ""
     # A cut that is undone takes its sketch along, and with the faces gone it cannot be drawn again: then each way begins anew.
-    for ways in [[w] for w in job.ways] if job.before else [job.ways]:
+    for ways in [[w] for w in job.ways] if job.before else [[*job.ways, *job.last_resort]]:
         try:
             with _or_nothing(doc):
                 if job.before:
@@ -347,7 +355,7 @@ def _replace(doc: Any, job: _Job, away: list[str], surfaces: list[tuple]) -> lis
                     except LeftBehind:
                         raise
                     except SwError as e:
-                        why = str(e)
+                        why = str(e) if make in job.ways else why
                 raise SwError(why)
         except LeftBehind:
             raise

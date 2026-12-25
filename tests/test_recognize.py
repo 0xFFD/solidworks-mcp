@@ -7,6 +7,7 @@ import math
 import random
 from types import SimpleNamespace
 
+import guard
 import pytest
 
 from solidworks_mcp import geometry as g
@@ -286,12 +287,16 @@ def test_holes_in_round_and_slanted_faces():
     w = b.face("cylinder", [0, 0, 0], [0, 1, 0], concave=True, radius=4, span=2 * math.pi, ends=((low[1], 4), (20, 4)))
     for y, f in zip(low, tube):
         b.edge("other", [4, y, 0], [4, y, 0], f, w)
+    under = b.face("cylinder", [0, 0, 0], [0, 1, 0], concave=True, radius=3, span=2 * math.pi, ends=((-20, 3), (-math.sqrt(15**2 - 9), 3)))
+    for r, f in zip((20, 15), tube):
+        b.edge("other", [3, -math.sqrt(r * r - 9), 0], [3, -math.sqrt(r * r - 9), 0], f, under)
     slanted = b.face("plane", [100, 20, 0], [math.sin(0.2), math.cos(0.2), 0])
     v = b.wall(100, 0, 20 + 5 * math.tan(0.2), 5, 0, 5)
     b.edge("other", [105, 20 - 5 * math.tan(0.2), 0], [105, 20 - 5 * math.tan(0.2), 0], slanted, v[0])
     b.ring(100, 0, 0, 5, v, [b.bottom], b.bottom)
     found = {round(h["diameter"]): h for h in b.read()[0]}
     assert found[8]["through"] is True and found[8]["at"] == pytest.approx([0, 20, 0]) and found[8]["depth"] == pytest.approx(5)
+    assert [*found[6]["at"], *found[6]["direction"]] == pytest.approx([0, -20, 0, 0, 1, 0]) and found[6]["depth"] == pytest.approx(5)  # from below, not from inside
     # a through hole of one width is given from its upper end, here the slanted face, where its axis goes through it
     assert found[10]["at"] == pytest.approx([100, 20, 0]) and found[10]["depth"] == pytest.approx(20)
 
@@ -883,7 +888,7 @@ def test_references_are_written_out_in_full():
 def test_picking_only_looks(tmp_path, monkeypatch):
     monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, read_only=True, audit_enabled=False)))
     for name in ("selection", "recognize_features"):
-        with pytest.raises(SwError, match="tried to connect"):  # not refused in read-only mode: it goes on to SolidWorks
+        with pytest.raises(guard.Refused, match="tried to connect"):  # not refused in read-only mode: it goes on to SolidWorks
             next(t for t, _ in registry.TOOLS if t.__name__ == name)()
 
 

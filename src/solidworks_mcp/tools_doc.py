@@ -809,8 +809,9 @@ def export(
     existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
     the result gives the triangles and the size read back from the file, and moved_mm when the mesh does not lie where
     the model is. pmi_warning says that datums and tolerances of the model did not get into a STEP file; an eDrawings
-    file (.eprt; an .easm for those of the assembly itself only) shows them (pmi: 'present'). An exploded assembly goes
-    into STEP, mesh and other model files as assembled; a warning names sheet metal that goes out flat or unfolded."""
+    file (.eprt; an .easm for those of the assembly itself only) shows those that are not hidden (pmi: 'present'). An
+    exploded assembly goes into STEP, mesh and other model files as assembled; a warning names sheet metal that goes out
+    flat or unfolded."""
     if coordinate_system:
         return _export_in_frame(SW.active(), coordinate_system, path, app().path(path).suffix.lower(), step_ap, mesh)
     return _export(path, step_ap, all_sheets, mesh)

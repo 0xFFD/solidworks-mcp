@@ -7,6 +7,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 from test_assembly import CONSTANTS, Component, Doc, Feature, Located, mate, sw, turned_about  # noqa: F401 - sw is a fixture
 
@@ -291,8 +292,7 @@ class Geared:
         self.limits, self.stands = limits, 0.0
         self.slow, self.fast = Located("slow-1"), Located("fast-1")
         self.slow.Transform2 = self.fast.Transform2 = rigid()
-        self.tree = [Feature("Mates", "MateGroup"), self.feature("Limit1", 5) if limits else self.feature("Gear1", 10)]
-        self.tree[1].type = "MateLimitDistanceDim" if limits else "MateGearDim"
+        self.tree = [Feature("Mates", "MateGroup"), mate("Limit1", "MateLimitDistanceDim", 5, (self.slow, 2), (self.fast, 2), value=0.001) if limits else self.feature("Gear1", 10)]
         self.doc = sw(Doc("assembly", self.tree[:1], comps=[self.slow, self.fast]))
         self.doc.FeatureByName = lambda name: next((f for f in self.tree if f.Name == name), None)
         self.doc.Extension = SimpleNamespace(DeleteSelection2=lambda how: self.grow([f for f in self.tree if f.Name != self.selected]))
@@ -590,10 +590,45 @@ def test_dragged_component_goes_to_the_ends_of_a_limit_mate(sw, monkeypatch, dri
     Geared(sw, monkeypatch, 0, turns="about" in drive, limits=limits, refuses=3)
     out = tm.motion_range(drive=drive)
     assert out["blocked_at"][0]["value"] == 0 and "back to the value of its limit mate, so with Limit1 blocked_at can say" in out["warning"]
+    # SolidWorks calls one that only a limit mate leaves some way fully constrained; where no other mate moves it, it is
+    asm = Geared(sw, monkeypatch, 0, turns="about" in drive, limits=limits)
+    asm.slow.GetConstrainedStatus = lambda: 3
+    assert [b["value"] for b in tm.motion_range(drive=drive).get("blocked_at", [])] == pytest.approx(ends, abs=0.03)
+    asm.refuses = 3
+    with pytest.raises(SwError, match="slow-1 is held in every direction by its mates .Limit1.. Suppress the mate that stops"):
+        tm.motion_range(drive=drive)
     # one that holds something else keeps nothing from moving
     Geared(sw, monkeypatch, 0, turns="about" in drive, limits=limits, refuses=3).limits = None
     out = tm.motion_range(drive=drive)
     assert "warning" not in out and "blocked_at" not in out
+
+
+def test_dragged_component_that_no_mate_could_lead_is_not_said_to_be_held(sw, monkeypatch):  # noqa: F811
+    """A hinge line that lies in no default plane, with stops: whether the part is held was not tried."""
+    asm = Geared(sw, monkeypatch, 0, lean=20, limits=(-10, 40))
+    asm.slow.GetConstrainedStatus = lambda: 3
+    with pytest.raises(SwError, match="slow-1 fully constrained, as it does where a limit mate leaves some way.*do not lie along the axis.: add an angle mate on it") as e:
+        tm.motion_range(drive=TURN)
+    assert "held in every direction" not in str(e.value) and [f.Name for f in asm.tree] == ["Mates", "Limit1"]
+
+
+@pytest.mark.parametrize("to, stays", [(30, False), (-30, False), (-30, True)])
+def test_limit_angle_that_passed_zero_counts_as_before(sw, monkeypatch, to, stays):  # noqa: F811
+    """SolidWorks flips a limit angle that goes below 0 deg, and leaves it so when it comes back to exactly 0. Where it `stays` so
+    also from the other side, that is said."""
+    asm = Geared(sw, monkeypatch, 0, limits=(-10, 40))
+    count = SimpleNamespace(Type=6, Flipped=False)
+    asm.tree[1].GetSpecificFeature2 = lambda: count
+
+    def rebuild(doc):
+        asm.rebuild(doc)
+        if abs(asm.at) > 1e-6:
+            count.Flipped = asm.at < 0 or stays and count.Flipped
+
+    monkeypatch.setattr(SW, "rebuild", rebuild)
+    out = tm.motion_range(drive={**TURN, "to": to})
+    assert out["returned_to_start"] and asm.at == pytest.approx(0, abs=1e-6) and count.Flipped == stays
+    assert ("Limit1 passed 0 deg, and SolidWorks counts it the other way round since" in out.get("note", "")) == stays
 
 
 def test_ratio_where_the_drive_turns_round():
@@ -649,6 +684,33 @@ def test_dead_centre_that_cannot_be_passed_is_said(sw, monkeypatch):  # noqa: F8
     rows, stops, left_out = tm.sweep(mv, tm._positions({"from": 179.5, "to": 181, "steps": 30}, 179.5), dict)
     assert stops[0]["at"] == pytest.approx(180, abs=tm._EDGE) and "turns Angle1 back at 180 deg instead of on; it can go on from a position more than 1 deg before that" in stops[0]["why"]
     assert left_out == 20 and mv.angle <= 180 + tm._EDGE
+    mv = Hinge(179.5)
+    mv.limited = True  # the value of a limit angle never takes it past
+    stops = tm.sweep(mv, tm._positions({"from": 179.5, "to": 181, "steps": 30}, 179.5), dict)[1]
+    assert "as the value of a limit angle does not take it past that; turn the component itself" in stops[0]["why"]
+
+
+def test_limit_angle_does_not_lead_below_zero(sw, monkeypatch):  # noqa: F811
+    """SolidWorks puts the flap where +10 has it when it is asked for -10: from 0 that went without a word."""
+    class Stop(Hinge):
+        def __init__(self, doc, name):  # the flap is fixed inside its sub-assembly, which is not
+            super().__init__(at)
+            self.name, self.limited, self.names = name, limited, ["spar-1", "Kit-1/flap-1"]
+            self.comps = {n: SimpleNamespace(IsFixed=lambda n=n: n in fixed) for n in ("spar-1", "Kit-1", "Kit-1/flap-1")}
+
+    sw(Doc("assembly"))
+    monkeypatch.setattr(tm, "MateDrive", Stop)
+    fixed, limited = ["spar-1", "Kit-1/flap-1"], True
+    for at, drive in ((0, {"to": -10}), (20, {"values": [-10, 40]}), (-5, {"from": 0, "to": 10})):
+        with pytest.raises(SwError, match=f"LimitAngle1 cannot lead below 0 deg.*component: 'Kit-1', about.*{at} deg of LimitAngle1"):
+            tm.motion_range(drive={"mate": "LimitAngle1", **drive})
+    fixed = []  # held by mates only: which of the two turns is not known
+    with pytest.raises(SwError, match="component: 'spar-1' or 'Kit-1', about"):
+        tm.motion_range(drive={"mate": "LimitAngle1", "to": -10})
+    at = 0
+    Stop(None, "LimitAngle1").check([0, 20, 40])
+    limited = False  # a plain angle passes 0
+    Stop(None, "Angle1").check([-10, 40])
 
 
 class Slide(tm.MateDrive):
@@ -683,6 +745,62 @@ def test_distances_of_round_faces(sw, monkeypatch, limited):  # noqa: F811
         _, stops, left_out = tm.sweep(Slide(0, True, held=stands), [20, 25, 28, 30], dict)
         assert stops and "stands at" in stops[0]["why"] and left_out >= 3
     assert Slide(1.5, False).checked is False  # any other distance: what the mate holds is not known
+
+
+@pytest.mark.parametrize("stop", [20, 23])
+def test_limit_mate_that_follows_what_another_mate_holds(sw, monkeypatch, stop):  # noqa: F811
+    """Its value goes back at the rebuild, without an error: the travel ends there, and what was solved before is kept. Where it
+    goes back at once that says nothing of the travel: two limit mates on a slide that can move do so."""
+    class Held(Slide):
+        ask, restore = tm.MateDrive.ask, tm.MateDrive.restore
+        value = property(lambda self: self.dim.SystemValue * 1000, lambda self, v: None)
+
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swSetValue_InvalidValue=2, swSetValue_DrivenDimension=3, swSetValue_Successful=0))
+    monkeypatch.setattr(ta, "_broken_mates", lambda doc: {})
+    monkeypatch.setattr(ta, "_held_by", lambda doc, name: ["Distance1", "LimitDistance1"] if name == "b" else ["Fixed1"])
+    dim = SimpleNamespace(SystemValue=0.02)
+    dim.SetSystemValue3 = lambda v, where, names: setattr(dim, "SystemValue", v)
+    monkeypatch.setattr(SW, "rebuild", lambda doc: setattr(dim, "SystemValue", min(dim.SystemValue, stop / 1000)))
+    monkeypatch.setattr(Held, "dim", dim, raising=False)
+    mv = Held(0, True)
+    mv.name, mv.dimension, mv.start, mv.was, mv.names, mv.comps = "LimitDistance1", "D1@LimitDistance1", 20.0, 0.02, ["a", "b"], {n: SimpleNamespace(IsFixed=lambda n=n: n == "a") for n in "ab"}
+    if stop == 20:
+        with pytest.raises(SwError, match="went back to 20 mm by itself: other mates hold its parts .Distance1.*by the component itself.$"):
+            tm.sweep(mv, [20, 21, 22, 24, 25], dict)
+    else:
+        rows, stops, left_out = tm.sweep(mv, [20, 21, 22, 24, 25], dict)
+        assert [r["value"] for r in rows] == pytest.approx([20, 21, 22, 23], abs=tm._EDGE) and stops[0]["at"] == rows[-1]["value"] and left_out == 2
+        assert "went back to 23 mm by itself: other mates hold its parts (Distance1)" in stops[0]["why"]
+    mv.limited = False
+    with pytest.raises(SwError, match=f"D1@LimitDistance1 went back to {stop} mm by itself: an equation, a design table"):
+        mv.solve(26)
+
+
+def test_follower_and_carrier_within_limits(sw):  # noqa: F811
+    """SolidWorks calls both fully constrained; whether they can move is not known."""
+    car, plate, floor = (Located(n) for n in ("car-1", "plate-1", "floor-1"))
+    floor.fixed, car.GetConstrainedStatus, plate.GetConstrainedStatus = True, lambda: 3, lambda: 3
+    ends = mate("LimitDistance1", "MateLimitDistanceDim", 5, (car, 2), (floor, 2), value=0.02)
+    lift = mate("LimitDistance2", "MateLimitDistanceDim", 5, (plate, 2), (floor, 2), value=0.02)
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[ends, lift, mate("Coincident1", "MateCoincident", 0, (car, 2), (floor, 2))])], comps=[car, plate, floor]))
+    assert fo._held(doc, car, [], None) == ["car-1 goes along the path only as far as LimitDistance1 lets it, and not at all where another mate holds it too."]
+    assert "belongs to plate-1, which LimitDistance2 may let move, and the curves made for the follower would stay behind" in fo._held(doc, car, [], plate)[1]
+    ends.suppressed = lift.suppressed = True
+    assert fo._held(doc, car, ["Coincident1"], plate) == ["car-1 cannot move along the path: its other mates hold it ()."]
+
+
+def test_path_inside_a_sub_assembly_stands_as_still_as_that(sw, monkeypatch):  # noqa: F811
+    """edit_component fixes a sub-assembly and not what is inside it, and a part that is fixed inside goes along with it."""
+    car, kit, rail = Located("car-1"), Located("Kit-1"), Located("Kit-1/rail-1")
+    rail.fixed, kit.Solving = True, 0
+    doc = sw(Doc("assembly", comps=[car, kit, rail]))
+    monkeypatch.setattr(ta, "_corner", lambda doc, ref, what: (car, SimpleNamespace(GetPoint=lambda: (0, 0, 0) if what == "refs[0]" else (0.04, 0, 0))))
+    monkeypatch.setattr(fo, "path_pieces", lambda doc, path: ([], [], "rail-1"))
+    with pytest.raises(SwError, match="belongs to Kit-1, which can move.*Fix Kit-1 first"):
+        fo.follow(doc, doc, ["vertex@car-1/0,0,0", "sketch:Kit-1/rail-1/Path"], "tangent", "vertex@car-1/40,0,0", None, False, [])
+    assert fo._carrier(doc, "Kit-1/rail-1") is kit
+    kit.Solving = 1  # it moves by itself in there
+    assert fo._carrier(doc, "Kit-1/rail-1") is rail and fo._carrier(doc, "car-1") is car
 
 
 def test_part_that_does_not_move_in_short_steps():
@@ -1068,6 +1186,55 @@ def test_measured_stack_beside_a_limit_mate_of_a_part_that_is_held(sw, monkeypat
     assert ("LimitDistance1, LimitDistance2 could not be moved within their range" in r["warning"]) if others else "warning" not in r
 
 
+def test_measured_stack_of_a_limit_angle_stays_on_one_side_of_zero(sw, monkeypatch):  # noqa: F811
+    """A flap of 100 mm. SolidWorks takes -5 for the value of its limit angle, says so afterwards, and puts the flap where 5 puts it."""
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swDimensionDriven=1))
+    monkeypatch.setattr(SW, "assembly", lambda d: d)
+    lift, swing = Size("D1@Distance1@Kit", 0.010, 0.0002), Size("D1@LimitAngle1@Kit", 0.0, 0.0, angle=True)
+    flap, base = Located("flap-1"), Located("base-1")
+    for part in (flap, base):
+        part.GetSpecificTransform = lambda assembled: SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+    stop = mate("LimitAngle1", "MateLimitAngleDim", 6, (flap, 2), (base, 2), value=0.0, limits=(math.radians(-10), math.radians(40)), angle=True)
+    held = stop.GetSpecificFeature2()
+    held.DisplayDimension2 = lambda i: SimpleNamespace(GetDimension2=lambda j: swing)
+    stop.GetSpecificFeature2 = lambda: held
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[stop])], dims={"D1@Distance1": lift, "D1@LimitAngle1": swing}, comps=[flap, base]))
+    doc.GetEquationMgr, doc.FeatureByName = lambda: SimpleNamespace(GetCount=lambda: 0), lambda name: stop if name == "LimitAngle1" else None
+    tip = lambda: 1000 * lift.value + 100 * math.sin(abs(swing.value))
+    monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [0, 0, tip() if ref == "tip" else 0], [0, 0, 1.0])))
+
+    def measured(**play): return ti.tolerance_stack(contributors=[{"dimension": "D1@Distance1"}, *([{"dimension": "D1@LimitAngle1", **play}] if play else [])], result={"between": ["floor", "tip"]}, samples=1000)
+
+    with pytest.raises(SwError, match=r"D1@LimitAngle1 is the value of a limit angle and passes 0 deg on its way from -10 to 40.*same side.*Put an angle mate in its place"):
+        measured(lower=-10, upper=40)
+    assert not swing.set and swing.value == 0  # nothing was touched
+    out = measured(lower=0, upper=30)
+    assert out["worst_case_measured"] == pytest.approx([9.8, 60.2], abs=1e-3) and out["restored"] is True
+    out = measured()
+    assert "within the limit mate LimitAngle1 (-10 to 40 deg)" in out["warning"] and "does not take that value past 0 deg" in out["warning"] and "lower:" not in out["warning"]
+    for free in (90, 180):  # and there SolidWorks goes on to the other side
+        swing.value = swing.first = math.radians(free)
+        assert measured(lower=-10, upper=10)["restored"] is True
+
+
+def test_measured_stack_of_an_angle_mate_goes_past_zero(sw, monkeypatch):  # noqa: F811
+    """A flap of 100 mm at 0 deg. SolidWorks refuses -5 for its angle mate, and 355 puts it where -5 is meant."""
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swDimensionDriven=1))
+    monkeypatch.setattr(SW, "assembly", lambda d: d)
+    swing = Size("D1@Angle1@Kit", 0.0, 0.0, angle=True, refuses=lambda v: not 0 <= v <= 2 * math.pi)
+    flap, base = Located("flap-1"), Located("base-1")
+    for part in (flap, base):
+        part.GetSpecificTransform = lambda assembled: SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0])
+    held = mate("Angle1", "MateAngleDim", 6, (flap, 2), (base, 2), value=0.0, angle=True)
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[held])], dims={"D1@Angle1": swing}, comps=[flap, base]))
+    doc.GetEquationMgr, doc.FeatureByName = lambda: SimpleNamespace(GetCount=lambda: 0), lambda name: held if name == "Angle1" else None
+    monkeypatch.setattr(sm, "End", lambda d, ref: SimpleNamespace(shape=lambda: sm.Shape("plane", [0, 0, 150 + 100 * math.sin(swing.value) if ref == "tip" else 0], [0, 0, 1.0])))
+    out = ti.tolerance_stack(contributors=[{"dimension": "D1@Angle1", "plus": 5, "minus": 5}], result={"between": ["floor", "tip"]}, samples=1000)
+    reach = 100 * math.sin(math.radians(5))
+    assert out["nominal"] == 150 and out["worst_case_measured"] == pytest.approx([150 - reach, 150 + reach], abs=1e-3) and out["restored"] is True and swing.value == 0
+    assert math.degrees(max(swing.set)) == pytest.approx(355)
+
+
 def test_units_of_a_measured_angle(plate, monkeypatch):
     """The leaning axis of the hole against the plate: 30 deg, 0.5 to either side, and what is not a dimension in degrees as well."""
     tilt = lambda ref: SimpleNamespace(shape=lambda: sm.Shape("plane", O, turned(0 if ref == "top" else math.degrees(plate.sizes["T"].value))[0]))
@@ -1240,6 +1407,37 @@ def test_two_corners_on_the_path():
         t.spot(0, 1, 0.25)
 
 
+def test_corner_behind_the_other():
+    """A carriage fits a bend either way round: which way it stands tells the place of its corners along the path."""
+    path = track((BEND, BEND.arc(-90, 90)))
+    here, there = path.samples[len(path.samples) // 2].at, path.samples[len(path.samples) // 2 + 9].at
+    assert not path.behind(here, there, 1) and path.behind(there, here, 1) and path.behind(here, there, -1) and not path.behind(there, here, -1)
+    ring = Circle(0, 0, 0.05)
+    path = track((ring, ring.arc(0, 360)))  # the short way round
+    first, last = path.samples[3].at, path.samples[-4].at
+    assert path.behind(first, last, 1) and not path.behind(last, first, 1) and not path.behind(first, last, -1)
+
+
+def test_curve_is_selected_where_the_corner_goes(sw, monkeypatch):  # noqa: F811
+    """By its name and that point, which the solver goes by; where the name leads to another curve, as it lies."""
+    picked = []
+    curve = lambda: SimpleNamespace(GetName=lambda: "Spline1", Select4=lambda append, data: picked.append((it, data.Mark)))  # noqa: E731
+    it, other = curve(), curve()
+    named = {"Spline1@3DSketch2": it, "Spline1@Sketch1": other}
+
+    def by_name(name, kind, x, y, z, append, mark, callout, how):
+        picked.extend([(named[name], mark, [x, y, z])] if name in named else [])
+        return name in named
+
+    chosen = SimpleNamespace(GetSelectedObjectCount2=lambda mark: len(picked), GetSelectedObject6=lambda n, mark: picked[n - 1][0], DeSelect2=lambda n, mark: picked.pop(n - 1), CreateSelectData=SimpleNamespace)
+    monkeypatch.setattr(type(SW), "app", SimpleNamespace(IsSame=lambda a, b: int(a is b)))
+    doc = SimpleNamespace(SelectionManager=chosen, Extension=SimpleNamespace(SelectByID2=by_name))
+    for sketch, want in (("3DSketch2", (it, 1, [0.1, 0.2, 0])), ("Sketch1", (it, 1)), ("Sketch9", (it, 1))):
+        picked.clear()
+        fo._marked(doc, it, sketch, [0.1, 0.2, 0])()
+        assert picked == [want]
+
+
 def test_follower_is_turned_along_the_path():
     x, y, z = [1.0, 0, 0], [0, 1.0, 0], [0, 0, 1.0]
     assert fo.turned_to(x, x, z, z) == [x, y, z]
@@ -1403,8 +1601,9 @@ class Motor:
 
 
 def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **args):  # noqa: F811
-    """motion_study of one part on a motor. Like SolidWorks it moves in steps of 1/16 s, or of 1/80 of the time once that is another
-    one than before, shows the mean of the law at two of them and turns a motor against the axis."""
+    """motion_study of one part on a motor. As SolidWorks was seen to, it moves in steps of 1/16 s where a study of a second or more is
+    solved to its end at once, else of 1/80 of the time, shows the mean of the law at two of them and turns a motor against the axis. What a
+    linear motor drives stays where the last step that moved it left it."""
     clock, made = SimpleNamespace(t=0.0, step=1 / 16), []
     turns = motor.get("kind", "rotary") == "rotary"
 
@@ -1412,6 +1611,8 @@ def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **ar
         @property
         def Transform2(self):
             t = math.floor(clock.t / clock.step + 1e-9) * clock.step
+            while made and not turns and t > 0 and made[0].law(t) == made[0].law(t - clock.step):
+                t -= clock.step
             v = held((made[0].law(t) + made[0].law(max(0, t - clock.step))) / 2 * (1 if made[0].ReverseDirection else -1)) if made else 0
             return SimpleNamespace(ArrayData=[c for r in turned_about((0, 0, 1), math.degrees(v) if turns else 0) for c in r] + [0.1, 0 if turns else v, 0, 1, 0, 0, 0])
         @Transform2.setter
@@ -1420,7 +1621,7 @@ def motor_study(sw, monkeypatch, motor, motor_data=Motor, held=lambda v: v, **ar
     class Study:
         Name, IsActive, IsPlaying, end, step = "Motion Study 1", False, False, 0.0, 1 / 16
         def Activate(self): pass
-        def SetDuration(self, t): self.step, self.end = 1 / 16 if self.end in (0, t) else t / 80, t
+        def SetDuration(self, t): self.step, self.end = 1 / 16 if t >= 1 and self.end in (0, t) else t / 80, t
         def SetTime(self, t): clock.t, clock.step = t, 1 / 16
         def GetTime(self): return clock.t
         def CreateDefinition(self, kind): return motor_data()
@@ -1477,6 +1678,12 @@ def test_study_with_a_table_or_a_formula(sw, monkeypatch):  # noqa: F811
     assert out["results"][0]["motors"][0]["reached_mm"] == pytest.approx(-25 * (0.5**2 + 0.49375**2) / 2, abs=2e-3)
     out, _ = motor_study(sw, monkeypatch, {"kind": "linear", "formula": "-25*t**2"})
     assert out["results"][0]["motors"][0]["reached_mm"] == pytest.approx(-25 * (1 + 0.9375**2) / 2, abs=2e-3)
+    # a slider does not get all the way: the mean of the law at 11/16 and 12/16 s, long after that as well
+    rest = {"kind": "linear", "move": {"by": 25, "duration": 0.75}}
+    for more in ({}, {"duration": 2.0}):
+        out, _ = motor_study(sw, monkeypatch, rest, **more)
+        assert out["results"][0]["motors"] == [{"motor": 0, "law_mm": 25, "reached_mm": 24.754}] and "motor_note" not in out and "stays that far behind where its law comes to rest" in out["law_note"]
+    assert "motors[0] had taken flap-1 to 20.0 mm" in motor_study(sw, monkeypatch, rest, held=lambda v: max(v, -0.02))[0]["motor_note"]
     out, _ = motor_study(sw, monkeypatch, {"oscillate": {"amplitude": 15, "frequency": 1}}, times=[0.25, 0.75])
     assert [r["motors"][0]["reached_deg"] for r in out["results"]] == pytest.approx([15, -15], abs=0.02)
     assert len(Motor.files) == 4 and not any(Path(f).exists() for f in Motor.files)

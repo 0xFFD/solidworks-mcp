@@ -16,8 +16,9 @@ from .vtable import Interface
 class Size:
     """A length or an angle written in a hole callout."""
 
-    def __init__(self, obj: Any, name: str, angle: bool):
-        self.name, self.angle = name, angle
+    def __init__(self, obj: Any, name: str, angle: bool, of: Any, what: int):
+        self.name, self.angle, self.what = name, angle, what  # what: swCalloutVariable_e, or a number of its own in the text of a DimXpert hole
+        self._of = of  # its dimension, held: SolidWorks was seen to throw (0x80010105) when a size was set without it
         self._face = Interface(obj, "ICalloutVariable")
         self._number = Interface(obj, "ICalloutAngleVariable" if angle else "ICalloutLengthVariable")
         self.value = self._number.number("Angle" if angle else "Length")  # radians, metres
@@ -54,8 +55,9 @@ def sizes(dd: Any) -> list[Size]:
         face = Interface(obj, "ICalloutVariable")
         kind = face.integer("Type")
         if kind in (C.swCalloutVariableType_Length, C.swCalloutVariableType_Angle):
-            name = const_name("swCalloutVariable_", face.integer("VariableType")).removeprefix("AH_")
-            out.append(Size(obj, name.replace("_", " ").lower(), kind == C.swCalloutVariableType_Angle))
+            what = face.integer("VariableType")
+            name = const_name("swCalloutVariable_", what).removeprefix("AH_")
+            out.append(Size(obj, name.replace("_", " ").lower(), kind == C.swCalloutVariableType_Angle, dd, what))
     return out
 
 

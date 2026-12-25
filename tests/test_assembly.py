@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
 import re
 from pathlib import Path
 from types import SimpleNamespace
 
+import guard
 import pytest
 
 from solidworks_mcp import geometry as g
@@ -286,6 +288,19 @@ def test_set_dimensions_changes_all_or_nothing(sw):
     assert set(a.values.values()) == {0.012}
 
 
+def test_set_dimensions_does_not_take_a_limit_angle_below_zero(sw):
+    """SolidWorks answers that it did, and leaves the part on the side of the positive value."""
+    class Angle(Dim):
+        def GetType(self): return CONSTANTS["swDimensionParamTypeDoubleAngular"]
+
+    turn, slide = Angle(["Default"], 0.2), Dim(["Default"], 0.01)
+    sw(Doc("assembly", [Feature("LimitAngle1", "MateLimitAngleDim"), Feature("LimitDistance1", "MateLimitDistanceDim")], dims={"D1@LimitAngle1": turn, "D1@LimitDistance1": slide}))
+    with pytest.raises(SwError, match="D1@LimitAngle1 = -5 would put the parts where 5 puts them. Nothing was changed"):
+        ti.set_dimensions(values={"D1@LimitDistance1": 12, "D1@LimitAngle1": -5})
+    assert turn.values == {"Default": 0.2} and slide.values == {"Default": 0.01}
+    assert ti.set_dimensions(values={"D1@LimitAngle1": 5})["changed"] == {"D1@LimitAngle1": 5}
+
+
 def test_unsuppress_leaves_dependents_and_names_them(sw):
     fillet = Feature("Fillet3")
     boss = Feature("Boss2", children=[fillet])
@@ -449,7 +464,7 @@ def test_screenshot_does_not_write_in_read_only_mode(tmp_path, monkeypatch):
     tool = next(t for t, _ in registry.TOOLS if t.__name__ == "screenshot")
     with pytest.raises(SwError, match="read-only mode"):
         tool(save_as="shot.png")
-    with pytest.raises(SwError, match="tried to connect"):  # without a file it goes on to SolidWorks
+    with pytest.raises(guard.Refused, match="tried to connect"):  # without a file it goes on to SolidWorks
         tool()
 
 
@@ -511,6 +526,10 @@ def test_mates_take_their_options_or_say_so(sw, monkeypatch):
     assert data.Constraint == 0 and "distance had no effect: slot_position='free' does not take it" in out["warning"]
     assert "alignment, minimum had no effect" in make(type="gear", ratio=[1, 2], alignment="aligned", minimum=0.5, distance=0)[0]["warning"]
     assert "limit_angle mate besides the hinge" in make(type="hinge", faces=["a", "b"], minimum=-20, maximum=20)[0]["warning"]
+    for given, instead in ((dict(minimum=-40, maximum=-10), "flip=true, angle=10, minimum=10, maximum=40"), (dict(angle=-5, minimum=-10, maximum=40, flip=True), "flip=false, angle=5, minimum=-40, maximum=10")):
+        with pytest.raises(SwError, match=f"starts below 0 deg.*{instead}"):
+            make(type="limit_angle", **given)
+    assert make(type="limit_angle", minimum=-10, maximum=40)[1].Angle == 0
     assert make(type="angle", angle=30)[1][8] == pytest.approx(math.radians(30)) and make(type="distance", distance=0)[1][3] == 0
     for args, why in ((dict(type="angle", distance=30), "type='angle' needs angle= .degrees"), (dict(type="distance"), "type='distance' needs distance= .mm.*also when it is 0"),
                       (dict(type="slot", slot_position="distance"), "slot_position='distance' needs distance="), (dict(type="slot", slot_position="percent", percent=150), "from 0 to 100")):
@@ -719,6 +738,23 @@ def test_mates_are_listed_with_what_they_tie(sw):
     assert [r["name"] for r in ta.list_mates(component="comp:pin-1")["mates"]] == ["GearMate1", "Angle1"]
 
 
+def test_components_within_limits_are_told_from_held_ones(sw):
+    """SolidWorks calls a slide between two stops fully constrained, and what is bolted to it as well."""
+    slide, lid, base = Located("slide-1"), Located("lid-1"), Located("base-1")
+    base.fixed, slide.GetConstrainedStatus, lid.GetConstrainedStatus = True, lambda: 3, lambda: 3
+    stop = mate("LimitDistance1", "MateLimitDistanceDim", 5, (slide, 2), (base, 2), value=0.003, limits=(-0.002, 0.017))
+    sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[stop, mate("Coincident1", "MateCoincident", 0, (lid, 2), (slide, 2))])], comps=[slide, lid, base]))
+    out = ta.list_mates()
+    assert out["can_move"] == [] and out["within_limits"] == {"slide-1": ["LimitDistance1"]} and "with what is fastened to them, unless another mate holds them too" in out["note"]
+    assert "within_limits" not in ta.list_mates(component="lid-1") and "within_limits" in ta.list_mates(component="slide-1")
+    out = ta.list_components()
+    assert [(r.get("constrained"), r.get("limit_mates")) for r in out["components"]] == [("fully", ["LimitDistance1"]), ("fully", None), (None, None)] and out["note"].startswith("limit_mates: ")
+    slide.GetConstrainedStatus = lambda: 2
+    assert "within_limits" not in ta.list_mates() and "note" not in ta.list_components()
+    slide.GetConstrainedStatus, stop.suppressed = lambda: 3, True
+    assert "within_limits" not in ta.list_mates()
+
+
 def test_edit_component_refuses_before_it_changes(sw, monkeypatch, tmp_path):
     monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
     comps = [Located("a-1", at=(1, 2, 3)), Located("b-1"), Located("Sub-1/c-1"), Located("off-1", str(tmp_path / "gone.SLDPRT"), state=0)]
@@ -734,6 +770,112 @@ def test_edit_component_refuses_before_it_changes(sw, monkeypatch, tmp_path):
         with pytest.raises(SwError, match=why):
             ta.edit_component(**args)
     assert comps[0].ReferencedConfiguration == "Default"
+
+
+@pytest.mark.parametrize("copy", [True, False])
+def test_missing_file_gives_way_to_another_one(sw, monkeypatch, tmp_path, copy):
+    """SolidWorks loads a file in the place of a missing one when it is that file under another name. For any other it asks for the right one
+    in a dialog, unless the file is open: then the component stays suppressed, and is inserted anew where it stood."""
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
+    new = tmp_path / "new.SLDPRT"
+    new.touch()
+    opened, picked = [], []
+
+    class Slot(Located):
+        def GetID(self): return self.number
+        def GetModelDoc2(self): return None
+        def Select4(self, append, data, inside): return picked.append(self) or True
+
+        def SetSuppression2(self, state):
+            assert opened, "SolidWorks asks for the file in a dialog"
+            self.state = state if copy else self.state
+            return 2  # it says that either way
+
+    base, gone = Slot("base-1", at=(0, 0, 0)), Slot("gone-1", str(tmp_path / "gone.SLDPRT"), at=(80, 5, 0), turn=(0, 0, 30), state=0)
+    base.number, gone.number = 1, 2
+    gone.fixed, place = True, gone.Transform2.ArrayData
+    group = Feature("Mates", "MateGroup", subs=[mate("Concentric1", "MateConcentric", 1, (gone, 2), (base, 2)), mate("Lock1", "MateLock", 16, (base, 0), (base, 0))])
+    doc = sw(Doc("assembly", [group], comps=[base, gone]))
+    doc.FeatureByName = lambda name: next((f for f in group.subs if f.Name == name), None)
+
+    def replace(file, configuration, everywhere, choice, reattach):
+        gone.path, gone.Name2 = file, "new-1"
+        return True
+
+    def insert(path, configuration):
+        doc.comps.append(Slot("new-2", path, config=configuration))
+        doc.comps[-1].number = 3
+        return {"component": "new-2"}
+
+    def delete(how):
+        doc.comps.remove(picked[-1])
+        group.subs = [f for f in group.subs if f.Name != "Concentric1"]
+
+    @contextlib.contextmanager
+    def loaded(doc, path):
+        opened.append(path)
+        yield SimpleNamespace(GetConfigurationNames=lambda: ("Default", "-002"))
+        opened.clear()
+
+    doc.ReplaceComponents2, doc.Extension = replace, SimpleNamespace(DeleteSelection2=delete)
+    doc.FixComponent = lambda: setattr(picked[-1], "fixed", True)
+    for where, name, stand in ((SW, "assembly", lambda d: d), (ta, "known_as", lambda path: path), (ta, "_loaded", loaded), (ta, "_keeping_configuration", lambda model: contextlib.nullcontext()), (ta, "insert_component", insert),
+                               (ta, "_transform", lambda values: SimpleNamespace(ArrayData=list(values)))):
+        monkeypatch.setattr(where, name, stand)
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swReplaceComponentsConfiguration_MatchName=0))
+    out = ta.edit_component(components=["gone-1"], action="replace", path="new.SLDPRT")
+    row, = out["components"]
+    assert row["name"] == ("new-1" if copy else "new-2") and row["origin_mm"] == [80, 5, 0] and row["rotation_deg"] == [0, 0, 30] and row["fixed"] and "suppressed" not in row
+    assert [c.Name2 for c in doc.comps] == ["base-1", row["name"]] and doc.comps[-1].Transform2.ArrayData[:12] == pytest.approx(place[:12])
+    if copy:
+        assert "warning" not in out
+    else:
+        assert "new-2 was inserted anew where gone-1 stood" in out["warning"] and "went with it (Concentric1): add them again" in out["warning"]
+
+
+def test_suppressed_component_is_loaded_while_its_file_is_exchanged(sw, monkeypatch, tmp_path):
+    """One that sleeps through it keeps the number of the old file, and SolidWorks asks for that in a dialog once it is brought back."""
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
+    for name in ("old.SLDPRT", "new.SLDPRT"):
+        (tmp_path / name).touch()
+    seen, loads = [], [True]
+
+    class Slot(Located):
+        def GetID(self): return int(self.Name2[-1])
+        def GetModelDoc2(self): return None
+        def Select4(self, append, data, inside): return True
+
+        def SetSuppression2(self, state):
+            if state == 0 or loads[0]:
+                self.state = state
+            return 2
+
+    comps = [Slot("old-1", str(tmp_path / "old.SLDPRT"), state=0), Slot("old-2", str(tmp_path / "old.SLDPRT")), Slot("old-3", str(tmp_path / "old.SLDPRT"), state=0)]
+    doc = sw(Doc("assembly", comps=comps))
+
+    def replace(file, configuration, everywhere, choice, reattach):
+        seen.append([c.state for c in comps])
+        for c in comps if everywhere else comps[:1]:
+            c.path, c.Name2 = file, c.Name2.replace("old", "new")
+        return True
+
+    doc.ReplaceComponents2 = replace
+    for where, name, stand in ((SW, "assembly", lambda d: d), (ta, "known_as", lambda path: path), (ta, "_keeping_configuration", lambda model: contextlib.nullcontext()),
+                               (ta, "_loaded", lambda doc, path: contextlib.nullcontext(SimpleNamespace(GetConfigurationNames=lambda: ("Default",))))):
+        monkeypatch.setattr(where, name, stand)
+    monkeypatch.setattr(SW, "_C", SimpleNamespace(**CONSTANTS, swReplaceComponentsConfiguration_MatchName=0))
+    loads[0] = False
+    with pytest.raises(SwError, match="old-1 is suppressed, and SolidWorks does not load it.*Nothing was replaced"):
+        ta.edit_component(components=["old-1"], action="replace", path="new.SLDPRT")
+    loads[0] = True
+    assert not seen and [c.state for c in comps] == [0, 2, 0]
+    out = ta.edit_component(components=["old-1"], action="replace", path="new.SLDPRT")
+    assert seen[0][0] != 0 and seen[0][2] == 0 and [c.state for c in comps] == [0, 2, 0]  # the other one is left alone
+    assert "new-1 has its new file and is suppressed as before" in out["warning"]
+    for c in comps:
+        c.path, c.Name2 = str(tmp_path / "old.SLDPRT"), c.Name2.replace("new", "old")
+    ta.edit_component(components=["old-1"], action="replace", path="new.SLDPRT", all_instances=True)
+    assert 0 not in seen[1] and [c.state for c in comps] == [0, 2, 0] and {c.Name2 for c in comps} == {"new-1", "new-2", "new-3"}
 
 
 def clearance(sw, comps, distances, clashes=(), **args):

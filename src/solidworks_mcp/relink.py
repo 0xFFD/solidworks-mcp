@@ -18,7 +18,7 @@ from typing import Any, NamedTuple
 import pywintypes
 
 from . import geometry as g
-from . import pmi
+from . import pmi, shapes
 from .com import SW, doc_kind, mm, to_mm
 from .errors import SwError
 from .registry import app
@@ -39,14 +39,16 @@ class _Note(NamedTuple):
 
 class _OnFace(NamedTuple):
     """A sketch on a face of the import: the feature it belongs to and whether that is suppressed, the face, its points and how it is
-    turned, and what tells whether the new face reaches as far (see _held)."""
+    turned, and what tells whether the new face reaches as far (see _held and _in_the_air), or whether that does not tell it all."""
 
     owner: str
     suppressed: bool
     face: dict
     points: list[list[float]]
     turn: list[float]
-    held: list[list[list[float]]]
+    held: list[list[list[list[float]]]]
+    in_the_air: float
+    unseen: bool
 
 
 def _links(doc: Any) -> list[Any]:
@@ -129,10 +131,16 @@ def _like(doc: Any, name: str, old: dict) -> list[tuple[dict, Any]]:
     return out
 
 
+def _nearest(faces: list[Any], point: list[float]) -> list[float] | None:
+    """The point of these faces that is nearest to one (m)."""
+    on = [f.GetClosestPointOn(*point) for f in faces]
+    return min((list(q)[:3] for q in on if q is not None), key=lambda q: math.dist(point, q), default=None)
+
+
 def _off(faces: list[Any], point: list[float]) -> float:
     """How far a point is from the nearest of these faces; both in metres."""
-    on = [f.GetClosestPointOn(*point) for f in faces]
-    return min((math.dist(point, list(q)[:3]) for q in on if q is not None), default=math.inf)
+    q = _nearest(faces, point)
+    return math.inf if q is None else math.dist(point, q)
 
 
 def _in_place(doc: Any, name: str, old: dict, points: list[list[float]]) -> tuple[list[Any], list[Any]]:
@@ -167,45 +175,125 @@ def _points(sketch: Any) -> tuple[Any, list[list[float]]]:
 
 
 def _aids(sketch: Any) -> list[list[float]]:
-    """The points of a sketch that say nothing of its shape: the ends of construction lines and the centres of arcs."""
+    """The points of a sketch that say nothing of its shape: the ends of construction lines and the centres of arcs and circles."""
     from .tools_sketch import _item_points
 
     aids, shape = [], []
     for s in SW.cast_all(sketch.GetSketchSegments() or [], "ISketchSegment"):
         points = _item_points(s)  # of an arc the centre comes first, of a circle it is the only one
-        arc = s.GetType() == SW.C.swSketchARC and len(points) > 1
-        n = len(points) if s.ConstructionGeometry else 1 if arc else 0
+        n = len(points) if s.ConstructionGeometry else 1 if s.GetType() == SW.C.swSketchARC else 0
         aids += points[:n]
         shape += points[n:]
     return [p for p in aids if all(math.dist(p, q) > 1e-9 for q in shape)]
 
 
-def _held(level: list[Any], own: list[Any], frame: Any, points: list[list[float]], aids: list[list[float]]) -> list[list[list[float]]]:
+def _outline(sketch: Any) -> tuple[list[shapes.Shape], bool]:
+    """The lines and arcs of a sketch that are part of its shape (m), and whether that has other curves, too."""
+    from .tools_sketch import _item_points
+
+    out, curved = [], False
+    for s in SW.cast_all(sketch.GetSketchSegments() or [], "ISketchSegment"):
+        kind, points = s.GetType(), [p[:2] for p in _item_points(s)]
+        if s.ConstructionGeometry:
+            continue
+        if kind == SW.C.swSketchLINE:
+            out.append(("line", *points))
+        elif kind == SW.C.swSketchARC:
+            arc = SW.cast(s, "ISketchArc")
+            out.append(("arc", points[0], arc.GetRadius(), *(points[1:] or (None, None)), arc.GetRotationDir() != -1))
+        else:
+            curved = True
+    return out, curved
+
+
+def _along(piece: shapes.Shape) -> list[tuple[list[float], tuple[float, float]]]:
+    """Points on a line or an arc from one end to the other, or round a circle, each with the direction straight across it."""
+    if piece[0] == "line":  # none in the middle, where an arc of the outline can be straight across
+        a, b = piece[1:]
+        size = math.dist(a, b)
+        return [([u + (v - u) * (0.001 + 0.998 * k / 11) for u, v in zip(a, b)], ((a[1] - b[1]) / size, (b[0] - a[0]) / size)) for k in range(12)]
+    _, (x, y), r, start, *_ = piece
+    first, turn = shapes.turn(piece)
+    ways = [first + turn * ((k + 0.5) / 24 if start is None else 0.001 + 0.998 * k / 23) for k in range(24)]  # round a circle between the angles that drawings have
+    return [([x + r * math.cos(t), y + r * math.sin(t)], (math.cos(t), math.sin(t))) for t in ways]
+
+
+def _beside(level: list[Any], own: list[Any], frame: Any, outline: list[shapes.Shape]) -> list[list[list[list[float]]]]:
+    """The face along the lines and arcs of a sketch: stretches of points that are on it, or straight across from the line where its
+    edge runs along that at some distance, as beside a boss with a fillet round its foot or a pocket with a chamfer. Then each comes
+    with that on the line, because SolidWorks loses such a fillet when it reads the file again. The end line of an open slot has none:
+    the nearest to it is the end of a wall of the slot, or lies on another line or beside that."""
+    at, out = lambda p: frame.to_model([*p, 0.0]), []
+    for piece in outline:
+        if piece[0] == "line" and all(_off(level, at(p)) < _ON for p in piece[1:]):  # its corners do
+            continue
+        spots = []
+        for p, (u, v) in _along(piece):
+            q = _nearest(level, at(p))
+            q = q and frame.to_sketch(q)[:2]
+            d = math.dist(p, q) if q else math.inf
+            across = q and abs((q[0] - p[0]) * v - (q[1] - p[1]) * u) < _ON and all(shapes._away(q, other) > d - _ON for other in outline)
+            spots.append([at(p)] if d < _ON else [at(q), at(p)] if across else None)
+        first = spots.index(None) if piece[0] == "arc" and piece[3] is None and None in spots else 0  # a circle has no end
+        for there, run in itertools.groupby(spots[first:] + spots[:first], key=bool):
+            run = list(run)
+            if there and len(run) > 1 and (len(run[0]) == 1 or _off(own, run[0][0]) < _ON):
+                # of a line that is not on the face from end to end some has to be left, on whichever side of a new bore
+                out += [[spot] for spot in run] if len(run) == len(spots) else [[sum(run, [])]] if piece[0] == "line" else [run]
+    return out
+
+
+def _held(level: list[Any], own: list[Any], frame: Any, points: list[list[float]], aids: list[list[float]], outline: list[shapes.Shape]) -> list[list[list[list[float]]]]:
     """What has to lie on the new face because it lay on the old one, or on one beside that in its plane: points of the shape, and where
-    a feature of the part's own has cut the face away or covers it, a ring round there. Each is a stretch of points of which some may be
-    gone at the ends: of a ring that already ran over the edge, a shorter plate leaves less. A ring round a point past the edge, such
-    as an outer corner of an open slot, only touches the face and says nothing, and a bore of the import may change."""
-    out = []
+    a feature of the part's own has cut the face away or covers it, its edge beside a line or an arc, and a ring round a point that has
+    none, as the place of a hole. Each is a stretch of spots of which some may be gone at the ends: of a ring that already ran over the
+    edge, a shorter plate leaves less. A spot is there when one of its points is. A ring round a point past the edge, such as an outer
+    corner of an open slot, only touches the face and says nothing, and a bore of the import may change."""
+    out = _beside(level, own, frame, outline)
     for at in points:
         p = frame.to_model(at)
         if (d := _off(level, p)) < _ON:
-            out += [] if any(math.dist(at, a) < 1e-9 for a in aids) else [[p]]
-        elif d < math.inf:
+            out += [] if any(math.dist(at, a) < 1e-9 for a in aids) else [[[p]]]
+        elif d < math.inf and not any(piece[0] == "arc" and math.dist(at[:2], piece[1]) < 1e-9 for piece in outline):
             turns = [math.pi / 12 * (k + 0.5) for k in range(24)]  # between the angles that drawings have
             ring = [frame.to_model([at[0] + d * math.cos(t), at[1] + d * math.sin(t), at[2]]) for t in turns]
             on = [_off(level, q) < _ON for q in ring]
             first = on.index(False) if False in on else 0
-            runs = [[ring[k % 24] for k in run] for there, run in itertools.groupby(range(first, first + 24), key=lambda k: on[k % 24]) if there]
+            runs = [[[ring[k % 24]] for k in run] for there, run in itertools.groupby(range(first, first + 24), key=lambda k: on[k % 24]) if there]
             for run in runs:
-                if len(run) > 1 and _off(own, run[0]) < _ON:
-                    out += [[q] for q in run] if len(run) == 24 else [run]
+                if len(run) > 1 and _off(own, run[0][0]) < _ON:
+                    out += [[spot] for spot in run] if len(run) == 24 else [run]
     return out
+
+
+def _own(doc: Any, name: str) -> dict[str, list[Any]]:
+    """The faces that the import did not bring, by the feature that did."""
+    out: dict[str, list[Any]] = {}
+    for f in g.faces(doc):
+        if (by := f.GetFeature()) is not None and (of := SW.cast(by, "IFeature").Name) != name:
+            out.setdefault(of, []).append(f)
+    return out
+
+
+def _in_the_air(faces: list[Any], face: dict) -> float:
+    """How much of a boss with these faces does not stand on its face (m2): what it has itself in that plane, looking the other way."""
+    n, p = face["normal"], face["spots"][0]
+    return sum(f.GetArea() for f in faces if SW.cast(f.GetSurface(), "ISurface").IsPlane()
+               and math.dist(f.Normal, [-c for c in n]) < 1e-5 and abs(sum(c * (a - b) for c, a, b in zip(n, f.GetClosestPointOn(*p), p))) < _NEAR)
+
+
+def _is_boss(feature: Any) -> bool:
+    """Whether a feature is a boss that is one body with what it stands on: _in_the_air tells of any outline."""
+    data = feature.GetDefinition()  # a sketch that no feature uses has none
+    data = data and SW.try_cast(data, "IExtrudeFeatureData2")
+    return bool(data) and data.IsBossFeature() and data.Merge
 
 
 def _on_faces(doc: Any, name: str) -> tuple[dict[str, _OnFace], list[str]]:
     """The sketches on faces that the import brought, and the suppressed features of which SolidWorks does not say where their sketch is."""
     out, unknown = {}, []
-    own = [f for f in g.faces(doc) if (by := f.GetFeature()) is not None and SW.cast(by, "IFeature").Name != name]
+    own = _own(doc, name)
+    every = sum(own.values(), [])
     for n, (owner, s) in _sketches(doc).items():
         sketch = SW.cast(s.GetSpecificFeature2(), "ISketch")
         on, kind = sketch.GetReferenceEntity(0)
@@ -216,9 +304,11 @@ def _on_faces(doc: Any, name: str) -> tuple[dict[str, _OnFace], list[str]]:
         face = SW.cast(on, "IFace2")
         if (old := _noted(face)).get("feature") == name:
             frame, points = _points(sketch)
-            suppressed = bool(owner.IsSuppressed())  # then nothing is cut round a hole, whose middle can be the end of a construction line
-            held = _held(_in_place(doc, name, old, old["spots"])[0], own, frame, points, [] if suppressed else _aids(sketch))
-            out[n] = _OnFace(owner.Name, suppressed, old, [frame.to_model(p) for p in points], sum(frame.R, []), held)
+            outline, curved = _outline(sketch)
+            suppressed = bool(owner.IsSuppressed())  # then the face is whole, also round a hole, whose middle can be the end of a construction line
+            held = _held(_in_place(doc, name, old, old["spots"])[0], every, frame, points, [] if suppressed else _aids(sketch), outline)
+            out[n] = _OnFace(owner.Name, suppressed, old, [frame.to_model(p) for p in points], sum(frame.R, []), held, _in_the_air(own.get(owner.Name, []), old),
+                               (curved or not held) and (suppressed or not _is_boss(owner)))
     return out, [n for n in dict.fromkeys(unknown) if n not in {s.owner for s in out.values()}]
 
 
@@ -233,11 +323,12 @@ def _put_back(doc: Any, name: str, sketches: dict[str, _OnFace], notes: dict[str
         s = _sketches(doc)[n][1]
         if sketch(s).GetReferenceEntity(0)[0] is not None:
             continue
-        level, best = _in_place(doc, name, was.face, sum(was.held, []) or was.face["spots"])
+        level, best = _in_place(doc, name, was.face, [p for run in was.held for spot in run for p in spot] or was.face["spots"])
         if not best or len(best) > 1 and not was.held:  # with holes on both sides of a new groove either half will do
             wrong[n] = _HUNG
             continue
-        beyond = any(len("".join(" x"[_off(level, p) < _NEAR] for p in run).split()) != 1 for run in was.held)  # one unbroken stretch has to be left of each
+        # one unbroken stretch has to be left of each
+        beyond = any(len("".join(" x"[any(_off(level, p) < _NEAR for p in spot)] for spot in run).split()) != 1 for run in was.held)
         doc.ClearSelection2(True)
         try:
             put = s.Select2(False, 0) and SW.cast(best[0], "IEntity").Select4(True, None) and ext.ChangeSketchPlane(SW.C.swThisConfiguration, None)
@@ -253,7 +344,7 @@ def _put_back(doc: Any, name: str, sketches: dict[str, _OnFace], notes: dict[str
             wrong[n] = f"moved {to_mm(moved):.3g} mm on its new face"
         elif math.dist(was.turn, sum(frame.R, [])) > 2e-5:  # _alike takes a face for the old one up to 1e-5 off
             wrong[n] = "turned on its new face"
-        elif beyond:
+        elif beyond or _in_the_air(_own(doc, name).get(was.owner, []), was.face) > was.in_the_air + 1e-8:
             wrong[n] = "reaches beyond the edge of its new face"
         else:
             done.append(was.owner)
@@ -352,6 +443,9 @@ def replace_file_of(name: str, path: Path, keep_broken: bool) -> dict:
         if again:
             notes.insert(0, "What stands under reattached was put on the new face in the same place, with the same position as before: whether that still suits the new revision, "
                             "such as the hole pattern beside it, is for you to check.")
+        if blind := [n for n in dict.fromkeys(s.owner for s in sketches.values() if s.unseen) if n in again]:
+            notes.insert(1, f"Whether the outline reaches beyond the edge of its new face was not checked, or not all round, for {', '.join(blind)}: nothing of the sketch, or not "
+                            "the whole of a spline, an ellipse or a text in it, could be compared with the old face. Look at each.")
         if broken:
             notes.append("What hangs stays where it was and does not follow the new shape: Edit Sketch Plane in SolidWorks puts its sketch on another face. What reaches beyond its new "
                          "face, moved or turned is on that face now: change its sketch. A feature with an error, such as a fillet whose edge is a new one, adds nothing to the part: "

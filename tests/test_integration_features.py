@@ -441,6 +441,10 @@ def test_tapped_hole_depths(tmp_path: Path):
             assert out["changed"] == ["thread_depth"]
             out = await c.call("edit_feature", feature=out["feature"], depth=6)
             assert "note" not in out  # a 5 mm thread still fits
+            out = await c.call("edit_feature", feature=out["feature"], size="M10")  # SolidWorks would make it as deep as the table has it
+            assert v - out["volume_mm3"] == pytest.approx(drilled(8.5, 6), abs=0.01) and out["diameter_mm"] == 8.5
+            out = await c.call("edit_feature", feature=out["feature"], size="M8", depth=20, thread_depth=16)
+            assert v - out["volume_mm3"] == pytest.approx(drilled(6.8, 20), abs=0.01) and "note" not in out
             await c.call("feature_action", features=[out["feature"]], action="delete")
             out = await c.call("hole", size="M6", kind="tapped", thread_depth=12, positions=[[0, 30, 0]])
             assert v - out["volume_mm3"] == pytest.approx(math.pi * 2.5**2 * 30, abs=0.01)  # through, with 12 mm of thread

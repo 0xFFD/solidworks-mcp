@@ -195,7 +195,8 @@ def bolted_joint(preload: float, scatter: float, tolerance: float, relaxation: f
 def lug(width: float, edge: float, thickness: float, hole: float, pin: float, load: float, fty: float, ftu: float, factor: float) -> dict:
     """A pin-loaded plate pulled along its axis, after ASME BTH-1 (Design of Below-the-Hook Lifting Devices), 3-3.3, with the design factor
     Nd = `factor`: tension through the hole, fracture along the middle to the end, shear of the end on two planes, and bearing of the pin. `edge` runs from the
-    middle of the hole to the end. The two shear planes are taken straight behind the hole's edges, 2 a t, which is less than the standard allows."""
+    middle of the hole to the end. The two shear planes are taken straight behind the hole's edges, 2 a t, which is less than the standard allows.
+    The numbers of its equations were not checked against a copy of the standard, and they change between editions."""
     if not 0 < pin <= hole:
         raise SwError("The pin must fit the hole: pin <= hole, both above 0.")
     if hole >= width:

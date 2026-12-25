@@ -1741,7 +1741,7 @@ def _compare_gauge(out: dict[str, Any], table: dict, thickness: float, radii: li
     row = next((x for x in table["gauges"] if close(thickness, x["thickness_mm"])), None)
     out["checked"]["gauge_table"] = {"source": source, "gauge": row["gauge"] if row else None}
     if row is None:
-        near = sorted({x["thickness_mm"] for x in table["gauges"]}, key=lambda x: abs(x - thickness))[:3]
+        near = sorted({x["thickness_mm"] for x in table["gauges"]}, key=lambda x: (round(abs(x - thickness), 6), x))[:3]
         _add(out, "gauge_thickness", "sheet thickness that is not in the gauge table", thickness, near, "mm", at, source)
         return
     if radii and not row["bend_radii_mm"]:  # as sheet_metal_base reads it: any radius

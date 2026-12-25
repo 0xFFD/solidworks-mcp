@@ -13,6 +13,8 @@ uv run pytest               # unit tests everywhere; integration tests when Soli
 uv run ruff check src tests
 ```
 
+Every unit test module imports `guard`, which fails a test that tries to connect to SolidWorks.
+
 Run the server against a scratch workspace while developing:
 
 ```powershell

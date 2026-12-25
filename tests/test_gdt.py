@@ -8,10 +8,11 @@ import re
 import weakref
 from types import SimpleNamespace
 
+import guard  # noqa: F401 - no test connects to SolidWorks
 import pytest
 import pywintypes
 
-from solidworks_mcp import fits, pmi, tools_doc, vtable
+from solidworks_mcp import callout, fits, pmi, tools_doc, vtable
 from solidworks_mcp import tools_drawing as td
 from solidworks_mcp.errors import SwError
 
@@ -172,8 +173,9 @@ def test_an_unequal_zone_stands_after_the_tolerance():
 
 @pytest.mark.parametrize("spec, kind, values", [
     ({"tolerance": 0.1}, "frame", {"tolerance": 0.1}), ({"tolerance": "0.1", "lower": 0.05}, "composite", {"tolerance": 0.1, "lower": 0.05}),
-    ({"lower": 0.05}, "composite", {"lower": 0.05}), ({"plus": 0.1}, "dimension", {"plus": 0.1, "minus": 0.1}),
-    ({"plus": 0.05, "minus": 0}, "dimension", {"plus": 0.05, "minus": 0}), ({"minus": -0.02}, "dimension", {"plus": 0, "minus": 0.02})])
+    ({"lower": 0.05}, "composite", {"lower": 0.05}), ({"plus": 0.1}, "dimension", {"plus": 0.1, "minus": -0.1}),
+    ({"plus": 0.05, "minus": 0}, "dimension", {"plus": 0.05, "minus": 0}), ({"minus": -0.02}, "dimension", {"plus": 0, "minus": -0.02}),
+    ({"upper": 0.015, "lower": 0.002}, "dimension", {"plus": 0.015, "minus": 0.002}), ({"upper": -0.02, "lower": -0.041}, "dimension", {"plus": -0.02, "minus": -0.041})])
 def test_dimxpert_values(spec, kind, values):
     assert td._dimxpert_values("X", spec, kind) == values
 
@@ -182,7 +184,8 @@ def test_dimxpert_values(spec, kind, values):
     ({"plus": 0.1}, "frame", "is a geometric tolerance and takes {'tolerance': 0.1} in mm, not plus"), ({"lower": 0.1}, "frame", "of one segment"),
     ({"tolerance": 0.1}, "dimension", "size or location dimension and takes {'plus'"), ({}, "frame", "above 0"), ({}, "dimension", "give plus"),
     *(({"tolerance": v}, "frame", "above 0") for v in (0, -1, "nan", "inf")), ({"tolerance": "abc"}, "frame", "are numbers"), ({"tolerance": None}, "frame", "are numbers"),
-    ({"tolerance": 0.1, "lower": 0}, "composite", "above 0"), ({"plus": -0.1}, "dimension", "give plus"), ({"plus": "inf"}, "dimension", "give plus")])
+    ({"tolerance": 0.1, "lower": 0}, "composite", "above 0"), ({"plus": -0.1}, "dimension", "give plus"), ({"plus": "inf"}, "dimension", "give plus"),
+    *((spec, "dimension", "{'upper': 0.015, 'lower': 0.002}") for spec in ({"plus": -0.02, "minus": -0.041}, {"upper": 0.1}, {"upper": 0.1, "minus": 0.1}, {"upper": 0.1, "lower": 0.2}))])
 def test_dimxpert_values_refused(spec, kind, says):
     with pytest.raises(SwError) as e:
         td._dimxpert_values("X", spec, kind)
@@ -199,7 +202,8 @@ def test_values_for_a_scheme():
 
 
 class Xpert:
-    """A DimXpert size, location or angle: its values as DimXpert gives them, and the model dimension it shows as."""
+    """A DimXpert size, location or angle: its values as DimXpert gives them, and the model dimensions it shows as. The location
+    of a pattern has the limits that its spacing was made with (`pitch`) and its holes; as in SolidWorks the spacing itself is always 0."""
 
     def __init__(self, name, kind, nominal, plus, minus, shown=None, pitch=None, **members):
         self.Name, self.Type, self.nominal, self.tolerance, self.pitch = name, kind, nominal, (True, plus, minus), pitch
@@ -209,14 +213,16 @@ class Xpert:
     def GetDisplayEntity(self): return self if self.dims else None
     def GetType(self): return 5
     def GetName(self): return self.Name
+    def GetDimXpertName(self): return self.Name
     def GetSpecificAnnotation(self): return self
-    def GetDimension2(self, i): return self.dims[i] if len(self.dims) > 1 else self.dims[0]
+    def GetDimension2(self, i): return self.dims[0]
     def GetNominalValue(self): return self.nominal
     def GetPlusAndMinusTolerance(self, *_): return self.tolerance
     def GetUpperAndLowerLimit(self, *_): return getattr(self, "limits", (False, 0.0, 0.0))
-    def GetNominalValueIntraFeature(self): return self.pitch[0]
-    def GetPlusAndMinusToleranceIntraFeature(self, *_): return True, *self.pitch[1:]
-    def GetUpperAndLowerLimitIntraFeature(self, *_): return False, 0.0, 0.0
+    def GetNominalValueIntraFeature(self): return 0.0
+    def GetPlusAndMinusToleranceIntraFeature(self, *_): return True, *self.pitch
+    def GetUpperAndLowerLimitIntraFeature(self, *_): return True, 0.0, 0.0
+    def GetDirectionVector(self, *_): return True, *self.way
 
 
 ANGULAR = 3
@@ -226,15 +232,44 @@ def shown(value, kind=ANGULAR):
     return SimpleNamespace(GetType=lambda: kind, SystemValue=value)
 
 
+def model(*annotations):
+    """The part: each of its dimensions as an annotation that has the name of what it shows."""
+    found = [SimpleNamespace(GetType=lambda: 5, GetDimXpertName=lambda a=a: a.Name, GetSpecificAnnotation=lambda dim=dim: SimpleNamespace(GetDimension2=lambda i: dim))
+             for a in annotations for dim in a.dims]
+    return SimpleNamespace(ForceRebuild3=lambda top: True, Extension=SimpleNamespace(GetAnnotations=lambda: found))
+
+
+def carries(a, scale=1000):
+    """All the dimensions that show an annotation have one tolerance, which DimXpert takes over for it but not for a spacing."""
+    tol = SimpleNamespace(Type=0, GetMinValue=lambda: a.tolerance[2] / scale, GetMaxValue=lambda: a.tolerance[1] / scale,
+                          SetValues=lambda low, high: setattr(a, "tolerance", (True, high * scale, low * scale)) or True)
+    for dim in a.dims:
+        dim.Tolerance = tol
+    return a
+
+
+def round_face(x, z, kind="Cylinder", axis=(0.0, 1.0, 0.0)):
+    """A wall around an axis through x and z (mm), somewhere along it, as ISurface gives it in metres."""
+    params = (x / 1000, 0.123, z / 1000, *axis, 0.003)
+    surface = SimpleNamespace(IsCylinder=lambda: kind == "Cylinder", IsCone=lambda: kind == "Cone", CylinderParams=params, ConeParams=(*params, 0.7))
+    return SimpleNamespace(GetSurface=lambda: surface)
+
+
+def pattern(*holes):
+    """A DimXpert pattern of openings, each given by its faces."""
+    return SimpleNamespace(Name="Hole Pattern2", GetSubFeatures=lambda: tuple(SimpleNamespace(GetFaces=lambda faces=faces: tuple(faces)) for faces in holes))
+
+
 @pytest.fixture
 def xpert(monkeypatch):
     """A DimXpert scheme on an inch part, whose lengths DimXpert gives in mm all the same (seen: 20.0 and +/-0.127 for a block 0.79
     in high): xpert(annotation, ...) makes them its annotations and returns what dimxpert uses."""
-    kinds = ("DistanceBetween", "CompositeDistanceBetween", "Diameter", "ChamferDimension", *td._XPERT_ANGLES)
+    kinds = ("DistanceBetween", "CompositeDistanceBetween", "Diameter", "Depth", "CounterBore", "CounterSinkDiameter", "ChamferDimension", "Length", "Width", *td._XPERT_ANGLES)
     consts = {f"swDimXpertDimTol_{k}": 100 + i for i, k in enumerate(kinds)}
     monkeypatch.setattr(td.SW, "_C", SimpleNamespace(**consts, swDimXpertChamferDimensionType_Angle=1, swDisplayDimension=5, swGTol=6, swTolSYMMETRIC=4, swTolBILAT=2,
                                                      swDimensionParamTypeDoubleAngular=ANGULAR, swDimXpertMCM_MMC=2, swDimXpertMCM_LMC=1))
     monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(td.SW, "cast_all", lambda objects, iface: list(objects), raising=False)
 
     def implements(obj, iface):
         if iface == "IDimXpertCompositeDistanceBetweenDimTol":
@@ -254,14 +289,16 @@ def xpert(monkeypatch):
 
 @pytest.mark.parametrize("degree", [math.radians(1), 1.0], ids=["radians", "degrees"])
 def test_dimxpert_angles_are_degrees(xpert, degree):
-    """An angle is known by the type of its annotation, not by its name, and comes out in degrees whichever way DimXpert gives it."""
+    """An angle is known by the type of its annotation, not by its name, and comes out in degrees: from radians, as DimXpert was
+    seen to give it, or as the angle shows that it is. One in the text of a hole or a chamfer is shown as a length."""
+    one = math.radians(1)
     part = xpert(
-        Xpert("CounterSinkAngle1@CSK Hole1(82)", "CounterSinkAngle", 82 * degree, degree, -degree, [shown(math.radians(82))]),
+        Xpert("CounterSinkAngle1@CSK Hole1(82)", "CounterSinkAngle", 82 * one, one, -one, [shown(0.006, 0)]),
         Xpert("AngleBetween1@Plane7(45)", "AngleBetween", 45 * degree, 0.5 * degree, 0, [shown(math.radians(135))]),  # the other angle is shown
-        Xpert("Chamfer1@Chamfer1(45)", "ChamferDimension", 45 * degree, degree, -degree, [shown(0.001, 0), shown(math.radians(45))], ChamferType=1),
-        Xpert("Chamfer2@Chamfer1(0.04)", "ChamferDimension", 1.0, 0.254, -0.254, [shown(0.001, 0), shown(math.radians(45))], ChamferType=2),
+        Xpert("ChamferAngle1@Chamfer1(45)", "ChamferDimension", 45 * one, one, -one, [shown(0.0, 0)], ChamferType=1),
+        Xpert("ChamferDepth1@Chamfer1(0.04)", "ChamferDimension", 1.0, 0.254, -0.254, [shown(0.0, 0)], ChamferType=2),
         Xpert("CounterSinkDiameter1@CSK Hole1(0.5)", "Diameter", 12.7, 0.254, 0.0, [shown(0.0127, 0)]))
-    rows = pmi.characteristics(td._dimxpert_annotations(part), {})
+    rows = pmi.characteristics(td._dimxpert_annotations(model(), part), {})
     assert [(r[1], *r[4:8]) for r in rows] == [
         ("CSK Hole1", 82.0, 81.0, 83.0, "deg"), ("Plane7", 45.0, 45.0, 45.5, "deg"), ("Chamfer1", 45.0, 44.0, 46.0, "deg"),
         ("Chamfer1", 1.0, 0.746, 1.254, "mm"), ("CSK Hole1", 12.7, 12.7, 12.954, "mm")]
@@ -273,18 +310,20 @@ def test_dimxpert_angles_that_nothing_shows_are_taken_for_radians(xpert):
 
     a, b, c = (Xpert(f"ConeAngle{v}@Cone1({v})", "ConeAngle", math.radians(v), 0.0, 0.0, dims) for v, dims in ((30, None), (1, [shown(0.0)]), (60, [shown(0.0)])))
     c.GetDisplayEntity = fails
-    assert [r["nominal"] for r in td._dimxpert_annotations(xpert(a, b, c))] == [30, 1, 60]
+    assert [r["nominal"] for r in td._dimxpert_annotations(model(), xpert(a, b, c))] == [30, 1, 60]
 
 
 def test_the_spacing_of_a_pattern_and_limits_of_size(xpert, monkeypatch, tmp_path):
-    """Two rows for a pattern in one direction: the distance to it and the spacing in it; limits that DimXpert gives as two
-    sizes only; and what has none is named."""
+    """Two rows for a pattern in one direction: the distance to it and the spacing in it, which is as large as the distance here
+    and has no limits there; limits that DimXpert gives as two sizes only; and what has none is named. A spacing that no dimension
+    shows has the limits DimXpert gives."""
+    holes = pattern(*([round_face(x, z)] for x in (15, 65) for z in (-15, -30)))
     part = xpert(
-        Xpert("DistanceBetween7@Hole Pattern2(15)", "CompositeDistanceBetween", 15, 0.25, -0.25, pitch=(50, 0.05, -0.05)),
-        Xpert("DistanceBetween8@Hole Pattern2(15)", "CompositeDistanceBetween", 15, 0.25, -0.25, pitch=(20, 0, 0)),
+        Xpert("DistanceBetween7@Hole Pattern2(15)", "CompositeDistanceBetween", 15, 0.25, -0.25, pitch=(0.05, -0.05), Feature=holes, way=(1, 0, 0)),
+        Xpert("DistanceBetween8@Hole Pattern2(15)", "CompositeDistanceBetween", 15, 0.25, -0.25, pitch=(0, 0), Feature=holes, way=(0, 0, -1)),
         Xpert("Diameter1@Hole Pattern2(6.6)", "Diameter", 6.6, 0, 0, limits=(True, 6.7, 6.55)),
         Xpert("Diameter2@Boss1(30)", "Diameter", 30, 0, 0))
-    listed = td._dimxpert_annotations(part)
+    listed = td._dimxpert_annotations(model(), part)
     assert listed[0] == {"name": "DistanceBetween7@Hole Pattern2(15)", "kind": "DistanceBetween", "nominal": 15.0, "plus": 0.25, "minus": -0.25, "unit": "mm",
                          "spacing": {"nominal": 50.0, "plus": 0.05, "minus": -0.05}}
     monkeypatch.setattr(pmi, "annotations", lambda doc: [])
@@ -292,9 +331,30 @@ def test_the_spacing_of_a_pattern_and_limits_of_size(xpert, monkeypatch, tmp_pat
     out = pmi.write_list(SimpleNamespace(), part, listed, tmp_path / "c.csv", "")
     assert [[r.get(k) for k in ("feature", "type", "nominal", "lower", "upper")] for r in out["rows"]] == [
         ["Plane4 to Hole Pattern2", "Distance between", 15.0, 14.75, 15.25], ["Hole Pattern2", "Distance between, spacing in the direction of No. 1", 50.0, 49.95, 50.05],
-        ["Plane4 to Hole Pattern2", "Distance between", 15.0, 14.75, 15.25], ["Hole Pattern2", "Distance between, spacing in the direction of No. 3", 20.0, None, None],
+        ["Plane4 to Hole Pattern2", "Distance between", 15.0, 14.75, 15.25], ["Hole Pattern2", "Distance between, spacing in the direction of No. 3", 15.0, None, None],
         ["Hole Pattern2", "Diameter", 6.6, 6.55, 6.7], ["Boss1", "Diameter", 30.0, None, None]]
     assert out["without_limits"] == ["DistanceBetween8@Hole Pattern2(15)", "Diameter2@Boss1(30)"]
+
+
+def test_spacings_that_differ_and_openings_of_other_shapes(xpert, monkeypatch, tmp_path):
+    """Six holes on a circle of 30 have steps of 7.5 and 15 across; three in one line have none; the place of a slot is the middle
+    of its two ends, that of a countersunk hole its axis; and square openings, which have no axis, are named without a value."""
+    ring = pattern(*([round_face(40 + 15 * math.cos(math.radians(60 * i)), -25 + 15 * math.sin(math.radians(60 * i)))] for i in range(6)))
+    line = pattern(*([round_face(x, -25, "Cone"), round_face(x, -25)] for x in (15, 35, 55)))
+    flat = SimpleNamespace(GetSurface=lambda: SimpleNamespace(IsCylinder=lambda: False, IsCone=lambda: False))
+    slots = pattern(*([round_face(x, -25), flat, round_face(x + 8, -25), flat] for x in (50, 20)))
+    square = pattern(*([round_face(x, 0, axis=(1.0, 0.0, 0.0))] for x in (10, 20)))  # its rounded edges run in the direction asked for
+    rows = [Xpert(f"DistanceBetween{i}@Hole Pattern2(1)", "CompositeDistanceBetween", 1, 0.2, -0.2, pitch=(0.2, -0.2), Feature=f, way=way)
+            for i, (f, way) in enumerate([(ring, (1, 0, 0)), (ring, (0, 0, -1)), (line, (1, 0, 0)), (line, (0, 0, -1)), (slots, (1, 0, 0)), (square, (1, 0, 0))])]
+    part = xpert(*rows)
+    listed = td._dimxpert_annotations(model(), part)
+    assert [r["spacing"]["nominal"] if "spacing" in r else "-" for r in listed] == [[7.5, 15.0], 12.9904, 20.0, "-", 30.0, None]
+    monkeypatch.setattr(pmi, "annotations", lambda doc: [])
+    monkeypatch.setattr(pmi, "_frame", lambda a: {})
+    out = pmi.write_list(SimpleNamespace(), part, listed, tmp_path / "c.csv", "")
+    spaced = [(r.get("nominal"), r.get("lower"), r.get("upper"), r["type"][-1]) for r in out["rows"] if "spacing" in r["type"]]
+    assert spaced == [(7.5, 7.3, 7.7, "1"), (15.0, 14.8, 15.2, "1"), (12.9904, 12.7904, 13.1904, "4"), (20.0, 19.8, 20.2, "6"), (30.0, 29.8, 30.2, "9"), (None, None, None, "1")]
+    assert out["without_values"] == [rows[-1].Name] and "without_limits" not in out
 
 
 def test_the_origin_of_a_location(monkeypatch):
@@ -310,21 +370,203 @@ def test_the_origin_of_a_location(monkeypatch):
 
 
 def test_the_tolerance_of_an_angle_and_of_a_pattern(xpert, monkeypatch):
-    """Set in degrees, or on the distance to a pattern, which leaves the spacing within the pattern as it is and says so."""
-    def carried(a, scale):  # DimXpert takes over what the model dimension has
-        a.dims[0].Tolerance = SimpleNamespace(Type=0, GetMinValue=lambda: 0.0, GetMaxValue=lambda: 0.0, SetValues=lambda low, high: setattr(a, "tolerance", (True, high * scale, low * scale)) or True)
-
-    sink = Xpert("CounterSinkAngle1@CSK Hole1(82)", "CounterSinkAngle", math.radians(82), 0.01, -0.01, [shown(math.radians(82))])
-    row = Xpert("DistanceBetween7@Hole Pattern2(15)", "CompositeDistanceBetween", 15, 0.254, -0.254, [shown(0.015, 0)], pitch=(50, 0.254, -0.254))
-    carried(sink, 1.0)
-    carried(row, 1000)
-    part = xpert(sink, row)
+    """Set in degrees, or on the distance to a pattern, which SolidWorks shows on the spacing within the pattern too."""
+    sink = carries(Xpert("CounterSinkAngle1@CSK Hole1(82)", "CounterSinkAngle", math.radians(82), 0.01, -0.01, [shown(0.006, 0)]), 1.0)
+    row = carries(Xpert("DistanceBetween7@Hole Pattern2(15)", "CompositeDistanceBetween", 15, 0.254, -0.254, [shown(0.015, 0), shown(0.05, 0)], pitch=(0.254, -0.254),
+                        Feature=pattern([round_face(15, 0)], [round_face(65, 0)]), way=(1, 0, 0)))
+    part, doc = xpert(sink, row), model(sink, row)
     monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
-    doc = SimpleNamespace(ForceRebuild3=lambda top: True)
     out = td._dimxpert_set_tolerances(doc, {sink.Name: {"plus": 2, "minus": 0}})
     assert [(a["plus"], a["minus"]) for a in out["annotations"]] == [(2.0, 0.0), (0.254, -0.254)] and "note" not in out
     out = td._dimxpert_set_tolerances(doc, {row.Name: {"plus": 0.1}})
-    assert (out["annotations"][1]["plus"], out["annotations"][1]["spacing"]["plus"]) == (0.1, 0.254) and "spacing within the pattern keeps its own" in out["note"]
+    assert out["annotations"][1]["spacing"] == {"nominal": 50.0, "plus": 0.1, "minus": -0.1} and out["annotations"][1]["plus"] == 0.1 and "has the same tolerance now" in out["note"]
+
+
+def test_the_limits_of_a_spacing(xpert):
+    """A tolerance made symmetric keeps the lower limit of the one before, which is not on the sheet; DimXpert has the location right. The
+    model is gone through once for all patterns."""
+    rows = [carries(Xpert(f"DistanceBetween{i}@Hole Pattern{i}(15)", "CompositeDistanceBetween", 15, 0.4, -0.3, [shown(0.015, 0), shown(0.05, 0)], pitch=(0.2, -0.2),
+                          Feature=pattern([round_face(15, 0)], [round_face(65, 0)]), way=(1, 0, 0))) for i in (4, 5)]
+    doc, looks = model(*rows), []
+    found, doc.Extension.GetAnnotations = doc.Extension.GetAnnotations(), lambda: looks.append(1) or found
+    rows[0].dims[0].Tolerance.Type = 4
+    assert [(r["spacing"]["plus"], r["spacing"]["minus"]) for r in td._dimxpert_annotations(doc, xpert(*rows))] == [(0.4, -0.4), (0.4, -0.3)] and len(looks) == 1
+
+
+def test_a_change_that_waits_for_a_rebuild(xpert, monkeypatch):
+    """A dimension that got a tolerance outside this tool is taken over with the next rebuild: no reason to refuse another one."""
+    bore, wall = (carries(Xpert(n, "Diameter", v, 0.127, -0.127, [shown(v / 1000, 0)])) for n, v in (("Diameter1@Hole1(6)", 6), ("Diameter2@Boss1(20)", 20)))
+    part, doc = xpert(bore, wall), model(bore, wall)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    doc.ForceRebuild3 = lambda top: setattr(wall, "tolerance", (True, 0.02, 0.0))
+    rows = td._dimxpert_set_tolerances(doc, {bore.Name: {"plus": 0.05}})["annotations"]
+    assert [(r["plus"], r["minus"]) for r in rows] == [(0.05, -0.05), (0.02, 0.0)]
+
+
+@pytest.mark.parametrize("now, given", [((0.028, 0.007), {"upper": 0.03, "lower": 0.007}), ((-0.02, -0.041), {"upper": -0.02, "lower": -0.05})], ids=["G7", "f7"])
+def test_limits_on_one_side_of_the_size(xpert, monkeypatch, now, given):
+    """G7 and f7 on 20: plus and minus cannot say them, and moved the lower limit to the other side without a word."""
+    bore = carries(Xpert("Diameter1@Boss1(20)", "Diameter", 20, *now, [shown(0.02, 0)]))
+    part, doc = xpert(bore), model(bore)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    for spec in ({"plus": 0.03, "minus": 0.007}, {"plus": 0.03}):
+        with pytest.raises(SwError, match="both limits on one side.* as upper and lower"):
+            td._dimxpert_set_tolerances(doc, {bore.Name: spec})
+    row = td._dimxpert_set_tolerances(doc, {bore.Name: given})["annotations"][0]
+    assert (row["plus"], row["minus"]) == (given["upper"], given["lower"]) and bore.tolerance[1:] == pytest.approx((given["upper"], given["lower"]))
+
+
+def test_repeats_of_a_location_are_in_the_list(xpert, monkeypatch, tmp_path):
+    """The dimensions that repeat a location or show the spacing are not placed one by one, nor is the radius of a slot, which has no
+    name; one of another scheme is."""
+    row = Xpert("DistanceBetween4@Hole Pattern1(15)", "CompositeDistanceBetween", 15, 0.2, -0.2, [shown(0.015, 0)], pitch=(0.2, -0.2),
+                Feature=pattern([round_face(15, 0)], [round_face(65, 0)]), way=(1, 0, 0))
+    row.GetName = lambda: "TXD5"
+    on_model = [SimpleNamespace(GetName=lambda n=n: n, **({"GetDimXpertName": lambda of=of: of, "IsDimXpert": lambda n=n: n[0] == "T"} if of is not None else {})) for n, of in (
+        ("TXD5", row.Name), ("TXD6", row.Name), ("TXD8", row.Name), ("TXD9", "Diameter1@Boss1(30)"), ("TXD10", ""), ("RD1", ""), ("DetailItem1", None))]
+    part = xpert(row)
+    monkeypatch.setattr(pmi, "annotations", lambda doc: on_model)
+    monkeypatch.setattr(pmi, "_frame", lambda a: {})
+    assert pmi.write_list(None, part, [{"name": row.Name, "kind": "DistanceBetween", "nominal": 15.0, "unit": "mm"}], tmp_path / "c.csv", "")["not_listed"] == ["TXD9", "RD1", "DetailItem1"]
+
+
+class InText(callout.Size):
+    """A size in the text of a hole, whose tolerance DimXpert takes over for the annotation it belongs to (lengths in metres)."""
+
+    error = SwError
+
+    def __init__(self, size, value, what, angle=False, takes=99):
+        self.size, self.value, self.what, self.angle, self.kind, self.scale, self.takes = size, value, what, angle, 4, 1 if angle else 1000, takes
+
+    def tolerance(self): return self.kind, self.size.tolerance[2] / self.scale, self.size.tolerance[1] / self.scale, "", ""
+
+    def set_tolerance(self, kind, limits, fits):
+        self.takes -= 1
+        if self.takes < 0:
+            raise self.error("SolidWorks refused to set ICalloutVariable.ToleranceType (0x80010105).")
+        self.kind, self.size.tolerance = kind, (True, limits[1] * self.scale, limits[0] * self.scale)
+
+
+@pytest.fixture
+def countersink(xpert, monkeypatch):
+    """The sizes of a countersink as SolidWorks 2026 has them: one dimension with the tolerance of the angle, which it names, in
+    radians though it is a length; and in the text the bore, the head and the angle. The bore is as deep as it is wide here."""
+    angle, head, depth, bore = sizes = [Xpert(name, kind, nominal, t, -t, [shown(0.006, 0)]) for name, kind, nominal, t in (
+        ("CounterSinkAngle1@CounterSink1(82°)", "CounterSinkAngle", math.radians(82), math.radians(1)),
+        ("CounterSinkDiameter1@CounterSink1(12)", "CounterSinkDiameter", 12.0, 0.127), ("Depth1@CounterSink1(6)", "Depth", 6.0, 0.127), ("Diameter1@CounterSink1(6)", "Diameter", 6.0, 0.127))]
+    head.GetDisplayEntity = depth.GetDisplayEntity = bore.GetDisplayEntity = lambda: angle
+    in_text = InText(angle, math.radians(82), 6, angle=True)
+
+    class Tolerance:  # that of the one dimension
+        Type = 4
+
+        def GetMinValue(self): return in_text.tolerance()[1]
+        def GetMaxValue(self): return in_text.tolerance()[2]
+        def SetValues(self, low, high): return in_text.set_tolerance(self.Type, (low, high), None) or True
+
+    angle.dims[0].Tolerance = Tolerance()
+    text = [InText(bore, 0.006, 1), InText(depth, 0.006, 2), InText(head, 0.012 + 1e-17, 5), in_text]
+    monkeypatch.setattr(callout, "sizes", lambda dd: text)
+    part = xpert(*sizes)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    return sizes, text
+
+
+@pytest.mark.parametrize("error", [SwError, OSError])
+def test_a_tolerance_on_each_of_the_sizes_that_share_a_text(countersink, error):
+    (angle, head, depth, bore), text = countersink
+    doc = SimpleNamespace(ForceRebuild3=lambda top: True)
+    out = td._dimxpert_set_tolerances(doc, {bore.Name: {"plus": 0.1, "minus": 0}, angle.Name: {"plus": 2, "minus": 0.5}, depth.Name: {"plus": 0.4}, head.Name: {"plus": 0.3, "minus": 0.2}})
+    assert [(a["plus"], a["minus"]) for a in out["annotations"]] == [(2, -0.5), (0.3, -0.2), (0.4, -0.4), (0.1, 0)]
+    was = [a.tolerance for a in (angle, head, depth, bore)]
+    text[2].takes, text[2].error = 0, error  # one that is refused is named, and the others go back
+    with pytest.raises(SwError, match=r"refused to set.* CounterSinkDiameter1@CounterSink1\(12\) could not be put back"):
+        td._dimxpert_set_tolerances(doc, {bore.Name: {"plus": 1}, angle.Name: {"plus": 1}, head.Name: {"plus": 1}})
+    assert [a.tolerance for a in (angle, head, depth, bore)] == [(True, pytest.approx(w[1]), pytest.approx(w[2])) for w in was]
+    del text[0]
+    with pytest.raises(SwError, match="CounterSinkDiameter9 has no dimension in the model"):
+        head.Name, head.nominal = "CounterSinkDiameter9", 13.0
+        td._dimxpert_set_tolerances(doc, {head.Name: {"plus": 1}})
+
+
+def test_sizes_of_one_value_in_a_text(countersink):
+    """A countersink 12 wide in a hole 12 deep: SolidWorks lists the bore, the depth, the head and the angle. Each takes its own."""
+    (angle, head, depth, bore), text = countersink
+    depth.nominal, text[1].value = 12.0, 0.012
+    doc = SimpleNamespace(ForceRebuild3=lambda top: True)
+    td._dimxpert_set_tolerances(doc, {head.Name: {"plus": 0.3, "minus": 0}})
+    td._dimxpert_set_tolerances(doc, {depth.Name: {"plus": 0.5}})
+    assert head.tolerance[1:] == pytest.approx((0.3, 0)) and depth.tolerance[1:] == pytest.approx((0.5, -0.5)) and bore.tolerance[1:] == (0.127, -0.127)
+    text[1].what = text[2].what = 99  # numbers this server does not know: no size that was not asked for changes
+    with pytest.raises(SwError, match=r"SolidWorks changed CounterSinkDiameter1@CounterSink1\(12\) with Depth1"):
+        td._dimxpert_set_tolerances(doc, {depth.Name: {"plus": 0.5}})
+    assert head.tolerance[1:] == pytest.approx((0.3, 0))
+
+
+def test_a_chamfer_with_two_equal_lengths(xpert, monkeypatch):
+    """2 x 2: the dimension is that of the first, so the second is the other size in the text."""
+    first, second = (Xpert(f"ChamferDepth{i}@Chamfer1(2)", "ChamferDimension", 2.0, 0.5, -0.5, [shown(0.0, 0)], ChamferType=2) for i in (3, 4))
+    second.GetDisplayEntity = lambda: carries(first)
+    monkeypatch.setattr(callout, "sizes", lambda dd: [InText(first, 0.002, 15), InText(second, 0.002, 16)])
+    part = xpert(first, second)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    rows = td._dimxpert_set_tolerances(model(), {second.Name: {"plus": 0.1}, first.Name: {"plus": 0.2, "minus": 0}})["annotations"]
+    assert [(r["plus"], r["minus"]) for r in rows] == [(0.2, 0), (0.1, -0.1)]
+
+
+def test_the_depth_of_a_counterbored_hole(xpert, monkeypatch):
+    """As in SolidWorks 2026: DimXpert gives the hole under a counterbore the tolerance of the counterbore's depth, while the text and
+    the drawing have its own. Holes of two depths in one pattern have the depth 0 there, which is no size to inspect."""
+    head = Xpert("CounterBore1@CounterBore1(10)", "CounterBore", 10.0, 0.127, -0.127, [shown(0.01, 0)])
+    sunk, deep = (Xpert(f"Depth{i}@CounterBore1({v})", "Depth", v, 0.127, -0.127, [shown(0.01, 0)]) for i, v in ((3, 4.0), (4, 10.0)))
+    sunk.GetDisplayEntity = deep.GetDisplayEntity = lambda: head
+    own = SimpleNamespace(tolerance=(True, 0.127, -0.127))
+    deep.GetPlusAndMinusTolerance = lambda *_: sunk.tolerance
+    carries(head)
+    text = [InText(own, 0.010, 2), InText(head, 0.010, 4), InText(sunk, 0.004, 3)]
+    monkeypatch.setattr(callout, "sizes", lambda dd: text)
+    part = xpert(head, sunk, deep)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    td._dimxpert_set_tolerances(model(), {sunk.Name: {"plus": 0.07, "minus": 0.03}})
+    rows = td._dimxpert_set_tolerances(model(), {deep.Name: {"plus": 0.5, "minus": 0}})["annotations"]
+    assert [(r["plus"], r["minus"]) for r in rows] == [(0.127, -0.127), (0.07, -0.03), (0.5, 0)] and own.tolerance[1:] == pytest.approx((0.5, 0))
+    text[0].kind = 4  # made symmetric: its lower limit is what was there before
+    assert [(r["plus"], r["minus"]) for r in td._dimxpert_annotations(model(), part)][2] == (0.5, -0.5)
+    deep.nominal = 0.0
+    row = td._dimxpert_annotations(model(), part)[2]
+    assert row["nominal"] is None and "plus" not in row and "not of one depth" in row["note"]
+    assert pmi.characteristics([row], {}) == [[1, "CounterBore1", "Depth", None, None, None, None, "mm", None, None]]
+    with pytest.raises(SwError, match="has no dimension in the model"):
+        td._dimxpert_set_tolerances(model(), {deep.Name: {"plus": 0.5}})
+
+
+def test_the_width_of_a_slot(xpert, monkeypatch):
+    """15 x 25 in one text, the width first; as large as each other too. The text of a blind slot with round ends is only R: 'Bad variable type.'"""
+    length, width = (Xpert(f"{kind}1@Slot1(25)", kind, 25.0, 0.127, -0.127, [shown(0.0, 0)]) for kind in ("Length", "Width"))
+    width.GetDisplayEntity = lambda: carries(length)
+    monkeypatch.setattr(callout, "sizes", lambda dd: [InText(length, 0.025, 8), InText(width, 0.025, 9)])
+    part = xpert(length, width)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    rows = td._dimxpert_set_tolerances(model(), {width.Name: {"plus": 0.1}})["annotations"]
+    assert [r["plus"] for r in rows] == [0.127, 0.1]
+
+    def fails(dd):
+        raise pywintypes.com_error(-2147352568, "Bad variable type.", None, None)
+
+    monkeypatch.setattr(callout, "sizes", fails)
+    with pytest.raises(SwError, match=r"Width1@Slot1\(25\) has no dimension in the model"):
+        td._dimxpert_set_tolerances(model(), {width.Name: {"plus": 0.1}})
+
+
+@pytest.mark.parametrize("text, unit, listed", [("0.508", 1.0, 0.508), ("0.020", 25.4, 0.508), ("0,5", 1.0, 0.5), ("<MOD-DIAM>0.1", 1.0, 0.0)])
+def test_the_profile_of_a_pocket(xpert, monkeypatch, text, unit, listed):
+    """DimXpert has 0 for it, while its frame, which goes on the drawing, has 0.508."""
+    frame = SimpleNamespace(GetType=lambda: 6, GetSpecificAnnotation=lambda: SimpleNamespace(GetFrameValues=lambda i: (text, "", "A", "B", "C")))
+    pocket = SimpleNamespace(Name="Surface Profile1@Pocket1", Type=207, Tolerance=0.0, GetDisplayEntity=lambda: frame)
+    xpert()
+    monkeypatch.setattr(td.SW, "try_cast", lambda obj, iface: obj if iface in ("IAnnotation", "IDimXpertTolerance") else None)
+    monkeypatch.setattr(td, "_length_unit", lambda doc: (unit, ""))
+    assert td._dimxpert_annotations(model(), SimpleNamespace(GetAnnotations=lambda: [pocket]))[0]["tolerance"] == listed
 
 
 class XpertFrame:
@@ -418,7 +660,7 @@ def test_a_scheme_is_deleted_only_for_one_that_can_be_made(monkeypatch):
         "PartType_Prismatic", "ToleranceType_Geometric", "PatternType_Linear")}))
     monkeypatch.setattr(td.g, "resolve", lambda doc, name: refs[name])
     monkeypatch.setattr(td, "_dimxpert_part", lambda doc, create=True: part)
-    monkeypatch.setattr(td, "_dimxpert_annotations", lambda part: list(part.GetAnnotations()))
+    monkeypatch.setattr(td, "_dimxpert_annotations", lambda doc, part: list(part.GetAnnotations()))
 
     @contextlib.contextmanager
     def options(doc, values):

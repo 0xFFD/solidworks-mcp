@@ -14,6 +14,8 @@ from live import Session, needs_solidworks, run
 from test_integration_doc import _revision_rows, block, close_all, raw
 from test_integration_gdt import DATUMS, HOLES, plate
 
+from solidworks_mcp import pmi
+
 pytestmark = pytest.mark.integration
 needs_solidworks()
 
@@ -305,6 +307,44 @@ def test_tolerances_and_the_files_that_go_out(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_an_assembly_in_edrawings_has_none_of_the_tolerances_of_its_parts(tmp_path: Path):
+    """The export says so. A release that issues the .eprt of p with it says it only of the standard part and of the one that is kept
+    inside the assembly, which have no release. Of p the second datum is hidden, and so not in its .eprt."""
+    def hide(sw, state):
+        next(a for a in pmi.annotations(sw.active()) if pmi.label(a).startswith("datum C")).Visible = state
+
+    async def body(c: Session):
+        try:
+            for name in ("p", "iso_pin", "shim"):
+                await block(c, 10, 10, 5)
+                await c.call("add_datum", face="face@5,5,-5", label="A")
+                if name == "p":
+                    await c.call("add_datum", face="face@10,2,-5", label="C")
+                    assert (await c.call("export", path="p.eprt")).items() >= {"pmi": "present"}.items()
+                    raw(lambda sw: hide(sw, sw.C.swAnnotationHidden))
+                    out = await c.call("export", path="p.eprt")
+                    assert out["pmi"] == "present" and "so not in this file: datum C (" in out["pmi_note"], out
+                await c.call("save_document", path=f"{name}.sldprt")
+                await c.call("close_document")
+            await assembly(c, "top.sldasm", ("p.sldprt", [0, 0, 0]), ("iso_pin.sldprt", [40, 0, 0]), ("shim.sldprt", [80, 0, 0]))
+            raw(lambda sw: next(x for x in sw.cast_all(sw.assembly(sw.active()).GetComponents(True), "IComponent2") if x.Name2.startswith("shim")).MakeVirtual2(True))
+            out = await c.call("export", path="top.easm")
+            told = "annotations of copy of shim^top.sldprt (1), iso_pin.sldprt (1), p.sldprt (2) are not in this file"
+            assert told in out["pmi_parts"].lower() and not {"pmi", "pmi_note"} & set(out), out
+            await c.call("add_datum", face="face@p-1/5,5,-5", label="B")
+            out = await c.call("export", path="top.easm")
+            assert out["pmi"] == "present" and "pmi_note" not in out and told in out["pmi_parts"].lower(), out
+            await c.call("save_document")
+            done = await c.call("release", revision="A", description="x", approved_by="QA", exports=["eprt"], components="release", component_revisions={"p": "A"}, standard_parts=["iso*"])
+            told = [w.lower() for w in done["warnings"] if "not in this file" in w]
+            assert len(told) == 2 and "p_a.eprt: hidden in the model" in "".join(told) and "annotations of copy of shim^top.sldprt (1), iso_pin.sldprt (1) are not" in "".join(told), done
+            assert pmi.in_edrawings(tmp_path / "releases" / "p" / "A" / "p_A.eprt") and (Path(done["folder"]) / "top_A.easm").exists(), done
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
 def test_a_drawing_that_shows_no_tolerances(tmp_path: Path):
     """The STEP file of a release has no tolerances. That is no loss when the drawing that goes out with it shows them, and is told when it does not."""
 
@@ -477,6 +517,56 @@ def test_a_new_revision_of_an_import(tmp_path: Path):
         assert raw(link) is True
     finally:
         raw(lambda sw: link(sw, was))
+
+
+def test_an_outline_with_a_fillet_over_the_edge_of_a_new_revision(tmp_path: Path):
+    """A plate that gets shorter, 120, 100, 82 and 79 long. On it are a boss from x = 40 to 80 with a fillet of 3 round its foot and a pocket
+    from 88 to 105 with a chamfer round its mouth. SolidWorks loses all roundings with every new file. What then stands beyond the end
+    of the plate is told, although no corner of the sketch was on the face. So is a D-shaped boss whose round side ends at 81, but not a
+    round one that ends at 78 and had a fillet to 81."""
+    key = lambda sw: sw.C.swMultiCAD_Enable3DInterconnect
+
+    async def body(c: Session):
+        for length in (120, 100, 82, 79):
+            await block(c, length, 80, 20)
+            await c.call("export", path=f"{length}.step", step_ap="214")
+            await c.call("close_document")
+        shutil.copyfile(tmp_path / "120.step", tmp_path / "motor.step")
+        await c.call("import_file", path="motor.step", save_as="motor.sldprt")
+        try:
+            for x0, x1, how, rounding, size in ((40, 80, {"depth": 4}, "fillet", {"radius": 3}), (88, 105, {"depth": 5, "cut": True}, "chamfer", {"distance": 1})):
+                await c.call("start_sketch", on="face@5,20,-5")
+                await c.call("sketch", coords="model", entities=[{"type": "rectangle", "corner1": [x0, 20, -30], "corner2": [x1, 20, -50]}])
+                await c.call("finish_sketch")
+                await c.call("extrude", **how)
+                await c.call(rounding, edges=[f"edge@{(x0 + x1) / 2},20,-30", f"edge@{(x0 + x1) / 2},20,-50", f"edge@{x0},20,-40", f"edge@{x1},20,-40"], **size)
+            for entities in ([{"type": "arc", "center": [70, 20, -66], "start": [70, 20, -55], "end": [70, 20, -77]}, {"type": "line", "from": [70, 20, -77], "to": [70, 20, -55]}],
+                             [{"type": "circle", "center": [68, 20, -15], "radius": 10}]):
+                await c.call("start_sketch", on="face@5,20,-5")
+                await c.call("sketch", coords="model", entities=entities)
+                await c.call("finish_sketch")
+                await c.call("extrude", depth=4)
+            await c.call("fillet", edges=["edge@78,20,-15"], radius=3)
+            await c.call("save_document")
+            name = next(f["name"] for f in (await c.call("list_features"))["features"] if f["type"] == "MBimport")
+            beyond = "reaches beyond the edge of its new face"
+            for length, boss, pocket in ((100, None, beyond), (82, None, "error: CutNotIntersectModel"), (79, beyond, "error: CutNotIntersectModel")):
+                shutil.copyfile(tmp_path / f"{length}.step", tmp_path / "motor.step")
+                out = await c.call("import_file", path="motor.step", replace=name, keep_broken=True)
+                assert out["reattached"] == [*([] if boss else ["Boss-Extrude1", "Boss-Extrude2"]), "Boss-Extrude3"] and "was not checked" not in out["note"], (length, out)
+                assert (f"Boss-Extrude2 ({beyond})" in out["broken"]) is bool(boss), (length, out)
+                assert [f"Boss-Extrude1 ({boss})" in out["broken"], f"Cut-Extrude1 ({pocket})" in out["broken"]] == [bool(boss), True], (length, out)
+                await c.call("close_document", save=False)
+                await c.call("open_document", path="motor.sldprt")
+        finally:
+            close_all(tmp_path)
+
+    was = raw(lambda sw: sw.app.GetUserPreferenceToggle(key(sw)))
+    try:
+        raw(lambda sw: sw.app.SetUserPreferenceToggle(key(sw), True))
+        run(tmp_path, body)
+    finally:
+        raw(lambda sw: sw.app.SetUserPreferenceToggle(key(sw), was))
 
 
 def test_a_datum_on_a_face_that_the_new_file_does_not_have(tmp_path: Path):
