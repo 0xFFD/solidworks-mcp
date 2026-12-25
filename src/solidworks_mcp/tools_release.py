@@ -187,7 +187,8 @@ def release(
         safe = re.sub(r"[^\w.-]+", "_", part_no)
         folder = root / safe / rev
         folder.mkdir(parents=True, exist_ok=True)
-        issued = []
+        issued: list[Path] = []
+        warnings: list[str] = []
         for kind in exports:
             if kind == "flat_dxf":
                 from .tools_sheetmetal import flat_pattern
@@ -205,7 +206,10 @@ def release(
                 raise SwError(f"A {kind} export needs a drawing; give drawing=.")
             activate(src)
             target = folder / f"{safe}_{rev}.{kind}"
-            export(path=str(target), step_ap=step_ap) if kind == "step" else export(path=str(target))
+            got = export(path=str(target), step_ap=step_ap) if kind == "step" else export(path=str(target))
+            got = json.loads(got) if isinstance(got, str) else got
+            if got.get("warning"):
+                warnings.append(f"{target.name}: {got['warning']}")
             issued.append(target)
         # a snapshot of the saved native files, so the release stays as issued when work goes on in the originals
         natives = []
@@ -230,4 +234,6 @@ def release(
         w.writerows(records)
     out.update(folder=str(folder), files=[{"file": Path(r["file"]).name, "sha256": r["sha256"]} for r in records],
                log=str(log), history=released + [rev])
+    if warnings:
+        out["warnings"] = warnings
     return out

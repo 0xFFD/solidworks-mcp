@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Export-control markings follow the data: a drawing without its own marking takes its model's; a PDF, DXF or DWG of
+  a marked drawing whose sheets do not show the marking text is flagged (refused under `--require-marking`); an
+  assembly export names the components marked differently from the assembly (an ITAR part in an EAR99 assembly,
+  unmarked parts); and `release` reports these export warnings.
 - `create_drawing` without a scale picks the largest standard scale (ISO 5455) at which the standard views, with
   room for dimensions and half the area to spare (sections, tables, notes), fit inside the border and
   clear of the title block, and lays them out (SolidWorks' own choice is often a size or two small: a 300 mm part on

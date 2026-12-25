@@ -99,9 +99,62 @@ def load_failure(path: Path) -> str:
     return f"Could not load {path}."
 
 
+def _drawing_models(doc) -> list:
+    """The models shown in a drawing's views, once each."""
+    seen, out = set(), []
+    for sheet_views in SW.drawing(doc).GetViews() or []:
+        for v in SW.cast_all(list(sheet_views)[1:], "IView"):  # the first of each sheet is the sheet itself
+            m = v.ReferencedDocument
+            if m is not None:
+                m = SW.cast(m, "IModelDoc2")
+                key = m.GetPathName() or m.GetTitle()
+                if key not in seen:
+                    seen.add(key)
+                    out.append(m)
+    return out
+
+
+def effective_marking(doc) -> str:
+    """The document's marking; a drawing without its own takes the marking of the model it shows."""
+    mark = marking(doc)
+    if not mark and doc_kind(doc) == "drawing":
+        mark = next((m for m in (marking(d) for d in _drawing_models(doc)) if m), "")
+    return mark
+
+
+def _sheets_without(doc, mark: str) -> list[str]:
+    """Drawing sheets on which no note (title block fields included) shows the marking text."""
+    drw = SW.drawing(doc)
+    names = list(drw.GetSheetNames() or [])
+    missing = []
+    for i, sheet_views in enumerate(drw.GetViews() or []):
+        shown = False
+        for v in SW.cast_all(list(sheet_views), "IView"):
+            n = v.GetFirstNote()
+            while n is not None and not shown:
+                n = SW.cast(n, "INote")
+                shown = mark.lower() in (n.GetText() or "").lower()
+                n = n.GetNext()
+            if shown:
+                break
+        if not shown:
+            missing.append(names[i] if i < len(names) else f"sheet {i + 1}")
+    return missing
+
+
+def _component_markings(doc) -> dict[str, str]:
+    """Marking of each part and sub-assembly file in an assembly ('' when unmarked; skipped when not loaded)."""
+    out: dict[str, str] = {}
+    for c in SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2"):
+        m = c.GetModelDoc2()
+        if m is not None and c.GetPathName() not in out:
+            out[c.GetPathName()] = marking(SW.cast(m, "IModelDoc2"))
+    return out
+
+
 def checked_marking(doc) -> str:
     """The document's export-control marking; raises when the server requires one and it is missing."""
-    mark = marking(doc)
+    mark = effective_marking(doc)
     if app().settings.require_marking and not mark:
         raise SwError(
             f"Export blocked: the document has no '{app().settings.marking_property}' custom property, and the server requires an "
@@ -318,7 +371,26 @@ def export(
         raise SwError(f"Unsupported export format '{sfx}'. Supported: {', '.join(sorted(EXPORTS))}.")
     if kind not in EXPORTS[sfx]:
         raise SwError(f"A {kind} cannot be exported to {sfx}.")
-    mark = marking(doc) if sfx in (".png", ".jpg", ".tif") else checked_marking(doc)
+    mark = effective_marking(doc) if sfx in (".png", ".jpg", ".tif") else checked_marking(doc)
+    warnings = []
+    if mark and kind == "drawing" and sfx in (".pdf", ".dxf", ".dwg"):
+        bare = _sheets_without(doc, mark)
+        if not all_sheets and sfx == ".pdf":
+            bare = [b for b in bare if b == SW.cast(SW.drawing(doc).GetCurrentSheet(), "ISheet").GetName()]
+        if bare:
+            # a drawing's $PRP reads its own properties; $PRPSHEET reads the model's, where an inherited marking lives
+            link = "$PRP" if marking(doc) else "$PRPSHEET"
+            msg = (f"The marking '{mark}' is not shown on {', '.join(bare)}; put it on the sheet (add_note, or a title block "
+                   f"field linked to {link}:\"{app().settings.marking_property}\") so the drawing carries it.")
+            if app().settings.require_marking:
+                raise SwError(f"Export blocked: {msg}")
+            warnings.append(msg)
+    if kind == "assembly":
+        other = {Path(f).name: m for f, m in _component_markings(doc).items() if m != mark}
+        if other:
+            warnings.append("Components marked differently from the assembly"
+                            f"{f' ({mark})' if mark else ''}: " + ", ".join(f"{n}: {m or 'unmarked'}" for n, m in sorted(other.items()))
+                            + "; the export holds all of them, so check the marking covers each.")
     sw, C = SW.app, SW.C
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
@@ -344,6 +416,8 @@ def export(
     out = {"file": str(p), "bytes": p.stat().st_size, **out}
     if mark:
         out["marking"] = mark
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
 
 

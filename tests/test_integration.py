@@ -2356,6 +2356,47 @@ def test_oversized_fillet_warned(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_marking_on_drawings_and_assemblies(tmp_path: Path):
+    """Strict marking: a drawing takes its model's marking but must show it on the sheet before a PDF goes out, and an
+    assembly export names the components marked differently from the assembly."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Front")
+        await c.call("sketch", entities=[{"type": "circle", "center": [0, 0], "diameter": 30}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=10)
+        await c.call("custom_properties", set={"ExportControl": "ITAR - USML CAT XI"})
+        await c.call("save_document", path="seeker_ring.sldprt")
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Front")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [20, 20]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=5)
+        await c.call("save_document", path="shim.sldprt")
+        await c.call("close_document")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="seeker_ring.sldprt", fix=True)
+            await c.call("insert_component", path="shim.sldprt", position=[50, 0, 0])
+            await c.call("custom_properties", set={"ExportControl": "EAR99"})
+            step = await c.call("export", path="seeker.step", step_ap="214")
+            assert step["solids"] == 2
+            assert "seeker_ring.SLDPRT: ITAR - USML CAT XI" in step["warning"] and "shim.SLDPRT: unmarked" in step["warning"]
+            await c.call("close_document")
+            await c.call("activate_document", name="seeker_ring.SLDPRT")
+            await c.call("create_drawing", sheet="A3", isometric=False)
+            err = await c.fails("export", path="seeker_ring.pdf")  # marked through its model, but not on the sheet
+            assert "Export blocked" in err and "not shown on Sheet1" in err and "$PRPSHEET" in err
+            await c.call("add_note", text="ITAR - USML CAT XI", position=[30, 30])
+            pdf = await c.call("export", path="seeker_ring.pdf")
+            assert pdf["marking"] == "ITAR - USML CAT XI" and "warning" not in pdf
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body, "--require-marking")
+
+
 def test_model_views_on_a_drawing(tmp_path: Path):
     """Issue #1: create_drawing adds the isometric view, add_view makes every standard view, and a model that is
     open can be named by its title wherever its file is."""
