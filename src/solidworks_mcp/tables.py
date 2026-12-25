@@ -660,6 +660,15 @@ def replace_file(path: Path, data: bytes) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def check_replaceable(path: Path) -> None:
+    """Says that a file is locked or read-only before work is done whose result could not be written."""
+    try:
+        path.open("r+b").close()
+    except OSError as e:
+        raise SwError(f"{path} could not be written ({e.strerror}): it is read-only or open in another program (Excel keeps its files to itself). "
+                      "Close it there or give another name.") from None
+
+
 def csv_bytes(rows: list[list[Any]], encoding: str = "utf-8") -> bytes:
     text = io.StringIO(newline="")
     csv.writer(text).writerows(rows)

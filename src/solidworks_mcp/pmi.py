@@ -1,0 +1,193 @@
+"""Datums, tolerances and finishes on the model itself (PMI): whether an exported file still has them, and the list of
+characteristics an inspection starts from (AS9102 Form 3)."""
+
+from __future__ import annotations
+
+import contextlib
+import re
+import zipfile
+import zlib
+from pathlib import Path
+from typing import Any
+
+import pywintypes
+
+from .com import SW, doc_kind
+from .errors import SwError
+from .tables import csv_bytes, replace_file, xlsx_bytes
+
+HEADER = ["No.", "feature", "type", "datum references", "nominal", "lower", "upper", "unit", "result", "gauge"]
+_STEP_PMI = re.compile(r"\b(?:GEOMETRIC_TOLERANCE|DIMENSIONAL_SIZE|DIMENSIONAL_LOCATION|DATUM_FEATURE|DRAUGHTING_CALLOUT|\w*ANNOTATION_OCCURRENCE)\b")
+_HEAD, _MOST = 4000, 50_000_000  # where in an entry its data starts at the latest, and how much of it is unpacked
+
+
+def in_step(text: str) -> bool:
+    """Whether a STEP file holds tolerances or datums, as data or as drawn annotations."""
+    return _STEP_PMI.search(text) is not None
+
+
+def in_edrawings(path: Path) -> bool | None:
+    """Whether annotations of the model are in an eDrawings file (.eprt, .easm). None when it could not be looked at: the
+    format is not documented. It is a zip archive whose entry eModel holds a zlib stream, and in there every annotation of
+    a model has an annotdimcategory, which is 3 for datums and tolerances and 2 for the dimensions of a feature."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            models = [z.read(i) for i in z.infolist() if "emodel" in i.filename.lower() and i.file_size < _MOST]
+    except (OSError, zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error):
+        return None
+    read = False
+    for data in models:
+        for at in range(min(len(data), _HEAD)):
+            if data[at] != 0x78:  # how a zlib stream begins
+                continue
+            try:
+                text = zlib.decompressobj().decompress(data[at:], _MOST)
+            except zlib.error:
+                continue
+            if len(text) > 1000:  # a few bytes can pass for a stream by chance
+                read = True
+                if re.search(rb"annotdimcategory=(?:\d*:)*3\b", text):
+                    return True
+    return False if read else None
+
+
+def annotations(doc: Any) -> list[Any]:
+    """The annotations of a part or assembly that say more than its shape: datums, tolerances, finishes, weld symbols, and
+    dimensions that are not those of a sketch or feature (which are named D1, D2, ...)."""
+    C = SW.C
+    kinds = (C.swDatumTag, C.swDatumTargetSym, C.swGTol, C.swSFSymbol, C.swWeldSymbol)
+    found = SW.cast_all(SW.cast(doc.Extension, "IModelDocExtension").GetAnnotations() or [], "IAnnotation")
+    return [a for a in found if (t := a.GetType()) in kinds or t == C.swDisplayDimension and not re.fullmatch(r"D\d+", a.GetName() or "")]
+
+
+def carried(doc: Any) -> dict[str, int]:
+    """How many of them a model has, by file: an assembly's own and those of the parts in it."""
+    models = {doc.GetPathName() or doc.GetTitle(): doc}
+    if doc_kind(doc) == "assembly":
+        for c in SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2"):
+            if c.GetPathName() not in models and (m := c.GetModelDoc2()) is not None:
+                models[c.GetPathName()] = SW.cast(m, "IModelDoc2")
+    return {Path(name).name: n for name, m in models.items() if (n := len(annotations(m)))}
+
+
+def left_out(doc: Any, protocol: str) -> str | None:
+    """What to say when a STEP file came out without the annotations of its model."""
+    have = {}
+    with contextlib.suppress(Exception):  # the file is written; a count that fails does not change that
+        have = carried(doc)
+    if not have:
+        return None
+    whose = ", ".join(f"{name} ({n})" for name, n in sorted(have.items())[:10]) + (" and others" if len(have) > 10 else "")
+    kind = ".easm" if doc_kind(doc) == "assembly" else ".eprt"
+    return (f"The datums, tolerances and other annotations of {whose} are not in this file: SolidWorks writes only the shape into {protocol}. "
+            f"Whoever works from it does not see them. Send a drawing or an eDrawings file ({kind}) with it.")
+
+
+def shown(doc: Any, path: Path) -> dict[str, str]:
+    """What an eDrawings file says of the annotations of its model, {} when that has none."""
+    have = {}
+    with contextlib.suppress(Exception):
+        have = carried(doc)
+    if not have:
+        return {}
+    if in_edrawings(path):
+        return {"pmi": "present"}
+    return {"pmi": "not confirmed", "pmi_note": f"The model has annotations ({sum(have.values())}), but whether they are in this file could not be read back. Open it in "
+                                                "eDrawings before it goes out."}
+
+
+# ------------------------------------------------------------------------------------------ inspection list
+
+
+def _words(kind: str) -> str:
+    """DistanceBetween as Distance between."""
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", kind).capitalize()
+
+
+def characteristics(annotated: list[dict], more: dict[str, dict]) -> list[list[Any]]:
+    """The rows under HEADER for what dimxpert(action='list') gives, in its order; `more` has the datum references, the
+    modifiers and the second feature by annotation name. The second segment of a composite frame is a row of its own."""
+    rows: list[list[Any]] = []
+
+    def add(*cells: Any) -> None:
+        rows.append([len(rows) + 1, *cells, None, None])
+
+    for a in annotated:
+        extra = more.get(a["name"], {})
+        feature = re.sub(r"\([^()]*\)$", "", a["name"].partition("@")[2]) or a["name"]
+        if extra.get("from"):
+            feature = f"{extra['from']} to {feature}"
+        kind = " ".join(filter(None, (_words(a["kind"]), extra.get("modifiers"))))
+        if "nominal" in a:
+            unit = "deg" if a["kind"].lower().startswith("angle") else "mm"
+            limits = [round(a["nominal"] + a[k], 4) if k in a else None for k in ("minus", "plus")]
+            add(feature, kind, None, a["nominal"], *limits, unit)
+        elif "tolerance" in a:
+            add(feature, kind, extra.get("datums"), None, None, a["tolerance"], "mm")
+            if "lower" in a:
+                add(feature, f"{kind}, lower segment", extra.get("lower_datums"), None, None, a["lower"], "mm")
+        else:
+            add(feature, kind, a.get("label"), None, None, None, None)
+    return rows
+
+
+def _frame(annotation: Any) -> dict[str, str]:
+    """The datum references of a DimXpert tolerance, primary first, and its zone and material condition."""
+    C, out = SW.C, {}
+    sign = {C.swDimXpertMCM_MMC: "(M)", C.swDimXpertMCM_LMC: "(L)"}
+    t = SW.try_cast(annotation, "IDimXpertTolerance")
+    if t is not None:
+        cells = []
+        for which in ("Primary", "Secondary", "Tertiary"):
+            datums = SW.cast_all(getattr(t, f"Get{which}Datums")(), "IDimXpertDatum")
+            signs = list(getattr(t, f"Get{which}DatumModifiers")() or ()) if datums else []
+            cells.append("-".join(d.Identifier + sign.get(m, "") for d, m in zip(datums, signs + [None] * len(datums))))
+        out["datums"] = " | ".join(filter(None, cells))
+        for kind in ("Position", "SurfaceProfile", "LineProfile"):
+            if (c := SW.try_cast(annotation, f"IDimXpertComposite{kind}Tolerance")) is not None:
+                again = (c.PrimaryInLowerTier, c.SecondaryInLowerTier, c.TertiaryInLowerTier)
+                out["lower_datums"] = " | ".join(cell for cell, there in zip(cells, again) if cell and there)
+        for iface, round_zone in (("IDimXpertPositionTolerance", C.swDimXpertPositionZoneType_CylindricalPosition),
+                                  ("IDimXpertStraightnessTolerance", C.swDimXpertStraightnessZoneType_Cylindrical),
+                                  ("IDimXpertOrientationTolerance", C.swDimXpertOrientationZoneType_Cylindrical)):
+            if (p := SW.try_cast(annotation, iface)) is not None:
+                out["modifiers"] = ("Ø" if p.ZoneType == round_zone else "") + sign.get(p.Modifier, "")
+    elif (d := SW.try_cast(annotation, "IDimXpertDistanceBetweenDimTol")) is not None:
+        r = d.GetOriginFeature()
+        if isinstance(r, tuple) and r[0] and r[1] is not None:
+            out["from"] = SW.cast(r[1], "IDimXpertFeature").Name
+    return out
+
+
+def write_list(doc: Any, part: Any, annotated: list[dict], path: Path, mark: str) -> dict[str, Any]:
+    """Write the characteristics of a DimXpert scheme as .csv or .xlsx, under the export-control marking of the part.
+    Returns what is in the file and what is not."""
+    if not annotated:
+        raise SwError("The part has no DimXpert scheme to list. dimxpert(action='auto', datums=[...]) makes one.")
+    more, unread, drawn = {}, [], set()
+    for a in SW.cast_all(part.GetAnnotations() or [], "IDimXpertAnnotation"):
+        try:
+            more[a.Name] = _frame(a)
+        except (pywintypes.com_error, AttributeError):
+            unread.append(a.Name)
+        with contextlib.suppress(pywintypes.com_error, AttributeError):
+            drawn.add(SW.cast(a.GetDisplayEntity(), "IAnnotation").GetName())
+    rows = characteristics(annotated, more)
+    if path.suffix.lower() == ".csv":
+        table = [[*HEADER, "marking"], *([*r, mark] for r in rows)] if mark else [HEADER, *rows]
+        replace_file(path, csv_bytes(table, "utf-8-sig"))  # with the mark by which Excel knows UTF-8
+    else:
+        title = f"Characteristics of {Path(doc.GetPathName() or doc.GetTitle()).stem}, configuration {doc.ConfigurationManager.ActiveConfiguration.Name}{f' - {mark}' if mark else ''}"
+        replace_file(path, xlsx_bytes([[title], HEADER, *rows], [1, 2, 3, 7, 8, 9]))
+    out: dict[str, Any] = {"file": str(path), "characteristics": len(rows), "rows": [{k: v for k, v in zip(HEADER, r) if v not in (None, "")} for r in rows]}
+    if mark:
+        out["marking"] = mark
+    if unread:
+        out["datums_not_read"] = unread
+    if bare := [a["name"] for a in annotated if not {"nominal", "tolerance", "label"} & a.keys()]:
+        out["without_values"] = bare
+    if other := [a.GetName() for a in annotations(doc) if a.GetName() not in drawn]:
+        out["not_listed"] = other
+    out["note"] = ("These are the DimXpert annotations of the part, in mm and degrees; upper is the zone of a geometric tolerance, and a row for a hole pattern stands for every hole in it. "
+                   "Projected zones, notes and general tolerances are not in the list" + ("; nor are the annotations in not_listed, which were placed one by one. Add them." if other else "."))
+    return out

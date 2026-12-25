@@ -327,6 +327,14 @@ def test_crossing_members_are_joined_only_when_asked():
     assert "cross at" not in " ".join(joined["warnings"]) and joined["max_deflection_mm"] < 0.3 * apart["max_deflection_mm"] and "joined_over_a_distance" not in joined
 
 
+def test_what_a_frame_without_loads_leaves_unchecked():
+    case = {"supports": [{"at": [0, 0, 0], "fix": "fixed"}], "members": [{"name": "a", "from": [0, 0, 0], "to": [500, 0, 0], "shape": "round_tube", "size": [30, 2]}],
+            "e_modulus": 71000, "yield_strength": 276, "density": 2700, "frequencies": 1}
+    assert "ok" not in ta.frame_check(**case)
+    r = ta.frame_check(**case, max_deflection=0.001, details=["a"])
+    assert r["ok"] is None and r["not_checked"][0].startswith("max_deflection, details: nothing loads the frame") and len(r["frequencies_hz"]) == 1
+
+
 def test_frame_buckling_and_frequencies():
     """A pinned column: Euler's load; frequencies of a simply supported beam, (n pi / L)^2 sqrt(E I / m) / (2 pi). Bending under compression
     agrees with the closed forms of `amplified`."""
@@ -611,6 +619,7 @@ def test_preloaded_bolt_and_lug():
     assert r["ms"]["pin bearing"] == pytest.approx(65722.5 / 30000 - 1, abs=1e-3)
     for bad, says in ((dict(kind="lug", width=40), "missing"), (dict(kind="bolt_group", points=SQUARE, force=[0, 1], at=[0, 0], leg=3), "leg is not used"),
                       (dict(kind="bolted_joint", torque_nm=12), "nut_factor"), (dict(kind="bolted_joint", torque_nm=12, preload=9000), "one of them"),
+                      (dict(kind="bolt_group", points=SQUARE, force=[0, 1], at=[0, 0], yield_factor=2), "yield_factor is for kind='bolted_joint' only"),
                       (dict(kind="weld_group", segments=[[0, 0, 0, 0]], leg=3, force=[1, 0], at=[0, 0]), "no length")):
         with pytest.raises(SwError, match=says):
             ta.joint_check(**bad)
@@ -659,6 +668,12 @@ def test_panel_buckling_against_an_energy_solution():
     r = ta.plate_check(kind="buckling", size=[300, 100], thickness=1, compression=1000, e_modulus=E, yield_strength=276)
     assert r["critical_compression_MPa"] == pytest.approx(4 * math.pi ** 2 * E / (12 * (1 - NU ** 2)) / 1e4, rel=1e-3) and r["half_waves"] == 3
     assert r["ms"]["buckling"] == pytest.approx(r["critical_compression_MPa"] / 15 - 1, abs=1e-3)
+    # yielding decides only with factors far apart
+    thick = {"kind": "buckling", "size": [100, 100], "thickness": 10, "compression": 165600, "e_modulus": 71000, "yield_strength": 276, "ultimate_strength": 310}
+    r = ta.plate_check(**thick)
+    assert r["ok"] is True and min(r["ms"], key=r["ms"].get) == "buckling" and r["ms"]["ultimate"] == pytest.approx(310 / 1.5 / 165.6 - 1, abs=1e-3)
+    r = ta.plate_check(**thick, yield_factor=2)
+    assert r["ok"] is False and r["ms"]["yield"] == pytest.approx(276 / 2 / 165.6 - 1, abs=1e-3)
 
 
 def test_hole_in_a_strip():

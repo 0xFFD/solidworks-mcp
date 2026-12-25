@@ -423,9 +423,65 @@ def test_an_export_says_that_it_replaced_a_file(sw, model):
     assert out["replaced"] is True and out["step_protocol"] == "AP214" and out["solids"] == 1
     model.SaveAs3 = lambda *a: (True, 0, 0)  # says so, and leaves the old file
     for name in ("a.step", "a.x_t"):
-        (sw.ws / "a.x_t").write_text("old")
+        (sw.ws / name).write_text("old")
         with pytest.raises(SwError, match="SolidWorks wrote no file"):
             tools_doc.export(name)
+        assert (sw.ws / name).read_text() == "old"
+
+
+def test_an_export_that_fails_leaves_the_older_file(sw, model):
+    file, good = sw.ws / "a.step", "FILE_SCHEMA(('AUTOMOTIVE_DESIGN')); MANIFOLD_SOLID_BREP"
+    tools_doc.export("a.step")
+    model.step = "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));"
+    for name in ("a.step", "new.step"):  # a file without the solid is not left under the name that was asked for
+        with pytest.raises(SwError, match="holds no solid geometry"):
+            tools_doc.export(name)
+    assert file.read_text() == good and sorted(p.name for p in sw.ws.iterdir()) == ["a.step"]
+    model.step = good
+    with file.open("rb"), pytest.raises(SwError, match="a.step cannot be replaced: it is open in another program"):
+        tools_doc.export("a.step")
+    file.chmod(0o444)
+    try:
+        with pytest.raises(SwError, match="a.step is read-only; nothing was written"):
+            tools_doc.export("a.step")
+    finally:
+        file.chmod(0o666)
+    assert tools_doc.export("a.step")["replaced"] is True and sorted(p.name for p in sw.ws.iterdir()) == ["a.step"]
+
+
+def test_ap242_leaves_no_file_of_its_own_behind(sw, model):
+    data = types.SimpleNamespace()
+    model.GetMBDSTEP242Data = lambda: data
+    said = {"r": 1}
+
+    def publish(d):
+        Path(d.PublishFileName).write_text(model.step)
+        return said["r"]
+
+    model.PublishSTEP242File2 = publish
+    for said["r"], note in ((1, True), (0, False)):  # it failed after writing, and SolidWorks' own AP214 is taken; it worked
+        out = tools_doc.export("a.step")
+        assert ("AP242 not available" in out.get("note", "")) == note and [p.name for p in sw.ws.iterdir()] == ["a.step"]
+
+
+def test_edited_material_values_are_kept(sw, monkeypatch, tmp_path):
+    """The bundled database is copied into SolidWorks' folder once; what somebody changes there is theirs."""
+    folder = tmp_path / "materials"
+    monkeypatch.setattr(tools_doc, "_custom_material_dirs", lambda: [folder])
+    copy, differs = tools_doc.ensure_bundled_materials()
+    assert copy.read_bytes() == tools_doc.BUNDLED_DB.read_bytes() and not differs
+    copy.write_bytes(copy.read_bytes().replace(b"\r\n", b"\n"))
+    assert tools_doc.ensure_bundled_materials() == (copy, False)  # only the line ends
+    copy.write_text("<mstns:materials xmlns:mstns='x'><classification name='c'><material name='CFRP tested'/></classification></mstns:materials>")
+    assert tools_doc.ensure_bundled_materials() == (copy, True) and "CFRP tested" in copy.read_text()
+    assert copy in tools_doc._material_dbs() and tools_doc.BUNDLED_DB not in tools_doc._material_dbs()  # the values that masses go by are the ones listed
+    part = Doc(sw.ws / "p.sldprt")
+    held = {}
+    part.SetMaterialPropertyName2 = lambda c, db, name: held.update(name=name)
+    part.GetMaterialPropertyName2 = lambda c: (held["name"], "db")
+    sw.docs = [part]
+    out = tools_doc.set_material("CFRP tested", database="aerospace materials")
+    assert f"The values are those of {copy}, which differs" in out["note"]
 
 
 def test_an_export_tells_of_the_users_own_output_frame(sw, model, monkeypatch):
@@ -771,9 +827,16 @@ def test_the_markings_of_all_files_that_go_out_count(frame, sw, monkeypatch):
     with pytest.raises(SwError, match="marking of spare.sldprt could not be read.*Open it with open_document, or take it out of the model"):
         frame.release("B", components="pack", drawing="d.slddrw")
     assert frame.release("B", components="ignore")["revision"] == "B"
+    frame.bolt.levels[""].Delete2("ExportControl")
+    frame.plate.levels[""].Delete2("ExportControl")  # its configuration -002 has one
+    said = "Export blocked: The marking of spare.sldprt could not be read.* plate.sldprt \\(Default\\), bolt.sldprt would be issued without a 'ExportControl'"
+    with pytest.raises(SwError, match=said):
+        frame.release("C", components="pack")
+    frame.top.levels |= {"DefaultSM-FLAT-PATTERN": Properties()}  # goes by the configuration it belongs to
+    assert frame.release("C", components="ignore")["revision"] == "C"
     frame.top.levels[""].Delete2("ExportControl")
     with pytest.raises(SwError, match="no 'ExportControl'"):
-        tools_release.release("C", "x", "QA", exports=[])
+        tools_release.release("D", "x", "QA", exports=[])
 
 
 def test_a_dry_run_lists_every_problem_of_the_exports(frame, sw):
@@ -1191,14 +1254,14 @@ def test_the_audit_log_is_compared_with_what_the_releases_noted(sw, shop, tmp_pa
 # ------------------------------------------------------------------------------------------ read-only mode
 
 
-def test_mixed_tools_say_when_they_change_something(sw):
-    from solidworks_mcp import server  # noqa: F401 - registers every tool
+def test_mixed_tools_say_when_they_change_something(sw, monkeypatch):
+    from solidworks_mcp import server, tools_drawing  # noqa: F401 - registers every tool
 
     sw.start(audit_enabled=False, read_only=True)
     tools = {f.__name__: f for f, _ in registry.TOOLS}
     for name, args in (("open_document", {"path": "a.sldprt"}), ("custom_properties", {"set": {"a": "b"}}), ("equations", {"delete": [0]}),
                        ("configurations", {"action": "delete", "name": "x"}), ("document_settings", {"decimals": 0}),
-                       ("sheets", {"action": "activate", "name": "x"}), ("annotation_views", {"action": "create"}),
+                       ("sheets", {"action": "activate", "name": "x"}), ("annotation_views", {"action": "create"}), ("dimxpert", {"action": "clear"}),
                        ("view_dimensions", {"view": "v", "arrange": True}), ("screenshot", {"save_as": "x.png"}),
                        ("configuration_table", {"export_csv": "x.csv"}), ("configuration_table", {"rows": [{"config": "a"}]}),
                        ("cut_list", {}), ("save_document", {}), ("export", {"path": "x.step"}),
@@ -1211,3 +1274,7 @@ def test_mixed_tools_say_when_they_change_something(sw):
             tools[name](**args)
     sw.docs = [Doc(sw.ws / "a.sldprt", PartNo="BRK-1")]
     assert json.loads(tools["custom_properties"]())["properties"] == {"PartNo": "BRK-1"}
+    asked = []
+    monkeypatch.setattr(tools_drawing, "SW", sw)
+    sw.docs[0].DimXpertManager = lambda configuration, create: asked.append(create)
+    assert json.loads(tools["dimxpert"](action="list")) == {"features": 0, "annotations": []} and asked == [False]  # reading makes no scheme

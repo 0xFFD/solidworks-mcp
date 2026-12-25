@@ -312,6 +312,9 @@ def frame_check(
     wanted = [_named(by_name, n, "details").name for n in details or []]
     model.solve()
     out: dict[str, Any] = {"members_read": len(parts)}
+    if not loaded and (idle := [k for k, given in (("max_deflection", max_deflection is not None), ("details", bool(details)), ("ultimate_strength", ultimate_strength is not None),
+                                                   ("yield_factor", yield_factor != 1.0), ("ultimate_factor", ultimate_factor != 1.5)) if given]):
+        out |= {"ok": None, "not_checked": [f"{', '.join(idle)}: nothing loads the frame (loads, inertia_g), so only its frequencies were worked out."]}
     if loaded:
         out |= _frame_results(model, yield_strength, ultimate_strength, yield_factor, ultimate_factor, max_deflection, wanted, warnings)
     if frequencies:
@@ -482,6 +485,8 @@ def joint_check(
         raise SwError(f"kind='{kind}' needs {', '.join(needs)}; {', '.join(missing)} missing.")
     if other := [k for k in given if k not in needs + may]:
         raise SwError(f"{', '.join(other)} is not used for kind='{kind}', so nothing was worked out. It takes {', '.join(needs + may)} and the factors.")
+    if kind != "bolted_joint" and (other := [k for k, v, usual in (("yield_factor", yield_factor, 1.0), ("separation_factor", separation_factor, 1.2)) if v != usual]):
+        raise SwError(f"{' and '.join(other)} is for kind='bolted_joint' only, so nothing was worked out. kind='{kind}' goes by ultimate_factor and fitting_factor.")
     factor = ultimate_factor * fitting_factor
     factors = {"ultimate_factor": ultimate_factor, "fitting_factor": fitting_factor}
     if kind == "bolt_group":
@@ -702,6 +707,10 @@ def plate_check(
         out |= {"compression_stress_MPa": _rnd(r["press"]), "shear_stress_MPa": _rnd(r["shear"]), "critical_compression_MPa": _rnd(r["press_limit"]),
                 "critical_shear_MPa": _rnd(r["shear_limit"]), "k_compression": _rnd(r["k_press"]), "half_waves": r["waves"], "k_shear": _rnd(r["k_shear"])}
         margins["buckling"] = r["factor"] / ultimate_factor - 1
+        together = math.sqrt(r["press"] ** 2 + 3 * r["shear"] ** 2)  # decides only with factors far apart: the critical stresses stay below yield
+        margins["yield"] = yield_strength / (yield_factor * together) - 1
+        if ultimate_strength:
+            margins["ultimate"] = ultimate_strength / (ultimate_factor * together) - 1
         out["source"] = "Timoshenko and Gere, 9.2 and 9.7, with Johnson's reduction for yielding; together compression / its limit + (shear / its limit)^2 = 1"
         out["not_covered"] = "what the panel carries after buckling, pressing across the width as well, bending in the plane, free edges (a flange buckles much earlier), stiffeners, holes, dents"
     else:

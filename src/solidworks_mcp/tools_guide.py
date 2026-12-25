@@ -340,7 +340,7 @@ SKETCHES
 - finish_sketch after edit_sketch also returns the new volume and rebuild_errors, the features that fail now.
 
 FEATURES
-- extrude: boss or cut; up_to a face, plane or body with an offset; thin= for walls from open profiles. revolve, sweep (also hollow,
+- extrude: boss or cut; up_to a face or plane (also with an offset), a body or a corner; thin= for walls from open profiles. revolve, sweep (also hollow,
   with thin), loft.
 - hole: plain, counterbore, countersink, tapped, at exact positions. cosmetic_thread; helix for springs and modelled threads.
 - fillet (constant, asymmetric, conic, variable with control points, face, full round), chamfer, shell, draft (volume_change_mm3 tells

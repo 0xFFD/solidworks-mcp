@@ -647,7 +647,7 @@ def cut_list_part(plain_objects, monkeypatch):
         Mass = property(lambda self: sum(b.volume for b in self.SelectedItems) * 2700)
 
     doc = Obj(ForceRebuild3=lambda top: True, ClearSelection2=lambda all_: cleared.append(1), cleared=(cleared := []), GetUserUnit=lambda kind: units[kind], GetMaterialPropertyName2=lambda config: ("6061", "db"),
-              Extension=Obj(CreateMassProperty2=Mass), ConfigurationManager=Obj(ActiveConfiguration=Obj(Name="Default")))
+              Extension=Obj(CreateMassProperty2=Mass, CustomPropertyManager=lambda name: None), ConfigurationManager=Obj(ActiveConfiguration=Obj(Name="Default")), GetType=lambda: 1)
     monkeypatch.setattr(tools_inspect, "_dispatch_array", list)
     monkeypatch.setattr(tw.g, "iter_features", lambda doc: iter([solids]))
     monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: doc)
@@ -704,6 +704,22 @@ def test_saw_plan_and_csv(cut_list_part, monkeypatch, tmp_path: Path):
     assert saws == ["profile,material,bars,stock_mm,cuts,offcut_mm", "TUBE,6061,2,500,1 x 300 (Item1),197"]
     tw._write_csv(tmp_path / "x.csv", ["a", "b", "c"], [[1234.567, None, 6000.0]])  # no digit is lost, none is added
     assert (tmp_path / "x.csv").read_text(encoding="utf-8-sig").splitlines() == ["a,b,c", "1234.567,,6000"]
+    assert "replaced" not in out and "marking" not in out
+    (tmp_path / "other.csv").write_text("another job")
+    (tmp_path / "other_saw_plan.csv").write_text("another job")
+    assert tw.cut_list(save_as="other.csv")["replaced"] == ["other.csv"] and (tmp_path / "other_saw_plan.csv").read_text() == "another job"
+    (tmp_path / "other_saw_plan.csv").chmod(0o444)
+    try:  # one of the two cannot be written: neither is
+        (tmp_path / "other.csv").write_text("kept")
+        with pytest.raises(SwError, match="other_saw_plan.csv could not be written .*read-only or open in another program"):
+            tw.cut_list(stock_length=500, save_as="other.csv")
+        assert (tmp_path / "other.csv").read_text() == "kept"
+    finally:
+        (tmp_path / "other_saw_plan.csv").chmod(0o666)
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False, require_marking=True)))
+    with pytest.raises(SwError, match="Export blocked: the document has no 'ExportControl'"):
+        tw.cut_list(save_as="unmarked.csv")
+    assert not (tmp_path / "unmarked.csv").exists() and tw.cut_list()["members"] == 2
     long = tw.cut_list(stock_length=250)
     assert long["saw_plan"][0]["bars"] == 0 and "Item1: longer than the stock" in long["warning"]
 

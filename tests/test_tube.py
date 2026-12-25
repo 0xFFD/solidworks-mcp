@@ -182,6 +182,8 @@ def test_a_table_that_cannot_be_written_does_not_lose_the_tube(workspace, monkey
         return {"body": "Tube"}
 
     monkeypatch.setattr(tt, "_create", create)
+    monkeypatch.setattr(tt.SW, "active", lambda kind=None: "part")
+    monkeypatch.setattr(tt, "checked_marking", lambda doc: "EAR99")
     call = {"points": [RUN[0], [0, 0, 70], *RUN[1:]], "bend_radius": [30, 30, 25, 30], "diameter": 14, "export": "run.csv"}
     try:
         out = tt.tube_route(**call)  # the file is locked while the tube is modelled
@@ -193,6 +195,20 @@ def test_a_table_that_cannot_be_written_does_not_lose_the_tube(workspace, monkey
         assert len(made) == 1 and file.read_text() == "old"
     finally:
         file.chmod(0o666)
+    monkeypatch.setattr(tt, "_create", lambda *a: {})
+    out = tt.tube_route(**call)
+    assert out["replaced"] is True and out["marking"] == "EAR99" and file.read_text().startswith("point,x_mm")
+    file.unlink()
+    out = tt.tube_route(**call, action="check")  # a table of numbers that were given, of no document
+    assert file.exists() and "replaced" not in out and "marking" not in out
+
+    def refuse(doc):
+        raise SwError("Export blocked: no marking")
+
+    monkeypatch.setattr(tt, "checked_marking", refuse)
+    with pytest.raises(SwError, match="Export blocked"):  # before the tube is modelled
+        tt.tube_route(**call)
+    assert len(made) == 1
 
 
 def test_only_reading_calls_work_in_read_only_mode(tmp_path, monkeypatch):

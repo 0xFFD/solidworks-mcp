@@ -399,7 +399,7 @@ class Part:
     def Parameter(self, name): return self.dims.get(name)
     def GetConfigurationNames(self): return tuple(self.configs)
     def GetConfigurationByName(self, name): return self.configs.get(name)
-    def CustomPropertyManager(self, name): return self.configs[name]
+    def CustomPropertyManager(self, name): return self.configs.get(name)  # '': the file has no properties
     def GetUserPreferenceInteger(self, option, scope): return self.unit
     def GetMaterialPropertyName2(self, name): return self.configs[name].material
     def GetEquationMgr(self): return SimpleNamespace(GetCount=lambda: 1, Equation=lambda i: '"D1@Sketch1" = "D1@Boss" * 4')
@@ -569,6 +569,27 @@ def test_derived_configuration_that_follows_its_parent(part, tmp_path: Path):
     family(tmp_path / "t.xlsx", {"-001": {"D1@Boss": 7}, "-001A": {"D1@Boss": 6}})
     out = ti.configuration_table(from_file="t.xlsx")
     assert out["applied"] == 2 and out["rebuilt"] == [{"config": "-001", "volume_mm3": 7000}, {"config": "-001A", "volume_mm3": 6000}]
+
+
+def test_rows_with_keys_that_nothing_reads_are_refused(part):
+    doc = part()
+    with pytest.raises(SwError, match=r"rows\[1\] does not take dimension, supress \(did you mean dimensions, suppress\?\); it takes config, .*Nothing was changed"):
+        ti.configuration_table(rows=[{"config": "-001"}, {"config": "-002", "dimension": {"D1@Boss": 6}, "supress": ["Hole"]}])
+    assert list(doc.configs) == ["Default"]
+
+
+def test_a_table_file_needs_the_marking_of_every_configuration(part, tmp_path: Path, monkeypatch):
+    doc = part()
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False, require_marking=True)))
+    row = {"config": "-001", "dimensions": {"D1@Boss": 6}, "properties": {"ExportControl": "EAR99"}}
+    for out in ({"export_csv": "t.csv"}, {"save_as": "t.xlsx"}):
+        with pytest.raises(SwError, match="Export blocked: .* and Default has no 'ExportControl'"):
+            ti.configuration_table(rows=[row], **out)
+    assert list(doc.configs) == ["Default"] and not list(tmp_path.iterdir())  # said before anything is changed
+    doc.configs["Default"].props["ExportControl"] = "CUI"
+    out = ti.configuration_table(rows=[row], export_csv="t.csv")
+    assert out["marking"] == "CUI, EAR99" and (tmp_path / "t.csv").exists()
+    assert "marking" not in ti.configuration_table(columns=["D1@Boss"])
 
 
 def test_configurations_that_go_on_following_their_parents(part, tmp_path: Path):

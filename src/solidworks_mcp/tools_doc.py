@@ -6,14 +6,17 @@ import contextlib
 import itertools
 import os
 import re
+import shutil
+import tempfile
 import xml.etree.ElementTree as ET
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from . import __version__
+from . import __version__, pmi, relink
 from . import geometry as g
 from .com import SW, const_name, const_names, doc_kind, memory_left, mm, rad, to_deg, to_mm
 from .errors import SwError
@@ -261,6 +264,19 @@ def checked_marking(doc) -> str:
     """The document's export-control marking; raises when the server requires one and it is missing."""
     shown = _view_markings(doc)[0] if doc_kind(doc) == "drawing" else {}
     return ", ".join(_checked(_marks(doc, shown), shown))
+
+
+def table_marking(doc, configurations: Iterable[str] = ()) -> str:
+    """The marking of a table (CSV, XLSX) that is written from a model. With `configurations` the table holds the values of
+    all of these, and each has to be marked when the server requires a marking."""
+    names = list(configurations)
+    if not names:
+        return checked_marking(doc)
+    marks = {c: marking(doc, c) for c in names}
+    if app().settings.require_marking and (bare := [c for c, m in marks.items() if not m]):
+        raise SwError(f"Export blocked: the server requires an export-control marking before data leaves SolidWorks, and {', '.join(bare[:10])}{' and others' if len(bare) > 10 else ''} "
+                      f"has no '{app().settings.marking_property}' custom property, nor has the file. Set it with custom_properties.")
+    return ", ".join(dict.fromkeys(m for m in marks.values() if m))
 
 
 def _checked(marks: list[str], shown: dict[str, str]) -> list[str]:
@@ -548,11 +564,24 @@ def import_file(
         "STL and 3MF: make the mesh a solid body (mass, measurement and mates work), a surface body, or a graphics-only body."))] = "solid",
     mesh_units: Annotated[Literal["mm", "cm", "m", "in", "ft"], Field(description="STL: the unit its numbers are in, which the file does not say.")] = "mm",
     overwrite: Annotated[bool, Field(description="save_as: replace a file that already has this name.")] = False,
+    replace: Annotated[str | None, Field(description=(
+        "Do not make a new part: put this file (STEP, IGES, SAT) behind an import in the active part, named as list_features shows it, e.g. 'motor.step<1>'. For a "
+        "supplier's new revision: holes and features of your own stay. The part has to be saved."))] = None,
+    keep_broken: Annotated[bool, Field(description="replace: keep the new file even when features of your own lose the faces they were built on. Otherwise the part is put back.")] = False,
 ) -> dict:
-    """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data).
-    Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry on the result before using it."""
+    """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data), or with replace as
+    the new revision of one. Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry on the result before
+    using it. For IGES and SAT files `faces` counts the kinds of faces that came in."""
     a = app()
     p = a.path(path, must_exist=True, suffixes=IMPORTS)
+    if replace:
+        if save_as:
+            raise SwError("replace changes the active part and save_as makes a new one: leave one of them out.")
+        if p.suffix.lower() not in relink.LINKED:
+            raise SwError(f"replace takes {', '.join(relink.LINKED)}: SolidWorks keeps no link to a {p.suffix.lower()} file.")
+        return relink.replace_file_of(replace, p, keep_broken)
+    if keep_broken:
+        raise SwError("keep_broken goes with replace.")
     C = SW.C
     suffix = None
     if save_as:  # looked at before the import: a name that cannot be used would leave the imported model behind
@@ -564,7 +593,8 @@ def import_file(
     if p.suffix.lower() in (".stl", ".3mf"):  # SolidWorks imports meshes as graphics bodies unless told otherwise
         options = {C.swImportStlVrmlModelType: getattr(C, f"swImportStlVrmlModelType_{mesh_as.capitalize()}"),
                    C.swImportStlVrmlUnits: getattr(C, _MESH_UNITS[mesh_units])}
-    with _preferences(ints=options):
+    neutral = p.suffix.lower() in (".igs", ".iges", ".sat")  # SolidWorks makes free-form faces of planes and cylinders in these unless told otherwise
+    with _preferences(ints=options, toggles={C.swImportNeutralAnalyticalConversion: True} if neutral else None):
         res = SW.app.LoadFile4(str(p), "r", None, 0)
     doc, err = (res if isinstance(res, tuple) else (res, 0))
     if doc is None:
@@ -590,6 +620,14 @@ def import_file(
             m = read_mesh(p)
             unit = _UNIT_MM.get(m.unit, 1.0) if m.unit else {"mm": 1, "cm": 10, "m": 1000, "in": 25.4, "ft": 304.8}[mesh_units]
             out["size_mm"] = [round(v * unit, 4) for v in m.size]
+        if neutral and (kinds := _face_kinds(doc)):
+            out["faces"] = kinds
+            if set(kinds) == {"freeform"}:
+                out["hint"] = ("Every face came in as a free-form one. Holes are then not listed as cylinders, recognised, mated or removed as a whole: "
+                               "ask for a STEP or Parasolid file of this part if you need that.")
+        if out["surface_bodies"] and not out["solid_bodies"] and not options:
+            out["hint"] = (f"It came in as {out['surface_bodies']} open surface bodies and no solid. knit_surfaces(form_solid=true) joins them where their edges meet, fill_surface closes "
+                           "a face that is missing; run check_geometry afterwards.")
     if save_as:
         try:
             if suffix and NATIVE[suffix] != doc.GetType():
@@ -602,6 +640,13 @@ def import_file(
             raise SwError(f"{e} The import itself worked and is open as '{doc.GetTitle()}': save it with save_document(path=...) instead of importing it again.") from None
         out["saved"] = doc.GetPathName()
     return out
+
+
+def _face_kinds(doc: Any) -> dict[str, int]:
+    """How many plane, cylindrical, ... and free-form faces a part has."""
+    C = SW.C
+    kinds = {C.PLANE_TYPE: "plane", C.CYLINDER_TYPE: "cylinder", C.CONE_TYPE: "cone", C.SPHERE_TYPE: "sphere", C.TORUS_TYPE: "torus"}
+    return dict(Counter(kinds.get(SW.cast(f.GetSurface(), "ISurface").Identity(), "freeform") for f in g.faces(doc)))
 
 
 @tool(WRITES, changes=lambda a: False)
@@ -707,7 +752,8 @@ def export(
     """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged). An
     existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
     the result gives the triangles and the size read back from the file, and moved_mm when the mesh does not lie where
-    the model is."""
+    the model is. pmi_warning says that datums and tolerances of the model did not get into a STEP file; an eDrawings file
+    (.eprt, .easm) shows them (pmi: 'present')."""
     if coordinate_system:
         return _export_in_frame(SW.active(), coordinate_system, path, app().path(path).suffix.lower(), step_ap, mesh)
     return _export(path, step_ap, all_sheets, mesh)
@@ -733,15 +779,60 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
         warnings.insert(0, f"Files are missing: {_missing_note(missing)}. " + (
             "The views that show them may be incomplete or out of date." if kind == "drawing" else
             "The export goes out without them: SolidWorks treats a component whose file is missing as suppressed."))
-    sw, C = SW.app, SW.C
     ext = SW.cast(doc.Extension, "IModelDocExtension")
-    old = _written(p)
     if sfx in _FRAMED and not framed and (frame := _users_frame(doc)):
         warnings.append(f"SolidWorks' own export options name {frame} as the output coordinate system, so the file has its origin and axes and not the model's.")
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
+    with _replacing(p) as old:
+        out = _write_export(doc, kind, ext, p, sfx, step_ap, all_sheets, fineness)
+    out = {"file": str(p), "bytes": p.stat().st_size, **({"replaced": True} if old else {}), **out}
+    if mark:
+        out["marking"] = mark
+    if warnings:
+        out["warning"] = " ".join(warnings)
+    return out
+
+
+@contextlib.contextmanager
+def _replacing(p: Path) -> Iterator[bool]:
+    """Write a file whose name may be taken. The older one is put aside and comes back when the new one fails; a new one that
+    failed is not left behind. SolidWorks writes the file's own name into some formats, so the new one is not renamed.
+    Gives whether there was an older one."""
+    old = p.is_file()
+    aside = None
+    if old:
+        if not os.access(p, os.W_OK):
+            raise SwError(f"{p} is read-only; nothing was written. Give another name.")
+        aside = Path(tempfile.mkdtemp(prefix="~old-", dir=p.parent)) / p.name
+        try:
+            os.replace(p, aside)
+        except OSError:
+            aside.parent.rmdir()
+            raise SwError(f"{p} cannot be replaced: it is open in another program. Close it there, or give another name.") from None
+    try:
+        yield old
+    except BaseException:
+        with contextlib.suppress(OSError):
+            p.unlink(missing_ok=True)
+        if aside is not None:
+            try:
+                os.replace(aside, p)
+                aside.parent.rmdir()
+            except OSError:
+                raise SwError(f"The export failed, and the older {p.name} could not be put back: it is now {aside}.") from None
+        raise
+    if aside is not None:
+        shutil.rmtree(aside.parent, ignore_errors=True)
+
+
+def _write_export(doc: Any, kind: str, ext: Any, p: Path, sfx: str, step_ap: str, all_sheets: bool, fineness: dict[str, Any]) -> dict:
+    """The file of an export, and what is read back from it."""
+    sw, C = SW.app, SW.C
     out: dict = {"format": sfx.lstrip(".")}
     if sfx in (".step", ".stp"):
         out.update(_export_step(doc, ext, p, step_ap))
+        if not out.get("pmi") and (lost := pmi.left_out(doc, out["step_protocol"])):
+            out["pmi_warning"] = lost
     else:
         data, ints, toggles = None, {}, {}
         if kind == "drawing":
@@ -759,8 +850,8 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
             toggles[C.swSTLDontTranslateToPositive] = True
         with _preferences(ints, toggles), _fineness(fineness) as used:
             ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, data, None, 0, 0)
-        if not ok or _written(p) in (None, old):
-            raise SwError(f"Export to {p.name} failed: {_save_errors(err) or 'SolidWorks wrote no file'}." + (" The file of that name is the old one." if old and p.exists() else ""))
+        if not ok or not p.exists():
+            raise SwError(f"Export to {p.name} failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
         if sfx in _MESH_UNIT_PREFS:
             from .tools_inspect import bounding_box
 
@@ -769,11 +860,8 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
             out["size_mm"] = box["size"]
             if sfx != ".wrl":
                 out.update(_read_back(p, box), **({"mesh": used} if used else {}))
-    out = {"file": str(p), "bytes": p.stat().st_size, **({"replaced": True} if old else {}), **out}
-    if mark:
-        out["marking"] = mark
-    if warnings:
-        out["warning"] = " ".join(warnings)
+        elif sfx in (".eprt", ".easm"):
+            out.update(pmi.shown(doc, p))
     return out
 
 
@@ -904,7 +992,8 @@ def verify_step(p: Path) -> dict:
     m = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", text)
     schema = m.group(1).split(" ")[0].upper() if m else "UNKNOWN"
     ap = next((v for k, v in _STEP_SCHEMAS.items() if schema.startswith(k)), schema)
-    return {"step_protocol": ap, "solids": text.count("MANIFOLD_SOLID_BREP") + text.count("BREP_WITH_VOIDS"), "faces": text.count("ADVANCED_FACE")}
+    return {"step_protocol": ap, "solids": text.count("MANIFOLD_SOLID_BREP") + text.count("BREP_WITH_VOIDS"), "faces": text.count("ADVANCED_FACE"),
+            **({"pmi": "present"} if pmi.in_step(text) else {})}
 
 
 @contextlib.contextmanager
@@ -938,10 +1027,15 @@ def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
         if data is not None:
             data.PublishFileName = str(target)
             data.PublishWithAllCustomProperties = True
-            with _preferences(*whole):
-                r = ext.PublishSTEP242File2(data)
-        if r == 0 and target.exists() and target != p:
-            os.replace(target, p)
+            try:
+                with _preferences(*whole):
+                    r = ext.PublishSTEP242File2(data)
+                if r == 0 and target.exists() and target != p:
+                    os.replace(target, p)
+            finally:
+                if target != p:
+                    with contextlib.suppress(OSError):
+                        target.unlink(missing_ok=True)
         if r == 0 and _written(p) not in (None, old):
             info = verify_step(p)
             info["custom_properties_included"] = True
@@ -1123,21 +1217,25 @@ def _custom_material_dirs() -> list[Path]:
     return [Path(d.strip()) for d in pref.split(";") if d.strip()]
 
 
-def ensure_bundled_materials() -> Path:
-    """Copy the bundled aerospace material database into the first custom material folder SolidWorks
-    already searches (it only reads databases from those folders). SolidWorks settings are not changed."""
+def _installed_materials() -> Path | None:
+    """The copy of the bundled aerospace material database in SolidWorks' own material folders."""
+    return next((f for d in _custom_material_dirs() if (f := d / BUNDLED_DB.name).is_file()), None)
+
+
+def ensure_bundled_materials() -> tuple[Path, bool]:
+    """Copy the bundled aerospace material database into the first custom material folder SolidWorks already searches (it
+    only reads databases from those folders). SolidWorks settings are not changed. A copy that is there stays as it is:
+    somebody may have put tested values in. Gives the copy and whether it differs from the bundled one."""
     global _MATERIALS
     data = BUNDLED_DB.read_bytes()
-    for d in _custom_material_dirs():
-        target = d / BUNDLED_DB.name
-        if target.exists() and target.read_bytes() == data:
-            return target
+    if there := _installed_materials():
+        return there, there.read_bytes().split() != data.split()  # line ends differ between checkouts
     for d in _custom_material_dirs():
         try:
             d.mkdir(parents=True, exist_ok=True)
             (d / BUNDLED_DB.name).write_bytes(data)
             _MATERIALS = None
-            return d / BUNDLED_DB.name
+            return d / BUNDLED_DB.name, False
         except OSError:
             continue
     raise SwError("Could not install the bundled material database: no writable folder in Tools > Options > File Locations > Material Databases.")
@@ -1157,9 +1255,8 @@ def _material_dbs() -> list[Path]:
     for d in dirs:
         if d.is_dir():
             out += [f for f in sorted(d.glob("*.sldmat")) if f not in out]
-    # List the bundled database from the package (an installed copy may be an older version;
-    # set_material refreshes it before use).
-    return [f for f in out if f.name.lower() != BUNDLED_DB.name.lower()] + [BUNDLED_DB]
+    # the copy of the bundled one that SolidWorks reads, whose values may have been edited; without one that of the package
+    return [f for f in out if f.name.lower() != BUNDLED_DB.name.lower()] + [_installed_materials() or BUNDLED_DB]
 
 
 _MATERIALS: list[dict] | None = None
@@ -1247,8 +1344,10 @@ def set_material(
             near = [m["name"] for m in materials() if name.lower()[:4] in (m["name"] or "").lower()][:10]
             raise SwError(f"No material named '{name}'. Similar: {near}. Use list_materials(search=...).")
         name, database = hit["name"], hit["database"]
+    edited = None
     if database.lower() == BUNDLED_DB.stem.lower():
-        ensure_bundled_materials()
+        copy, differs = ensure_bundled_materials()
+        edited = copy if differs else None
     part = SW.part(doc)
     part.SetMaterialPropertyName2(configuration, database, name)
     got = part.GetMaterialPropertyName2(configuration)
@@ -1258,6 +1357,8 @@ def set_material(
     out = {"material": got_name, "database": database}
     if got_name.lower() != requested.lower():
         out["note"] = f"'{requested}' matched '{got_name}'."
+    if edited:
+        out["note"] = " ".join(filter(None, [out.get("note"), f"The values are those of {edited}, which differs from the database that comes with this server (it was edited, or belongs to another version)."]))
     return out
 
 

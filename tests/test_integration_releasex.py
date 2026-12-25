@@ -1,0 +1,221 @@
+"""Releases of an assembly with its parts, where a file is used, tolerances in exported files and imports that get a new
+file, against a real SolidWorks."""
+
+from __future__ import annotations
+
+import csv
+import math
+from pathlib import Path
+
+import pytest
+from live import Session, needs_solidworks, run
+from test_integration_doc import block, close_all, raw
+from test_integration_gdt import DATUMS, HOLES, plate
+
+pytestmark = pytest.mark.integration
+needs_solidworks()
+
+
+async def assembly(c: Session, name: str, *parts: tuple[str, list[float]], **properties) -> None:
+    await c.call("new_document", kind="assembly")
+    for i, (path, position) in enumerate(parts):
+        await c.call("insert_component", path=path, position=position, fix=not i)
+    if properties:
+        await c.call("custom_properties", set=properties)
+    await c.call("save_document", path=name)
+
+
+def native(folder: Path) -> dict[Path, bytes]:
+    return {p: p.read_bytes() for p in folder.glob("*.sld*") if not p.name.startswith("~$")}
+
+
+def log(folder: Path) -> list[str]:
+    with open(folder / "releases" / "release_log.csv", encoding="utf-8-sig", newline="") as f:
+        return list(dict.fromkeys(f"{r['part_no']} {r['revision']}" for r in csv.DictReader(f)))
+
+
+def test_an_assembly_is_released_with_its_parts(tmp_path: Path):
+    """top holds sub and block, sub holds pin, the pin has a drawing: they are released from the bottom up, and the next
+    time only what changed is."""
+    what = dict(description="FIRST", approved_by="QA", exports=["step", "pdf"], step_ap="214", components="release")
+
+    async def body(c: Session):
+        try:
+            for name, size in (("pin", 10), ("block", 40)):
+                await block(c, size, size, 5)
+                await c.call("custom_properties", set={"PartNo": f"{name.upper()}-1"})
+                await c.call("save_document", path=f"{name}.sldprt")
+                if name == "pin":
+                    await c.call("create_drawing", sheet="A4", isometric=False, save_as="pin.slddrw")
+                    await c.call("close_document")
+                await c.call("close_document", name=f"{name}.sldprt")
+            await assembly(c, "sub.sldasm", ("pin.sldprt", [0, 0, 0]), PartNo="SUB-1")
+            await c.call("close_document")
+            await assembly(c, "top.sldasm", ("block.sldprt", [0, 0, 0]), ("sub.sldasm", [60, 0, 0]), PartNo="TOP-1")
+            await c.call("create_drawing", sheet="A4", isometric=False, annotations=False, save_as="top.slddrw")
+            await c.call("activate_document", name="top.sldasm")
+            before = native(tmp_path)
+            plan = await c.call("release", revision="A", drawing="top.slddrw", dry_run=True, **what)
+            assert plan["suggested_revisions"] == {"PIN-1": "A", "BLOCK-1": "A", "SUB-1": "A"} and len(plan["problems"]) == 3, plan
+            assert [(p["file"].lower(), p["exports"]) for p in plan["plan"]] == [("pin.sldprt", ["step", "pdf"]), ("block.sldprt", ["step"]), ("sub.sldasm", ["step"])]
+            assert native(tmp_path) == before and not (tmp_path / "releases").exists()
+            done = await c.call("release", revision="A", drawing="top.slddrw", component_revisions=plan["suggested_revisions"], **what)
+            assert log(tmp_path) == ["PIN-1 A", "BLOCK-1 A", "SUB-1 A", "TOP-1 A"], done
+            assert {p.name for p in (tmp_path / "releases" / "PIN-1" / "A").iterdir()} >= {"PIN-1_A.step", "PIN-1_A.pdf", "manifest.json"}
+            assert (await c.call("release_status", part_no="*"))["ok"] is True
+            assert (await c.call("release_status"))["active"]["part_no"] == "TOP-1"  # the assembly is the active document again
+
+            # the components are as they were released; a part that changes is the only one to go out again
+            again = await c.call("release", revision="B", dry_run=True, **(what | {"exports": ["step"]}))
+            assert again["ready"] and again["plan"] == [], again
+            await c.call("open_document", path="block.sldprt")
+            await c.call("set_dimensions", values={"D1@Boss-Extrude1": 8})
+            await c.call("save_document")
+            await c.call("close_document")
+            await c.call("activate_document", name="top.sldasm")
+            done = await c.call("release", revision="B", component_revisions={"BLOCK-1": "B"}, **(what | {"exports": ["step"]}))
+            assert log(tmp_path)[4:] == ["BLOCK-1 B", "TOP-1 B"] and [r["part_no"] for r in done["released"]] == ["BLOCK-1"]
+            assert set(done["skipped"].values()) == {"PIN-1 A", "SUB-1 A"}
+
+            used = await c.call("release_status", where_used="PIN-1")
+            assert [(u["file"].lower(), u["direct"], [v.lower() for v in u.get("via", [])]) for u in used["used_in"]] == [
+                ("sub.sldasm", True, []), ("pin.slddrw", True, []), ("top.sldasm", False, ["sub.sldasm"]), ("top.slddrw", False, ["top.sldasm"])], used
+            assert {(r["part_no"], r["revision"]) for r in used["released_in"]} == {("SUB-1", "A"), ("TOP-1", "B")}
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def test_a_part_in_a_sub_assembly_without_a_file(tmp_path: Path):
+    """KIT is kept inside top. That q is used in there is found, or the answer says that it was not looked into."""
+
+    async def body(c: Session):
+        try:
+            for name in ("p", "q"):
+                await block(c, 10, 10, 5)
+                await c.call("save_document", path=f"{name}.sldprt")
+                await c.call("close_document")
+            await assembly(c, "top.sldasm", ("p.sldprt", [0, 0, 0]), ("q.sldprt", [40, 0, 0]))
+            await c.call("subassembly", action="form", components=["q-1"], name="KIT")
+            await c.call("save_document")
+            via = lambda out: [[v.lower() for v in u.get("via", [])] for u in out["used_in"] if u["file"].lower() == "top.sldasm"]
+            assert via(await c.call("release_status", where_used="q.sldprt")) == [["kit (kept inside top.sldasm)"]]
+            err = await c.fails("release", revision="A", description="x", approved_by="QA", exports=["step"], components="pack")
+            assert "subassembly(action='save_out', name='KIT')" in err
+            plan = await c.call("release", revision="A", description="x", approved_by="QA", exports=["step"], components="release", component_revisions={"p": "A", "q": "A"}, dry_run=True)
+            assert [p for p in plan["problems"] if "KIT is kept inside" in p]
+            await c.call("close_document")
+            shut = await c.call("release_status", where_used="q.sldprt")
+            assert via(shut) or "top.sldasm" in map(str.lower, shut["not_looked_into"]), shut
+            assert via(await c.call("release_status", where_used="p.sldprt")) == [[]]
+            await c.call("open_document", path="top.sldasm")
+            await c.call("subassembly", action="save_out", name="KIT", path="KIT.sldasm")
+            await c.call("save_document")
+            out = await c.call("release_status", where_used="q.sldprt")
+            assert {(u["file"].lower(), u["direct"]) for u in out["used_in"]} == {("kit.sldasm", True), ("top.sldasm", False)} and "not_looked_into" not in out
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def test_tolerances_and_the_files_that_go_out(tmp_path: Path):
+    """An 80 x 50 x 10 plate with four holes 6.6: without annotations nothing is said; with a DimXpert scheme and a finish
+    put on by hand the STEP file loses them, the eDrawings file has them, and the list holds the scheme."""
+
+    async def body(c: Session):
+        await plate(c, HOLES)
+        try:
+            assert not {"pmi", "pmi_warning"} & set(await c.call("export", path="plain.step", step_ap="214"))
+            assert "pmi" not in await c.call("export", path="plain.eprt")
+            scheme = (await c.call("dimxpert", datums=DATUMS))["annotations"]
+            await c.call("add_surface_finish", face="face@40,10,-25", roughness="1.6")
+            step = await c.call("export", path="plate.step", step_ap="214")
+            assert f"({len(scheme) + 1}) are not in this file" in step["pmi_warning"]
+            assert (await c.call("export", path="plate.eprt"))["pmi"] == "present"
+            out = await c.call("dimxpert", action="export_list", path="plate.csv")
+            assert out["characteristics"] == len(scheme) and len(out["not_listed"]) == 1 and "datums_not_read" not in out, out
+            with open(tmp_path / "plate.csv", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.DictReader(f))
+            size = {float(r["nominal"]): (float(r["lower"]), float(r["upper"])) for r in rows if r["type"] == "Distance between"}
+            tol = next(a["plus"] for a in scheme if a["kind"] == "DistanceBetween")
+            assert size == {n: pytest.approx((n - tol, n + tol)) for n in (10, 50, 80)}
+            position = next(r for r in rows if r["type"].startswith("Position"))
+            assert position["datum references"].replace("(M)", "") == "A | B | C" and position["type"].startswith("Position Ø"), rows
+            assert all(" to " in r["feature"] for r in rows if r["type"] == "Distance between"), rows
+            assert [r["datum references"] for r in rows if r["type"] == "Datum"] == ["A", "B", "C"]
+            await c.call("dimxpert", action="export_list", path="plate.xlsx")
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_holes_in_an_iges_file(tmp_path: Path):
+    """A 100 x 60 x 20 plate with an M6 counterbore (6.6 and 11): it comes back with its cylinders, and the hole can be
+    taken out as a whole, which leaves 120000 mm3."""
+    option = lambda sw: sw.app.GetUserPreferenceToggle(sw.C.swImportNeutralAnalyticalConversion)
+
+    async def body(c: Session):
+        await block(c, 100, 60, 20)
+        await c.call("hole", size="M6", positions=[[50, 20, -30]], kind="counterbore")
+        await c.call("export", path="m.igs")
+        await c.call("close_document")
+        was = raw(option)
+        try:
+            out = await c.call("import_file", path="m.igs")
+            assert out["faces"]["cylinder"] >= 2 and out["faces"]["plane"] == 7 and "hint" not in out, out
+            assert raw(option) == was
+            bores = (await c.call("list_faces", type="cylinder"))["faces"]
+            assert {round(f["radius"], 3) for f in bores} == {3.3, 5.5}
+            await c.call("delete_faces", faces=[f"face:{bores[0]['i']}"])
+            assert (await c.call("mass_properties"))["volume_mm3"] == pytest.approx(120000, abs=0.5)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_a_new_revision_behind_an_import(tmp_path: Path):
+    """A is a 120 x 80 x 20 plate with a hole 8 x 15 in its end, B the same without it, C only 60 long. A hole of our own,
+    4.5 through the plate at x = 100, stays when B takes the place of A; C is refused, because the hole would hang in the air."""
+    own = math.pi * 4.5 ** 2 / 4 * 20
+    volume = {"A": 192000 - math.pi * 16 * 15, "B": 192000}
+    link = lambda sw, on=None: (sw.app.GetUserPreferenceToggle(sw.C.swMultiCAD_Enable3DInterconnect), on is None or sw.app.SetUserPreferenceToggle(sw.C.swMultiCAD_Enable3DInterconnect, on))[0]
+
+    async def body(c: Session):
+        for name, x in (("A", 120), ("B", 120), ("C", 60)):
+            await block(c, x, 80, 20)
+            if name == "A":
+                await c.call("start_sketch", on="face@0,10,-40")
+                await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [0, 10, -40], "radius": 4}])
+                await c.call("finish_sketch")
+                await c.call("extrude", cut=True, depth=15)
+            await c.call("export", path=f"{name}.step", step_ap="214")
+            await c.call("close_document")
+        (tmp_path / "noise.step").write_text("no STEP file")
+        await c.call("import_file", path="A.step", save_as="motor.sldprt")
+        try:
+            await c.call("hole", size="M4", positions=[[100, 20, -20]], kind="simple")
+            size = lambda: c.call("mass_properties")
+            assert (await size())["volume_mm3"] == pytest.approx(volume["A"] - own, abs=0.1)
+            name = next(f["name"] for f in (await c.call("list_features"))["features"] if f["type"] == "MBimport")
+            assert "Save the part first" in await c.fails("import_file", path="B.step", replace=name)
+            await c.call("save_document")
+            out = await c.call("import_file", path="B.step", replace=name)
+            assert out["volume_after_mm3"] == pytest.approx(volume["B"] - own, abs=0.1) and "broken" not in out, out
+            await c.call("save_document")
+            for bad in ("C.step", "noise.step"):
+                err = await c.fails("import_file", path=bad, replace=out["feature"])
+                assert "was not put behind" in err and "opened again as it was saved" in err, err
+                assert (await size())["volume_mm3"] == pytest.approx(volume["B"] - own, abs=0.1)
+        finally:
+            close_all(tmp_path)
+
+    was = raw(lambda sw: link(sw, True))
+    try:
+        run(tmp_path, body)
+        assert raw(link) is True
+    finally:
+        raw(lambda sw: link(sw, was))

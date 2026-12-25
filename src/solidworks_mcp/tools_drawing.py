@@ -12,12 +12,12 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from . import fits, shapes, vtable
+from . import fits, pmi, shapes, vtable
 from . import geometry as g
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
-from .tools_doc import find_doc, load_failure, new_drawing, paper_size, save_in_place, template_file
+from .tools_doc import export_marking, find_doc, load_failure, new_drawing, paper_size, save_in_place, template_file
 
 # Symbol codes from the SolidWorks symbol library (gtol.sym); IGtol takes them as text.
 GCS = {
@@ -405,13 +405,17 @@ def _set_unequal(gt: Any, text: str) -> float:
     return float(got.group(1))
 
 
-def _dimxpert_part(doc: Any) -> Any:
+def _dimxpert_part(doc: Any, create: bool = True) -> Any:
+    """The DimXpert scheme of the active configuration; without `create` None when the part has none, which reading does not change."""
     # re-fetched after every change: DeleteAllTolerances leaves the previous object empty
     cfg = doc.ConfigurationManager.ActiveConfiguration.Name
-    mgr = doc.Extension.DimXpertManager(cfg, True)
-    if mgr is None:
+    mgr = doc.Extension.DimXpertManager(cfg, create)
+    part = mgr.DimXpertPart if mgr is not None else None
+    if part is None:
+        if not create:
+            return None
         raise SwError("DimXpert is not available for this part.")
-    return SW.cast(mgr.DimXpertPart, "IDimXpertPart")
+    return SW.cast(part, "IDimXpertPart")
 
 
 def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
@@ -590,11 +594,12 @@ def _scheme_options(doc: Any, values: dict[str, float]) -> Iterator[None]:
         raise
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: a["action"] != "list")
 def dimxpert(
-    action: Annotated[Literal["auto", "list", "clear", "set_tolerance"], Field(description=(
+    action: Annotated[Literal["auto", "list", "clear", "set_tolerance", "export_list"], Field(description=(
         "auto: apply an automatic dimension scheme; list: report the scheme; clear: delete it; set_tolerance: change the "
-        "tolerances of single annotations by name."))] = "auto",
+        "tolerances of single annotations by name; export_list: write the scheme as a table for inspection (first article, AS9102 "
+        "Form 3): number, feature, type, datums, nominal, limits, and empty columns for the result and the gauge."))] = "auto",
     datums: Annotated[list[str] | None, Field(description="auto: primary, secondary and tertiary datum faces ('face@x,y,z', planar or cylindrical); at least the primary.")] = None,
     tolerance: Annotated[Literal["geometric", "plus_minus"], Field(description="Geometric: datums with flatness, perpendicularity and position tolerances. plus_minus: size and location dimensions.")] = "geometric",
     part_type: Annotated[Literal["prismatic", "turned"], Field(description="Prismatic (machined block) or turned (lathe part).")] = "prismatic",
@@ -608,6 +613,8 @@ def dimxpert(
         "form (flatness or cylindricity of the primary datum), second_plane and third_plane, second_size and third_size (orientation of a "
         "secondary or tertiary datum that is a plane, or a hole or boss), position, profile, runout. They stay in the document's DimXpert "
         "options; what is left out keeps the value there."))] = None,
+    path: Annotated[str | None, Field(description="export_list: the file to write, .xlsx or .csv, e.g. 'brk-1001-characteristics.xlsx'.")] = None,
+    overwrite: Annotated[bool, Field(description="export_list: replace a file of that name; results that somebody wrote into it are lost.")] = False,
 ) -> dict:
     """DimXpert model-based definition: recognises manufacturing features (planes, holes, patterns) and applies a
     complete datum, size and geometric tolerance scheme to the 3D model for MBD and inspection (ASME Y14.41 style).
@@ -616,13 +623,22 @@ def dimxpert(
     general tolerances: give the geometric ones as values, and adjust any of them one by one with action='set_tolerance'."""
     doc = SW.active("part")
     if action == "clear":
-        _dimxpert_part(doc).DeleteAllTolerances()
+        if (part := _dimxpert_part(doc, create=False)) is not None:
+            part.DeleteAllTolerances()
         return {"annotations": []}
     if action == "list":
-        part = _dimxpert_part(doc)
-        return {"features": part.GetFeatureCount(), "annotations": _dimxpert_annotations(doc, part)}
+        part = _dimxpert_part(doc, create=False)
+        return {"features": part.GetFeatureCount(), "annotations": _dimxpert_annotations(doc, part)} if part is not None else {"features": 0, "annotations": []}
     if action == "set_tolerance":
         return _dimxpert_set_tolerances(doc, tolerances or {})
+    if action == "export_list":
+        if not path:
+            raise SwError("export_list needs path, e.g. 'brk-1001-characteristics.xlsx'.")
+        target = app().path(path, suffixes=(".xlsx", ".csv"), overwrite=overwrite)
+        part = _dimxpert_part(doc, create=False)
+        if part is None:
+            raise SwError("The part has no DimXpert scheme to list; dimxpert(action='auto', datums=[...]) applies one.")
+        return pmi.write_list(doc, part, _dimxpert_annotations(doc, part), target, export_marking(doc, target.suffix)[0])
     if not datums or len(datums) > 3:
         raise SwError("An automatic scheme needs 1 to 3 datum faces, primary first.")
     given = _scheme_values(values, tolerance)

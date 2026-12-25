@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
-import csv
 import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, Literal, TextIO
+from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
 from . import geometry as g
-from . import shapes
+from . import shapes, tables
 from .com import SW
 from .errors import SwError
 from .registry import WRITES, app, tool
+from .tools_doc import checked_marking
 from .tools_features import _or_nothing, sweep
 from .tools_sheetmetal import _cross, _dot, _unit
 from .tools_sketch import finish_sketch, sketch, start_sketch
@@ -283,29 +283,18 @@ def _report(run: list[Piece], diameter: float, wall: float | None, min_radius_d:
     return out
 
 
-def _open(path: Path, mode: str) -> TextIO:
-    try:
-        return path.open(mode, newline="", encoding="utf-8")
-    except OSError as e:
-        raise SwError(f"{path} could not be written ({e.strerror}): it is read-only or open in another program (Excel keeps its files to itself). "
-                      "Close it there or give another name.") from None
-
-
 def _write(path: Path, out: dict[str, Any]) -> None:
     """The table as CSV: one row for each point of the run, the bend at that point beside its coordinates."""
     cols = ("straight_before_mm", "rotation_deg", "angle_deg", "radius_mm")
-    with _open(path, "w") as fh:
-        w = csv.writer(fh)
-        w.writerow(["point", "x_mm", "y_mm", "z_mm", *cols])
-        for i, p in enumerate(out["xyz"]):
-            bend = out["bends"][i - 1] if 0 < i <= len(out["bends"]) else {}
-            label = "start" if i == 0 else f"bend {i}" if bend else "end"
-            last = {"straight_before_mm": out["last_straight_mm"]} if label == "end" else bend
-            w.writerow([label, *(p or ["", "", ""]), *(last.get(c, "") for c in cols)])
-        w.writerow([])
-        for k in ("outside_diameter_mm", "wall_mm", "developed_length_mm", "rotation_convention"):
-            if out.get(k) is not None:
-                w.writerow([k, out[k]])
+    rows: list[list[Any]] = [["point", "x_mm", "y_mm", "z_mm", *cols]]
+    for i, p in enumerate(out["xyz"]):
+        bend = out["bends"][i - 1] if 0 < i <= len(out["bends"]) else {}
+        label = "start" if i == 0 else f"bend {i}" if bend else "end"
+        last = {"straight_before_mm": out["last_straight_mm"]} if label == "end" else bend
+        rows.append([label, *(p or ["", "", ""]), *(last.get(c, "") for c in cols)])
+    rows.append([])
+    rows += [[k, out[k]] for k in ("outside_diameter_mm", "wall_mm", "developed_length_mm", "rotation_convention") if out.get(k) is not None]
+    tables.replace_file(path, tables.csv_bytes(rows))
 
 
 # ------------------------------------------------------------------------------------------ a tube that is there
@@ -484,7 +473,7 @@ def tube_route(
     body: Annotated[str | None, Field(description="With 'table': the tube, 'body:Name'; default is the only body.")] = None,
     min_radius_d: Annotated[float, Field(ge=0, description="Warn below this bend radius, as a multiple of the outside diameter. 2 suits thin metal tube on a mandrel bender, 3 plain bending; take a cable's or harness' own limit from its data.")] = 2.0,
     min_straight: Annotated[float | None, Field(ge=0, description="Warn when a straight next to a bend is shorter, mm; default 1.5 diameters.")] = None,
-    export: Annotated[str | None, Field(description="Also write the bend table to this .csv file.")] = None,
+    export: Annotated[str | None, Field(description="Also write the bend table to this .csv file; one of that name is replaced.")] = None,
 ) -> dict:
     """Bent tube, pipe, rod or harness run from corner points, with its developed (cut) length and the bend table for the bender:
     corner points (XYZ) and straight, rotation, angle and radius for each bend (LRA / YBC). Bends that do not fit their legs,
@@ -506,8 +495,10 @@ def tube_route(
         if clash := _meets_itself(run, diameter):
             raise SwError(f"The tube would run into itself: {clash}, and the tube is {diameter:g} mm thick. Move the points apart.")
     file = app().path(export, suffixes=(".csv",)) if export else None
-    if file and file.exists():
-        _open(file, "r+").close()  # said before a tube is modelled, not after
+    replaced = bool(file and file.exists())
+    if file and replaced:
+        tables.check_replaceable(file)  # said before a tube is modelled, not after
+    mark = checked_marking(SW.active("part")) if file and action != "check" else ""  # check needs no document
     made: dict[str, Any] = {}
     notes: list[str] = []
     if action == "table":
@@ -528,7 +519,7 @@ def tube_route(
     if file:
         try:
             _write(file, out)
-            out["exported"] = str(file)
+            out |= {"exported": str(file), **({"replaced": True} if replaced else {}), **({"marking": mark} if mark else {})}
         except (SwError, OSError) as e:
             if action != "create":
                 raise

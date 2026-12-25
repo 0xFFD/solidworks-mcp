@@ -6,7 +6,6 @@ optional download, so profiles are generated here from their dimensions and kept
 
 from __future__ import annotations
 
-import csv
 import math
 import re
 from collections.abc import Iterator
@@ -16,11 +15,11 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from . import geometry as g
-from . import shapes
+from . import shapes, tables
 from .com import SW, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import TEMPLATE_PREFS, write_property
+from .tools_doc import TEMPLATE_PREFS, checked_marking, write_property
 from .tools_features import _dispatch_array, _sketch_ref, result
 from .tools_inspect import _mass_of
 from .tools_sheetmetal import _all_or_nothing, _blank_size, _cross, _dot, _is_plane, _span, _sub_features, _unit
@@ -681,15 +680,14 @@ def _plain(v: Any) -> Any:
 
 
 def _write_csv(path: Path, columns: list[str], rows: list[list[Any]]) -> None:
-    with open(path, "w", newline="", encoding="utf-8-sig") as f:  # the mark lets Excel see that it is UTF-8
-        csv.writer(f).writerows([columns, *[[_plain(v) for v in row] for row in rows]])
+    tables.replace_file(path, tables.csv_bytes([columns, *[[_plain(v) for v in row] for row in rows]], "utf-8-sig"))  # the mark lets Excel see that it is UTF-8
 
 
 @tool(WRITES)  # it rebuilds the model and regroups the cut list
 def cut_list(
     stock_length: Annotated[float | None, Field(gt=0, description="Length of the bars you buy, mm (e.g. 6000): adds a saw plan, the bars needed of each profile and what to cut from each.")] = None,
     kerf: Annotated[float, Field(ge=0, description="Saw plan: width of a saw cut, mm.")] = 3.0,
-    save_as: Annotated[str | None, Field(description="Also write the list to this .csv file, and the saw plan to <name>_saw_plan.csv.")] = None,
+    save_as: Annotated[str | None, Field(description="Also write the list to this .csv file, and the saw plan to <name>_saw_plan.csv. Files of these names are replaced, and named in replaced.")] = None,
 ) -> dict:
     """Weldment cut list of the active part: one row per group of identical bodies with quantity, material and mass of one
     piece (mass_kg), and for members (cut to length) cut length and end-cut angles, for plates (caps, gussets, other
@@ -697,6 +695,11 @@ def cut_list(
     saw. The totals count members and plates apart. The saw plan takes each member at its full (long point) length."""
     doc = SW.active("part")
     path = app().path(save_as, suffixes=(".csv",)) if save_as else None
+    saws = path.with_name(f"{path.stem}_saw_plan.csv") if path and stock_length else None
+    mark = checked_marking(doc) if path else ""
+    replaced = [p for p in (path, saws) if p and p.exists()]
+    for p in replaced:
+        tables.check_replaceable(p)
     items = _cut_list(doc, stock=True)
     if not items:
         raise SwError("The part has no weldment cut list; add members with structural_member.")
@@ -716,12 +719,15 @@ def cut_list(
         _write_csv(path, [k.replace("size_mm", "size L x W x T mm") for k in keys], [
             [" x ".join(str(_plain(v)) for v in i[k]) if k == "size_mm" and k in i else i.get(k) for k in keys] for i in items])
         out["saved"] = [str(path)]
-        if plan:
-            saws = path.with_name(f"{path.stem}_saw_plan.csv")
+        if saws and plan:
             _write_csv(saws, ["profile", "material", "bars", "stock_mm", "cuts", "offcut_mm"], [
                 [p["profile"], p["material"], b["bars"], stock_length, "; ".join(f"{c['quantity']} x {_plain(c['length_mm'])} ({c['item']})" for c in b["cuts"]),
                  b["offcut_mm"]] for p in plan for b in p["cutting"]])
             out["saved"].append(str(saws))
+        if there := [p.name for p in replaced if str(p) in out["saved"]]:
+            out["replaced"] = there
+        if mark:
+            out["marking"] = mark
     return out
 
 

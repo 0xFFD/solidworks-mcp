@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import io
 import math
 import re
@@ -1500,6 +1501,8 @@ def configuration_table(
     that was active stays active. A family kept in a spreadsheet: configuration_table(from_file='BRK-1001.xlsx', compare=true) lists
     the differences, without compare it applies them and rebuilds each changed configuration; save_as writes the file. The file is not linked
     to the model: read it again after it has changed. Results are in mm and degrees whatever the unit of the file."""
+    from .tools_doc import table_marking
+
     doc = SW.active()
     if doc_kind(doc) == "drawing":
         raise SwError("Configurations belong to parts and assemblies.")
@@ -1524,6 +1527,9 @@ def configuration_table(
         raise SwError(f"A table file holds the states of the assembly's own components, not of {', '.join(inner)} inside a sub-assembly; leave save_as out.")
     asked = {_asked_column(doc, c): c for c in columns or []}
     existing = _config_names(doc)
+    if written:  # before anything is changed; the rows can bring the marking with them
+        marked = {str(row.get("config") or "").strip() for row in rows if (row.get("properties") or {}).get(app().settings.marking_property)}
+        table_marking(doc, [n for n in existing if n not in marked])
     base = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name
     out: dict[str, Any] = {"active": base}
     wanted: dict[str, dict[tables.Column, Any]] = {}
@@ -1593,6 +1599,13 @@ def configuration_table(
             out["configurations"] = [{"config": t["config"]} for t in table]
     else:
         out["configurations"] = table
+    if written:
+        try:
+            mark = table_marking(doc, _config_names(doc))
+        except SwError as e:
+            raise SwError(f"{e}" + (" The changes to the model are done." if applied else "")) from None
+        if mark:
+            out["marking"] = mark
     if csv_file:
         idle = _idle_mates(doc) if any(c.kind == "state" for c in shown) else {}
         tables.replace_file(csv_file, tables.csv_bytes([["config", *readers], *([t["config"], *(None if t["config"] in idle.get(c, ()) else t[h] for c, h in zip(shown, readers))] for t in table)]))
@@ -1626,6 +1639,9 @@ def _asked_column(doc: Any, text: str) -> tables.Column:
         raise SwError(f"{text}: {e}.") from None
 
 
+_ROW_KEYS = ("config", "description", "dimensions", "suppress", "unsuppress", "properties", "part_number", "material", "parent")
+
+
 def _apply_rows(doc: Any, rows: list[dict[str, Any]], base: str, asked: Iterable[tables.Column], source: str) -> list[str]:
     """Apply rows of configuration_table; `base` is the active configuration, which is active again afterwards. Everything they
     name is looked up before any is applied. Returns the configurations."""
@@ -1638,6 +1654,9 @@ def _apply_rows(doc: Any, rows: list[dict[str, Any]], base: str, asked: Iterable
     known = _config_names(doc)
     material_of: dict[int, str] = {}
     for i, row in enumerate(rows):
+        if strange := [str(k) for k in row if k not in _ROW_KEYS]:
+            near = [n[0] for k in strange if (n := difflib.get_close_matches(k, _ROW_KEYS, 1))]
+            raise SwError(f"rows[{i}] does not take {', '.join(strange)}{' (did you mean ' + ', '.join(near) + '?)' if near else ''}; it takes {', '.join(_ROW_KEYS)}. Nothing was changed.")
         if not str(row.get("config") or "").strip():
             raise SwError(f"rows[{i}] needs config (the configuration name).")
         for k, v in (row.get("dimensions") or {}).items():
