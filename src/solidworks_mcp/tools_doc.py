@@ -62,6 +62,19 @@ def all_docs() -> list:
     return out
 
 
+def same_file(a: str | Path, b: str | Path) -> bool:
+    """Whether two paths lead to one file, also when one of them goes through a mapped drive or a junction."""
+    a, b = Path(a), Path(b)
+    return a.name.lower() == b.name.lower() and (str(a).lower() == str(b).lower() or a.resolve() == b.resolve())
+
+
+def known_as(path: Path) -> Path:
+    """The path to ask SolidWorks for a file by. A document that was opened through a mapped drive or a junction it finds by
+    that path only, and it does not open the file a second time by its real one."""
+    docs = SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2")
+    return next((Path(p) for d in docs if (p := d.GetPathName()) and same_file(p, path)), path)
+
+
 def find_doc(name: str):
     """Find an open document by title, path, file name, or (when unambiguous) file name without its extension. A name
     given with its folder or its extension means that file: another one that only shares the rest of it is not taken."""
@@ -516,7 +529,7 @@ def open_document(
     # tools read of a part is not there then, and it looks suppressed
     opts = C.swOpenDocOptions_Silent | C.swOpenDocOptions_OverrideDefaultLoadLightweight | (C.swOpenDocOptions_ReadOnly if read_only else 0)
     open_docs = SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2")
-    same = next((d for d in open_docs if d.GetPathName() and Path(d.GetPathName()).resolve() == p.resolve()), None)
+    same = next((d for d in open_docs if d.GetPathName() and same_file(d.GetPathName(), p)), None)
     if same is not None:  # already open (perhaps hidden, as a drawing's or assembly's reference): show it
         doc, err, warn = same, 0, 0
         doc.Visible = True
@@ -594,13 +607,15 @@ def import_file(
     mesh_units: Annotated[Literal["mm", "cm", "m", "in", "ft"], Field(description="STL: the unit its numbers are in, which the file does not say.")] = "mm",
     overwrite: Annotated[bool, Field(description="save_as: replace a file that already has this name.")] = False,
     replace: Annotated[str | None, Field(description=(
-        "Do not make a new part: put this file (STEP, IGES, SAT) behind an import in the active part, named as list_features shows it, e.g. 'motor.step<1>'. For a "
-        "supplier's new revision: holes and features of your own stay. The part has to be saved."))] = None,
-    keep_broken: Annotated[bool, Field(description="replace: keep the new file even when features, datums or tolerances of your own lose their faces. Otherwise the part is put back.")] = False,
+        "Do not make a new part: read the file (STEP, IGES, SAT) again into an import of the active part, named as list_features shows it, e.g. 'motor.step<1>'. For a "
+        "supplier's new revision, saved over the file that was imported (path). Your own holes and features on faces that are still in the same place stay. The part has "
+        "to be saved."))] = None,
+    keep_broken: Annotated[bool, Field(description=(
+        "replace: keep the new geometry even when features (such as fillets on imported edges), datums or tolerances of your own lose their place. Otherwise the part is put back."))] = False,
 ) -> dict:
-    """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data), or with replace as
-    the new revision of one. Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry on the result before
-    using it. For IGES and SAT files `faces` counts the kinds of faces that came in."""
+    """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data), or with replace read
+    its new revision into the part that is there. Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry
+    on the result before using it. For IGES and SAT files `faces` counts the kinds of faces that came in."""
     a = app()
     p = a.path(path, must_exist=True, suffixes=IMPORTS)
     if replace:
@@ -1238,7 +1253,7 @@ def _users(path: str) -> list[str]:
             used += [c.GetPathName() for c in SW.cast_all(SW.assembly(d).GetComponents(False) or [], "IComponent2")]
         elif kind == "drawing":
             used += [m.GetPathName() for m in _drawing_models(d)]
-        if path.lower() in {str(f).lower() for f in used}:
+        if any(same_file(path, f) for f in used):
             out.append(Path(own or d.GetTitle()).name)
     return out
 

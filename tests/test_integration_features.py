@@ -714,7 +714,7 @@ def test_wrap_round_a_shaft(tmp_path: Path):
             before = await names(c)
             assert "made nothing" in await c.fails("wrap", sketch=low, faces=["face@0,60,0"], depth=0.5)
             long = await outline(c, {"type": "text", "text": "SERIAL NUMBER 0123456789 ABCDEF", "at": [-70, 50], "height": 7}, on=front)
-            assert "125.7 mm round" in await c.fails("wrap", faces=["face@0,50,20"], depth=0.5)
+            assert "125.7 mm round" in await c.fails("wrap", faces=["face@0,55,20"], depth=0.5)  # above the pad
             assert await names(c) == [*before, long]
         finally:
             await c.call("close_document")
@@ -1110,8 +1110,10 @@ def test_control_points_and_setbacks_round_tangent_edges(tmp_path: Path):
             assert len(top) == 4
             before = await names(c)
             assert "not on the filleted edges" in await c.fails("fillet", kind="variable", edges=["edge@0,20,20"], radii=[3, 3], control_points=[{"at": [0, 20, 15], "radius": 8}])
-            await c.fails("fillet", kind="variable", edges=["edge@0,20,20"], radii=[3, 3], control_points=[{"position": 50, "radius": 45}])
             assert await names(c) == before and await volume(c) == pytest.approx(48000)
+            wide = await c.call("fillet", kind="variable", edges=["edge@0,20,20"], radii=[3, 3], control_points=[{"position": 50, "radius": 45}])
+            assert "(20.00 mm across)" in wide["warning"]  # SolidWorks makes it, whatever the radius
+            await c.call("feature_action", features=[wide["feature"]], action="delete")
 
             await c.call("fillet", radius=8, edges=["edge@30,10,20"])
             v, a = await volume(c), 8 * math.sqrt(0.5)

@@ -161,7 +161,7 @@ def test_what_a_tank_holds(tmp_path: Path):
             before = await tree(c)
             out = await c.call("cavity_volume", level=20, density=800)
             assert out["volume_mm3"] == pytest.approx(38088) and out["litres"] == pytest.approx(0.038088)
-            assert out["centroid_mm"] == pytest.approx([0, 11, 0], abs=1e-3) and out["mass_kg"] == pytest.approx(0.0304704)
+            assert out["centroid_mm"] == pytest.approx([0, 11, 0], abs=1e-3) and out["mass_kg"] == pytest.approx(0.0304704, abs=1e-6)  # given to the milligram
             out = await c.call("cavity_volume")
             assert out["level_mm"] == 30 and out["volume_mm3"] == pytest.approx(46 * 46 * 28)
             assert await tree(c) == before
@@ -349,10 +349,12 @@ def test_smooth_ends(tmp_path: Path):
             out = await c.call("loft", profiles=[low, high], start="normal")
             assert out["start_angle_deg"] < 1 and out["volume_mm3"] < cone * 0.9  # upright at first, so thinner than the cone
             await c.call("feature_action", action="delete", features=[out["feature"]])
-            assert await tree(c) == before
+            assert await tree(c) == before[:-2]  # its sketches go with it
+            low, high = await rings(0)
             out = await c.call("loft", profiles=[low, high], start="normal", end="normal")
             assert out["start_angle_deg"] < 1 and out["end_angle_deg"] < 1 and out["volume_mm3"] == pytest.approx(cone, rel=0.03)
             await c.call("feature_action", action="delete", features=[out["feature"]])
+            low, high = await rings(0)
             out = await c.call("loft", profiles=[low, high])
             assert "start_angle_deg" not in out and out["volume_mm3"] == pytest.approx(cone, rel=1e-3)
             await outline(c, {"type": "circle", "center": [100, 0], "radius": 10})

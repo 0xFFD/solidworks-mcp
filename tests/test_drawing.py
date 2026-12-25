@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import math
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -315,7 +317,15 @@ def test_limits_of_a_fit_that_are_not_those_of_iso_286(sheet, two_dimensions, mo
     monkeypatch.setattr(Tolerance, "SetFitValues", lambda self, hole, shaft: tables(self, hole, shaft) and (setattr(self, "limits", (0.0, 20.32e-6)) if hole == "H7" else None, True)[1])
     tol = ask(type="fit_with_tolerance", hole="H7")
     assert tol["note"] == "The sheet gives the limits of the inch table in SolidWorks, +0.0008/0 in; fit_limits_mm are those of ISO 286." and tol["fit_limits_mm"] == {"hole": [0, 0.021]}
-    assert "warning" not in tol or "ISO 286" not in tol["warning"]
+    assert "warning" not in tol and one.places == (4, 4)  # decimals for .0008, not for the 0.021 mm of ISO 286
+    dim.SystemValue = 0.0127  # g6 at 1/2 in, in steps of 0.00005 in there
+    monkeypatch.setattr(Tolerance, "SetFitValues", lambda self, hole, shaft: tables(self, hole, shaft) and (setattr(self, "limits", (-16.51e-6, -6.35e-6) if shaft == "g6" else (0.0, 0.0)), True)[1])
+    tol = ask(type="fit_with_tolerance", shaft="g6")
+    assert "warning" not in tol and tol["note"].startswith("The sheet gives the limits of the inch table in SolidWorks, -0.00025/-0.00065 in")
+    dim.Tolerance.fits, dim.Tolerance.limits = ("", "s8"), (0.0, 0.0)  # a class that this table lacks, found on the sheet
+    said = td.view_dimensions("V")["dimensions"][0]["tolerance"]["warning"]
+    assert "ISO 286 has +0.055 and +0.028" in said and "upper=0.05588 and lower=0.02794" in said
+    dim.SystemValue = 0.02
     with pytest.raises(SwError, match=r"no limits for s8 at this size .* bilateral with upper=0.06858 and lower=0.03556"):  # 0.0027 and 0.0014 in; ISO 286: 0.068 and 0.035
         ask(type="fit_with_tolerance", shaft="s8")
     with pytest.raises(SwError, match="nothing would be left on the sheet"):
@@ -418,6 +428,7 @@ def test_the_tolerances_of_a_hole_callout(sheet, two_dimensions, monkeypatch):
     td.SW.active("drawing").settings[47] = 3
     r = td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_with_tolerance", "hole": "H7"}})["dimensions"][0]["sizes"][0]["tolerance"]
     assert bore.held[1:3] == (0, pytest.approx(0.00001524)) and "set the fit again" not in r.get("warning", "")  # 0.0006 in
+    assert r["note"].startswith("These are the limits of ISO 286 in whole 0.0001 in; on a dimension SolidWorks writes those of its own table")
     td.SW.active("drawing").settings[47] = 0
     bore.value = 0.0005
     with pytest.raises(SwError, match="no limits for H14 at 0.5 mm, the counterbore diameter of D1@S"):
@@ -747,7 +758,8 @@ class Face:
     def __init__(self, z=0.0, holes=(), wall=None, inside=True, point=False):
         self.z, self.holes, self.wall, self.inside, self.point, self.edges = z, holes, wall, inside, point, []
 
-    def GetSurface(self): return SimpleNamespace(IsCylinder=lambda: bool(self.wall) and not self.point, IsCone=lambda: self.point, IsPlane=lambda: not self.wall)
+    def GetSurface(self): return SimpleNamespace(IsCylinder=lambda: bool(self.wall) and not self.point, IsCone=lambda: self.point, IsPlane=lambda: not self.wall,
+                                                ConeParams=(0, 0, 0, 0, 0, 1, 0, math.pi / 4))
     def FaceInSurfaceSense(self): return self.inside
     def GetEdges(self): return self.edges
 
@@ -791,6 +803,21 @@ def test_a_hole_is_called_out_from_its_open_end(monkeypatch):
     rim(100, 0, 5, 0, sunk, Face(0))
     inner, outer = rim(100, 0, 5, 19.3, sunk, cone), rim(100, 0, 5.7, 20, cone, plate)
     assert called("face", sunk) == [inner, outer] == called("edge", inner) and set(map(id, called("edge", outer))) == set(map(id, called("face", cone))) == {id(inner), id(outer)}
+    # a hole that goes through with a chamfer at both ends: only the edge of the bore at one of them reads THRU, so all are asked
+    pipe, upper, lower = Face(wall=(120, 0, 5)), Face(wall=(120, 0, 5.7), point=True), Face(wall=(120, 0, 5.7), point=True)
+    upper.GetClosestPointOn = lambda x, y, z: (x + (5 if z < 20 else 5.7), y, z)
+    lower.GetClosestPointOn = lambda x, y, z: (x + (5 if z > 0 else 5.7), y, z)
+    four = [rim(120, 0, 5.7, 20, upper, Face(20, [(120, 0, 5.7)])), rim(120, 0, 5, 19.3, upper, pipe), rim(120, 0, 5, 0.7, pipe, lower), rim(120, 0, 5.7, 0, lower, Face(0, [(120, 0, 5.7)]))]
+    for kind, obj in (*(("edge", e) for e in four), ("face", pipe), ("face", upper), ("face", lower), ("face", four[3].GetTwoAdjacentFaces2()[1])):
+        found = called(kind, obj)
+        assert len(found) == 4 and set(map(id, found)) == set(map(id, four)) and (kind == "face" or found[0] is obj)
+        assert {id(found[i]) for i in td._bore(found)} == {id(four[1]), id(four[2])}  # it goes through, and has chamfers
+    assert len(td._bore([inner, outer])) == 1 and td._bore(ends) == [0, 1]
+    inches = False
+    monkeypatch.setattr(td, "_in_inches", lambda doc: inches)
+    assert td._sink(None, rim(0, 0, 0.0057, 0, upper, plate)) == "⌵Ø11.40 X 90°" and td._sink(None, ends[0]) is None
+    inches = True
+    assert td._sink(None, rim(0, 0, 0.0057, 0, upper, plate)) == "⌵Ø0.449 X 90°"
     for kind, obj in (("face", boss), ("edge", boss_rim), ("edge", boss_foot)):
         with pytest.raises(SwError, match="it is not a hole"):
             called(kind, obj)
@@ -802,13 +829,42 @@ def test_a_hole_is_called_out_from_its_open_end(monkeypatch):
 @pytest.mark.parametrize("texts, seen, stays, asked", [
     (["Ø10.00↧30.00", "Ø10.00 THRU"], (0, 1), 1, 2), (["Ø10.00 THRU", "Ø10.00↧30.00"], (0, 1), 0, 1), (["Ø10.00↧30.00", "Ø10.00 THRU"], (0,), 0, 1),
     (["Ø6.6 THRU ALL ⌴Ø11.00 ↧6.40"] * 2, (0, 1), 0, 2), (["Ø6.00↧10.00"], (0,), 0, 1),
-    # a chamfer at the mouth, as SolidWorks was seen to write it: the outer rim has the depth of the hole, but neither THRU nor the thread
+    # a chamfer at the mouth, as SolidWorks was seen to write it: the outer rim has the depth of the hole, but no thread
     (["Ø10.00↧19.30", "Ø10.00↧20.00 ⌵Ø11.40 X 90°"], (0, 1), 1, 2), (["Ø10.00↧20.00 ⌵Ø11.40 X 90°", "Ø10.00↧19.30"], (0, 1), 0, 2),
-    (["Ø10.00↧30.00 ⌵Ø11.40 X 90°", "Ø10.00 THRU"], (0, 1), 1, 2), (["Ø10.00 THRU", "Ø10.00↧30.00 ⌵Ø11.40 X 90°"], (0, 1), 0, 1),
     (["Ø5.00 ↧12.00 M6 - 6H ↧12.00", "Ø5.00↧12.00 ⌵Ø6.40 X 90°"], (0, 1), 0, 2), (["Ø5.00↧12.00 ⌵Ø6.40 X 90°", "Ø5.00 ↧12.00 M6 - 6H ↧12.00"], (0, 1), 1, 2),
     (["7.00", "Ø5.00↧20.00"], (0, 1), 1, 2)])
 def test_a_hole_that_goes_through_is_called_out_as_such(monkeypatch, texts, seen, stays, asked):
     """Through a boss and its plate, SolidWorks writes THRU from one end and a depth from the other; one callout stays."""
+    out, there, made = called_out(monkeypatch, texts, seen)
+    assert there == [next(c for c in made if c.text == texts[stays])] and out["text"] == texts[stays] and len(made) == asked
+    # the edge of the chamfer was given, and the callout that stays does not have it
+    assert ("⌵Ø" in texts[0] and stays == 1) is ("does not give the chamfer ⌵Ø" in out.get("note", "")), out
+
+
+@pytest.mark.parametrize("texts, text, notes", [
+    # what SolidWorks was seen to write for a hole of 10 mm through a plate of 30: from the rim of its chamfer, from the edge below that ...
+    (["Ø10.00↧30.00 ⌵Ø11.40 X 90°", "Ø10.00 THRU", "Ø10.00↧29.30"], "Ø10.00 THRU ⌵Ø11.40 X 90°", ["depth 30.00"]),
+    (["Ø10.00 THRU", "Ø10.00↧30.00 ⌵Ø11.40 X 90°", "Ø10.00↧29.30"], "Ø10.00 THRU", []),
+    (["Ø10.00↧29.30", "Ø10.00 THRU", "Ø10.00↧30.00 ⌵Ø11.40 X 90°"], "Ø10.00 THRU", []),
+    # ... with the chamfer where the drill came out ...
+    (["Ø11.40↧0.70", "Ø10.00 THRU", "Ø10.00↧29.30"], "Ø10.00 THRU", ["does not give the chamfer ⌵Ø11.40 X 90°"]),
+    (["Ø10.00↧29.30", "Ø11.40↧0.70", "Ø10.00 THRU"], "Ø10.00 THRU", []),
+    # ... and at both ends, where none of the four reads THRU
+    (["Ø10.00↧29.30 ⌵Ø11.40 X 90°", "Ø10.00↧28.60", "Ø10.00↧28.60", "Ø11.40↧0.70"], "Ø10.00 THRU ⌵Ø11.40 X 90°", ["depth 29.30"]),
+    (["Ø11.40↧0.70", "Ø10.00↧28.60", "Ø10.00↧28.60", "Ø10.00↧29.30 ⌵Ø11.40 X 90°"], "Ø10.00 THRU", ["depth 28.60", "does not give the chamfer ⌵Ø11.40 X 90°"]),
+    (["Ø10.00↧28.60", "Ø10.00↧28.60", "Ø10.00↧29.30 ⌵Ø11.40 X 90°", "Ø11.40↧0.70"], "Ø10.00 THRU", ["depth 28.60"]),
+    # a tapped one keeps its thread, and the text of a Hole Wizard hole is SolidWorks' own
+    (["Ø5.00↧30.00 ⌵Ø6.40 X 90°", "Ø5.00 THRU ALL M6 - 6H THRU ALL", "Ø5.00 THRU ALL M6 - 6H THRU ALL"], "Ø5.00 THRU ALL M6 - 6H THRU ALL", ["does not give the chamfer ⌵Ø6.40 X 90°"]),
+    (["Ø5.00 ↧29.30 M6 - 6H ↧29.30", "Ø5.00 ↧29.30 M6 - 6H ↧29.30", "Ø5.00↧30.00 ⌵Ø6.40 X 90°"], "Ø5.00 ↧29.30 M6 - 6H ↧29.30", [])])
+def test_a_hole_with_chamfers_that_goes_through_reads_thru(monkeypatch, texts, text, notes):
+    out, there, _ = called_out(monkeypatch, texts, range(len(texts)))
+    assert out["text"] == text and len(there) == 1
+    assert all(n in out["note"] for n in notes) if notes else "note" not in out, out
+    assert ("THRU stands in its place" in out.get("note", "")) is any("depth" in n for n in notes)
+
+
+def called_out(monkeypatch, texts, seen):
+    """The answer for a hole whose open ends SolidWorks calls out with these texts, the callouts that stay, and all it made."""
     made, picked, there = [], [], []
 
     class Callout:
@@ -816,6 +872,15 @@ def test_a_hole_that_goes_through_is_called_out_as_such(monkeypatch, texts, seen
             self.text = texts[end]
             self.ShowDimensionValue = "M6" not in self.text and "⌴" not in self.text  # not in that of a Hole Wizard hole
             there.append(self)
+
+        def _depth(self, part):  # the size of the hole is the value, unless it has a chamfer: then that is, with the hole above it
+            return re.search(r"↧[\d.]+", self.text) if ("⌵" in self.text) is (part == "above") else None
+
+        def GetText(self, part): return f"<HOLE-DEPTH>{found[0][1:]}" if (found := self._depth(part)) else ""
+
+        def SetText(self, part, text):
+            found = self._depth(part)
+            self.text = self.text[:found.start()] + text + self.text[found.end():]
 
         def IsHoleCallout(self): return "Ø" in self.text
         def GetAnnotation(self): return self
@@ -830,16 +895,19 @@ def test_a_hole_that_goes_through_is_called_out_as_such(monkeypatch, texts, seen
     monkeypatch.setattr(SolidWorks, "app", SimpleNamespace(IsSame=lambda a, b: int(a is b)))
     monkeypatch.setattr(td, "_as_shown", lambda v: contextlib.nullcontext("model"))
     monkeypatch.setattr(td, "_open_ends", lambda ent, ref: list(range(len(texts))))
-    monkeypatch.setattr(td, "_circle", lambda end: [0, 0, 0, 0, 0, 1, 0.0057 if "⌵" in texts[end] else 0.005])
-    monkeypatch.setattr(td.g, "resolve", lambda model, ref: None)
+    monkeypatch.setattr(td, "_circle", lambda end: [0, 0, 0, 0, 0, 1, 0.005 if end in bore else 0.0057])
+    bore = [i for i, t in enumerate(texts) if "⌵" not in t and "Ø11.40" not in t]
+    monkeypatch.setattr(td, "_bore", lambda ends: bore)
+    monkeypatch.setattr(td, "_sink", lambda doc, end: "⌵Ø11.40 X 90°")
+    monkeypatch.setattr(SolidWorks, "C", SimpleNamespace(swDimensionTextCalloutAbove="above", swDimensionTextSuffix="suffix"))
+    monkeypatch.setattr(td.g, "resolve", lambda model, ref: SimpleNamespace(kind="edge", obj=0))
     monkeypatch.setattr(td.g, "component_of", lambda ref: None)
     monkeypatch.setattr(td.g, "placement", lambda model, component: None)
     monkeypatch.setattr(td, "_shown_text", lambda ann: ann.text)
     monkeypatch.setattr(td, "_delete", lambda doc, ann: there.remove(ann))
     monkeypatch.setattr(td, "_view_dims", lambda v: [("D1", d, None) for d in there])
     doc = SimpleNamespace(ClearSelection2=lambda all: True, SetPickMode=lambda: None)
-    out = td._hole_callout(doc, SimpleNamespace(AddHoleCallout2=add), view, "edge@5,0,0", [100, 200])
-    assert there == [next(c for c in made if c.text == texts[stays])] and out["text"] == texts[stays] and len(made) == asked
+    return td._hole_callout(doc, SimpleNamespace(AddHoleCallout2=add), view, "edge@5,0,0", [100, 200]), there, made
 
 
 def test_edit_view_is_known_to_delete():

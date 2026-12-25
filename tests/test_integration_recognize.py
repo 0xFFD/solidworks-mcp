@@ -53,8 +53,9 @@ def test_features_of_a_step_file(tmp_path: Path):
             await c.call("extrude", depth=9)
             native = await c.call("recognize_features")
             holes = {(h["kind"], h["diameter"], h["count"]): h for h in native["holes"]}
-            assert set(holes) == {("plain", 6.6, 4), ("counterbore", 6.6, 3), ("countersink", 5.5, 1), ("plain", 5.0, 1), ("plain", 8.0, 1)}
-            thru, cb, csk, tap, side = holes.values()
+            # the largest group first, and of two as large the smaller diameter
+            assert list(holes) == [("plain", 6.6, 4), ("counterbore", 6.6, 3), ("plain", 5.0, 1), ("countersink", 5.5, 1), ("plain", 8.0, 1)]
+            thru, cb, tap, csk, side = holes.values()
             assert [thru["through"], thru["depth"], thru["direction"], thru["fits"]] == [True, 20, [0, -1, 0], ["M6 clearance, normal"]]
             assert [cb["head_diameter"], cb["head_depth"], cb["depth"], cb["through"]] == [11, 6.4, 20, True]
             assert [csk["head_diameter"], csk["head_angle"], csk["through"]] == [11.2, 90, True]

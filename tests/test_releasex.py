@@ -23,6 +23,7 @@ from solidworks_mcp import (
     tools_inspect,
     tools_release,
     tools_sheetmetal,
+    tools_sketch,
     whereused,
 )
 from solidworks_mcp.config import Settings
@@ -1077,54 +1078,115 @@ def test_the_list_is_written(sw, annotated, tmp_path: Path):
 # ------------------------------------------------------------------------------------------ a new revision of an import
 
 
+class ImportedFace:
+    """The top of a plate (its height and length in mm, along x) or the bore 8 x 15 in its end, as an import brings it."""
+
+    def __init__(self, height=None, length=None):
+        self.height, self.length, self.Normal = height, length, (0.0, 1.0, 0.0) if height else None
+        self.info = {"type": "plane", "normal": [0, 1, 0], "point": [30, height, 0]} if height else {"type": "cylinder", "radius": 4.0, "axis": [1, 0, 0], "hole": True, "point": [7.5, 14, 0]}
+        self.info["feature"] = "motor.step<1>"
+
+    def GetSurface(self):
+        return types.SimpleNamespace(IsPlane=lambda: self.height is not None)
+
+    def GetClosestPointOn(self, x, y, z):
+        return (min(x, self.length / 1000), self.height / 1000, z, 0, 0) if self.height else (min(x, 0.015), 0.014, 0.0, 0, 0)
+
+    def Select4(self, append, data):
+        self.selected = append
+        return True
+
+
 @pytest.fixture
 def bought(sw, symbols, monkeypatch):
-    """A saved part with a linked import of A.step, a hole of its own, and an old warning. The files say what they give."""
+    """A saved part with an import that is linked to motor.step: a plate 120 long and 20 high with a bore in its end. On its
+    top are a hole and a boss of one's own; there is an old warning, too. b.save puts one of the revisions into the file, and
+    reading it makes all its faces anew, so that whatever is on them hangs."""
     monkeypatch.setattr(relink, "SW", sw)
-    monkeypatch.setattr(relink.vtable, "Interface", lambda obj, iface: types.SimpleNamespace(handed_over=lambda name: (Data(), 0)))
-    files = {"A.step": (1000.0, {}), "B.step": (900.0, {}), "C.step": (500.0, {"Hole1": "warning: dangling"}), "same.step": (1000.0, {}), "bad.step": None}
-    for n in files:
-        (sw.ws / n).write_text(n)
-    vars(sw.C).update(swMultiCAD_Enable3DInterconnect=691, swImportNeutralAnalyticalConversion=769)
-    part = Doc(sw.ws / "motor.sldprt")
-    part.GetAnnotations = lambda: None
-    b = types.SimpleNamespace(part=part, linked=True, toggles={691: False, 769: False}, during=[], reopened=0, given=None, loaded="A.step", code=0, users=[])
+    shapes = {"A": (1000.0, lambda: [ImportedFace(20, 120), ImportedFace()]), "B": (1100.0, lambda: [ImportedFace(20, 120)]), "short": (500.0, lambda: [ImportedFace(20, 80)]),
+              "thick": (1300.0, lambda: [ImportedFace(26, 120)]), "noise": None}
+    vars(sw.C).update(swMultiCAD_Enable3DInterconnect=691, swImportNeutralAnalyticalConversion=769, swSelFACES=2, swThisConfiguration=1)
+    part = Doc(sw.ws / "bracket.sldprt")
+    b = types.SimpleNamespace(part=part, linked=True, toggles={691: False, 769: False}, during=[], reopened=0, users=[], uses=["motor.step"], file=sw.ws / "motor.step", chosen=[], shift=0.0, errors={})
 
-    class Data:
-        def __init__(self):
-            self.file = str(sw.ws / b.loaded)
+    class Sketch:
+        def __init__(self, name, owner, x):
+            self.Name, self.owner, self.at, self.R, self.T, self.Is3DInterconnectFeature = name, owner, types.SimpleNamespace(X=x, Y=0.02, Z=0.0), [[1.0], [0.0]], [0.0], False
 
-        GetReferencedFileName = lambda self: self.file
-        SetReferencedFileName = lambda self, f: setattr(self, "file", f)
+        GetTypeName2 = lambda self: "ProfileFeature"
+        GetSpecificFeature2 = lambda self: self
+        GetSketchPoints2 = lambda self: [self.at]
+        GetFirstSubFeature = GetNextSubFeature = lambda self: None
+        GetReferenceEntity = lambda self, kind: (self.on, 2) if self.on in b.faces else (None, 0)
 
-    class Import:
-        Name = property(lambda self: f"{b.loaded}<1>")
-        Is3DInterconnectFeature = property(lambda self: b.linked)
-        Is3DInterconnectUpdateAvailable = property(lambda self: b.given not in (None, b.loaded))
-        GetID = lambda self: 7
-        GetImportedFeatureParameters = lambda self: pytest.fail("this brings SolidWorks down")
+        def Select2(self, append, mark):
+            b.chosen = [self]
+            return True
 
-        def SetImportedFeatureParameters(self, data):
-            b.given = Path(data.file).name
-            return b.code
+    b.spot, b.outline = Sketch("Sketch2", "Hole1", 0.1), Sketch("Sketch3", "Boss1", 0.06)
 
-        def Update3DInterconnectModel(self):
-            b.during.append(dict(b.toggles))
-            if files[b.given]:
-                b.loaded, part.changed = b.given, True
-            return bool(files[b.given])
+    def change_plane(where, names):
+        face = next(f for f in b.faces if getattr(f, "selected", False))
+        b.chosen[0].on, b.chosen[0].T = face, [b.shift]
+        return True
 
-    hole = types.SimpleNamespace(Name="Hole1", Is3DInterconnectFeature=False)
-    old = types.SimpleNamespace(Name="Sketch9", Is3DInterconnectFeature=False)
-    monkeypatch.setattr(relink.g, "iter_features", lambda doc: [Import(), old, hole])
-    monkeypatch.setattr(tools_features, "feature_error", lambda f: ({"Sketch9": "warning: old"} | (files[b.loaded] or (0, {}))[1]).get(f.Name))
-    monkeypatch.setattr(tools_features, "_volume", lambda doc: files[b.loaded][0])
+    part.Extension.ChangeSketchPlane = change_plane
+    part.ClearSelection2 = lambda everything: b.chosen.clear() or [setattr(f, "selected", False) for f in b.faces]
+    monkeypatch.setattr(tools_sketch, "SketchFrame", lambda sketch: types.SimpleNamespace(R=sketch.R, T=sketch.T, to_model=lambda p: p, describe=lambda at=sketch.T[0]: {"origin_mm": [at * 1000, 20, 0]}))
+    monkeypatch.setattr(tools_features, "_dispatch_array", lambda objects: objects)
+    sw.try_cast = lambda obj, iface: obj
+    monkeypatch.setattr(relink.g, "faces", lambda doc: b.faces)
+    monkeypatch.setattr(relink.g, "face_info", lambda face, n: face.info)
+
+    def annotation(kind, name, face, label=""):
+        a = types.SimpleNamespace(on=face, GetType=lambda: kind, GetName=lambda: name, IsDangling=lambda: a.on not in b.faces, GetAttachedEntities3=lambda: [a.on if a.on in b.faces else None],
+                                  GetSpecificAnnotation=lambda: types.SimpleNamespace(GetLabel=lambda: label), SetAttachedEntities=lambda on: setattr(a, "on", on[0]) or True)
+        return a
+
+    def as_saved():
+        b.loaded, b.faces, part.changed = "A", shapes["A"][1](), False
+        for s in (b.spot, b.outline):
+            s.on, s.T = b.faces[0], [0.0]
+        b.annotations = [annotation(2, "DetailItem1", b.faces[1], "A"), annotation(5, "DetailItem2", b.faces[0]), annotation(4, "D1", None)]
+
+    as_saved()
+    part.GetAnnotations = lambda: b.annotations
+
+    def save(which):
+        b.on_disk = which
+        b.file.write_text(which)
+
+    def update():
+        b.during.append(dict(b.toggles))
+        if shapes[b.on_disk]:
+            b.loaded, b.faces, part.changed = b.on_disk, shapes[b.on_disk][1](), True
+        return True  # also for a file that it cannot read
+
+    b.save = save
+    save("A")
+    (sw.ws / "motor_b.step").write_text("B")
+    none = lambda: None
+    feature = types.SimpleNamespace(Name="motor.step<1>", GetImportedFeatureParameters=lambda: pytest.fail("this brings SolidWorks down"), Update3DInterconnectModel=update)
+
+    def tree(doc):
+        plain = lambda name, sub=none: types.SimpleNamespace(Name=name, Is3DInterconnectFeature=False, GetTypeName2=lambda: "Feature", GetFirstSubFeature=sub)
+        return [types.SimpleNamespace(**vars(feature), Is3DInterconnectFeature=b.linked, Is3DInterconnectUpdateAvailable=b.on_disk != b.loaded, GetTypeName2=lambda: "MBimport", GetFirstSubFeature=none),
+                plain("Sketch9"), plain("Hole1", lambda: b.spot), b.outline, plain("Boss1", lambda: b.outline)]
+
+    def error(f):
+        hangs = {n for s in (b.spot, b.outline) if s.on not in b.faces for n in (s.Name, s.owner)}
+        return {"Sketch9": "warning: old", **b.errors}.get(f.Name) or ("warning: Unknown" if f.Name in hangs else None)
+
+    monkeypatch.setattr(relink.g, "iter_features", tree)
+    monkeypatch.setattr(tools_features, "feature_error", error)
+    monkeypatch.setattr(tools_features, "_volume", lambda doc: shapes[b.loaded][0])
     monkeypatch.setattr(tools_inspect, "bounding_box", lambda: {"size": [1, 2, 3]})
     monkeypatch.setattr(tools_doc, "_users", lambda path: b.users)
+    monkeypatch.setattr(tools_doc, "uses", lambda path, all_levels=True: [sw.ws / f for f in b.uses])
 
     def reopen(path):
         assert path == part.path and b.closed == path
-        b.loaded, b.given, part.changed = "A.step", None, False
+        as_saved()
         b.reopened += 1
 
     monkeypatch.setattr(tools_doc, "open_document", reopen)
@@ -1132,77 +1194,120 @@ def bought(sw, symbols, monkeypatch):
     sw.app.GetUserPreferenceToggle, sw.app.SetUserPreferenceToggle = b.toggles.get, b.toggles.__setitem__
     sw.rebuild = lambda doc: True
     sw.docs = [part]
-    b.put = lambda name, feature="a.step<1>", **kw: tools_doc.import_file(name, replace=feature, **kw)
+
+    def read(which=None, feature="Motor.step<1>", path="motor.step", **kw):
+        if which:
+            save(which)
+        return tools_doc.import_file(path, replace=feature, **kw)
+
+    b.read = read
     return b
 
 
-def test_a_new_revision_goes_behind_an_import(bought, sw):
-    out = bought.put("B.step")
-    assert (out["feature"], out["volume_before_mm3"], out["volume_after_mm3"], out["size_mm"]) == ("B.step<1>", 1000.0, 900.0, [1, 2, 3])
-    assert Path(out["was_file"]).name == "A.step" and Path(out["file"]).name == "B.step" and "broken" not in out and "The volume is the same" not in out["note"]
+def test_a_new_revision_is_read_into_the_part(bought, sw):
+    """SolidWorks leaves the hole, the boss and the frame without a face; the top is where it was, so they go on it again."""
+    bought.annotations = bought.annotations[1:]
+    out = bought.read("B")
+    assert (out["feature"], out["volume_before_mm3"], out["volume_after_mm3"], out["size_mm"]) == ("motor.step<1>", 1000.0, 1100.0, [1, 2, 3])
+    assert out["reattached"] == ["Hole1", "Boss1", "feature control frame (DetailItem2)"] and "broken" not in out
+    assert bought.spot.on is bought.outline.on is bought.annotations[0].on is bought.faces[0]
+    assert Path(out["file"]) == bought.file and "The volume is the same" not in out["note"] and "What stands under reattached" in out["note"]
     assert bought.during == [{691: True, 769: True}] and bought.toggles == {691: False, 769: False} and bought.reopened == 0
     bought.part.changed = False
-    bought.put("A.step", "B.step<1>")
-    bought.part.changed = False
-    assert bought.put("same.step")["note"].startswith("The volume is the same as before")
+    with pytest.raises(SwError, match="motor.step has not changed since 'motor.step<1>' was read from it. Save the new revision over .*motor.step"):
+        bought.read()
+    assert len(bought.during) == 1 and bought.reopened == 0
+    assert bought.read("A")["volume_after_mm3"] == 1000.0
+
+
+def test_an_import_stays_with_its_file(bought):
+    """SolidWorks refuses another file, so the way is told: the new revision under the old name."""
+    with pytest.raises(SwError, match=r"'motor.step<1>' is linked to .*motor.step, and SolidWorks takes no other file.*Save motor_b.step over that file.*replace='motor.step<1>'"):
+        bought.read(path="motor_b.step")
+    bought.uses = ["bracket.sldprt"]
+    with pytest.raises(SwError, match="does not say which file 'motor.step<1>' is linked to"):
+        bought.read("B")
+    assert bought.during == [] and bought.reopened == 0
 
 
 def test_a_file_that_does_not_fit_is_taken_back(bought):
-    with pytest.raises(SwError, match=r"C.step was not put behind 'a.step<1>': these features lose.*Hole1 \(warning: dangling\)\. keep_broken=true.*opened again as it was saved"):
-        bought.put("C.step")  # the old warning is not named
-    assert bought.loaded == "A.step" and bought.reopened == 1 and bought.toggles == {691: False, 769: False}
-    with pytest.raises(SwError, match="SolidWorks could not read bad.step. The part was opened again"):
-        bought.put("bad.step")
-    bought.code = 2
-    with pytest.raises(SwError, match="did not take B.step: the new file is of another type"):
-        bought.put("B.step")
-    bought.code = 0
-    assert bought.put("C.step", keep_broken=True)["broken"] == ["Hole1 (warning: dangling)"] and bought.reopened == 3
+    bought.annotations = []
+    with pytest.raises(SwError, match=r"The new motor.step was not taken into 'Motor.step<1>': these features have no face there any more, or fail: Hole1 \(hangs where it was\)\. "
+                                      r"keep_broken=true.*opened again as it was saved\. On disk motor.step is still the new one"):
+        bought.read("short")  # the top is there, but not as far as the hole; the old warning is not named
+    assert bought.loaded == "A" and bought.reopened == 1 and bought.toggles == {691: False, 769: False}
+    with pytest.raises(SwError, match="SolidWorks could not read it. The part was opened again"):
+        bought.read("noise")
+    with pytest.raises(SwError, match=r"fail: Hole1 \(hangs where it was\), Sketch3 \(hangs where it was\), Boss1 \(hangs where it was\), and these annotations lose the face they were put on: datum A"):
+        bought.read("thick")  # nothing follows the top to its new height
+    out = bought.read("short", keep_broken=True)
+    assert out["broken"] == ["Hole1 (hangs where it was)", "datum A (DetailItem1): lost its face"] and out["reattached"] == ["Boss1", "feature control frame (DetailItem2)"]
+    assert "Edit Sketch Plane in SolidWorks" in out["note"] and bought.reopened == 3
+
+
+def test_a_feature_that_fails_with_the_new_file(bought):
+    """A fillet on an edge of the import: SolidWorks finds no edge for it and leaves it out."""
+    bought.annotations, bought.errors["Hole1"] = [], "error: old"
+    bought.save("B")
+    real = relink._put_back
+    relink._put_back = lambda *a: bought.errors.update(Boss1="error: Unknown") or real(*a)
+    try:
+        with pytest.raises(SwError, match=r"or fail: Boss1 \(error: Unknown\)\. keep_broken"):
+            bought.read()
+    finally:
+        relink._put_back = real
+
+
+def test_a_sketch_that_moves_on_its_new_face_is_taken_back(bought):
+    bought.shift = 0.005
+    with pytest.raises(SwError, match=r"Sketch2 of Hole1 moved when it was put on the new face: its origin went from \[0.0, 20, 0\] to \[5.0, 20, 0\]\. The part was opened again as it was saved"):
+        bought.read("B")
+    assert bought.reopened == 1 and bought.toggles == {691: False, 769: False}
 
 
 def test_datums_that_lose_their_face_count_as_broken(bought):
     """SolidWorks need not show them in the tree. What only disappeared can have been the old file's own."""
-    lost, gone = set(), set()
-
-    def annotation(kind, name, label=""):
-        return types.SimpleNamespace(GetType=lambda: kind, GetName=lambda: name, IsDangling=lambda: name in lost and bought.loaded != "A.step",
-                                     GetSpecificAnnotation=lambda: types.SimpleNamespace(GetLabel=lambda: label))
-
-    every = [annotation(2, "DetailItem1", "A"), annotation(5, "DetailItem2"), annotation(4, "D1")]
-    bought.part.GetAnnotations = lambda: [a for a in every if a.GetName() not in gone or bought.loaded == "A.step"]
-    out = bought.put("B.step")
-    assert "broken" not in out and "No longer in the part" not in out["note"] and "Features, datums and tolerances that found their faces again" in out["note"]
-    bought.loaded, bought.part.changed, lost = "A.step", False, lost | {"DetailItem1", "D1"}
     with pytest.raises(SwError, match=r"these annotations lose the face they were put on: datum A \(DetailItem1\)\. keep_broken=true.*opened again as it was saved"):
-        bought.put("B.step")
-    assert bought.put("B.step", keep_broken=True)["broken"] == ["datum A (DetailItem1): lost its face"]
-    bought.loaded, bought.part.changed, gone = "A.step", False, {"DetailItem1", "DetailItem2"}
-    out = bought.put("B.step")
+        bought.read("B")  # which has no bore
+    out = bought.read(keep_broken=True)
+    assert out["broken"] == ["datum A (DetailItem1): lost its face"] and "feature control frame (DetailItem2)" in out["reattached"] and "Edit Sketch Plane" not in out["note"]
+    bought.part.changed, every = False, bought.annotations
+    bought.part.GetAnnotations = lambda: every if bought.loaded == "B" else every[2:]
+    out = bought.read("A")
     assert "broken" not in out and "No longer in the part: datum A (DetailItem1), feature control frame (DetailItem2). Put those that were yours" in out["note"]
-    bought.loaded, bought.part.changed = "A.step", False
+    bought.part.changed = False
     del every[0].IsDangling
-    assert "Whether its datums and tolerances still have their faces could not be read" in bought.put("B.step")["note"]
+    assert "Whether its datums and tolerances still have their faces could not be read" in bought.read("B")["note"]
 
 
-def test_an_exchange_needs_a_way_back(bought, sw):
+@pytest.mark.parametrize("new, same", [
+    ({}, True), ({"radius": 4.0004}, True), ({"axis": [-1, 0, 0]}, True), ({"radius": 4.5}, False), ({"hole": False}, False), ({"axis": [0, 1, 0]}, False), ({"type": "cone"}, False)])
+def test_which_face_is_like_the_old_one(new, same):
+    old = {"type": "cylinder", "radius": 4.0, "axis": [1, 0, 0], "hole": True}
+    assert relink._alike(old, old | new) is same
+    assert not relink._alike({"type": "plane", "normal": [0, 1, 0]}, {"type": "plane", "normal": [0, -1, 0]})
+
+
+def test_an_update_needs_a_way_back(bought, sw):
+    bought.save("B")
     (sw.ws / "m.x_t").write_text("")
-    for ask, said in ((lambda: bought.put("m.x_t"), "keeps no link to a .x_t file"), (lambda: bought.put("B.step", save_as="x"), "leave one of them out"),
-                      (lambda: tools_doc.import_file("B.step", keep_broken=True), "goes with replace"),
-                      (lambda: bought.put("B.step", "Hole1"), r"'Hole1' is not an import that is linked.*Linked imports in this part: 'A.step<1>'")):
+    for ask, said in ((lambda: bought.read(path="m.x_t"), "keeps no link to a .x_t file"), (lambda: bought.read(save_as="x"), "leave one of them out"),
+                      (lambda: tools_doc.import_file("motor.step", keep_broken=True), "goes with replace"),
+                      (lambda: bought.read(feature="Hole1"), r"'Hole1' is not an import that is linked.*Linked imports in this part: 'motor.step<1>'")):
         with pytest.raises(SwError, match=said):
             ask()
     bought.users = ["top.sldasm"]
     with pytest.raises(SwError, match="top.sldasm uses this part and is open. Close it first"):
-        bought.put("B.step")
+        bought.read()
     bought.part.changed = True
     with pytest.raises(SwError, match="Save the part first"):
-        bought.put("B.step")
+        bought.read()
     bought.linked = False
     with pytest.raises(SwError, match="This part has none: it was imported without a link"):
-        bought.put("B.step")
+        bought.read()
     bought.part.kind = 2
     with pytest.raises(SwError, match="works on the import of a part"):
-        bought.put("B.step")
+        bought.read()
     assert bought.during == [] and bought.reopened == 0
 
 

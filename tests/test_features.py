@@ -598,9 +598,13 @@ def test_a_hole_is_asked_for_the_depth_it_never_had(edit_f1, monkeypatch):
     assert edit_f1("HoleWzd", drilled("swEndCondThroughAll"), end="blind", depth=6)["changed"] == ["end", "depth"]
     assert edit_f1("HoleWzd", drilled("swEndCondBlind"), end="blind")["changed"] == ["end"]
     assert edit_f1("HoleWzd", drilled("swEndCondBlind"), size="1/4", standard="ansi_inch", fastener="clearance")["changed"] == ["size"]
-    through_one = drilled("swEndCondUpToNext")  # a new size out of the table may come with the end of the table
-    through_one.ChangeStandard = lambda *a: setattr(through_one, "EndCondition", "swEndCondThroughAll") or True
-    assert edit_f1("HoleWzd", through_one, size="M8", standard="iso", fastener="clearance")["changed"] == ["size"] and through_one.EndCondition == "swEndCondUpToNext"
+    through_one = drilled("swEndCondUpToSurface")  # a new size out of the table may come with the end of the table
+    ends_at = ["inner face"]
+    through_one.GetEndConditionReference = lambda: (ends_at[-1], 2)
+    through_one.SetEndConditionReference = ends_at.append
+    through_one.ChangeStandard = lambda *a: ends_at.append(None) or setattr(through_one, "EndCondition", "swEndCondThroughAll") or True
+    assert edit_f1("HoleWzd", through_one, size="M8", standard="iso", fastener="clearance")["changed"] == ["size"]
+    assert (through_one.EndCondition, ends_at[-1]) == ("swEndCondUpToSurface", "inner face")
 
 
 def test_an_edited_fillet_warns_like_a_new_one(edit_f1, monkeypatch):
@@ -790,8 +794,8 @@ def test_setback_corners_are_checked_against_the_edges(fake):
 
 
 class Edge:
-    """A straight edge from one point to another (mm), between two faces whose normals are given. When its curve runs `against`
-    it, SolidWorks' StartPoint is the end of the edge."""
+    """A straight edge from one point to another (mm), between two flat faces whose normals are given, 20 and 40 mm across. When
+    its curve runs `against` it, SolidWorks' StartPoint is the end of the edge."""
 
     def __init__(self, a, b, normals=((0, 0, 1), (0, 1, 0)), against=False):
         self.ends, self.chain = [[c / 1000 for c in p] for p in (a, b)], []
@@ -803,8 +807,10 @@ class Edge:
         first, last = self.ends[::-1] if against else self.ends
         self.GetCurveParams3 = lambda: SimpleNamespace(StartPoint=first, EndPoint=last, UMinValue=0.0, UMaxValue=math.dist(*self.ends))
         # the first face lies against its surface, whose normal then points the other way
+        far = [SimpleNamespace(GetPoint=lambda n=n, w=w: [p - w * c for p, c in zip(self.ends[0], n)]) for n, w in zip(normals[::-1], (0.02, 0.04))]
         self.GetTwoAdjacentFaces2 = lambda: [SimpleNamespace(FaceInSurfaceSense=lambda i=i: i == 0, GetSurface=lambda n=n, i=i: SimpleNamespace(
-            EvaluateAtPoint=lambda *p: [(-c if i == 0 else c) for c in n] + [0.0] * 8)) for i, n in enumerate(normals)]
+            IsPlane=lambda: True, EvaluateAtPoint=lambda *p: [(-c if i == 0 else c) for c in n] + [0.0] * 8),
+            GetEdges=lambda i=i: [self, SimpleNamespace(GetStartVertex=lambda: far[i], GetEndVertex=lambda: None)]) for i, n in enumerate(normals)]
 
     def GetClosestPointOn(self, *p):
         a, b = self.ends
@@ -905,9 +911,20 @@ def test_a_variable_fillet_has_its_radii_at_the_ends_they_are_given_for(blend, a
     assert data.radii == pytest.approx([0.002, 0.006])
     assert out["vertex_radii"] == [{"vertex": [-30, 20, 20], "radius": 2}, {"vertex": [30, 20, 20], "radius": 6}]
     assert out["control_points"] == [{"index": 0, "at": [-15, 20, 20], "position": 25, "radius": 8}]
+    assert "warning" not in out
     out = tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "position": 80, "radius": 10}], vertex_radii=[{"vertex": [30, 20, 20], "radius": 7}])
     assert data.control == [[pytest.approx(0.01), 80]] and data.radii == pytest.approx([0.002, 0.007])
     assert out["control_points"] == [{"index": 0, "at": [18, 20, 20], "position": 80, "radius": 10}]
+
+
+def test_a_variable_fillet_wider_than_its_faces_is_flagged(blend):
+    """SolidWorks makes it, whatever radius it is; the edge's faces are 20 and 40 mm across."""
+    blend()
+    assert "warning" not in tf.fillet(edges=["edge:1"], radii=[3, 20])
+    assert "(20.00 mm across)" in tf.fillet(edges=["edge:1"], radii=[3, 21])["warning"]
+    assert "(20.00 mm across)" in tf.fillet(edges=["edge:1"], radii=[3, 3], control_points=[{"position": 50, "radius": 45}])["warning"]
+    assert "warning" not in tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "radius": 9}])
+    assert "(20.00 mm across)" in tf.edit_feature(feature="VarFillet1", vertex_radii=[{"vertex": [30, 20, 20], "radius": 21}])["warning"]
 
 
 def test_a_variable_fillet_that_solidworks_makes_otherwise_is_refused(blend):
@@ -1073,6 +1090,9 @@ def test_an_edit_without_effect_is_no_success(edit):
         edit("MoveFace", now={"D1": 0.005, "MoveType": "swMoveFaceTypeOffset", "ReverseDirection": False}, keeps=["D1"], distance=8)
     out, _ = edit("Rib", moves=False, now={"Thickness": 0.004}, thickness=4)
     assert "like that before" in out["note"]
+    pair = [SimpleNamespace(Name="Seed1"), SimpleNamespace(Name="Seed2")]
+    out, _ = edit("LPattern", moves=False, now={**ROW, "PatternFeatureArray": pair}, features=["Seed2", "Seed1"], count=3)
+    assert "like that before" in out["note"]  # the same seeds in another order
     out, _ = edit("SMBaseFlange", moves=False, now={"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.0, "OffsetDirections": 1}, radius=2)
     assert "No bend has changed" in out["note"]
     out, data = edit("MirrorPattern", now={"PatternFeatureArray": [SimpleNamespace(Name="Seed1")]}, features=["Seed1", "Seed2"])
@@ -1270,6 +1290,24 @@ def test_split_halves_are_found_across_their_seams_only(fake):
     _touch(other_lug, None)
     assert tf._with_split_halves([one]) == [one, two]  # not the coaxial bore of the other lug, nor the boss it touches
     assert tf._with_split_halves([top]) == [top]
+
+
+def test_a_hole_is_moved_whole_by_its_countersink(fake):
+    """Deleting the faces of a countersink leaves the plain hole; moving it takes the bore along, also when another hole's bore is picked with it."""
+    fake()
+
+    def hole(x):
+        down = (0, 0, -1)
+        sink, half, bore, other = (Face((x, 0, 0), down, 0.006, cone=True), Face((x, 0, -0.002), down, 0.004, cone=True), Face((x, 0, 0), radius=0.003), Face((x, 0, 0), radius=0.003))
+        for a, b in ((sink, half), (sink, bore), (half, other), (bore, other)):
+            _touch(a, b)
+        return sink, half, bore, other
+
+    one, two = hole(0), hole(0.05)
+    grown = lambda *picked, **how: {id(f) for f in tf._with_split_halves(tf._hole_cavity(None, tf._with_split_halves(list(picked)), **how))}
+    all_of = lambda *faces: {id(f) for f in faces}
+    assert grown(one[0]) == all_of(*one[:2]) and grown(one[2]) == all_of(*one)
+    assert grown(one[0], cones=True) == all_of(*one) and grown(one[0], two[2], cones=True) == all_of(*one, *two)
 
 
 def test_split_cones_are_found_across_their_seams(fake):

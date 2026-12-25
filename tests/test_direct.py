@@ -120,7 +120,7 @@ def plate(monkeypatch):
         monkeypatch.setattr(tf, "_or_nothing", OrNothing)
         monkeypatch.setattr(tf, "_faces_from", lambda doc, refs: [wall])
         monkeypatch.setattr(tf, "_with_split_halves", lambda faces: faces)
-        monkeypatch.setattr(tf, "_hole_cavity", lambda doc, faces: faces)
+        monkeypatch.setattr(tf, "_hole_cavity", lambda doc, faces, cones=False: faces)
         monkeypatch.setattr(tf, "_volume", lambda doc: 100.0)
         monkeypatch.setattr(tf, "_axis_line", lambda doc, ref: (None, [0.06, 0.0, 0.0], [0.0, 0.0, 1.0]))
         monkeypatch.setattr(tf, "_doubles", list)
@@ -202,31 +202,50 @@ def test_hole_refuses_sizes_that_do_not_go_together(monkeypatch, args, says):
 
 @pytest.fixture
 def wizard(monkeypatch):
-    """A Hole Wizard that drills with a wall of this diameter, to this end instead of the one asked for, and `tells` the diameter
-    beforehand or not."""
+    """A Hole Wizard that drills with a wall of this diameter into a wall 10 thick, behind which there is another from 30 to 40. A
+    hole that is told to end at a face does so, unless it `goes_on`; at x = 0.05 and beyond the first wall is 12 thick."""
 
-    def install(wall=6.6, end=None, tells=True):
+    def install(wall=6.6, goes_on=False):
         doc = Tree("Boss1")
-        data = SimpleNamespace(EndCondition=None)
+        data = SimpleNamespace(EndCondition=None, ends_at=None, changed=False, AccessSelections=lambda doc, comp: True, ReleaseSelectionAccess=lambda: None)
+        data.SetEndConditionReference = lambda face: setattr(data, "ends_at", face.level)
+
+        def hits(doc, bodies, base, ways):
+            made, data.changed = data.changed, False  # rays are cast before a hole is made and once its end was changed
+            for n, p in enumerate(base):
+                thick = 0.012 if p[0] >= 0.05 else 0.01
+                ends = [thick, 0.03, 0.04]
+                if made:
+                    ends = ends[1:] if data.ends_at and not goes_on else []
+                yield from ((n, [p[0], -y, p[2]]) for y in reversed(ends))
         bore = SimpleNamespace(IsCylinder=lambda: True, IsCone=lambda: False, CylinderParams=[0.0] * 6 + [wall / 2000])
-        feat = SimpleNamespace(Name="Hole1", GetDefinition=lambda: data, GetFaces=lambda: [SimpleNamespace(GetSurface=lambda: bore)])
+        feat = SimpleNamespace(Name="Hole1", GetDefinition=lambda: data, GetFaces=lambda: [SimpleNamespace(GetSurface=lambda: bore)],
+                               ModifyDefinition=lambda data, doc, comp: setattr(data, "changed", True) or True)
 
         def initialize(kind, standard, fastener, size, asked):
-            data.EndCondition = end or asked
-            if tells:
-                data.HoleDiameter = float(size[1:]) / 1000
+            data.EndCondition, data.ends_at = asked, None
+            data.HoleDiameter = float(size[1:]) / 1000
 
         def created(*args):
             doc.names.append("Hole1")
             if len(args) > 1:
-                data.EndCondition, data.thread, data.CosmeticThreadType = end or args[4], args[15], "with callout"  # whatever args[14] says
+                data.EndCondition, data.ends_at, data.thread, data.CosmeticThreadType = args[4], None, args[15], "with callout"  # whatever args[14] says
             return feat
 
         data.InitializeHole = initialize
         doc.FeatureManager = SimpleNamespace(CreateDefinition=lambda kind: data, CreateFeature=created, HoleWizard5=created)
-        face = SimpleNamespace(GetClosestPointOn=lambda *p: p, GetSurface=lambda: SimpleNamespace(IsPlane=lambda: True))
+        faces = {}
+
+        def resolve(doc, ref):
+            level = float(ref.split(",")[1])
+            face = faces.setdefault(level, SimpleNamespace(level=level, Normal=(0.0, -1.0 if level else 1.0, 0.0), GetClosestPointOn=lambda *p: p, GetBody=lambda: "body",
+                                                           GetSurface=lambda: SimpleNamespace(IsPlane=lambda: True, PlaneParams=(0, 1, 0, 0, level / 1000, 0))))
+            return SimpleNamespace(kind="face", obj=face, select=lambda *a, **k: None)
+
         monkeypatch.setattr(tf, "SW", FakeSW(doc))
-        monkeypatch.setattr(geometry, "resolve", lambda doc, ref: SimpleNamespace(kind="face", obj=face, select=lambda *a, **k: None))
+        monkeypatch.setattr(ts, "_hits", hits)
+        monkeypatch.setattr(geometry, "bodies", lambda doc: ["body"])
+        monkeypatch.setattr(geometry, "resolve", resolve)
         monkeypatch.setattr(tf, "_placement_sketch", lambda feat: (None, SimpleNamespace(Is3D=lambda: False)))
         monkeypatch.setattr(tf, "_place_on_plane", lambda *a: None)
         monkeypatch.setattr(tf, "const_name", lambda prefix, value: value)
@@ -237,23 +256,22 @@ def wizard(monkeypatch):
 
 
 def test_a_hole_that_is_to_stop_at_the_next_face_does(wizard):
-    for tells in (True, False):  # SolidWorks need not know the size of a hole with this end before it is made
-        w = wizard(tells=tells)
-        assert tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")["feature"] == "Hole1" and w.data.EndCondition == "swEndCondUpToNext"
+    """SolidWorks takes the end of that name and drills through everything, so the hole gets the face where it comes out as its end."""
+    w = wizard()
+    assert tf.hole("Ø6.6", [[0, 0, 0], [20, 0, 0]], end="up_to_next")["feature"] == "Hole1" and (w.data.EndCondition, w.data.ends_at) == ("swEndCondUpToSurface", -10)
+    out = tf.hole("Ø6.6", [[0, 0, 0], [60, 0, 0], [20, 0, 0]], end="up_to_next")  # where the wall is thicker it ends at another face
+    assert out["holes"] == 3 and len(out["features"]) == 2 and w.data.ends_at == -12
     w = wizard()
     tf.hole("Ø6.6", [[0, 0, 0]])
-    assert w.data.EndCondition == "swEndCondThroughAll"
+    assert (w.data.EndCondition, w.data.ends_at) == ("swEndCondThroughAll", None)
     w = wizard(wall=5)
     tf.hole("M6", [[0, 0, 0]], kind="tapped", end="up_to_next")
-    assert (w.data.EndCondition, w.data.thread) == ("swEndCondUpToNext", "swEndThreadTypeTHROUGH_NEXT")
-    w.data.AccessSelections = lambda doc, comp: True
-    w.feat.ModifyDefinition = lambda data, doc, comp: True
+    assert (w.data.EndCondition, w.data.thread) == ("swEndCondUpToSurface", "swEndThreadTypeTHROUGH_NEXT")
     assert [tf.hole("M6", [[0, 0, 0]], kind="tapped", cosmetic_thread=wanted)["cosmetic_thread"] for wanted in (True, False)] == [True, False]
-    for says, other in (("another end .swEndCondThroughAll. than the next face", {"end": "swEndCondThroughAll"}), ("made walls of Ø6.5 instead of Ø6.6", {"wall": 6.5, "tells": False})):
-        w = wizard(**other)
-        with pytest.raises(SwError, match=says):
-            tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")
-        assert w.doc.names == ["Boss1"]
+    w = wizard(goes_on=True)
+    with pytest.raises(SwError, match="did not let the hole end at the next face, so nothing was created"):
+        tf.hole("Ø6.6", [[0, 0, 0]], end="up_to_next")
+    assert w.doc.names == ["Boss1"]
 
 
 def test_a_hole_is_measured_by_its_walls(monkeypatch):
@@ -908,6 +926,67 @@ def test_what_is_left_between_two_inside_edges(check):
     # on a stair the inside edges are as near to each other, with nothing thin between them
     stair = Prism((0, 0), (20, 0), (20, 6), (19.5, 6), (19.5, 6.5), (19, 6.5), (19, 7), (18.5, 7), (18.5, 7.5), (0, 7.5))
     assert check(stair, "printed", limits={"wall": 1.0})["ok"] is True
+
+
+def flat_faces(*outlines):
+    """Flat faces from their outlines (mm, counterclockwise from outside, first corner a convex one), and what they are for _webs."""
+    sub, cross = (lambda p, q: [i - j for i, j in zip(p, q)]), (lambda u, v: [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]])
+    dot = lambda u, v: sum(i * j for i, j in zip(u, v))
+    shown, edges, lines = [], {}, [[(p, q) for p, q in zip(o, (*o[1:], o[0]))] for o in outlines]
+
+    def closest_on(sides, n, at):
+        a, b = [k for k in range(3) if k != max(range(3), key=lambda k: abs(n[k]))]
+
+        def closest(*metres):
+            p = [1000 * c for c in metres]
+            p = [c - dot(sub(p, at), n) * w for c, w in zip(p, n)]
+            if sum((u[b] > p[b]) != (v[b] > p[b]) and p[a] < u[a] + (p[b] - u[b]) * (v[a] - u[a]) / (v[b] - u[b]) for u, v in sides) % 2:
+                return [c / 1000 for c in p]
+            on = lambda u, v: [i + min(max(dot(sub(p, u), sub(v, u)) / dot(sub(v, u), sub(v, u)), 0), 1) * (j - i) for i, j in zip(u, v)]
+            return [c / 1000 for c in min((on(u, v) for u, v in sides), key=lambda q: math.dist(p, q))]
+
+        return closest
+
+    for k, (o, sides) in enumerate(zip(outlines, lines)):
+        n = cross(sub(o[1], o[0]), sub(o[2], o[1]))
+        n = [c / math.hypot(*n) for c in n]
+        for p, q in sides:
+            edges.setdefault(frozenset((p, q)), dfm.Edge("line", [list(p), list(q)])).sides.append(k)
+        surface = SimpleNamespace(IsPlane=lambda: True, IsCylinder=lambda: False, PlaneParams=[*n, *(c / 1000 for c in o[0])])
+        shown.append(SimpleNamespace(GetSurface=lambda s=surface: s, Normal=n, GetClosestPointOn=closest_on(sides, n, o[0]), GetBox=lambda o=o: [f(c) / 1000 for f in (min, max) for c in zip(*o)]))
+    return shown, [dfm.Face("plane", [dfm.Loop(True, [edges[frozenset(s)] for s in sides])]) for sides in lines]
+
+
+def test_the_corners_of_what_stands_on_a_face_are_no_walls(monkeypatch):
+    """The foot of a boss is an inside edge all round: from one side of a rounded or broken corner to the other is no wall."""
+    monkeypatch.setattr(dfm, "SW", SimpleNamespace(cast=lambda obj, _: obj))
+    monkeypatch.setattr(dfm, "_first", lambda doc, body, spots, ways: {})  # nothing but material, wherever it looks
+
+    def webs(*outlines, limit=1.0):
+        shown, faces = flat_faces(*outlines)
+        return [round(w.thick, 3) for w in dfm._webs(None, None, dfm._Skin(shown), faces, {}, limit, 1000)[0] if w.thick < limit]
+
+    def standing(foot, top, *plate):  # on y 10, 8 high; foot and top in x and z
+        rows = [[(x, y, z) for x, z in o] for o, y in ((foot, 10), (top, 18))]
+        return [*plate, *([rows[0][k - len(foot) + 1], rows[0][k], rows[1][k], rows[1][k - len(foot) + 1]] for k in range(len(foot)))]
+
+    at = lambda *corners: [(x, 10, z) for x, z in corners]
+    corners = [(9.5, 6), (-9.5, 6), (-10, 5.5), (-10, -5.5), (-9.5, -6), (9.5, -6), (10, -5.5), (10, 5.5)]  # broken by 0.5
+    ring = lambda foot: at((-30, -20), (-30, 20), (30, 20), (30, -20), (-30, -20), *foot, foot[0])  # the plate round it
+    assert webs(*standing(corners, corners, ring(corners))) == []
+    # the top of the plate in two faces that meet at the corners of the boss
+    left = at((-30, -20), (-30, 20), (9.5, 20), *corners[:6], (9.5, -20))
+    right = at((9.5, 20), (30, 20), (30, -20), (9.5, -20), (9.5, -6), (10, -5.5), (10, 5.5), (9.5, 6))
+    assert webs(*standing(corners, corners, left, right)) == []
+    # a rib whose sides lean in is thinnest at its foot, and no two faces measure it
+    foot, top = ([(x, 12), (-x, 12), (-x, -12), (x, -12)] for x in (0.3, 3))
+    assert webs(*standing(foot, top, ring(foot))) == [0.6]
+    # a tab sunk 1 into the plate over whose end it stands out: the short edge between them is no wall
+    tab = [at((-30, -20), (-30, 20), (30, 20), (30, 8), (20, 8), (20, -8), (30, -8), (30, -20)),
+           [(30, y, z) for y, z in ((0, -20), (10, -20), (10, -8), (9, -8), (9, 8), (10, 8), (10, 20), (0, 20))],
+           [(x, y, -8) for x, y in ((20, 10), (20, 15), (40, 15), (40, 9), (30, 9), (30, 10))], [(x, y, 8) for x, y in ((30, 10), (30, 9), (40, 9), (40, 15), (20, 15), (20, 10))],
+           [(30, 9, -8), (40, 9, -8), (40, 9, 8), (30, 9, 8)], [(20, 10, -8), (20, 10, 8), (20, 15, 8), (20, 15, -8)]]
+    assert webs(*tab, limit=1.5) == []
 
 
 def test_edges_that_meet_in_a_corner_say_its_wall_once():

@@ -4,6 +4,7 @@ import json
 import shutil
 import stat
 import struct
+import subprocess
 import types
 import zipfile
 from pathlib import Path
@@ -226,6 +227,23 @@ def test_a_document_is_only_found_by_what_was_said_of_it(sw):
     assert tools_doc.find_doc(str(new).replace("\\", "/")) is sw.docs[0]
     with pytest.raises(SwError, match="matches several documents"):
         tools_doc.find_doc("bracket")
+
+
+def test_a_file_that_is_open_through_a_junction_is_known_by_that(sw, tmp_path: Path):
+    """As on a mapped drive: SolidWorks finds it by the path that it was opened with, and by no other."""
+    z = tmp_path / "Z"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(z), str(sw.ws)], check=True, capture_output=True)
+    sw.docs = [Doc(title="new part"), Doc(z / "Pin.SLDPRT"), Doc(tmp_path / "other" / "block.sldprt")]
+    pin, block, top = sw.ws / "pin.sldprt", sw.ws / "block.sldprt", Doc(sw.ws / "top.sldasm", 2)
+    for file in (pin, block, sw.ws / "top.sldasm", tmp_path / "other" / "block.sldprt"):
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("")
+    assert tools_doc.known_as(pin) == z / "Pin.SLDPRT" and tools_drawing._model_path("pin.sldprt") == z / "Pin.SLDPRT"
+    assert tools_doc.known_as(block) == block and tools_drawing._model_path("block.sldprt") == block  # another file of that name is open
+    assert tools_doc.same_file(z / "pin.sldprt", pin) and not tools_doc.same_file(z / "pin.sldprt", block)
+    top.components = [component("pin-1", sw.docs[1])]
+    sw.docs.append(top)
+    assert tools_doc._users(str(pin)) == ["top.sldasm"]
 
 
 def test_a_document_without_a_window_is_named(sw):

@@ -203,6 +203,10 @@ def test_offsets_end_up_where_they_were_to_go(tmp_path: Path):
             cone = lambda d: math.pi / 12 * (d * d + 6 * d + 36) * (d - 6) / 2 - cyl(6, (d - 6) / 2)  # noqa: E731
             out = await c.call("move_faces", faces=["face@4.5,18.5,-20"], distance=-0.5)
             assert out["volume_mm3"] - v == pytest.approx(cone(12) - cone(wide), abs=0.02) and "note" not in out
+            v = out["volume_mm3"]
+            out = await c.call("move_faces", faces=[f"face@5,{25 - wide / 2},-20"], translate=[10, 0, 0])  # by its countersink the hole goes whole
+            assert out["volume_mm3"] == pytest.approx(v, abs=0.02)
+            await c.call("measure", refs=["face@13,5,-20"])
         finally:
             await c.call("close_document", save=False)
 
@@ -381,6 +385,19 @@ def test_webs_between_points_and_grooves(tmp_path: Path):
             assert value == pytest.approx(0.3 * math.sqrt(2), abs=2e-3)
         finally:
             await c.call("close_document", save=False)
+
+        for corners in ({"type": "rounded_rectangle", "corner1": [-10, 10, -6], "corner2": [10, 10, 6], "radius": 0.5},
+                        {"type": "polyline", "closed": True, "points": [[x, 10, z] for x, z in ((9.5, 6), (-9.5, 6), (-10, 5.5), (-10, -5.5), (-9.5, -6), (9.5, -6), (10, -5.5), (10, 5.5))]}):
+            await c.call("new_document", kind="part")
+            try:  # the foot of a boss is an inside edge all round: from one side of its corner to the other is no wall
+                await block(c, 60, 40, 10)
+                await outline(c, corners, on="face@25,10,15", coords="model")
+                await c.call("extrude", depth=8)
+                assert await thin(1) == []
+                await imported(c)
+                assert await thin(1) == []
+            finally:
+                await c.call("close_document", save=False)
 
         await c.call("new_document", kind="part")
         try:  # 144 openings of 8 with 4 between them: 576 inside edges

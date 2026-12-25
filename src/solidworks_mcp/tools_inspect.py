@@ -1250,7 +1250,8 @@ def tolerance_stack(
         "'center_distance' | 'angle' | 'dx' | 'dy' | 'dz'}. Each contributor's dimension (a part's as 'D1@Sketch1@Bracket-1' in an assembly; no "
         "direction, angle or sensitivity) is moved to its limits, the model rebuilt and the gap measured, two rebuilds a dimension, one a limit mate and four "
         "more; then everything is put back. between takes flat and round faces, straight edges, corners (vertex@x,y,z), planes, axes and points. "
-        "For an 'angle' the other contributors are in degrees (unit: 'deg') or have a sensitivity (deg per mm)."))] = None,
+        "For an 'angle' the other contributors are in degrees (unit: 'deg') or have a sensitivity (deg per mm). A limit mate counts at the value it "
+        "has now, unless its dimension is a contributor too (lower and upper to the ends of its range)."))] = None,
 ) -> dict:
     """Tolerance stack-up: worst case and RSS (statistical) limits of a result such as a clearance, gap, edge
     distance or fastener grip, checked against the requirement. One-dimensional chains add the contributors;

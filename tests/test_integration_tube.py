@@ -107,7 +107,7 @@ def test_sheet_metal_part_against_shop_limits(tmp_path: Path):
             assert out["ok"] is False and out["findings"] == [] and out["incomplete"] == ["bend_radius_t"]  # no material, so no limit for the radius
             assert (await c.call("dfm_check", process="sheet_metal", limits={"bend_radius_t": 1}))["ok"] is True
             assert out["checked"]["hole_to_bend_t"]["tightest"] == {"value": pytest.approx(5.4, abs=2e-3), "limit": 4.0, "unit": "mm"}
-            assert {k: v["measured"] for k, v in out["checked"].items()} == {"hole_to_bend_t": 1, "hole_diameter_t": 1, "hole_to_edge_t": 1, "edge_distance_d": 1, "web_t": 0, "flange_t": 1}
+            assert {k: v["measured"] for k, v in out["checked"].items()} == {"hole_to_bend_t": 1, "hole_diameter_t": 1, "hole_to_edge_t": 1, "edge_distance_d": 1, "web_t": 0, "flange_t": 2}  # both legs of an angle
             assert [(s["bends"], s["bend_radii_mm"], s["flat_regions"]) for s in out["sheets"]] == [(1, [1.6], 2)]
             assert any("no limit is known" in x for x in out["not_checked"])
 

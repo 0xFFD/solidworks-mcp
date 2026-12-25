@@ -194,7 +194,8 @@ def test_fits_on_an_inch_part(tmp_path: Path):
         await c.call("new_document", kind="part")
         await c.call("document_settings", units="ips", drafting_standard="asme")
         await c.call("start_sketch", on="plane:Top")
-        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [50.8, 38.1]}, {"type": "circle", "center": [25.4, 19.05], "diameter": 19.05}])
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [50.8, 38.1]}, {"type": "circle", "center": [25.4, 19.05], "diameter": 19.05},
+                                          {"type": "circle", "center": [8, 8], "diameter": 12.7}])
         await c.call("finish_sketch", fully_define=True)
         await c.call("extrude", depth=12.7)
         await c.call("save_document", path="inch.sldprt")
@@ -202,15 +203,19 @@ def test_fits_on_an_inch_part(tmp_path: Path):
             d = await c.call("create_drawing", sheet="A3", isometric=False, scale="1:1")
             rows = {(r["name"], r["value"]): v["name"] for v in d["views"] for r in (await c.call("view_dimensions", view=v["name"]))["dimensions"]}
             (bore, _), view = next((k, v) for k, v in rows.items() if k[1] == pytest.approx(19.05))
+            (small, _), its_view = next((k, v) for k, v in rows.items() if k[1] == pytest.approx(12.7) and k[0].endswith("@Sketch1"))
 
-            async def ask(**spec):
-                return next(r for r in (await c.call("view_dimensions", view=view, tolerance={bore: spec}))["dimensions"] if r["name"] == bore)
+            async def ask(name=bore, view=view, **spec):
+                return next(r for r in (await c.call("view_dimensions", view=view, tolerance={name: spec}))["dimensions"] if r["name"] == name)
 
             row = await ask(type="fit_with_tolerance", hole="H7")
             tol = row["tolerance"]
-            assert (tol["plus"], tol["minus"]) == (0.0203, 0) and tol["fit_limits_mm"] == {"hole": [0, 0.021]} and "+0.0008/0 in" in tol["note"] and "warning" not in tol, row
+            assert (tol["plus"], tol["minus"]) == (0.0203, 0) and tol["fit_limits_mm"] == {"hole": [0, 0.021]} and "+0.0008/0 in" in tol["note"], row
+            assert "warning" not in tol, tol["warning"]
             assert ".0008" in row["text"], row
             assert "upper=0.06858 and lower=0.03556" in await c.fails("view_dimensions", view=view, tolerance={bore: {"type": "fit_with_tolerance", "shaft": "s8"}})
+            row = await ask(small, its_view, type="fit_with_tolerance", shaft="g6")  # in steps of 0.00005 in
+            assert "-0.00025/-0.00065 in" in row["tolerance"].get("note", "") and "warning" not in row["tolerance"] and ".00065" in row["text"], row
             row = await ask(type="bilateral", upper=0.06858, lower=0.03556)
             assert ".0027" in row["text"] and ".0014" in row["text"] and "warning" not in row["tolerance"], row
         finally:

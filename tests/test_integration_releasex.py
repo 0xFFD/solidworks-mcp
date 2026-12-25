@@ -208,6 +208,38 @@ def test_a_workspace_that_is_open_through_a_junction(tmp_path: Path):
     run(ws, body)
 
 
+def test_a_part_that_is_open_through_a_junction_is_drawn_and_put_into_an_assembly(tmp_path: Path):
+    """SolidWorks opens no second document of the file, so the one that is open is used, under the path that it was opened with."""
+    ws, z = tmp_path / "ws", tmp_path / "Z"
+    ws.mkdir()
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(z), str(ws)], check=True, capture_output=True)
+
+    async def body(c: Session):
+        try:
+            for name, size in (("pin", 10), ("stud", 14)):
+                await block(c, size, size, 5)
+                await c.call("save_document", path=f"{name}.sldprt")
+                await c.call("close_document")
+            for name in ("pin", "stud"):
+                raw(lambda sw, name=name: sw.activate(sw.cast(sw.app.OpenDoc6(str(z / f"{name}.sldprt"), 1, sw.C.swOpenDocOptions_Silent, "", 0, 0)[0], "IModelDoc2")))
+            await assembly(c, "top.sldasm", ("pin.sldprt", [0, 0, 0]))
+            pin = (await c.call("list_components"))["components"][0]["name"]
+            assert (await c.call("mass_properties"))["volume_mm3"] == pytest.approx(500, rel=1e-6)
+            await c.call("edit_component", components=[pin], action="replace", path="stud.sldprt")
+            assert (await c.call("mass_properties"))["volume_mm3"] == pytest.approx(980, rel=1e-6)
+            made = await c.call("create_drawing", model="pin.sldprt", sheet="A4", isometric=False, annotations=False)
+            assert len(made["views"]) == 3 and Path(made["model"]) == z / "pin.sldprt", made
+            await c.call("add_view", model="stud.sldprt", orientation="isometric")
+            names = raw(lambda sw: sorted(Path(d.GetPathName()).name.lower() for d in sw.cast_all(sw.app.GetDocuments() or [], "IModelDoc2") if d.GetPathName()))
+            assert names == ["pin.sldprt", "stud.sldprt", "top.sldasm"]
+        finally:
+            raw(lambda sw: [sw.app.CloseDoc(d.GetTitle()) for d in sw.cast_all(sw.app.GetDocuments() or [], "IModelDoc2") if d.GetType() == 3])
+            close_all(ws)
+            close_all(z)
+
+    run(ws, body)
+
+
 def test_a_part_in_a_sub_assembly_without_a_file(tmp_path: Path):
     """KIT is kept inside top. That q is used in there is found, or the answer says that it was not looked into."""
 
@@ -359,16 +391,19 @@ def test_holes_in_an_iges_file(tmp_path: Path):
         raw(lambda sw: system(sw, asked))
 
 
-def test_a_new_revision_behind_an_import(tmp_path: Path):
-    """A is a 120 x 80 x 20 plate with a hole 8 x 15 in its end, B the same without it, C only 60 long. A hole of our own,
-    4.5 through the plate at x = 100, stays when B takes the place of A; C is refused, because the hole would hang in the air."""
-    own = math.pi * 4.5 ** 2 / 4 * 20
-    volume = {"A": 192000 - math.pi * 16 * 15, "B": 192000}
+def test_a_new_revision_of_an_import(tmp_path: Path):
+    """A is a 120 x 80 x 20 plate with a hole 8 x 15 in its end, B the same without it, C only 60 long, D without the hole and 26 thick.
+    SolidWorks leaves our own features, a hole 4.5 through the plate at x = 100 and a boss 10 x 4 on top, without a face whatever the
+    file says. They are put on the top of B again. C is refused, because the hole would hang in the air, and D too: they do not go up
+    with its top, so the boss is inside the plate and the hole ends 6 below its top. So is any file once there is a fillet on an edge
+    of the import, which SolidWorks does not find again."""
+    boss, hole = math.pi * 5 ** 2 * 4, math.pi * 4.5 ** 2 / 4 * 20
+    volume = {"A": 192000 - math.pi * 16 * 15 + boss - hole, "B": 192000 + boss - hole, "D": 249600 - hole}
     link = lambda sw, on=None: (sw.app.GetUserPreferenceToggle(sw.C.swMultiCAD_Enable3DInterconnect), on is None or sw.app.SetUserPreferenceToggle(sw.C.swMultiCAD_Enable3DInterconnect, on))[0]
 
     async def body(c: Session):
-        for name, x in (("A", 120), ("B", 120), ("C", 60)):
-            await block(c, x, 80, 20)
+        for name, x, thick in (("A", 120, 20), ("B", 120, 20), ("C", 60, 20), ("D", 120, 26)):
+            await block(c, x, 80, thick)
             if name == "A":
                 await c.call("start_sketch", on="face@0,10,-40")
                 await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [0, 10, -40], "radius": 4}])
@@ -377,21 +412,47 @@ def test_a_new_revision_behind_an_import(tmp_path: Path):
             await c.call("export", path=f"{name}.step", step_ap="214")
             await c.call("close_document")
         (tmp_path / "noise.step").write_text("no STEP file")
-        await c.call("import_file", path="A.step", save_as="motor.sldprt")
+        arrives = lambda name: shutil.copyfile(tmp_path / f"{name}.step", tmp_path / "motor.step")
+        arrives("A")
+        await c.call("import_file", path="motor.step", save_as="motor.sldprt")
         try:
             await c.call("hole", size="M4", positions=[[100, 20, -20]], kind="simple")
+            await c.call("start_sketch", on="face@60,20,-60")
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [60, 20, -60], "radius": 5}])
+            await c.call("finish_sketch")
+            await c.call("extrude", depth=4)
             size = lambda: c.call("mass_properties")
-            assert (await size())["volume_mm3"] == pytest.approx(volume["A"] - own, abs=0.1)
+            assert (await size())["volume_mm3"] == pytest.approx(volume["A"], abs=0.1)
             name = next(f["name"] for f in (await c.call("list_features"))["features"] if f["type"] == "MBimport")
-            assert "Save the part first" in await c.fails("import_file", path="B.step", replace=name)
+            assert "Save the part first" in await c.fails("import_file", path="motor.step", replace=name)
             await c.call("save_document")
-            out = await c.call("import_file", path="B.step", replace=name)
-            assert out["volume_after_mm3"] == pytest.approx(volume["B"] - own, abs=0.1) and "broken" not in out, out
+            assert "has not changed since" in await c.fails("import_file", path="motor.step", replace=name)
+            assert "SolidWorks takes no other file for it" in await c.fails("import_file", path="B.step", replace=name)
+            arrives("B")
+            out = await c.call("import_file", path="motor.step", replace=name)
+            assert out["volume_after_mm3"] == pytest.approx(volume["B"], abs=0.1) and out["feature"] == name and "broken" not in out, out
+            assert out["size_mm"] == pytest.approx([120, 24, 80], abs=0.01) and [n[:2] for n in out["reattached"]] == ["M4", "Bo"], out
+            assert (await c.call("list_features"))["rebuild_errors"] == 0
             await c.call("save_document")
-            for bad in ("C.step", "noise.step"):
-                err = await c.fails("import_file", path=bad, replace=out["feature"])
-                assert "was not put behind" in err and "opened again as it was saved" in err, err
-                assert (await size())["volume_mm3"] == pytest.approx(volume["B"] - own, abs=0.1)
+            for bad in ("C", "D", "noise"):
+                arrives(bad)
+                err = await c.fails("import_file", path="motor.step", replace=name)
+                assert "was not taken into" in err and "opened again as it was saved" in err, err
+                assert ("could not read" if bad == "noise" else "hangs where it was" if bad == "D" else "error") in err, err
+                assert (await size())["volume_mm3"] == pytest.approx(volume["B"], abs=0.1)
+            arrives("D")
+            out = await c.call("import_file", path="motor.step", replace=name, keep_broken=True)
+            assert out["volume_after_mm3"] == pytest.approx(volume["D"], abs=0.1) and "reattached" not in out, out
+            assert any(b.startswith("M4") for b in out["broken"]) and any(b.startswith("Boss") for b in out["broken"]), out
+            await c.call("close_document", save=False)
+            await c.call("open_document", path="motor.sldprt")
+            arrives("B")
+            await c.call("import_file", path="motor.step", replace=name)
+            await c.call("fillet", edges=["edge@120,10,-80"], radius=5)
+            assert (await size())["volume_mm3"] == pytest.approx(volume["B"] - (1 - math.pi / 4) * 25 * 20, abs=0.1)
+            await c.call("save_document")
+            arrives("A")
+            assert "Fillet1 (error" in await c.fails("import_file", path="motor.step", replace=name)
         finally:
             close_all(tmp_path)
 
@@ -405,7 +466,7 @@ def test_a_new_revision_behind_an_import(tmp_path: Path):
 
 def test_a_datum_on_a_face_that_the_new_file_does_not_have(tmp_path: Path):
     """A is a 120 x 80 x 20 plate with a bore 8 x 15 in its end, B the same without it. Datum A of our own is on the bore, datum B on top.
-    SolidWorks can leave datum A without a face or drop it: either is told, and only the first is a reason to take B back."""
+    SolidWorks leaves both without a face: B is put on the top again, A is told, and is a reason to go back to the old file."""
     key = lambda sw: sw.C.swMultiCAD_Enable3DInterconnect
 
     async def body(c: Session):
@@ -418,22 +479,19 @@ def test_a_datum_on_a_face_that_the_new_file_does_not_have(tmp_path: Path):
                 await c.call("extrude", cut=True, depth=15)
             await c.call("export", path=f"{name}.step", step_ap="214")
             await c.call("close_document")
-        await c.call("import_file", path="A.step", save_as="motor.sldprt")
+        shutil.copyfile(tmp_path / "A.step", tmp_path / "motor.step")
+        await c.call("import_file", path="motor.step", save_as="motor.sldprt")
         try:
             await c.call("add_datum", face="face@5,14,-40", label="A")
             await c.call("add_datum", face="face@60,20,-40", label="B")
             await c.call("save_document")
             name = next(f["name"] for f in (await c.call("list_features"))["features"] if f["type"] == "MBimport")
-            out = await c.call("import_file", path="B.step", replace=name, keep_broken=True)
-            lost = [b for b in out.get("broken", []) if b.startswith("datum A ")]
-            assert lost or "No longer in the part: datum A " in out["note"], out
-            assert "datum B" not in str(out) and "could not be read" not in out["note"], out
+            shutil.copyfile(tmp_path / "B.step", tmp_path / "motor.step")
+            out = await c.call("import_file", path="motor.step", replace=name, keep_broken=True)
+            assert [b[:8] for b in out["broken"]] == ["datum A "] and [b[:8] for b in out["reattached"]] == ["datum B "] and "could not be read" not in out["note"], out
             await c.call("close_document", save=False)
             await c.call("open_document", path="motor.sldprt")
-            if lost:
-                assert "these annotations lose the face they were put on: datum A " in await c.fails("import_file", path="B.step", replace=name)
-            else:
-                assert "broken" not in await c.call("import_file", path="B.step", replace=name)
+            assert "these annotations lose the face they were put on: datum A " in await c.fails("import_file", path="motor.step", replace=name)
         finally:
             close_all(tmp_path)
 

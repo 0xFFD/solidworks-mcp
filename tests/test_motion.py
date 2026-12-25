@@ -590,6 +590,10 @@ def test_dragged_component_goes_to_the_ends_of_a_limit_mate(sw, monkeypatch, dri
     Geared(sw, monkeypatch, 0, turns="about" in drive, limits=limits, refuses=3)
     out = tm.motion_range(drive=drive)
     assert out["blocked_at"][0]["value"] == 0 and "back to the value of its limit mate, so with Limit1 blocked_at can say" in out["warning"]
+    # one that holds something else keeps nothing from moving
+    Geared(sw, monkeypatch, 0, turns="about" in drive, limits=limits, refuses=3).limits = None
+    out = tm.motion_range(drive=drive)
+    assert "warning" not in out and "blocked_at" not in out
 
 
 def test_ratio_where_the_drive_turns_round():

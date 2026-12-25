@@ -1194,8 +1194,8 @@ def _into_faces(skin: _Skin, e: Edge, p: Vec) -> list[Vec] | None:
 
 def _webs(doc: Any, body: Any, skin: _Skin, faces: list[Face], known: dict[tuple[int, int], float], limit: float, most: int) -> tuple[list[Wall], int, int]:
     """The material between two inside edges that turn their backs to each other, as the bottoms of two grooves or the corners of two
-    openings: straight across from one to the other, which no face measures. `known` are the walls between two faces that are
-    known already. All that are thinner than `limit` (mm) and the thinnest of the others; how many places there was no ray left
+    openings: straight across from one to the other, which no face measures. Not across a corner of what stands on a face (a boss,
+    a rib), whose foot has edges round it. `known` are the walls between two faces that are known already. All that are thinner than `limit` (mm) and the thinnest of the others; how many places there was no ray left
     for; and the rays that took."""
     edges = [(e, *([f(c) for c in zip(*e.points)] for f in (min, max))) for e in {id(e): e for f in faces for e in f.edges()}.values() if len(set(e.sides)) == len(e.sides) == 2]
     if len(edges) < 2:
@@ -1206,20 +1206,33 @@ def _webs(doc: Any, body: Any, skin: _Skin, faces: list[Face], known: dict[tuple
     ways: dict[int, list[Vec] | None] = {}  # of an edge in its middle: whether it is an inside one at all
     inside = lambda e: ways[id(e)] if id(e) in ways else ways.setdefault(id(e), _into_faces(skin, e, e.middle()))
     square = lambda e, p: inside(e) if e.kind == "line" else _into_faces(skin, e, p)
+    flat = [plane and plane[0] for _, _, _, plane, _ in skin.rows]
+    split = {frozenset(e.sides) for e, _, _ in edges if all(flat[i] for i in e.sides) and _dot(*(flat[i] for i in e.sides)) > _SAME}  # one plane in two faces
+    one_face = lambda a, b: any(i == j or frozenset((i, j)) in split for i in a.sides for j in b.sides)
+    run = lambda e: _unit(_sub(e.points[-1], e.points[0]))
+    beside = lambda a, b: a.kind == b.kind == "line" and math.hypot(*_cross(run(a), run(b))) < 1e-6
+    ends = [(e.points[0], e.points[-1]) for e, _, _ in edges]
+    joined = lambda p, q: any(min(math.dist(p, a) + math.dist(q, b), math.dist(p, b) + math.dist(q, a)) < _NEAR for a, b in ends)
     pairs, open_ = [], []
     for e, lo, hi in edges:
         slack = within + _FINE + 1e-3 * e.radius  # a circle goes out over its chords
         open_ = [x for x in open_ if x[2][k] > lo[k] - slack - 1e-3 * x[0].radius]
         for o, low, high in open_:
-            if any(a - b > slack + 1e-3 * o.radius or c - d > slack + 1e-3 * o.radius for a, b, c, d in zip(lo, high, low, hi)) or not inside(e) or not inside(o):
+            if any(a - b > slack + 1e-3 * o.radius or c - d > slack + 1e-3 * o.radius for a, b, c, d in zip(lo, high, low, hi)):
+                continue
+            if (foot := one_face(o, e)) and not beside(o, e) or not inside(e) or not inside(o):
                 continue
             places = _nearest_places(o, e)
+            if foot and len(places) == 1:
+                continue
             p, q = places[0]
             if not _NEAR < (long := math.dist(p, q)) < within or any(known.get((min(i, j), max(i, j)), math.inf) <= long + _NEAR for i in o.sides for j in e.sides):
                 continue
             d = _unit(_sub(q, p))
             # nearest there also when one goes on along the faces beside them: not so on a stair, or across a groove
             if (u := square(o, p)) and (v := square(e, q)) and max(_dot(d, w) for w in u) < 0.05 and min(_dot(d, w) for w in v) > -0.05:
+                if len(places) == 1 and joined(p, q):  # from end to end of an edge: of a tab sunk a little into the plate it stands out from
+                    continue
                 pairs.append((long, o, e, places))
         open_.append((e, lo, hi))
     pairs.sort(key=lambda x: x[0])

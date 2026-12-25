@@ -904,7 +904,9 @@ def test_flanges_take_the_sheet_they_are_on(two_sheets, monkeypatch):
     # both at once: a K-factor or the default fits any thickness, a table's value does not
     with pytest.raises(SwError, match="one call for each body"):
         sm.edge_flange(edges=["thin", "thick"], length=25, gauge_table="shop.xlsx")
-    assert sm.edge_flange(edges=["thin", "thick"], length=25, k_factor=0.42)["k_factor"] == 0.42
+    del two_sheets.passed[:]
+    out = sm.edge_flange(edges=["thin", "thick"], length=25, k_factor=0.42)  # SolidWorks makes no edge flange on two bodies, so each gets one
+    assert out["k_factor"] == 0.42 and two_sheets.passed == [("k_factor", 0.42)] * 2 and len(out["features"]) == 2
     monkeypatch.setattr(sm, "_gauge", lambda table: {"k_factor": 0.4, "gauges": [{k: v for k, v in r.items() if k != "values"} for r in rows]})
     out = sm.edge_flange(edges=["thin", "thick"], length=25, gauge_table="plain.xlsx")
     assert out["k_factor"] == 0.4 and out["gauge"] == "Gauge 18, Gauge 10"

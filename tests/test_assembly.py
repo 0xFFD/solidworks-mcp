@@ -842,7 +842,7 @@ def test_restructure_check_covers_every_instance(sw):
 def test_restructure_that_moves_components_names_no_undo(sw, monkeypatch, tmp_path):
     monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
     monkeypatch.setattr(SW, "assembly", lambda doc: doc)
-    monkeypatch.setattr(SolidWorks, "app", SimpleNamespace(GetOpenDocumentByName=lambda path: None))
+    monkeypatch.setattr(SolidWorks, "app", SimpleNamespace(GetOpenDocumentByName=lambda path: None, GetDocuments=lambda: None))
     kit, pin = Located("Kit^Top-1", str(tmp_path / "temp" / "Kit^Top.sldasm")), Located("pin-1", at=(5, 0, 0))
     kit.IsVirtual, kit.Select4 = True, lambda *a: True
 

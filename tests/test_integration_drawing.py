@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -478,8 +479,9 @@ def test_views_edited(tmp_path: Path):
 
 
 def test_callouts_of_holes_with_a_chamfer(tmp_path: Path):
-    """Under a chamfer of 0.7 mm the depth that SolidWorks writes begins at the bore, 19.30 for a hole 20 deep; whichever edge
-    or face is given, the sheet has the depth from the top, THRU for a hole that goes through, and the thread of a tapped one."""
+    """Under a chamfer of 0.7 mm the depth that SolidWorks writes begins at the bore, 19.30 for a hole 20 deep, and with one at
+    both ends no edge of a hole that goes through reads THRU. Whichever edge or face is given, the sheet has the depth from
+    the top, THRU for a hole that goes through, and the thread of a tapped one."""
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
@@ -487,22 +489,30 @@ def test_callouts_of_holes_with_a_chamfer(tmp_path: Path):
         await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [100, 60]}])
         await c.call("finish_sketch")
         await c.call("extrude", depth=30)
-        for x, how in ((20, {"depth": 20}), (45, {"end": "through_all"})):
+        for x, z, how in ((20, -30, {"depth": 20}), (45, -30, {"end": "through_all"}), (88, -45, {"end": "through_all"})):
             await c.call("start_sketch", on="face@5,30,-5")
-            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [x, 30, -30], "diameter": 10}])
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [x, 30, z], "diameter": 10}])
             await c.call("finish_sketch")
             await c.call("extrude", cut=True, **how)
         await c.call("hole", face="face@5,30,-5", positions=[[70, 30, -30]], kind="tapped", size="M6", depth=12)
         for x, r in ((20, 5), (45, 5), (70, 2.5)):
             await c.call("chamfer", distance=0.7, edges=[f"edge@{x + r},30,-30"])
+        await c.call("start_sketch", on="face@5,0,-5")  # cut from below: here the chamfer is at the end where SolidWorks writes a depth
+        await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [88, 0, -15], "diameter": 10}])
+        await c.call("finish_sketch")
+        await c.call("extrude", cut=True, end="through_all")
+        await c.call("chamfer", distance=0.7, edges=["edge@93,30,-15", "edge@93,30,-45", "edge@93,0,-45"])
         await c.call("save_document", path="holes.sldprt")
         try:
             top = (await c.call("create_drawing", sheet="A3", annotations=False, isometric=False, scale="1:1"))["views"][1]["name"]
-            for x, r, has in ((20, 5, "20.00"), (45, 5, "THRU"), (70, 2.5, "M6")):
-                for ref in (f"edge@{x + r + 0.7},30,-30", f"edge@{x + r},29.3,-30", f"face@{x + r + 0.35},29.65,-30", f"face@{x + r},22,-30"):
-                    text = (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"]
-                    assert has in text and "19.30" not in text and "29.30" not in text, (ref, text)
-            assert len((await c.call("view_dimensions", view=top))["dimensions"]) == 12  # one stays of each call
+            here, apart, instead = "⌵", "does not give the chamfer ⌵Ø", "THRU stands in its place"
+            for x, z, r, has, rim, bore in ((20, -30, 5, "20.00", {here}, {here}), (45, -30, 5, "THRU", {here, instead}, set()), (70, -30, 2.5, "M6", {apart}, set()),
+                                            (88, -15, 5, "THRU", {apart}, set()), (88, -45, 5, "THRU", {here, instead}, {instead})):
+                for ref, at_chamfer in ((f"edge@{x + r + 0.7},30,{z}", True), (f"edge@{x + r},29.3,{z}", False), (f"face@{x + r + 0.35},29.65,{z}", True), (f"face@{x + r},22,{z}", False)):
+                    out = await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout")
+                    assert has in out["text"] and not re.search(r"19\.30|2[89]\.[36]0", out["text"]), (ref, out)
+                    assert {t for t in (apart, instead) if t in out.get("note", "")} | ({here} & set(out["text"])) == (rim if at_chamfer else bore), (ref, out)
+            assert len((await c.call("view_dimensions", view=top))["dimensions"]) == 20  # one stays of each call
         finally:
             await c.call("close_document")
             await c.call("close_document", name="holes.SLDPRT")

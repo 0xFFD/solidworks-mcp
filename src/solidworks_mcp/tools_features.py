@@ -856,6 +856,16 @@ def _fillet_overflow(edges: list[Any], r: float) -> float | None:
     return to_mm(worst) if worst is not None else None
 
 
+def _variable_overflow(edges: list[Any], ends: list[tuple[list[float], float]], points: list[tuple[int, list[float], float]]) -> float | None:
+    """The same for a variable fillet, with the radii (mm) at its vertices and at its control points: each edge with its largest."""
+    out = []
+    for n, e in enumerate(edges):
+        corners = [list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (e.GetStartVertex(), e.GetEndVertex()) if v is not None]
+        radii = [r for at, r in ends if any(math.dist(at, p) < 1e-7 for p in corners)] + [r for i, _, r in points if i == n]
+        out.append(_fillet_overflow([e], mm(max(radii, default=0.0))))
+    return min((w for w in out if w is not None), default=None)
+
+
 def _with_tangent_edges(edges: list[Any]) -> list[Any]:
     """The edges, and those that run on from them without a corner, as tangent propagation takes them."""
     known = lambda e, others: any(SW.app.IsSame(e, x) == 1 for x in others)  # noqa: E731
@@ -1029,7 +1039,7 @@ def fillet(
     # variable, face and full round fillets go through FeatureFillet3 with the selection marks it expects
     before = _volume(doc)
     doc.ClearSelection2(True)
-    radii_arr = point_arr = None
+    radii_arr = point_arr = too_wide = None
     chain_verts: list[tuple[list[float], Any, float]] = []
     points: list[tuple[int, list[float], float]] = []
     if kind == "variable":
@@ -1070,6 +1080,7 @@ def fillet(
                 doc.ClearSelection2(True)
                 raise SwError(f"SolidWorks could not pick the edge at {[[round(to_mm(c), 3) for c in p] for p in missed]}; put the control points somewhere else on it.")
             point_arr = _doubles([mm(r) for _, _, r in points])
+        too_wide = _variable_overflow(edge_objs, [(at, r) for at, _, r in chain_verts], points)  # now: the fillet takes the edges away
     elif kind == "face":
         a, b = face_objs(faces, "faces"), face_objs(faces2, "faces2")
         if not a or not b or radius <= 0:
@@ -1105,6 +1116,8 @@ def fillet(
                 raise SwError(f"The control points came out as {out['control_points']}, not as given, so the fillet was removed again.")
         if before is not None and out.get("volume_mm3") == before:
             raise SwError(f"The {what} did not change the part; check the faces (sides and centre for a full round) and the radius.")
+    if too_wide:
+        out["warning"] = _swallowed(too_wide)
     return out
 
 
@@ -1402,6 +1415,46 @@ def _place_on_plane(doc: Any, sub: Any, sk: Any, pts: list[list[float]], positio
     SW.rebuild(doc)
 
 
+def _way_out(doc: Any, face: Any, p: list[float], raw: list[float]) -> tuple[list[float], list[float], list[float], list[list[float]]]:
+    """Where a drill that goes into a face at p (m), square to it, comes out of the body first: a point in the material just under
+    p, the direction, the place, and those where it would meet the body again."""
+    from .tools_surface import _LIFT, _hits
+
+    s = SW.cast(face.GetSurface(), "ISurface")
+    way = [-c for c in list(face.Normal)[:3]] if s.IsPlane() else [(c if face.FaceInSurfaceSense() else -c) for c in list(s.EvaluateAtPoint(*p))[:3]]
+    base = [a + _LIFT * b for a, b in zip(p, way)]
+    met = sorted((q for _, q in _hits(doc, [SW.cast(face.GetBody(), "IBody2")], [base], [way])), key=lambda q: math.dist(q, base))
+    if not met:
+        raise SwError(f"It could not be told where a drill at {raw} comes out. Give depth instead, or leave out end to go through everything.")
+    return base, way, met[0], met[1:]
+
+
+def _stop_at_next(doc: Any, feat: Any, outs: list[tuple]) -> None:
+    """Let a through hole end at the face where its drill first comes out. The Hole Wizard has an end of that name as well, and
+    says that it took it, but then drills through everything."""
+    from .tools_surface import _hits
+
+    C = SW.C
+    data = _hole_data(feat)
+    if not data.AccessSelections(doc, None):  # before the hole, so that the face is whole
+        raise SwError("SolidWorks would not open the hole to let it end at the next face, so nothing was created. Give depth instead.")
+    ok = False
+    try:
+        data.EndCondition = C.swEndCondUpToSurface
+        data.SetEndConditionReference(g.resolve(doc, "face@" + ",".join(f"{to_mm(c):.6f}" for c in outs[0][2])).obj)
+        ok = feat.ModifyDefinition(data, doc, None)
+    finally:
+        if not ok:
+            data.ReleaseSelectionAccess()
+    now: dict[int, list[list[float]]] = {}
+    for n, q in _hits(doc, g.bodies(doc), [o[0] for o in outs], [o[1] for o in outs]):
+        now.setdefault(n, []).append(q)
+    gone = any(not any(math.dist(q, x) < 1e-6 for x in now.get(n, ())) for n, (*_, behind) in enumerate(outs) for q in behind)
+    if not ok or gone or _hole_data(feat).EndCondition != C.swEndCondUpToSurface:
+        raise SwError("SolidWorks did not let the hole end at the next face, so nothing was created. "
+                      "Cut it from a sketched circle instead: extrude(cut=true, end='up_to_next').")
+
+
 def _own_hole_sizes(feat: Any, countersunk: bool, diameter: float | None, head_diameter: float | None, head_angle: float | None) -> str | None:
     """What a hole has instead of the sizes asked for, read from its walls; None when it has them."""
     faces = [(f, SW.cast(f.GetSurface(), "ISurface")) for f in SW.cast_all(feat.GetFaces(), "IFace2")]
@@ -1479,29 +1532,34 @@ def hole(
     fast = getattr(C, "swStandard" + table[fname])
     std = getattr(C, _STANDARD[standard])
     htype = getattr(C, _HOLE_TYPE[kind])
-    end_t = C.swEndCondBlind if depth else getattr(C, END[end])
+    end_t = C.swEndCondBlind if depth else C.swEndCondThroughAll
     given = g.resolve(doc, face) if face else None
     if given is not None and given.kind != "face":
         raise SwError(f"{face} is not a face.")
     # one Hole Wizard feature per planar face, and per hole on a curved face (its placement is a 3D sketch
-    # point bound to the surface, so points added to it drill nothing)
-    groups: list[tuple[Any, list[list[float]]]] = []
+    # point bound to the surface, so points added to it drill nothing); a hole that ends at a face has one such face
+    groups: list[tuple[Any, list[list[float]], Any]] = []
+    outs = []
     for p, raw in zip(pts, positions):
         ref = given or g.resolve(doc, "face@{},{},{}".format(*raw))
         q = ref.obj.GetClosestPointOn(*p)
         if q is None or math.dist(p, list(q)[:3]) > 1e-5:
             raise SwError(f"Position {raw} is not on the selected face.")
         curved = not SW.cast(ref.obj.GetSurface(), "ISurface").IsPlane()
-        for other, members in groups:
-            if not curved and SW.app.IsSame(other.obj, ref.obj) == 1:
+        stop = None
+        if end == "up_to_next":
+            outs.append(_way_out(doc, ref.obj, p, raw))
+            stop = _surface_of(g.resolve(doc, "face@" + ",".join(f"{to_mm(c):.6f}" for c in outs[-1][2])).obj)
+        for other, members, last in groups:
+            if not curved and SW.app.IsSame(other.obj, ref.obj) == 1 and (stop is None or _same_surface(stop, last)):
                 members.append(raw)
                 break
         else:
-            groups.append((ref, [raw]))
+            groups.append((ref, [raw], stop))
     if len(groups) > 1:
         done: list[dict] = []
         with _or_nothing(doc):
-            for _, members in groups:
+            for _, members, _ in groups:
                 # by position, not by `face`: the holes before may have taken away the point, or changed the index, it was given by
                 done.append(hole(size, members, kind, standard, fastener, None, depth, thread_depth, fit, cosmetic_thread, end=end, **own))
         out = {"features": [d["feature"] for d in done], "holes": sum(d["holes"] for d in done), "faces": len(groups),
@@ -1522,9 +1580,9 @@ def hole(
         doc.ClearSelection2(True)
         g.resolve(doc, face or "face@{},{},{}".format(*positions[0])).select(doc, append=False)
 
-    def define(size_text: str, end: int, deep: float | None) -> Any:
+    def define(size_text: str, end_t: int, deep: float | None) -> Any:
         data = SW.cast(fm.CreateDefinition(C.swFmHoleWzd), "IWizardHoleFeatureData2")
-        data.InitializeHole(htype, std, fast, size_text, end)
+        data.InitializeHole(htype, std, fast, size_text, end_t)
         if deep:
             data.HoleDepth = mm(deep)
         return data
@@ -1558,7 +1616,7 @@ def hole(
                 return None
             if fit != "normal" or diameter:
                 if name is None:
-                    raise SwError(f"SolidWorks tells no diameter for a hole with end='{end}', so it cannot be changed. Cut the hole from a sketched circle instead: extrude(cut=true, end='{end}').")
+                    raise SwError("SolidWorks tells no diameter for this hole, so it cannot be changed. Cut the hole from a sketched circle instead: extrude(cut=true).")
                 setattr(data, name, mm(diameter) if diameter else fitted())
             pick()
             return fm.CreateFeature(data)
@@ -1604,11 +1662,9 @@ def hole(
             _place_on_curved(doc, feat, sub, sk, pts[0], positions[0])
         else:
             _place_on_plane(doc, sub, sk, pts, positions)
-        if end == "up_to_next" and (made := _hole_data(feat).EndCondition) not in (C.swEndCondUpToNext, C.swEndCondThroughNext):
-            raise SwError(f"SolidWorks gave the hole another end ({const_name('swEndCond', made)}) than the next face, so nothing was created. "
-                          "Cut it from a sketched circle instead: extrude(cut=true, end='up_to_next').")
-        measured = diameter or (want if end == "up_to_next" else None)  # a definition with this end may not have told its size
-        if (own or measured) and (other := _own_hole_sizes(feat, kind == "countersink", measured, head_diameter, head_angle)):
+        if outs:
+            _stop_at_next(doc, feat, outs)
+        if own and (other := _own_hole_sizes(feat, kind == "countersink", diameter, head_diameter, head_angle)):
             raise SwError(f"SolidWorks did not take these sizes over and made {other}, so nothing was created. Cut the hole from sketched circles instead.")
         if own:  # named after a screw it would mislead
             name = f"Ø{diameter:g} Hole" if kind == "simple" else f"{kind.capitalize()} {' x '.join(f'{v:g}' for v in own.values())} Hole"
@@ -2506,6 +2562,14 @@ def _move_control_points(feature: str, data: Any, wanted: list[dict[str, Any]]) 
         data.SetControlPointRadiusAtIndex(i, percent, r)
 
 
+def _overflow_now(data: Any) -> float | None:
+    """_variable_overflow of a variable fillet whose definition is open."""
+    edges = [SW.cast(data.GetFilletEdgeAtIndex(i), "IEdge") for i in range(data.FilletEdgeCount)]
+    points = [data.GetControlPointRadiusAtIndex(i) for i in range(data.GetControlPointsCount())]
+    return _variable_overflow(edges, [(at, to_mm(data.GetRadius(v))) for at, v in _fillet_vertices(data, len(edges))],
+                              [(n, [], to_mm(r)) for r, _, e in points for n, x in enumerate(edges) if SW.app.IsSame(e, x) == 1])
+
+
 def _instances(feat: Any, iface: str) -> int:
     """How many instances a pattern has, the seed among them and the skipped ones not."""
     data = SW.cast(feat.GetDefinition(), iface)
@@ -2657,7 +2721,7 @@ def _check_edit(doc: Any, feat: Any, iface: str, asked: dict[str, Any], was: dic
     left = [n for n, v in asked.items() if n in now and (abs(now[n] - v) > 1e-3 if isinstance(v, (int, float)) else plain(now[n]) != plain(v))]
     if left:
         raise SwError(f"SolidWorks took the change of {feat.Name} but left {', '.join(f'{n} at {now[n]}' for n in left)}. Take it back with undo, or make the feature again.")
-    if now == was and all(n in now for n in asked):
+    if all(n in now for n in asked) and now.keys() == was.keys() and all(plain(now[n]) == plain(was[n]) for n in now):  # seeds in another order are the same
         return now, f"{feat.Name} was like that before: nothing has changed."
     if _shape(doc) != shape:
         return now, None
@@ -2985,6 +3049,7 @@ def edit_feature(
                 std_e, fast_e, std, fastener = _hole_table(data, standard, fastener)
                 want, spellings = _drill_size(size)
                 stop = data.EndCondition
+                stop_at = data.GetEndConditionReference()[0] if stop == C.swEndCondUpToSurface else None
                 fit = data.HoleFit if data.HoleFit in (_FIT["close"], _FIT["loose"]) else None
                 if fit is not None:  # a new size comes with the normal diameter, whatever fit is named
                     tip = data.DrillAngle
@@ -2999,6 +3064,8 @@ def edit_feature(
                     notes.append("The hole has the normal fit of the new size now; for another fit delete it and make it with hole(fit=...).")
                 if data.EndCondition != stop:  # through one wall it stays through that wall
                     data.EndCondition = stop
+                if stop_at is not None:
+                    data.SetEndConditionReference(stop_at)
                 changed.append("size")
             was_through = data.EndCondition != C.swEndCondBlind
             if end is not None:
@@ -3111,6 +3178,7 @@ def edit_feature(
             if control_points:
                 _move_control_points(feature, data, control_points)
                 changed.append("control_points")
+            too_wide = _overflow_now(data)
         elif iface == "IHelixFeatureData":
             measures = {k: float(v) for k, v in (("pitch", pitch), ("revolutions", revolutions), ("height", height)) if v is not None}
             if measures:
@@ -3789,10 +3857,10 @@ def _faces_from(doc: Any, refs: list[str]) -> list[Any]:
     return out
 
 
-def _hole_cavity(doc: Any, faces: list[Any]) -> list[Any]:
+def _hole_cavity(doc: Any, faces: list[Any], cones: bool = False) -> list[Any]:
     """Grow a selection that holds a hole's bore into the whole hole: coaxial cylinders (counterbores), cones
     (countersinks, drill points) and planar faces bounded only by circles (counterbore floors, blind hole bottoms)
-    that touch it, repeated until nothing more joins. Other selections are returned unchanged."""
+    that touch it, repeated until nothing more joins; `cones`: also from a countersink. Other selections are returned unchanged."""
     def axis_of(f: Any) -> tuple[list[float], list[float]] | None:
         s = SW.cast(f.GetSurface(), "ISurface")
         if s.IsCylinder():
@@ -3828,7 +3896,7 @@ def _hole_cavity(doc: Any, faces: list[Any]) -> list[Any]:
         return True
 
     out = list(faces)
-    bores = [a for f in out if (a := axis_of(f)) is not None and SW.cast(f.GetSurface(), "ISurface").IsCylinder() and f.FaceInSurfaceSense()]
+    bores = [a for f in out if (a := axis_of(f)) is not None and (cones or SW.cast(f.GetSurface(), "ISurface").IsCylinder()) and f.FaceInSurfaceSense()]
     if not bores:
         return out
     grown = True
@@ -3987,7 +4055,7 @@ def _on_a_face(doc: Any, p: list[float]) -> bool:
 @tool(WRITES)
 def move_faces(
     faces: Annotated[list[str], Field(min_length=1, description=(
-        "Faces to move ('face@x,y,z'). One face of a hole is enough: the other halves of a split cylinder or cone go with it, and with translate or angle the whole hole "
+        "Faces to move ('face@x,y,z'). One bore or countersink face of a hole is enough: the other halves of a split cylinder or cone go with it, and with translate or angle the whole hole "
         "(counterbore, countersink, floor). Of a pocket give all walls and the floor (`faces` in recognize_features)."))],
     distance: Annotated[float | None, Field(description="Offset along each face's outward normal, mm (negative moves inward; a hole gets wider).")] = None,
     translate: Annotated[list[float] | None, Field(description="Instead: shift the faces by [dx, dy, dz] mm and keep their size, e.g. [4, 0, 0] to move a hole, a boss or a wall.")] = None,
@@ -4016,7 +4084,7 @@ def move_faces(
     def moving() -> list[Any]:
         """The faces to move: those given, and with a shift or a turn all of a hole."""
         picked = _with_split_halves(_faces_from(doc, faces))
-        return picked if distance is not None else _with_split_halves(_hole_cavity(doc, picked))
+        return picked if distance is not None else _with_split_halves(_hole_cavity(doc, picked, cones=True))
 
     picked = moving()
     was = [_surface_of(f) for f in picked]

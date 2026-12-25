@@ -326,8 +326,9 @@ WHICH TOOL DOES WHAT
 DOCUMENTS AND THE MODEL TREE
 - sw_info: SolidWorks version, licences and open documents. new_document, open_document, activate_document, save_document, close_document.
 - import_file: STEP, IGES, Parasolid, STL and other neutral files of bought-in parts; an import has no features to edit by dimension.
-  replace='motor.step<1>' puts a new revision of the file behind an import that is there. convert_to_features(faces=[...]) replaces holes,
-  fillets and pockets of an import by real features, whose dimensions can then be set.
+  replace='motor.step<1>' reads the file again once its new revision was saved over it; own features stay where the faces are still in the
+  same place. convert_to_features(faces=[...]) replaces holes, fillets and pockets of an import by real features, whose dimensions can
+  then be set.
 - list_features (rebuild errors, broken mates), dimensions and set_dimensions, edit_feature, feature_action (suppress, unsuppress,
   delete), undo, rebuild. list_faces and list_edges give references with position, size and direction.
 
@@ -430,8 +431,9 @@ OUTPUT
 - create_drawing: standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds border and title block (ISO formats for A4
   are portrait: sheet='A4V'). section_view (exclude=[shafts, bolts] leaves components uncut), detail_view, projected_view, auxiliary_view,
   broken_view, breakout_section, add_view (also flat_pattern and exploded), edit_view (move, rescale, configuration, display, centre
-  marks, crop, alternate_position, delete), drawing_views (what is on the sheets), sheets, add_note (also with a leader to an edge, or a
-  flag), add_weld_symbol. Views take the next free letter unless label is given; a cut that meets no material is refused.
+  marks, crop before a detail is made from the view, alternate_position, delete), drawing_views (what is on the sheets), sheets, add_note
+  (also with a leader to an edge, or a flag), add_weld_symbol. Views take the next free letter unless label is given; a cut that meets no
+  material is refused.
 - drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances; ISO fits are checked and
   their limits returned; of= names a size inside a hole callout), drawing_table (bom with balloons: parts, top_level or indented; revision
   block; hole table; weldment cut list; bend table of a flat pattern; in free space unless given a position). drawing_check before the

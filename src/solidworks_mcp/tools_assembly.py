@@ -16,7 +16,7 @@ from . import motor_laws
 from .com import SW, const_name, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import NATIVE, keeping_configuration, load_failure
+from .tools_doc import NATIVE, keeping_configuration, known_as, load_failure, same_file
 from .tools_features import _dispatch_array, _doubles, feature_error
 
 MATES = {"coincident": "swMateCOINCIDENT", "concentric": "swMateCONCENTRIC", "perpendicular": "swMatePERPENDICULAR",
@@ -110,7 +110,8 @@ def _mate_row(f: Any) -> tuple[dict, set[str]]:
             d = SW.cast(shown.GetDimension2(0), "IDimension")
             unit, conv = ("deg", to_deg) if d.GetType() == C.swDimensionParamTypeDoubleAngular else ("mm", to_mm)
             row["value"], row["unit"], row["dimension"] = round(conv(d.SystemValue), 4), unit, "@".join(d.FullName.split("@")[:2])
-            if mate.Type == C.swMateSCREW and SW.cast(f.GetDefinition(), "IScrewMateFeatureData").RevolutionType == C.swRevolutionsPerUnitLength:
+            screw = SW.try_cast(f.GetDefinition(), "IScrewMateFeatureData") if mate.Type == C.swMateSCREW else None
+            if screw is not None and screw.RevolutionType == C.swRevolutionsPerUnitLength:
                 row["value"], row["unit"] = round(d.SystemValue, 6), "turns per unit of length"  # not the lead, which add_mate gives
             if "Limit" in f.GetTypeName2():
                 row["type"] = f"limit_{row['type']}"
@@ -184,8 +185,7 @@ def _set_fixed(doc: Any, comp: Any, fixed: bool) -> None:
 def _loaded(doc: Any, path: Path) -> Iterator[Any]:
     """A part or assembly file loaded, as SolidWorks needs it to put it into the assembly `doc`. A window opened for that is
     closed again afterwards: the assembly holds the file, and releases it when it is closed itself."""
-    was_open = any(d.GetPathName() and Path(d.GetPathName()).resolve() == path.resolve()
-                   for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2"))
+    was_open = any(d.GetPathName() and same_file(d.GetPathName(), path) for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2"))
     res = SW.app.OpenDoc6(str(path), NATIVE[path.suffix.lower()], SW.C.swOpenDocOptions_Silent, "", 0, 0)
     model = res[0] if isinstance(res, tuple) else res
     if model is None:
@@ -232,7 +232,7 @@ def insert_component(
     a = app()
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
-    p = a.path(path, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+    p = known_as(a.path(path, must_exist=True, suffixes=(".sldprt", ".sldasm")))
     if positions is not None and any(position):
         raise SwError("Give position for one instance or positions for several, not both.")
     if positions == []:
@@ -735,7 +735,7 @@ def _replace(doc: Any, comps: list[Any], path: str | None, configuration: str | 
     """Another file in the place of components; returns the components that hold it now."""
     if not path:
         raise SwError("replace needs path (the part or sub-assembly file to put there).")
-    p = app().path(path, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+    p = known_as(app().path(path, must_exist=True, suffixes=(".sldprt", ".sldasm")))
     for c in comps:
         old = Path(c.GetPathName())
         if old.name.lower() == p.name.lower():
@@ -763,7 +763,7 @@ def _replace(doc: Any, comps: list[Any], path: str | None, configuration: str | 
         if g.is_suppressed(c) and (c.GetID() in missing or all_instances and missing):
             c.SetSuppression2(C.swComponentFullyResolved)
     SW.rebuild(doc)
-    if not done or len(now) != len(ids) or any(Path(c.GetPathName()).resolve() != p for c in now):
+    if not done or len(now) != len(ids) or any(not same_file(c.GetPathName(), p) for c in now):
         raise SwError(f"SolidWorks did not replace {', '.join(c.Name2 for c in comps)} by {p.name}; list_components shows what is there now.")
     return now
 
@@ -1392,7 +1392,7 @@ def subassembly(
             raise SwError(f"{label} is already saved in its own file ({sub.GetPathName()}).")
         suffix = ".sldprt" if sub.GetPathName().lower().endswith(".sldprt") else ".sldasm"
         target = app().path(path or f"{label.split('^')[0]}{suffix}", suffixes=(suffix,), overwrite=overwrite)
-        if SW.app.GetOpenDocumentByName(str(target)) is not None:
+        if SW.app.GetOpenDocumentByName(str(known_as(target))) is not None:
             raise SwError(f"{target.name} is open in SolidWorks, by itself or in an assembly, so it cannot be replaced; close it or give another path.")
         if not sub.SaveVirtualComponent(str(target)) or not target.exists():
             raise SwError(f"SolidWorks could not save {label} to {target}.")

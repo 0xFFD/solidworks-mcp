@@ -26,9 +26,10 @@ All notable changes to this project are documented here. The format follows
   and pockets into real features and undoes what does not come out the same.
 - **Direct editing.** `delete_faces` removes and heals faces (holes, pockets, fillets). `move_faces` offsets faces,
   shifts them (`translate`) or tilts them (`about`, `angle`). Both work on native and imported bodies.
-- **Imports.** `import_file(replace=...)` puts a new revision of a STEP, IGES or SAT file behind an import and keeps
-  the features built on it; when some lose their faces the part is put back, unless `keep_broken=true`. `mesh_as`
-  makes meshes solids (the default), surfaces or graphics; `mesh_units` is the unit of an STL.
+- **Imports.** `import_file(replace=...)` reads a STEP, IGES or SAT file again after its new revision was saved over
+  it, and puts your sketches, holes, datums and tolerances back on faces that are still in the same place; when
+  something loses its place the part is put back, unless `keep_broken=true`. `mesh_as` makes meshes solids (the
+  default), surfaces or graphics; `mesh_units` is the unit of an STL.
 - **Working with the user.** `selection` reads what the user has selected in SolidWorks, highlights things there, and
   turns pixels of the last screenshot into references. `screenshot(labels=...)` numbers faces, holes or components, and
   `screenshot(section=...)` cuts the model open for the picture, to look at walls, blind holes and fits.
@@ -195,13 +196,15 @@ All notable changes to this project are documented here. The format follows
 - **Views.** New sections, details and auxiliary views take the next letter free on all sheets. Sections and
   break-outs that cut nothing are refused instead of staying. A4 with an ISO, DIN, JIS, BSI or GB format needs `A4V`.
 - **Arranging.** `view_dimensions(arrange=true)` moves only labels of its own view, and only those that overlap
-  something or whose leader crosses a line; the others stay where you put them. `crossings` names what still crosses.
+  something or whose leader crosses a line; the others stay where you put them. `crossings` names what still crosses,
+  `no_room` the texts without a free place. Dimensions go to the opposite side of a view when one side is full, and
+  diameters and frames beside it stand in the order of their holes.
 - **Tolerances.** `add_geometric_tolerance` refuses frames that neither ASME Y14.5 nor ISO 1101 has: orientation,
   runout, concentricity and symmetry without a datum, a diameter or projected zone or a material condition where none
   can be. A tolerance set by `view_dimensions` gets the decimals it needs on the sheet (`tolerance_decimals`).
 - **Exports.** An exploded assembly goes into model files as assembled. `export` and `save_document` warn of sheet
-  metal shown flat, and `release` refuses it. STL files are in mm whatever your SolidWorks option says. IGES and SAT
-  files come in with planes and cylinders instead of free-form faces.
+  metal shown flat, and `release` refuses it. STL files are in mm whatever your SolidWorks option says. SAT
+  files, and IGES files made of NURBS surfaces, come in with planes, cylinders and cones instead of free-form faces.
 - **Under `--require-marking`** pictures of a drawing, tables written as files and the native files of a release need
   a marking too. A configuration's own marking goes before the file's.
 - **What a release issues.** `release` takes the configuration that the drawing shows instead of the active one, and
@@ -217,6 +220,7 @@ All notable changes to this project are documented here. The format follows
   (`solidworks-mcp --read-only`) start the server.
 - **SolidWorks in other languages.** Views, sketch origins, table columns and cut list properties were looked up by
   English names, so `add_view` failed and `create_drawing` left out the isometric view (#1).
+- **Mapped drives.** Drawings and assemblies did not find a model that was opened through a mapped drive or a junction.
 - **Wrong document.** Files of the same name in other folders or with another extension could be taken for each other,
   and a document that could not be activated went unnoticed. Imports could share their title with an open part.
 - **Audit log.** Several clients on one workspace broke the chain, because each server went on from its own last

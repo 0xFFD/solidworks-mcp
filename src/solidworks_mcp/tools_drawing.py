@@ -20,7 +20,7 @@ from . import geometry as g
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
-from .tools_doc import export_marking, find_doc, load_failure, new_drawing, paper_size, save_in_place, template_file
+from .tools_doc import export_marking, find_doc, known_as, load_failure, new_drawing, paper_size, save_in_place, template_file
 
 # Symbol codes from the SolidWorks symbol library (gtol.sym); IGtol takes them as text.
 GCS = {
@@ -1500,7 +1500,7 @@ def _inherit_settings(drawing_doc: Any, model_path: Path) -> str | None:
 def _model_path(model: str) -> Path:
     """A saved part or assembly by path, or by the title or file name of an open document (its file can be anywhere)."""
     try:
-        return app().path(model, must_exist=True, suffixes=(".sldprt", ".sldasm"))
+        return known_as(app().path(model, must_exist=True, suffixes=(".sldprt", ".sldasm")))
     except SwError as not_a_file:
         if Path(model.strip().strip('"')).parent != Path("."):
             raise
@@ -3834,11 +3834,23 @@ def drawing_dimension(
 
 
 def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | None) -> dict:
+    chamfer = None  # the one whose rim or cone was given, as SolidWorks writes it
     with _as_shown(v) as model:
-        edges = _open_ends(g.resolve(model, ref), ref)
+        ent = g.resolve(model, ref)
+        edges = _open_ends(ent, ref)
+        if of_cone := ent.kind == "face" and SW.cast(ent.obj.GetSurface(), "ISurface").IsCone():
+            own = [e for e in edges if any(SW.app.IsSame(f, ent.obj) == 1 for f in _beside(e))]
+            wide = max(own or edges, key=lambda e: _circle(e)[6])
+            edges = [wide, *(e for e in edges if e is not wide)]
+        bore = _bore(edges)
+        chamfered = bool(bore) and len(bore) < len(edges)
+        goes_through = chamfered and len(bore) > 1
+        asked = chamfered and 0 not in bore and (of_cone or ent.kind == "edge")
+        if asked:
+            chamfer = _sink(doc, edges[0])
         xf = g.placement(model, g.component_of(ref))  # the edges of a component are in its own coordinates
         dd, best = None, (False,)
-        for edge in edges:  # of the two ends of a hole that goes through, one that can be seen
+        for i, edge in enumerate(edges):  # of the two ends of a hole that goes through, one that can be seen
             doc.ClearSelection2(True)
             if not v.SelectEntity(edge, False):
                 continue
@@ -3850,14 +3862,20 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
                 continue
             # What SolidWorks writes depends on the edge. From one end of a hole that goes through it may be how deep it is and
             # from the other THRU (through a boss and its plate). Under a chamfer the depth begins where the bore does (19.30 for
-            # 20.00); from the outer rim it is right and the chamfer is written as well, but a thread is not.
-            wizard, through = not made.ShowDimensionValue, "↧" not in _shown_text(SW.cast(made.GetAnnotation(), "IAnnotation"))
-            rank = (True, wizard, through, round(_circle(edge)[6], 7)) if made.IsHoleCallout() else (False,)
+            # 20.00); from the outer rim it is right and the chamfer is written as well, but a thread is not. The rim at the end
+            # where the drill came out gives the chamfer alone, Ø11.40↧0.70.
+            text = _shown_text(SW.cast(made.GetAnnotation(), "IAnnotation"))
+            wizard, through = not made.ShowDimensionValue, "↧" not in text
+            of_hole = wizard or not bore or i in bore or "⌵" in text
+            if i == 0 and asked and (found := re.search(r"⌵[^\n]*", text)):
+                chamfer = found[0].strip()
+            radius = round(_circle(edge)[6], 7)
+            rank = ((True, wizard, of_hole, goes_through and asked and i == 0, through, -radius if goes_through else radius) if made.IsHoleCallout() else (False,))
             if dd is None or rank > best:
                 dd, made, best = made, dd, rank
             if made is not None:
                 _delete(doc, SW.cast(made.GetAnnotation(), "IAnnotation"))
-            if best[0] and through:
+            if best[0] and through and of_hole:
                 break
         doc.ClearSelection2(True)
     if dd is None:
@@ -3867,10 +3885,43 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
     if not dd.IsHoleCallout():
         _delete(doc, ann)
         raise SwError(f"SolidWorks made an ordinary dimension instead of a hole callout of {ref}, so it was taken off again.")
+    depth = _say_through(dd) if goes_through and not best[1] else None
     if not position:
         _move_clear(drw, v, name, ann)
-    return {"dimension": name, "hole_callout": True, "text": _shown_text(ann),
-            "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
+    out = {"dimension": name, "hole_callout": True, "text": _shown_text(ann), "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
+    notes = []
+    if depth:
+        notes.append(f"The hole goes through and is chamfered, for which SolidWorks wrote the depth {depth}; THRU stands in its place. Look at it again if the hole is ever made blind.")
+    if chamfer and "⌵" not in out["text"]:
+        notes.append(f"This callout does not give the chamfer {chamfer}. If no dimension on the sheet does, add it with view_dimensions(text={{name: {{below: ...}}}}); "
+                     "that text does not follow the model.")
+    if notes:
+        out["note"] = " ".join(notes)
+    return out
+
+
+def _bore(edges: list[Any]) -> list[int]:
+    """Which of the open ends of a hole are those of its bore, by their places in the list; the others are rims of chamfers."""
+    return [i for i, e in enumerate(edges) if any(_is_wall(f) and SW.cast(f.GetSurface(), "ISurface").IsCylinder() for f in _beside(e))]
+
+
+def _sink(doc: Any, edge: Any) -> str | None:
+    """The chamfer at whose rim a round edge is, written as SolidWorks does."""
+    cones = [s for f in _beside(edge) if (s := SW.cast(f.GetSurface(), "ISurface")).IsCone()]
+    if not cones:
+        return None
+    width, angle = to_mm(2 * _circle(edge)[6]), 2 * math.degrees(cones[0].ConeParams[7])
+    return f"⌵Ø{f'{width / 25.4:.3f}' if _in_inches(doc) else f'{width:.2f}'} X {round(angle, 2):g}°"
+
+
+def _say_through(dd: Any) -> str | None:
+    """Write THRU where the callout of a hole made with a cut gives a depth, which is plain text there; the depth it gave."""
+    for part in (SW.C.swDimensionTextCalloutAbove, SW.C.swDimensionTextSuffix):  # with a chamfer, the hole is in the text above it
+        old = dd.GetText(part) or ""
+        if found := re.search(r"\s*<HOLE-DEPTH>([^<\n]*)", old):
+            dd.SetText(part, old[:found.start()] + " THRU" + old[found.end():])
+            return found[1].strip()
+    return None
 
 
 def _circle(edge: Any) -> list[float] | None:
@@ -3907,14 +3958,24 @@ def _open_ends(ent: Any, ref: str) -> list[Any]:
     def walls(edge: Any) -> list[Any]:
         return [f for f in _beside(edge) if _is_wall(f)]
 
+    def on(edges: list[Any]) -> list[Any]:
+        """These and all others: from the chamfer over the bore to the one at its other end."""
+        circle = lambda e: tuple(round(c, 7) for c in _circle(e))
+        known = {circle(e) for e in edges}
+        for rim in edges:  # it grows
+            for e in (e for f in walls(rim) for e in rims(f) if _is_open(e)):
+                if circle(e) not in known:
+                    known.add(circle(e))
+                    edges.append(e)
+        return edges
+
     no_hole = SwError(f"{ref} is not a hole; give its round edge or the wall inside it.")
     if ent.kind == "edge":
         edge = SW.cast(ent.obj, "IEdge")
         if _circle(edge) is None or not walls(edge) and any(_is_wall(f) is False for f in _beside(edge)):
             raise no_hole
         if not walls(edge) or _is_open(edge):  # without a round wall beside it, SolidWorks has to know
-            here = _circle(edge)[:3]
-            return [edge, *(e for f in walls(edge) for e in rims(f) if math.dist(_circle(e)[:3], here) > 1e-7 and _is_open(e))]
+            return on([edge])
         found = walls(edge)
     elif ent.kind == "face" and _is_wall(ent.obj):
         found = [ent.obj]
@@ -3930,10 +3991,7 @@ def _open_ends(ent: Any, ref: str) -> list[Any]:
         found = [f for e in holes for f in walls(e)]
     else:
         raise no_hole
-    edges = [e for f in found for e in rims(f) if _is_open(e)]
-    known = {tuple(round(c, 7) for c in _circle(e)) for e in edges}
-    edges += [e for rim in edges for f in walls(rim) if SW.cast(f.GetSurface(), "ISurface").IsCone() for e in rims(f)  # of the chamfer beside
-              if _is_open(e) and tuple(round(c, 7) for c in _circle(e)) not in known]
+    edges = on([e for f in found for e in rims(f) if _is_open(e)])
     if not edges:
         raise SwError(f"The hole of {ref} has no round edge at an open end, which a hole callout needs; dimension it with kind='auto' and add "
                       "the depth with view_dimensions(text=...).")
@@ -4529,6 +4587,10 @@ def _dimension_tolerance(tol: Any) -> tuple[int, float, float, str, str]:
 _TENTH = 0.00254  # mm, 0.0001 in: the step of the limits of fits in inches
 
 
+def _in_inches(doc: Any) -> bool:
+    return SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swUnitsLinear, 0) in (3, 5)  # swINCHES, swFEETINCHES
+
+
 def _tenths(limits: tuple[float, float]) -> tuple[float, float]:
     """Limits in mm as whole 0.0001 in."""
     low, high = (round(round(v / _TENTH) * _TENTH, 6) + 0.0 for v in limits)
@@ -4550,8 +4612,14 @@ def _tolerance_row(doc: Any, dd: Any, held: tuple[int, float, float, str, str], 
         row.update(hole=hole or None, shaft=shaft or None)
         if not angular:
             row.update(fits.describe(hole, shaft, to_mm(abs(size))))
-        # a hole callout holds the limits that were written into it for one class: _outdated_fit looks at those
-        if (hole and shaft or not dd.IsHoleCallout()) and (said := _fit_limits_shown(name, hole, shaft, row.get("fit_limits_mm", {}), (to_mm(low), to_mm(high)))):
+        iso, written, said = row.get("fit_limits_mm", {}), (to_mm(low), to_mm(high)), None
+        if hole and shaft or not dd.IsHoleCallout():
+            said = _fit_limits_shown(name, hole, shaft, iso, written, _in_inches(doc))
+        elif name != "fit" and (own := iso.get("hole" if hole else "shaft")) and _in_inches(doc):  # one class in a callout holds what was written into it; _outdated_fit
+            apart = lambda limits: max(abs(v - w) for v, w in zip(written, limits))
+            if apart(_tenths(own)) < 1e-5 < apart(own):
+                said = "note", "These are the limits of ISO 286 in whole 0.0001 in; on a dimension SolidWorks writes those of its own table, which can differ."
+        if said:
             row[said[0]] = " ".join(filter(None, (row.get(said[0]), said[1])))
         if hole and shaft:  # what it holds then is not on the sheet
             return row
@@ -4589,21 +4657,25 @@ def _outdated_fit(size: callout.Size, held: tuple) -> str | None:
     return f"the limits {said(written)} for {hole or shaft}, which are {said(limits)} at {at:g} mm"
 
 
-def _fit_limits_shown(kind: str, hole: str, shaft: str, iso: dict[str, list[float]], written: tuple[float, float]) -> tuple[str, str] | None:
+def _fit_limits_shown(kind: str, hole: str, shaft: str, iso: dict[str, list[float]], written: tuple[float, float], inches: bool) -> tuple[str, str] | None:
     """What to say (a warning or a note) of the limits a sheet gives for a fit: `iso` are those of ISO 286, `written` those
     SolidWorks writes, all in mm. Its table has a few other numbers than the standard, and lacks classes, for which it writes 0.
-    An ASME document in inches has a table of its own, in whole 0.0001 in."""
+    An ASME document in inches (`inches`: any in that unit) has a table of its own. That is told by its numbers, which are in
+    whole 0.00001 in; for the limits of an inch part in a drawing in mm the step is 0.00005 in, as other tables come near the finer one."""
     if kind == "fit":  # the class alone
         return None
     if hole and shaft:
         return "warning", f"With two classes SolidWorks writes {'nothing of the fit' if kind == 'fit_tolerance_only' else 'no limits'} on the sheet; fit_limits_mm has them."
     if (own := iso.get("hole" if hole else "shaft")) is None or max(abs(v - w) for v, w in zip(written, own)) < 1e-5:
         return None
-    if any(written) and max(abs(v - w) for v, w in zip(written, _tenths(written))) < 1e-5:
-        low, high = (f"{v / 25.4:+.4f}" if v else "0" for v in written)
+    step = 0.000254 if inches else 0.00127
+    if any(written) and all(abs(v - round(v / step) * step) < 1e-5 for v in written):
+        places = max(4, _places_for([v / 25.4 for v in written]) or 5)
+        low, high = (f"{v / 25.4:+.{places}f}" if v else "0" for v in written)
         return "note", f"The sheet gives the limits of the inch table in SolidWorks, {high}/{low} in; fit_limits_mm are those of ISO 286."
+    low, high = _tenths((own[0], own[1])) if inches else own
     return "warning", (f"The sheet gives {written[1]:+g} and {written[0]:+g} mm for {hole or shaft}, but ISO 286 has {own[1]:+g} and {own[0]:+g}. Use type fit, which writes the "
-                       f"class alone, or bilateral with upper={own[1]:g} and lower={own[0]:g}.")
+                       f"class alone, or bilateral with upper={high:g} and lower={low:g}.")
 
 
 def _callout_sizes(doc: Any, dd: Any, text: str) -> list[dict[str, Any]]:
@@ -4621,13 +4693,12 @@ def _callout_sizes(doc: Any, dd: Any, text: str) -> list[dict[str, Any]]:
 
 def _set_tolerances(doc: Any, tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -> None:
     """Put checked tolerances on (name, IDimension or callout.Size, spec); what puts the old ones back goes on the list `undo`.
-    Where the document is in inches, limits of ISO 286 are written in whole 0.0001 in, as SolidWorks does itself."""
+    Where the document is in inches, limits of ISO 286 are written in whole 0.0001 in, which its decimals can write out."""
     C = SW.C
 
     def iso(code: str, size: float, hole: bool) -> tuple[float, float] | None:
         found = fits.limits(code, to_mm(abs(size)), hole)
-        inches = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(C.swUnitsLinear, 0) in (3, 5)  # swINCHES, swFEETINCHES
-        return _tenths(found) if found and inches else found
+        return _tenths(found) if found and _in_inches(doc) else found
 
     def back(tol: Any, kind: int, limits: tuple[float, float], fits: tuple[str, str]) -> None:
         tol.Type = kind
@@ -4691,7 +4762,10 @@ def _write_out(doc: Any, tolerances: list[tuple[str, Any, Any, tuple]], given: d
             continue
         size = abs(dim.value if inside else dim.SystemValue) * (math.degrees(1) if angular else 1 / mm(1))  # not rounded: thirds stay thirds
         if limits is None:
-            limits = [v for code, hole in zip(codes, (True, False)) if code for v in fits.limits(code, size, hole) or ()]
+            if all(codes):  # the sheet has none
+                continue
+            tol = dim.tolerance() if inside else _dimension_tolerance(SW.cast(dim.Tolerance, "IDimensionTolerance"))
+            limits = [v / mm(1) for v in tol[1:3]]  # those it holds: a document in inches has others than ISO 286
         if (need := given.get(name, _places_for(_written(size / unit[0], [v / unit[0] for v in limits], kind == "limit")))) is None:
             continue
         read = dim.places if inside else lambda dd=dd: (dd.GetPrimaryPrecision2(), dd.GetPrimaryTolPrecision2())

@@ -641,7 +641,9 @@ def edge_flange(
         return out | ({"gauge": ", ".join(rows)} if rows else {})
     # flanges that meet at a corner, built in one feature, overlap there (each wall runs the full edge). Built as
     # separate features one after another, SolidWorks trims each later flange against the earlier ones, and the
-    # corner can be closed with closed_corner. So the edges go into groups with no shared corner, one feature each.
+    # corner can be closed with closed_corner. So the edges go into groups with no shared corner, one feature each,
+    # and each on one body, for SolidWorks makes no feature on the edges of two.
+    owners = [SW.cast(r.obj.GetBody(), "IBody2").Name for r in refs]
     ends = []
     for r in refs:
         prm = SW.cast(r.obj.GetCurveParams3(), "ICurveParamData")
@@ -656,7 +658,7 @@ def edge_flange(
     groups: list[list[int]] = []
     for i in range(len(edges)):
         for grp in groups:
-            if not any(touch(i, j) for j in grp):
+            if not any(owners[i] != owners[j] or touch(i, j) for j in grp):
                 grp.append(i)
                 break
         else:
@@ -678,7 +680,7 @@ def edge_flange(
     if made:
         out["widths_mm"] = made
     if len(feats) > 1:
-        out["features"] = feats  # flanges meeting at corners are built one group after another
+        out["features"] = feats  # flanges meeting at corners, or on other bodies, are built one group after another
     return out
 
 
