@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -363,6 +364,34 @@ def test_tolerance_stack_expression_tool():
     assert r["monte_carlo"]["samples"] == 5000 and 0 < r["monte_carlo"]["inside_fraction"] <= 1
     with pytest.raises(SwError, match="own name"):
         tolerance_stack(expression="a + b", contributors=[{"nominal": 1, "plus": 0.1}, {"name": "b", "nominal": 1}])
+
+
+def test_stack_refuses_what_it_would_not_count(monkeypatch):
+    """A unit it does not convert by, and what counts only with an expression or only without one."""
+    from solidworks_mcp import tools_inspect as ti
+
+    def refused(contributors, **more):
+        with pytest.raises(SwError) as e:
+            ti.tolerance_stack(contributors=contributors, **more)
+        return str(e.value)
+
+    monkeypatch.setattr(ti, "_stack_model", lambda holder: SimpleNamespace(Parameter=lambda name: name))
+    monkeypatch.setattr(ti.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(ti, "_toleranced", lambda dim, where, read: (12.7, 0.0, 0.0, "mm"))
+    d = {"dimension": "D1@Sketch1", "plus": 0.005, "minus": 0.005}
+    assert "D1@Sketch1 counts in mm, not 'in'; give its values in mm" in refused([d | {"unit": "in"}], requirement={"min": 0})
+    assert "position 0.01 counts in mm, not 'in'" in refused([{"gdt": "position", "tolerance": 0.01, "unit": "in"}])
+    assert ti.tolerance_stack(contributors=[d | {"unit": "mm"}])["worst_case"] == [12.695, 12.705]
+    assert "distribution uniform counts only with an expression" in refused([d | {"distribution": "uniform"}])
+    assert ti.tolerance_stack(contributors=[d | {"distribution": "Normal"}])["rss"] == [12.695, 12.705]
+    a, b = {"name": "a", "nominal": 10, "plus": 0.1}, {"name": "b", "nominal": 4, "plus": 0.1}
+    assert "contributors[1]: with an expression the formula alone says how a contributor counts, so its direction" in refused([a, b | {"direction": -1}], expression="a + b")
+    assert "its angle would not" in refused([a | {"angle": 30}, b], expression="a + b")
+    r = ti.tolerance_stack(contributors=[a, b | {"unit": "in", "direction": "1"}], expression="a - 25.4 * b", samples=1000)
+    assert r["nominal"] == -91.6 and "takes the numbers of b (in) as they are given" in r["warning"]
+    r = ti.tolerance_stack(contributors=[a, b], expression="a - 2 * b", samples=1000)
+    assert "warning" not in ti.tolerance_stack(contributors=r["contributors"], expression="a - 2 * b", samples=1000)  # its own rows are accepted
+    assert "sensitivity given for b is not used: the expression has 1 for it" in ti.tolerance_stack(contributors=r["contributors"], expression="a + b", samples=1000)["warning"]
 
 
 def test_material_search_synonyms():

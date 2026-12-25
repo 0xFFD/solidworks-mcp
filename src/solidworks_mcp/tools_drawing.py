@@ -2542,6 +2542,8 @@ def _tabulated_cells(doc: Any, model: Any, dimensions: dict[str, str], configura
     """The rows of a tabulated drawing table: one per configuration of the model, one column per dimension."""
     from .tools_inspect import configuration_table
 
+    if odd := [k for k in dimensions if k.startswith("$")]:
+        raise SwError(f"dimensions takes the names of dimensions, not {', '.join(odd)}.")
     SW.activate(model)
     try:
         rows = configuration_table(columns=list(dimensions))["configurations"]

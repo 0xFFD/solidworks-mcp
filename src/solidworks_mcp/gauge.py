@@ -9,63 +9,32 @@ from __future__ import annotations
 
 import math
 import re
-import xml.etree.ElementTree as ET
-import zipfile
 from pathlib import Path
 
+from . import tables
 from .errors import SwError
 
-_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-_REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 _TO_MM = {"millimeters": 1.0, "millimetres": 1.0, "millimeter": 1.0, "millimetre": 1.0, "mm": 1.0, "inches": 25.4, "inch": 25.4, "in": 25.4, '"': 25.4}
 _KINDS = {"kfactor": "k_factor", "bendallowance": "bend_allowance", "benddeduction": "bend_deduction"}
 
 
-def _first_sheet(z: zipfile.ZipFile) -> str:
-    """The part of the first tab that is a worksheet. The tab order is in the workbook; sheet1.xml is the tab that was
-    made first, which may have been moved or deleted since."""
-    try:
-        rels = {r.get("Id"): r for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
-        for tab in ET.fromstring(z.read("xl/workbook.xml")).iter(f"{_NS}sheet"):
-            rel = rels.get(tab.get(_REL_ID))
-            if rel is not None and (rel.get("Type") or "").endswith("/worksheet"):  # not a chart sheet
-                target = rel.get("Target") or ""
-                return target.lstrip("/") if target.startswith("/") else f"xl/{target}"
-    except KeyError:  # no workbook part
-        pass
-    return "xl/worksheets/sheet1.xml"
-
-
 def read_xlsx(path: str | Path) -> list[dict[str, str]]:
-    """Rows of the first worksheet as {column letter: text}."""
-    try:
-        z = zipfile.ZipFile(path)
-    except (OSError, zipfile.BadZipFile) as e:
-        raise SwError(f"Could not read {path} as an .xlsx file: {e}") from None
-    with z:
-        names = z.namelist()
-        shared: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(f"{_NS}si"):
-                shared.append("".join(t.text or "" for t in si.iter(f"{_NS}t")))
-        sheet = _first_sheet(z)
-        if sheet not in names:
-            raise SwError(f"{path} has no first worksheet.")
-        rows = []
-        for r in ET.fromstring(z.read(sheet)).iter(f"{_NS}row"):
-            row = {}
-            for c in r.iter(f"{_NS}c"):
-                v = c.find(f"{_NS}v")
-                if v is not None and v.text is not None:
-                    text = shared[int(v.text)] if c.get("t") == "s" else v.text
-                else:
-                    inline = c.find(f"{_NS}is")
-                    text = "".join(t.text or "" for t in inline.iter(f"{_NS}t")) if inline is not None else ""
-                m = re.match(r"[A-Z]+", c.get("r") or "")
-                if m and text.strip():
-                    row[m.group(0)] = text.strip()
-            rows.append(row)
-        return rows
+    """Rows of the first worksheet as {column letter: text}. A number of the table that cannot be told from the file (a
+    thickness of 1/16 that Excel made a date, a formula without its result) is refused by its cell."""
+    rows: dict[int, dict[str, str]] = {}
+    unread: list[tuple[int, int, str]] = []
+    for (r, c), cell in sorted(tables.read_xlsx(path).cells.items()):
+        rows.setdefault(r, {})[tables.letters(c)] = tables.text_of(cell).strip()
+        if why := tables.unreadable(cell):
+            unread.append((r, c, why))
+    order = list(rows)
+    start = next((r for r in order if _key(rows[r]).startswith("gauge")), math.inf)
+    grid = any(_key(rows[r]).startswith("thickness") for r in order if r > start)  # there every column counts, otherwise B and C
+    bad = [f"{tables.letters(c)}{r}: {why}." for r, c, why in unread
+           if c > 1 and (grid or c < 4 if r >= start else c == 2 and _key(rows[r]).startswith(("unit", "k", "bend")))]
+    if bad:
+        raise SwError(f"The gauge table {Path(path).name} cannot be read as it is. " + " ".join(bad[:12]) + (f" And {len(bad) - 12} more." if len(bad) > 12 else ""))
+    return list(rows.values())
 
 
 def _number(text: str) -> float | None:

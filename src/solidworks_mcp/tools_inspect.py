@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import io
 import math
+import re
 import time
+from collections.abc import Callable, Iterable
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Image
 from pydantic import Field
 
 from . import geometry as g
-from . import shapes
+from . import shapes, tables
 from .com import SW, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
-from .tools_features import _dispatch_array, feature_error
+from .tools_features import _dispatch_array, _volume, feature_error
 
 # Folder-like tree items that carry no geometry.
 _HIDDEN_TYPES = {
@@ -358,7 +360,7 @@ def _suppress_components(doc: Any, names: list[str], suppress: bool, configurati
     state = C.swComponentSuppressed if suppress else C.swComponentFullyResolved
     try:
         for cfg in configurations or _config_names(doc):
-            doc.ShowConfiguration2(cfg)
+            _show_configuration(doc, cfg)  # another one would be changed otherwise
             for n in names:
                 comp = g.find_component(doc, n)
                 comp.SetSuppression2(state)
@@ -368,6 +370,12 @@ def _suppress_components(doc: Any, names: list[str], suppress: bool, configurati
             SW.rebuild(doc)
     finally:
         doc.ShowConfiguration2(start)
+
+
+def _show_configuration(doc: Any, name: str) -> None:
+    doc.ShowConfiguration2(name)
+    if SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name != name:
+        raise SwError(f"SolidWorks could not activate the configuration '{name}'.")
 
 
 def _config_names(doc: Any) -> list[str]:
@@ -878,7 +886,7 @@ _STACK_KEYS = {"gdt": {"gdt", "tolerance", "bonus"}, "dimension": {"dimension"} 
 _STACK_COMMON = {"name", "direction", "angle", "sensitivity", "distribution", "unit"}
 
 
-def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, float] | None) -> tuple[float, float] | None:
+def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, float] | None, expression: str | None) -> tuple[float, float] | None:
     """Refuse keys the stack would not read (a misspelt limit would make every check pass), and give the limits."""
     for i, ct in enumerate(contributors):
         kind = next((k for k in _STACK_KEYS if k in ct), None)
@@ -887,6 +895,12 @@ def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, floa
         if extra := sorted(set(ct) - _STACK_COMMON - _STACK_KEYS[kind]):
             raise SwError(f"contributors[{i}]: a {kind} contributor has no {', '.join(extra)}; it takes "
                           f"{', '.join(sorted(_STACK_KEYS[kind]))} and {', '.join(sorted(_STACK_COMMON))}.")
+        if expression and ("angle" in ct or int(ct.get("direction", 1)) != 1):
+            raise SwError(f"contributors[{i}]: with an expression the formula alone says how a contributor counts, so its "
+                          f"{'angle' if 'angle' in ct else 'direction'} would not be read; write it into the expression ('a - b', 'a * cos(radians(30))') and leave it out here.")
+        if not expression and str(ct.get("distribution", "normal")).lower() != "normal":
+            raise SwError(f"contributors[{i}]: distribution {ct['distribution']} counts only with an expression, whose simulation draws from it. "
+                          "Give the chain as one ('a - b', with a name for each contributor), or leave distribution out.")
     if not requirement:
         return None
     if extra := sorted(set(requirement) - {"min", "max"}):
@@ -974,7 +988,7 @@ def tolerance_stack(
     the contributors (linkages, angles, radii): sensitivities are derived from it and a Monte Carlo run gives the
     spread and the fraction inside the requirement; worst_case is then the range found by a numerical search over all
     contributors within their limits."""
-    limits = _check_stack(contributors, requirement)
+    limits = _check_stack(contributors, requirement, expression)
     holder: list = []
     rows, chain = [], []
     for i, ct in enumerate(contributors):
@@ -1011,6 +1025,8 @@ def tolerance_stack(
             label = ct.get("name") or f"#{i + 1}"
         if plus < -minus:
             raise SwError(f"contributors[{i}]: the upper limit (plus {plus:g}) is below the lower one (minus {minus:g}).")
+        if str(ct.get("unit", unit)).strip().lower() != unit.strip().lower():
+            raise SwError(f"contributors[{i}]: {label} counts in {unit}, not '{ct['unit']}'; give its values in {unit} and leave unit out.")
         if unit != "mm" and not expression and "sensitivity" not in ct:
             raise SwError(f"contributors[{i}]: {label} is {'an angle' if unit == 'deg' else 'a ' + unit}, not a length: give its sensitivity "
                           f"(mm of result per {unit}), or an expression that uses it.")
@@ -1034,13 +1050,17 @@ def tolerance_stack(
         names = [str(ct.get("name") or "") for ct in contributors]
         if not all(n.isidentifier() for n in names) or len(set(names)) != len(names):
             raise SwError("With an expression every contributor needs its own name (letters, digits and _), used in the formula.")
+        if other := [f"{n} ({r['unit']})" for n, r in zip(names, rows) if r.get("unit", "mm") not in ("mm", "deg", "count")]:
+            warnings.append(f"The formula takes the numbers of {', '.join(other)} as they are given, without converting them.")
         dists = [str(ct.get("distribution", "normal")).lower() for ct in contributors]
         if any(d not in ("normal", "uniform") for d in dists):
             raise SwError("distribution must be normal or uniform.")
         fs = shapes.formula_stack(expression, {n: (c[0], c[1], c[2], d) for n, c, d in zip(names, chain, dists)}, samples, 1, limits)
         for row, n in zip(rows, names):
             row["name"] = n
-            row["sensitivity"] = round(fs["sensitivity"][n], 6)
+            if abs(row.get("sensitivity", got := fs["sensitivity"][n]) - got) > 1e-3 * max(1.0, abs(got)):
+                warnings.append(f"The sensitivity given for {n} is not used: the expression has {got:.6g} for it.")
+            row["sensitivity"] = round(got, 6)
             row.pop("direction", None)
         mc = {k: (round(v, 6) if isinstance(v, float) else v) for k, v in fs["monte_carlo"].items()}
         out: dict[str, Any] = {"expression": expression, "contributors": rows, "nominal": round(fs["nominal"], 4) + 0.0,
@@ -1064,30 +1084,525 @@ def tolerance_stack(
     return out
 
 
-@tool(WRITES, changes=lambda a: bool(a["rows"]) or a["export_csv"] is not None)
+# ------------------------------------------------------------------------------------------------ tables of configurations
+
+_BOM_SOURCES = {"$D": "swBOMPartNumber_DocumentName", "$C": "swBOMPartNumber_ConfigurationName", "$P": "swBOMPartNumber_ParentName"}  # in design tables: the name of the document, the configuration or its parent
+
+
+def _configuration(doc: Any, name: str) -> Any:
+    return SW.cast(doc.GetConfigurationByName(name), "IConfiguration")
+
+
+def _shown(d: Any, value: float | None, digits: int = 6) -> float | None:
+    """A dimension's value in mm, degrees or as a count."""
+    if value is None:
+        return None
+    kind, C = d.GetType(), SW.C
+    return round(to_deg(value) if kind == C.swDimensionParamTypeDoubleAngular else (to_mm(value) if kind == C.swDimensionParamTypeDoubleLinear else value), digits)
+
+
+def _is_length(doc: Any, column: tables.Column) -> bool:
+    return column.kind == "dimension" and SW.cast(doc.Parameter(column.name), "IDimension").GetType() == SW.C.swDimensionParamTypeDoubleLinear
+
+
+def _component_names(doc: Any) -> list[str]:
+    """An assembly's own components, without those inside its sub-assemblies."""
+    return [n for c in g.components(doc) if "/" not in (n := c.Name2)] if doc_kind(doc) == "assembly" else []
+
+
+def _cell_reader(doc: Any, column: tables.Column, digits: int = 6) -> Callable[[str], Any]:
+    """How the value of a table column is read in a configuration: a dimension in mm or degrees, S or U for a state, text for
+    the rest, None where nothing is set."""
+    C, name, kind = SW.C, column.name, column.kind
+    if kind == "dimension":
+        d = SW.cast(doc.Parameter(name), "IDimension")
+        return lambda c: _shown(d, _value_in(d, c), digits)
+    if kind == "state":
+        f = g.feature_by_name(doc, name)
+        return lambda c: "S" if any(f.IsSuppressed2(C.swSpecifyConfiguration, _name_array([c])) or []) else "U"
+    if kind == "component":
+        return lambda c: "S" if _configuration(doc, c).GetComponentSuppressionState(name) else "U"
+    if kind == "property":
+        return lambda c: SW.cast(doc.Extension.CustomPropertyManager(c), "ICustomPropertyManager").Get6(name, False)[1] or None
+    if kind == "material":
+        def material(c: str) -> str | None:
+            got = SW.part(doc).GetMaterialPropertyName2(c)
+            name_, library = got if isinstance(got, tuple) else (got, "")
+            return f"{library}:{name_}" if name_ else None
+
+        return material
+    if kind == "description":
+        return lambda c: _configuration(doc, c).Description or None
+    if kind == "parent":
+        return lambda c: SW.cast(cfg.GetParent(), "IConfiguration").Name if (cfg := _configuration(doc, c)).IsDerived() else None
+    sources = {getattr(C, constant): word for word, constant in _BOM_SOURCES.items()}
+
+    def part_number(c: str) -> str | None:
+        cfg = _configuration(doc, c)
+        return sources.get(cfg.BOMPartNoSource) or cfg.AlternateName or None
+
+    return part_number
+
+
+def _set_part_number(doc: Any, configuration: str, text: str) -> None:
+    """The part number a configuration has in a BOM: a text of its own, or $D, $C or $P (see _BOM_SOURCES)."""
+    cfg, source = _configuration(doc, configuration), _BOM_SOURCES.get(text.upper())
+    cfg.BOMPartNoSource = getattr(SW.C, source or "swBOMPartNumber_UserSpecified")  # first: any other source empties the text
+    if source is None:
+        cfg.AlternateName = text
+        cfg.UseAlternateNameInBOM = True
+    got = _cell_reader(doc, tables.Column("part_number"))(configuration)
+    if got != (text.upper() if source else text):
+        raise SwError(f"SolidWorks did not take the part number '{text}'; it is {got!r}.")
+
+
+def _material(text: str) -> str:
+    """'library:name' of a material given that way or by its name alone."""
+    from .tools_doc import materials
+
+    library, _, name = (x.strip().lower() for x in text.rpartition(":"))
+    hits = [m for m in materials() if (m["name"] or "").lower() == name and library in ("", m["database"].lower())]
+    if not hits:
+        raise SwError(f"no material '{text}'; write 'library:name' with the names list_materials shows")
+    return f"{hits[0]['database']}:{hits[0]['name']}"
+
+
+def _model_column(doc: Any, column: tables.Column, seen: dict[str, list[str]] | None = None) -> tables.Column:
+    """A column of a table file under the name the model has for what it drives. `seen` keeps the names in the model from one
+    column to the next: to list them, the whole tree is read."""
+    seen = {} if seen is None else seen
+
+    def there(what: str, read: Callable[[], list[str]]) -> list[str]:
+        if what not in seen:
+            seen[what] = read()
+        return seen[what]
+
+    def named(names: list[str], what: str) -> SwError:
+        listed = f"{', '.join(names[:30])}{', ...' if len(names) > 30 else ''}"
+        return SwError(f"the model has no such {what}. It has: {listed}" if names else f"the model has no {what}s")
+
+    name, kind = column.name, column.kind
+    if kind == "dimension":
+        if doc.Parameter(name) is None:
+            names = there("dimensions", lambda: _driving_dimensions(doc))
+            name = next((n for n in names if n.lower() == name.lower()), None)
+            if name is None:
+                raise named(names, "dimension")
+        if SW.cast(doc.Parameter(name), "IDimension").DrivenState == SW.C.swDimensionDriven:
+            raise SwError("this is a driven (reference) dimension, which follows the others")
+        return tables.Column("dimension", name)
+    if kind == "state":
+        parts = there("components", lambda: _component_names(doc))
+        instance = re.sub(r"<(\d+)>$", r"-\1", name).lower()  # SolidWorks writes Bolt<1> there for Bolt-1
+        if part := next((n for n in parts if n.lower() == instance), None):
+            return tables.Column("component", part)
+        if g.feature_by_name(doc, name) is None:
+            mates = lambda: [m.Name for m in g.mates(doc)] if doc_kind(doc) == "assembly" else []
+            names = there("features", lambda: [f.Name for f in g.iter_features(doc) if f.GetTypeName2() not in _HIDDEN_TYPES] + mates())
+            name = next((n for n in names if n.lower() == column.name.lower()), None)
+            if name is None:
+                raise named([*(re.sub(r"-(\d+)$", r"<\1>", p) for p in parts), *names], "feature")
+        return tables.Column("state", name)
+    if kind == "material" and doc_kind(doc) != "part":
+        raise SwError("only a part has a material of its own")
+    return tables.Column(kind, _file_stem(doc) if kind == "material" else name)
+
+
+def _file_stem(doc: Any) -> str:
+    return re.sub(r"\.(sldprt|sldasm)$", "", doc.GetTitle(), flags=re.I)
+
+
+def _driving_dimensions(doc: Any) -> list[str]:
+    """The dimensions a table can drive, as 'D1@Sketch1': neither driven ones nor those an equation sets."""
+    mgr = SW.cast(doc.GetEquationMgr(), "IEquationMgr")
+    computed = {mgr.Equation(i).partition("=")[0].strip().strip('"').lower() for i in range(mgr.GetCount())} if mgr is not None else set()
+    names = dict.fromkeys("@".join(d["name"].split("@")[:2]) for rows in dimensions()["dimensions"].values() for d in rows if not d.get("driven"))
+    return [n for n in names if n.lower() not in computed and doc.Parameter(n) is not None]
+
+
+def _table_unit(doc: Any, given: str | None, stated: str | None = None, file: tables.Table | None = None) -> str:
+    """The unit of the lengths in a table file: the one given, the one the file states, or the document's own. Whether a `file`
+    that is read means the document's unit is asked when it names another one, and when it names none beside a model that is not in mm."""
+    from .tools_doc import _MESH_UNITS
+
+    if given and stated and given != stated:
+        raise SwError(f"The file says that its lengths are in {tables.UNIT_NAMES[stated]}, not {tables.UNIT_NAMES[given]}. Leave units out, or correct the text in A1.")
+    if unit := given or stated:
+        return unit
+    code = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swUnitsLinear, 0)
+    own = next((u for u, constant in _MESH_UNITS.items() if getattr(SW.C, constant) == code), None)
+    if file is None or (set(file.named) == {own} if file.named else own == "mm"):
+        return own or "mm"
+    model = f"The model is {f'in {tables.UNIT_NAMES[own]}' if own else 'not in millimetres'}"
+    if file.named:
+        usable = [u for u in file.named if u in tables.UNITS]
+        raise SwError(f"{model}, and in {file.path.name} {'; '.join(file.named.values())}. " + (
+            f"Say what its lengths are in: units={' or units='.join(repr(u) for u in dict.fromkeys([*usable, own or 'mm']))}." if usable
+            else "Convert its lengths to mm, cm, m, in or ft and pass that as units."))
+    if file.exported:
+        raise SwError(f"{model}, and the file does not say what its lengths are in. Those that export_csv wrote are in mm: pass units='mm' for one of them.")
+    raise SwError(f"{model}, and the file does not say what its lengths are in. Pass units, e.g. units='{own or 'mm'}'.")
+
+
+def _planned(doc: Any, table: tables.Table, units: str | None) -> tuple[list[tables.Column], dict[str, dict[tables.Column, Any]], str | None]:
+    """What a table file asks for in terms of the model: its columns, the values by configuration with lengths in mm, and the
+    unit the file has them in (None without any). Whatever does not fit the model is refused together, before anything is changed."""
+    columns, bad, seen = {}, [], {}
+    drives: dict[Any, str] = {}  # what a column sets in the model: D1@Boss and D1@Boss@Bracket.Part are one dimension
+    for column, letter in table.columns.items():
+        try:
+            own = _model_column(doc, column, seen)
+        except SwError as e:
+            bad.append(f"Column {letter}, {column.header}: {e}.")
+            continue
+        key = SW.cast(doc.Parameter(own.name), "IDimension").FullName if own.kind == "dimension" else own
+        if (other := drives.setdefault(key, letter)) != letter:
+            bad.append(f"Column {letter}, {column.header}: column {other} sets the same in the model; keep one of them.")
+        columns[column] = own
+    known = _config_names(doc)
+    folded = {n.lower(): n for n in known}
+    numbered = {int(n): n for n in known if re.fullmatch(r"[+-]?\d{1,15}", n) and n not in table.rows}
+    lengths = {c for c, own in columns.items() if _is_length(doc, own)}
+    unit = _table_unit(doc, units, table.unit, file=table) if lengths else None
+    counts = {c for c, own in columns.items() if c.kind == "dimension" and SW.cast(doc.Parameter(own.name), "IDimension").GetType() == SW.C.swDimensionParamTypeInteger}
+    materials_now = {_cell_reader(doc, own)(n) for own in columns.values() if own.kind == "material" for n in known}
+    wanted: dict[str, dict[tables.Column, Any]] = {}
+    for name, cells in table.rows.items():
+        if folded.get(name.lower(), name) != name and name not in known:
+            bad.append(f"A{table.lines[name]}: '{name}' and the model's '{folded[name.lower()]}' differ only in capitals; write it as in the model.")
+        elif name not in known and table.path.suffix.lower() == ".csv" and re.fullmatch(r"[+-]?\d{1,15}", name) and (twin := numbered.get(int(name))):
+            bad.append(f"A{table.lines[name]}: '{name}' is what Excel makes of the model's '{twin}' when it saves a .csv file. Write the names as in the model with a text editor, or keep the family in an .xlsx file (save_as).")
+        row = wanted.setdefault(name, {})
+        for column, value in cells.items():
+            if column not in columns:
+                continue
+            if column in lengths:
+                value *= tables.UNITS[unit]
+            elif column in counts and not value.is_integer():
+                bad.append(f"{table.cell(name, column)}: {column.name} is a number of instances, not {value:g}.")
+            elif column.kind == "material" and value not in materials_now:
+                try:
+                    value = _material(value)
+                except SwError as e:
+                    bad.append(f"{table.cell(name, column)}: {e}.")
+            row[columns[column]] = value
+    if bad:
+        raise SwError(f"{table.path.name} does not fit this model, and nothing was changed. " + " ".join(bad[:12]) + (f" And {len(bad) - 12} more." if len(bad) > 12 else ""))
+    return list(columns.values()), wanted, unit
+
+
+def _differences(doc: Any, wanted: dict[str, dict[tables.Column, Any]], configurations: Iterable[str]) -> list[tuple[str, tables.Column, Any]]:
+    """Where these configurations differ from what is wanted: name, column and the value in the model."""
+    readers = {c: _cell_reader(doc, c) for c in dict.fromkeys(c for cells in wanted.values() for c in cells)}
+    return [(n, c, got) for n in configurations for c, v in wanted[n].items() if not tables.same(c.kind, got := readers[c](n), v)]
+
+
+def _table_row(name: str, cells: dict[tables.Column, Any]) -> dict[str, Any]:
+    """Cells of a table file as a row of configuration_table."""
+    row: dict[str, Any] = {"config": name}
+    for column, value in cells.items():
+        if column.kind == "dimension":
+            row.setdefault("dimensions", {})[column.name] = value
+        elif column.kind in ("state", "component"):
+            row.setdefault("suppress" if value == "S" else "unsuppress", []).append(column.name)
+        elif column.kind == "property":
+            row.setdefault("properties", {})[column.name] = value
+        else:
+            row[column.kind] = value
+    return row
+
+
+def _row_columns(doc: Any, rows: list[dict[str, Any]]) -> list[tables.Column]:
+    """What rows of configuration_table drive, as columns of a table file."""
+    out: dict[tables.Column, None] = {}
+    parts = _component_names(doc)
+    for row in rows:
+        out |= dict.fromkeys(tables.Column(k, _file_stem(doc) if k == "material" else "") for k in ("description", "part_number", "parent", "material") if row.get(k))
+        out |= dict.fromkeys(tables.Column("dimension", n) for n in row.get("dimensions") or {})
+        out |= dict.fromkeys(tables.Column("component" if n in parts else "state", n) for k in ("suppress", "unsuppress") for n in row.get(k) or [])
+        out |= dict.fromkeys(tables.Column("property", n) for n in row.get("properties") or {})
+    return list(out)
+
+
+def _kept_columns(doc: Any, path: Any, coming: Iterable[str]) -> dict[tables.Column, bool]:
+    """The columns of a table file that is going to be replaced, as the model has them, and whether they hold values. What is
+    neither in the model nor among the configurations about to be made would be lost with the file, and is refused."""
+    try:
+        old = tables.read_table(path, blank=True)
+    except SwError as e:
+        raise SwError(f"{path} was not replaced, because what it holds cannot be told. {e} Nothing was changed; save under another name.") from None
+    there = {n.lower() for n in (*_config_names(doc), *coming)}
+    own, seen, lost = {}, {}, [f"the row {n}" for n, cells in old.rows.items() if cells and n.lower() not in there]
+    for column, letter in old.columns.items():
+        filled = any(column in cells for cells in old.rows.values())
+        try:
+            named = _model_column(doc, column, seen)
+            own[named] = filled or own.get(named, False)
+        except SwError:
+            if filled:
+                lost.append(f"column {letter}, {column.header}")
+    if lost:
+        raise SwError(f"{path} holds values that this model does not have: {', '.join(lost[:12])}{', ...' if len(lost) > 12 else ''}. Nothing was changed. Apply the file "
+                      "with from_file first, delete there what is no longer wanted, or save under another name.")
+    return own
+
+
+def _idle_mates(doc: Any) -> dict[tables.Column, set[str]]:
+    """The mates of an assembly, each with the configurations in which a component that it ties is suppressed. The mate counts as
+    suppressed there too and comes back with the component; a file that said S would suppress it for itself, and it would stay so."""
+    if doc_kind(doc) != "assembly":
+        return {}
+    from .tools_assembly import _mate_row, _ties
+
+    names, absent = _config_names(doc), {}
+    for part in _component_names(doc):
+        read = _cell_reader(doc, tables.Column("component", part))
+        absent[part] = {n for n in names if read(n) == "S"}
+    return {tables.Column("state", row["name"]): {n for part, where in absent.items() if where and _ties(tied, part) for n in where} for row, tied in map(_mate_row, g.mates(doc))}
+
+
+def _telling_columns(doc: Any) -> list[tables.Column]:
+    """The columns that describe a model's configurations: their descriptions, part numbers, parents and properties where they have
+    any, and the dimensions, states and material that are not the same in all of them. Where no dimension differs, all of
+    them: a file to start a family from."""
+    Column, names = tables.Column, _config_names(doc)
+
+    def values(column: tables.Column) -> dict[str, Any]:
+        read = _cell_reader(doc, column)
+        return {n: read(n) for n in names}
+
+    differs = lambda column: len(set(values(column).values())) > 1
+    out = [Column("description")] if any(v not in (None, n) for n, v in values(Column("description")).items()) else []
+    if set(values(numbers := Column("part_number")).values()) - {None, "$C", "$D"} or differs(numbers):
+        out.append(numbers)
+    if any(values(parent := Column("parent")).values()):
+        out.append(parent)
+    sizes = [Column("dimension", n) for n in _driving_dimensions(doc)]
+    out += [c for c in sizes if differs(c)] or sizes
+    parts = _component_names(doc)
+    out += [c for c in (Column("component", n) for n in parts) if differs(c)]
+    out += [c for f in g.iter_features(doc) if f.GetTypeName2() not in _HIDDEN_TYPES and f.Name not in parts and g.feature_by_name(doc, f.Name) is not None and differs(c := Column("state", f.Name))]
+    for mate, idle in _idle_mates(doc).items():
+        read = _cell_reader(doc, mate)
+        if len({read(n) for n in names if n not in idle}) > 1:
+            out.append(mate)
+    own = (SW.cast(doc.Extension.CustomPropertyManager(n), "ICustomPropertyManager").GetNames() or () for n in names)
+    out += dict.fromkeys(Column("property", p) for ps in own for p in ps)
+    if doc_kind(doc) == "part" and differs(material := Column("material", _file_stem(doc))):
+        out.append(material)
+    return out
+
+
+def _save_table(doc: Any, path: Any, columns: list[tables.Column], unit: str) -> None:
+    """Write the configurations to a table file and read it back."""
+    readers = {c: _cell_reader(doc, c, 10) for c in columns}
+    size = {c: tables.UNITS[unit] for c in columns if _is_length(doc, c)}
+    idle = _idle_mates(doc) if any(c.kind == "state" for c in columns) else {}
+    rows = {}
+    for name in tables.parents_first({n: _cell_reader(doc, tables.Column("parent"))(n) for n in _config_names(doc)}, []):
+        cells = {c: read(name) for c, read in readers.items()}
+        for c, v in list(cells.items()):
+            # SolidWorks gives the name when there is no description
+            if v is None or not str(v).strip() or (c.kind == "description" and v == name) or name in idle.get(c, ()):
+                del cells[c]
+            elif c in size:
+                cells[c] = round(v / size[c], 9)
+        rows[name] = cells
+    tables.write_table(path, _file_stem(doc), unit, columns, rows)
+    back = tables.read_table(path)
+    got = {n: {c.header: v for c, v in cells.items()} for n, cells in back.rows.items()}
+    if wrong := [f"{n} {c.header}" for n, cells in rows.items() for c, v in cells.items() if not tables.same(c.kind, got.get(n, {}).get(c.header), v)]:
+        raise SwError(f"{path} was written, but does not read back as the model has it: {', '.join(wrong[:10])}. Do not use it.")
+
+
+def _built(doc: Any, names: list[str]) -> list[dict]:
+    """Each of these configurations rebuilt while active, with its volume and what fails in it: SolidWorks takes a value also
+    when a feature cannot be built with it."""
+    out = []
+    cm = SW.cast(doc.ConfigurationManager, "IConfigurationManager")
+    start = SW.cast(cm.ActiveConfiguration, "IConfiguration").Name
+    try:
+        for name in names:
+            row: dict[str, Any] = {"config": name}
+            try:
+                _show_configuration(doc, name)
+            except SwError as e:
+                out.append(row | {"error": f"{e} Its volume and rebuild errors are not known."})
+                continue
+            SW.rebuild(doc)
+            if doc_kind(doc) == "part" and (v := _volume(doc)) is not None:
+                row["volume_mm3"] = v
+            if errors := rebuild_errors(doc):
+                row["rebuild_errors"] = errors
+            out.append(row)
+    finally:
+        if SW.cast(cm.ActiveConfiguration, "IConfiguration").Name != start:
+            configurations(action="activate", name=start)
+    return out
+
+
+@tool(WRITES, changes=lambda a: a["export_csv"] is not None or a["save_as"] is not None or ((bool(a["rows"]) or a["from_file"] is not None) and not a["compare"]))
 def configuration_table(
     rows: Annotated[list[dict[str, Any]] | None, Field(description=(
         "One row per configuration: {config: '-001', description, dimensions: {'D1@Sketch1': 50}, suppress: ['Cut-Extrude2'], "
-        "unsuppress: [...], properties: {'PartNo': 'BRK-1001-001'}}. Missing configurations are created. Omit rows to read the table."))] = None,
-    columns: Annotated[list[str] | None, Field(description="More dimensions to report for every configuration, besides those named in rows.")] = None,
-    export_csv: Annotated[str | None, Field(description="Also write the table to this .csv file (configuration, then one column per dimension).")] = None,
+        "unsuppress: [...], properties: {'PartNo': 'BRK-1001-001'}, part_number (for SolidWorks' own part number column; the tools here go by the property "
+        "PartNo), material ('library:name'), parent (when it is created)}. Missing configurations are created. Omit rows to read the table: columns, or without them what differs between the configurations."))] = None,
+    columns: Annotated[list[str] | None, Field(description="More to report for every configuration, besides the dimensions named in rows: dimensions, or headers as in a table file ('$STATE@Fillet1', '$PRP@PartNo', '$PARTNUMBER').")] = None,
+    export_csv: Annotated[str | None, Field(description="Also write the table that is returned to this .csv file (configuration, then a column for each value, lengths in mm). It replaces a file of that name unless notes or values the model does not have would be lost.")] = None,
+    from_file: Annotated[str | None, Field(description=(
+        "Apply a table kept in an .xlsx or .csv file, in the layout of a SolidWorks design table: title in A1, headers from B2 on "
+        "('D1@Sketch1', '$STATE@Fillet1' with S or U, '$PRP@PartNo', '$DESCRIPTION', '$PARTNUMBER', '$PARENT', '$LIBRARY:MATERIAL@Part1'), configuration "
+        "names in column A from row 3. An empty cell leaves the model as it is; configurations the file does not list stay."))] = None,
+    compare: Annotated[bool, Field(description="With from_file: change nothing, only list where the model differs from the file.")] = False,
+    save_as: Annotated[str | None, Field(description=(
+        "Write the table to this .xlsx or .csv file in that layout: the columns of from_file, rows and columns, or without these every dimension, state, "
+        "property and description that differs between the configurations, and the columns of a file it replaces."))] = None,
+    units: Annotated[Literal["mm", "cm", "m", "in", "ft"] | None, Field(description="Unit of the lengths in from_file and save_as; default as the file says, or the unit of the document (asked for when the file could mean another). Angles are in degrees.")] = None,
+    overwrite: Annotated[bool, Field(description="Let save_as replace a file. One with formulas, more sheets, cell formats, notes, or values the model does not have is never replaced.")] = False,
 ) -> dict:
     """Tabulated configurations, the working part of a design table without Excel: build or update dash-numbered
     variants from rows of dimension values, suppressed features and properties, then read every configuration's
     values back. Use it for part families (lengths, hole counts, thicknesses) and tabulated drawings. The configuration
-    that was active stays active."""
-    from .tools_doc import custom_properties
-
+    that was active stays active. A family kept in a spreadsheet: configuration_table(from_file='BRK-1001.xlsx', compare=true) lists
+    the differences, without compare it applies them and rebuilds each changed configuration; save_as writes the file. The file is not linked
+    to the model: read it again after it has changed. Results are in mm and degrees whatever the unit of the file."""
     doc = SW.active()
     if doc_kind(doc) == "drawing":
         raise SwError("Configurations belong to parts and assemblies.")
-    C = SW.C
     rows = rows or []
+    if from_file is not None and rows:
+        raise SwError("Give rows or from_file, not both.")
+    if compare and from_file is None:
+        raise SwError("compare needs from_file, the table to compare the model with.")
+    if compare and (save_as is not None or export_csv is not None or columns):
+        raise SwError("compare only lists the differences; leave save_as, export_csv and columns out.")
+    if units and from_file is None and save_as is None:
+        raise SwError("units is the unit of the lengths in a file (from_file, save_as); everything else is in mm.")
+    if export_csv is not None and save_as is not None:
+        raise SwError("Give export_csv or save_as, not both; save_as writes .csv files as well.")
     csv_file = app().path(export_csv, suffixes=(".csv",)) if export_csv else None
-    cols = list(dict.fromkeys([*(columns or []), *(k for row in rows for k in (row.get("dimensions") or {}))]))
-    if missing := [n for n in cols if doc.Parameter(n) is None]:  # everything the rows name is looked up before any is applied
+    target = app().path(save_as, suffixes=(".xlsx", ".csv"), overwrite=overwrite) if save_as is not None else None
+    written = target or csv_file
+    replaced = written is not None and written.exists()
+    if replaced and (lost := tables.lost_by_replacing(written)):
+        raise SwError(f"{written} holds what this tool would not write again: {'; '.join(lost)}. Nothing was changed; save under another name.")
+    if target and (inner := [n for row in rows for k in ("suppress", "unsuppress") for n in row.get(k) or [] if "/" in n]):
+        raise SwError(f"A table file holds the states of the assembly's own components, not of {', '.join(inner)} inside a sub-assembly; leave save_as out.")
+    asked = {_asked_column(doc, c): c for c in columns or []}
+    existing = _config_names(doc)
+    base = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name
+    out: dict[str, Any] = {"active": base}
+    wanted: dict[str, dict[tables.Column, Any]] = {}
+    in_file: list[tables.Column] = []
+    unit = None
+    if from_file is not None:
+        file = tables.read_table(app().path(from_file, must_exist=True, suffixes=(".xlsx", ".csv")))
+        in_file, wanted, unit = _planned(doc, file, units)
+        found = _differences(doc, wanted, [n for n in wanted if n in existing])
+        out |= {"units": unit} if unit else {}
+        out |= {"changes": [{"config": n, "column": c.header, "model": v, "file": wanted[n][c]} for n, c, v in found[:200]],
+                "new_configurations": [n for n in wanted if n not in existing], "not_in_table": [n for n in existing if n not in wanted]}
+        if len(found) > 200:
+            out["changes_total"] = len(found)
+        if file.ignored_columns:
+            out["ignored_columns"] = file.ignored_columns
+        if file.notes:
+            out["note"] = " ".join(file.notes)
+        parent = tables.Column("parent")
+        order = tables.parents_first({n: cells.get(parent) for n, cells in wanted.items()}, existing)
+        if compare:
+            return out
+        if other := [n for n, c, _ in found if c == parent]:
+            raise SwError(f"The parent of an existing configuration cannot be changed ({', '.join(other)}). Clear its $PARENT cell, or delete the configuration first. Nothing was changed.")
+        differing = {(n, c) for n, c, _ in found}
+        todo = {n: {c: v for c, v in wanted[n].items() if n not in existing or (n, c) in differing} for n in order}
+        rows = [_table_row(n, cells) for n, cells in todo.items() if cells or n not in existing]
+    kept = _kept_columns(doc, written, [*wanted, *(str(row.get("config") or "").strip() for row in rows)]) if replaced else {}
+    source = "file" if from_file is not None else "row"
+    applied = _apply_rows(doc, rows, base, asked, source)
+    if from_file is None:
+        for row in rows:
+            wanted.setdefault(str(row["config"]).strip(), {}).update({tables.Column("dimension", k): float(v) for k, v in (row.get("dimensions") or {}).items()})
+    moved: dict[str, dict[tables.Column, Any]] = {}  # by a row applied after it was right: a derived configuration can follow its parent
+    for n, c, _ in _differences(doc, wanted, wanted):
+        moved.setdefault(n, {})[c] = wanted[n][c]
+    if moved:
+        parent_of = _cell_reader(doc, tables.Column("parent"))
+        ordered = tables.parents_first({n: parent_of(n) for n in _config_names(doc)}, ())
+        applied += [n for n in _apply_rows(doc, [_table_row(n, moved[n]) for n in ordered if n in moved], base, (), source) if n not in applied]
+    if from_file is not None:
+        out["applied"] = len(applied)
+        out["rebuilt"] = _built(doc, applied)
+        if left := _differences(doc, wanted, wanted):
+            raise SwError("The model did not take every value of the file: " + "; ".join(f"{n} {c.header} is {v} instead of {wanted[n][c]}" for n, c, v in left[:12])
+                          + ". An equation, a mate, a feature it depends on or another column may decide it. The other changes are in the model.")
+    in_rows = _row_columns(doc, rows) if from_file is None else in_file
+    chosen = list(dict.fromkeys([*asked, *in_rows]))
+    shown = chosen if from_file is not None or target else [c for c in chosen if c in asked or c.kind == "dimension"]
+    by_itself = not shown and (written is not None or not (rows or from_file is not None))  # nothing says what to list
+    if by_itself:
+        shown = chosen = list(dict.fromkeys([*kept, *chosen, *_telling_columns(doc)]))
+    readers = {asked.get(c, c.header): _cell_reader(doc, c) for c in shown}
+    table = [{"config": cfg, **{header: read(cfg) for header, read in readers.items()}} for cfg in _config_names(doc)]
+    mismatch, by_name = [], {t["config"]: t for t in table}
+    for row in rows:
+        got = by_name[str(row["config"]).strip()]
+        mismatch += [f"{got['config']} {k}: {got[k]} instead of {v}" for k, v in (row.get("dimensions") or {}).items() if got.get(k) is None or abs(got[k] - float(v)) > 1e-6]
+    if mismatch:
+        raise SwError("The configurations did not take these values: " + "; ".join(mismatch))
+    notes = [out.pop("note")] if "note" in out else []
+    if dropped := [c.header for c, filled in kept.items() if filled and c not in shown]:
+        notes.append(f"The replaced file also had {', '.join(dropped)}; name them in columns to keep them in it.")
+    if (from_file is not None or target or by_itself) and len(table) * len(shown) > 600:
+        notes.append(f"The {len(table) * len(shown)} values of the table are not listed here; columns=[...] by itself reads some of them.")
+        if from_file is None and target is None:
+            out["configurations"] = [{"config": t["config"]} for t in table]
+    else:
+        out["configurations"] = table
+    if csv_file:
+        idle = _idle_mates(doc) if any(c.kind == "state" for c in shown) else {}
+        tables.replace_file(csv_file, tables.csv_bytes([["config", *readers], *([t["config"], *(None if t["config"] in idle.get(c, ()) else t[h] for c, h in zip(shown, readers))] for t in table)]))
+        out["exported"] = str(csv_file)
+    if target:
+        unit = _table_unit(doc, units, unit)
+        try:
+            _save_table(doc, target, chosen, unit)
+        except SwError as e:
+            raise SwError(f"{e}" + (" The changes to the model are done; call again with save_as alone." if applied else "")) from None
+        out |= {"units": unit, "saved_as": str(target), "saved_columns": [c.header for c in chosen]}
+    if written is not None and written.suffix.lower() == ".csv" and any(re.fullmatch(r"[+-]?\d+", n) for n in _config_names(doc)):
+        notes.append("Excel reads names such as -001 in a .csv file as numbers and drops their zeros; for editing there, save an .xlsx file (save_as).")
+    if replaced:
+        out["replaced"] = True
+    if notes:
+        out["note"] = " ".join(notes)
+    return out
+
+
+def _asked_column(doc: Any, text: str) -> tables.Column:
+    """An entry of configuration_table(columns=...): a dimension, or a header as in a table file."""
+    if not text.startswith("$"):
+        return tables.Column("dimension", text)
+    column = tables.parse_header(text)
+    if column is None:
+        raise SwError(f"{text} is not read from the model. Headers are {tables.HEADERS}.")
+    try:
+        return _model_column(doc, column)
+    except SwError as e:
+        raise SwError(f"{text}: {e}.") from None
+
+
+def _apply_rows(doc: Any, rows: list[dict[str, Any]], base: str, asked: Iterable[tables.Column], source: str) -> list[str]:
+    """Apply rows of configuration_table; `base` is the active configuration, which is active again afterwards. Everything they
+    name is looked up before any is applied. Returns the configurations."""
+    from .tools_doc import custom_properties, set_material
+
+    cols = dict.fromkeys([*(c.name for c in asked if c.kind == "dimension"), *(k for row in rows for k in (row.get("dimensions") or {}))])
+    if missing := [n for n in cols if doc.Parameter(n) is None]:
         raise SwError(f"No dimension named {', '.join(repr(n) for n in missing)}. Use dimensions() to list them.")
     comps = {c.Name2 for c in g.components(doc)} if doc_kind(doc) == "assembly" else set()
+    known = _config_names(doc)
+    material_of: dict[int, str] = {}
     for i, row in enumerate(rows):
         if not str(row.get("config") or "").strip():
             raise SwError(f"rows[{i}] needs config (the configuration name).")
@@ -1098,20 +1613,33 @@ def configuration_table(
                 raise SwError(f"rows[{i}]: {k} must be a number, not {v!r}.") from None
         if missing := [n for k in ("suppress", "unsuppress") for n in row.get(k) or [] if n not in comps and g.feature_by_name(doc, n) is None]:
             raise SwError(f"rows[{i}]: no feature named {', '.join(repr(n) for n in missing)}.")
+        if row.get("material"):
+            if doc_kind(doc) != "part":
+                raise SwError(f"rows[{i}]: only a part has a material of its own.")
+            try:
+                material_of[i] = _material(str(row["material"]))
+            except SwError as e:
+                raise SwError(f"rows[{i}]: {e}.") from None
+        if parent := row.get("parent"):
+            if parent not in known:
+                raise SwError(f"rows[{i}]: no configuration '{parent}' to derive this one from; a parent stands in a row above it.")
+            if (name := str(row["config"]).strip()) in _config_names(doc) and (now := _cell_reader(doc, tables.Column("parent"))(name)) != parent:
+                raise SwError(f"rows[{i}]: {name} exists already, {f'derived from {now}' if now else 'on its own'}; its parent cannot be changed.")
+        known.append(str(row["config"]).strip())
     existing = set(_config_names(doc))
     cm = SW.cast(doc.ConfigurationManager, "IConfigurationManager")
     active = lambda: SW.cast(cm.ActiveConfiguration, "IConfiguration").Name
-    # SolidWorks copies the active configuration into a new one; start every new row from the configuration
-    # that was active when the table was applied, not from the previous row's
-    base = active()
     applied: list[str] = []
     try:
-        for row in rows:
+        for i, row in enumerate(rows):
             name = str(row["config"]).strip()
             if name not in existing:
-                if active() != base:
-                    configurations(action="activate", name=base)
-                configurations(action="add", name=name, description=row.get("description"))
+                # SolidWorks copies the active configuration into a new one; start every new row from the configuration
+                # that was active when the table was applied (or from its parent), not from the previous row's
+                start = row.get("parent") or base
+                if active() != start:
+                    configurations(action="activate", name=start)
+                configurations(action="add", name=name, description=row.get("description"), parent=row.get("parent"))
                 existing.add(name)
             elif row.get("description") is not None:
                 SW.cast(doc.GetConfigurationByName(name), "IConfiguration").Description = str(row["description"])
@@ -1122,37 +1650,16 @@ def configuration_table(
                     feature_action(features=list(row[act]), action=act, configurations=[name])
             if row.get("properties"):
                 custom_properties(set={k: str(v) for k, v in row["properties"].items()}, configuration=name)
+            if row.get("part_number"):
+                _set_part_number(doc, name, str(row["part_number"]))
+            if i in material_of:
+                library, _, material = material_of[i].rpartition(":")
+                set_material(name=material, database=library, configuration=name)
             applied.append(name)
     except SwError as e:
         raise SwError(f"Row {name}: {e} " + (f"Rows applied before it: {', '.join(applied)}. " if applied else "")
-                      + f"Correct the row and send it again{'; ' + name + ' exists by now and is updated then' if name in existing else ''}.") from None
+                      + f"Correct the {source} and {'apply' if source == 'file' else 'send'} it again{'; ' + name + ' exists by now and is updated then' if name in existing else ''}.") from None
     finally:
         if active() != base:
             configurations(action="activate", name=base)
-    names = list(doc.GetConfigurationNames() or [])
-    table = []
-    for cfg in names:
-        line: dict[str, Any] = {"config": cfg}
-        for col in cols:
-            d = SW.cast(doc.Parameter(col), "IDimension")
-            v = _value_in(d, cfg)
-            kind = d.GetType()
-            line[col] = None if v is None else round(to_deg(v) if kind == C.swDimensionParamTypeDoubleAngular else (to_mm(v) if kind == C.swDimensionParamTypeDoubleLinear else v), 6)
-        table.append(line)
-    mismatch = []
-    for row in rows:
-        got = next(t for t in table if t["config"] == str(row["config"]).strip())
-        mismatch += [f"{got['config']} {k}: {got[k]} instead of {v}" for k, v in (row.get("dimensions") or {}).items() if got.get(k) is None or abs(got[k] - float(v)) > 1e-6]
-    if mismatch:
-        raise SwError("The configurations did not take these values: " + "; ".join(mismatch))
-    out: dict[str, Any] = {"active": base, "configurations": table}
-    if csv_file:
-        import csv
-
-        with csv_file.open("w", newline="", encoding="utf-8") as fh:
-            w = csv.writer(fh)
-            w.writerow(["config", *cols])
-            for t in table:
-                w.writerow([t["config"], *[t[c] for c in cols]])
-        out["exported"] = str(csv_file)
-    return out
+    return applied
