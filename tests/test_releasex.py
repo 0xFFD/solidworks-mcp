@@ -439,6 +439,8 @@ def test_a_revision_block_that_goes_back_is_told(kit):
     for dry in (True, False):  # it can be meant so, and there is no release that after= could name
         assert said in kit.alone(kit.pin, "A", drawing=kit.drawing.path, dry_run=dry)["warnings"]
     assert [r[0] for r in table.cells[2:]] == ["C", "D", "A"]
+    table.AddRevision("DRAFT")  # a word in place of a revision has no next one
+    assert "goes back from A to 1" in str(kit.alone(kit.pin, "1", drawing=kit.drawing.path, dry_run=True)) and "DRAFU" not in str(kit.release("A", dry_run=True))
     for kw, back in (({}, True), ({"after": "A"}, False)):
         assert ("goes back from A to 1" in str(kit.alone(kit.pin, "1", drawing=kit.drawing.path, dry_run=True, **kw))) is back
 
@@ -1029,23 +1031,29 @@ def test_the_rows_of_an_inspection():
 
 
 class Xpert:
-    """A DimXpert annotation; the interfaces it has are the ones whose members were given."""
+    """A DimXpert annotation; the interfaces it has are the ones whose members were given. `frame` is what its frame shows:
+    the values and the symbols. As in SolidWorks the tolerance itself counts no datums."""
 
-    def __init__(self, name, *interfaces, **members):
+    GetPrimaryDatumCount = GetSecondaryDatumCount = GetTertiaryDatumCount = lambda self: 0
+    GetPrimaryDatums = GetSecondaryDatums = GetTertiaryDatums = lambda self: None
+
+    def __init__(self, name, *interfaces, frame=None, **members):
         self.Name, self.interfaces = name, interfaces
+        self.shown = _annotation(5, "DetailItem2")
+        if frame:
+            self.shown.GetSpecificAnnotation = lambda: types.SimpleNamespace(GetFrameValues=lambda n: frame[0], GetFrameSymbols3=lambda n: frame[1])
         self.__dict__.update(members)
 
     def GetDisplayEntity(self):
-        return _annotation(5, "DetailItem2")
+        return self.shown
 
 
 def test_the_list_is_written(sw, annotated, tmp_path: Path):
     sw.try_cast = lambda obj, iface: obj if iface in getattr(obj, "interfaces", ()) else None
     vars(sw.C).update(swDimXpertMCM_LMC=1, swDimXpertMCM_MMC=2, swDimXpertPositionZoneType_CylindricalPosition=2, swDimXpertStraightnessZoneType_Cylindrical=1, swDimXpertOrientationZoneType_Cylindrical=1)
-    datum = lambda letter: types.SimpleNamespace(Identifier=letter)
     pos = Xpert("Position1@Hole Pattern1", "IDimXpertTolerance", "IDimXpertPositionTolerance", "IDimXpertCompositePositionTolerance", ZoneType=2, Modifier=2,
-                PrimaryInLowerTier=True, SecondaryInLowerTier=False, TertiaryInLowerTier=True, GetPrimaryDatums=lambda: (datum("A"), datum("B")),
-                GetPrimaryDatumModifiers=lambda: (4, 4), GetSecondaryDatums=lambda: (datum("C"),), GetSecondaryDatumModifiers=lambda: (2,), GetTertiaryDatums=lambda: None)
+                PrimaryInLowerTier=True, SecondaryInLowerTier=False, TertiaryInLowerTier=True,
+                frame=(("0.5", "", "A-B", "C", ""), ("<GTOL-POSI>", "<MOD-MMC>", "", "", "<MOD-MMC>", "")))
     dist = Xpert("DistanceBetween1@Plane5(12)", "IDimXpertDistanceBetweenDimTol", GetOriginFeature=lambda feature, usage: (True, types.SimpleNamespace(Name="Plane1"), 1))
     part = types.SimpleNamespace(GetAnnotations=lambda: [pos, dist, Xpert("Flatness1@Plane1", "IDimXpertTolerance")])  # the last one answers nothing
     out = pmi.write_list(annotated, part, BLOCK, tmp_path / "c.csv", "")
@@ -1073,6 +1081,7 @@ def test_the_list_is_written(sw, annotated, tmp_path: Path):
 def bought(sw, symbols, monkeypatch):
     """A saved part with a linked import of A.step, a hole of its own, and an old warning. The files say what they give."""
     monkeypatch.setattr(relink, "SW", sw)
+    monkeypatch.setattr(relink.vtable, "Interface", lambda obj, iface: types.SimpleNamespace(handed_over=lambda name: (Data(), 0)))
     files = {"A.step": (1000.0, {}), "B.step": (900.0, {}), "C.step": (500.0, {"Hole1": "warning: dangling"}), "same.step": (1000.0, {}), "bad.step": None}
     for n in files:
         (sw.ws / n).write_text(n)
@@ -1093,7 +1102,7 @@ def bought(sw, symbols, monkeypatch):
         Is3DInterconnectFeature = property(lambda self: b.linked)
         Is3DInterconnectUpdateAvailable = property(lambda self: b.given not in (None, b.loaded))
         GetID = lambda self: 7
-        GetImportedFeatureParameters = lambda self: (0, Data())
+        GetImportedFeatureParameters = lambda self: pytest.fail("this brings SolidWorks down")
 
         def SetImportedFeatureParameters(self, data):
             b.given = Path(data.file).name
@@ -1199,7 +1208,7 @@ def test_an_exchange_needs_a_way_back(bought, sw):
 
 def test_an_iges_file_comes_in_with_planes_and_cylinders(sw, monkeypatch):
     """SolidWorks is told to look for them; the option is the user's and is put back, also when the import fails."""
-    vars(sw.C).update(swImportNeutralAnalyticalConversion=769, PLANE_TYPE=4001, CYLINDER_TYPE=4002, CONE_TYPE=4003, SPHERE_TYPE=4004, TORUS_TYPE=4005)
+    vars(sw.C).update(swImportNeutralAnalyticalConversion=769, PLANE_TYPE=4001, CYLINDER_TYPE=4002, CONE_TYPE=4003, SPHERE_TYPE=4004, TORUS_TYPE=4005, SREV_TYPE=4010)
     toggles, during = {769: False}, []
     part = Doc(title="m")
     part.GetBodies2 = lambda kind, visible: [1] if kind == 0 else []
@@ -1215,7 +1224,10 @@ def test_an_iges_file_comes_in_with_planes_and_cylinders(sw, monkeypatch):
     assert out["faces"] == {"plane": 6, "cylinder": 1, "freeform": 1} and "hint" not in out and during == [True] and toggles == {769: False}
     codes[:] = [4006] * 8
     assert "ask for a STEP or Parasolid file" in tools_doc.import_file("m.igs")["hint"]
-    assert not {"faces", "hint"} & set(tools_doc.import_file("m.step")) and during == [True, True, False]
+    codes[:] = [4001] * 7 + [4010] * 2  # the holes of a file that SolidWorks wrote
+    out = tools_doc.import_file("m.igs")
+    assert out["faces"] == {"plane": 7, "revolved": 2} and "2 faces came in as surfaces of revolution" in out["hint"] and "export(path='m.sat')" in out["hint"]
+    assert not {"faces", "hint"} & set(tools_doc.import_file("m.step")) and during == [True, True, True, False]
     part.GetBodies2 = lambda kind, visible: [1] * 5 if kind == 1 else []
     assert "came in as 5 open surface bodies and no solid. knit_surfaces" in tools_doc.import_file("m.step")["hint"]
     res[0] = (None, 3)

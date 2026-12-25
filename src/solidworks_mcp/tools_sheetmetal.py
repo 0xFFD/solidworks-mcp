@@ -2069,6 +2069,7 @@ def lofted_bend(
             raise SwError(f"Could not remove {', '.join(left)} to put the thickness on the other side.")
 
     way, side = (0, "outside") if outside else (1, "inside")
+    unsure = ""  # why the one that was built could not be compared with the other side
     with _all_or_nothing(doc):
         out, past = make(way)
         if sure and min(past) < 0.25 and max(past) > 0.5:  # one profile bulges to where the other is hollow
@@ -2078,12 +2079,18 @@ def lofted_bend(
             turn()
             try:
                 out, other = make(1 - way)
+            except LeftBehind:
+                raise
             except SwError as e:
-                raise SwError(f"{e} That was with the thickness on the other side, which SolidWorks takes here to put it {side} the profiles, or to tell that it is.") from e
+                if sure:
+                    raise SwError(f"{e} That was with the thickness on the other side, which SolidWorks takes here to put it {side} the profiles.") from e
+                other, unsure = past, f"with the thickness on the other side SolidWorks does not build it ({str(e).rstrip('.')})"
             if abs(max(other) - max(past)) < 0.5:
-                raise SwError(f"SolidWorks puts the thickness on the same side of these profiles whichever it is told, and not {side} them. Draw both {thickness:g} mm "
-                              f"{'larger' if outside else 'smaller'} all round and pass outside={str(not outside).lower()}.")
-            if (max(other) > max(past)) != outside:
+                if sure:
+                    raise SwError(f"SolidWorks puts the thickness on the same side of these profiles whichever it is told, and not {side} them. Draw both {thickness:g} mm "
+                                  f"{'larger' if outside else 'smaller'} all round and pass outside={str(not outside).lower()}.")
+                unsure = unsure or "it measures the same with the thickness on the other side"
+            if unsure or (max(other) > max(past)) != outside:
                 turn()
                 out, _ = make(way)
         f = g.feature_by_name(doc, out["feature"])
@@ -2107,7 +2114,10 @@ def lofted_bend(
             out["volume_mm3"] = v
     out.update(thickness=thickness, method=method)
     notes = []
-    if seen:
+    if unsure:
+        notes.append(f"The bends cut the corners of these arcs, so only the other side to compare with shows where the thickness lies, and {unsure}. "
+                     f"Measure an end; if the thickness is not {side} the profiles, draw both {thickness:g} mm {'larger' if outside else 'smaller'} all round.")
+    elif seen:
         out["thickness_side"] = side
     else:
         notes.append("The profiles have no outside in common (straight or S-shaped lines, or bulges to different sides), so it was not checked on which side of them the "

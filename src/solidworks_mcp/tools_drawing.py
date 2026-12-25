@@ -2353,7 +2353,7 @@ def edit_view(
     center_marks: Annotated[list[Literal["holes", "slots", "fillets"]] | None, Field(description="Add centre marks to what is seen end-on: ['holes', 'slots']. What has one already gets no second one.")] = None,
     centerlines: Annotated[list[str] | None, Field(description="Add centrelines to holes and cylinders seen from the side: ['all'] for the visible ones, or their faces ('face@x,y,z' in model mm), also hidden ones; the other holes of the same feature get theirs too.")] = None,
     alternate_position: Annotated[str | None, Field(description="Assembly: draw a second position over the view in phantom lines (a gear retracted, a door open), as another configuration of the model has it: the name of that configuration.")] = None,
-    crop: Annotated[list[float] | list[list[float]] | bool | None, Field(description="Show only a part of the view, in sheet mm where the view stands now: a circle [x, y, radius] or a closed outline [[x, y], [x, y], [x, y], ...]. false shows the whole view again.")] = None,
+    crop: Annotated[list[float] | list[list[float]] | bool | None, Field(description="Show only a part of the view, in sheet mm where the view stands now: a circle [x, y, radius] or a closed outline [[x, y], [x, y], [x, y], ...]. false shows the whole view again. Not for detail, broken and exploded views, nor for a view that a detail was made from.")] = None,
     delete: Annotated[bool, Field(description="Delete the view, with the sections and details made from it.")] = False,
 ) -> dict:
     """Change a view that is on the drawing: move, rescale, other configuration, display style, tangent edges, exploded,
@@ -2508,8 +2508,11 @@ def _crop(doc: Any, drw: Any, v: Any, outline: list[tuple[float, float]] | tuple
         return _uncrop(doc, drw, v)
     if v.IsCropped():
         raise SwError(f"{v.Name} is cropped already; show it whole first with crop=false.")
-    if v.Type == C.swDrawingDetailView or v.IsBroken():
-        raise SwError(f"SolidWorks cannot crop {'a detail view' if v.Type == C.swDrawingDetailView else 'a broken view'}: {v.Name}.")
+    # an exploded view is cropped without an error, and shows nothing then
+    if kind := "a detail view" if v.Type == C.swDrawingDetailView else "a broken view" if v.IsBroken() else "an exploded view" if v.IsExploded() else None:
+        raise SwError(f"SolidWorks cannot crop {kind}: {v.Name}.")
+    if v.GetDetailCircleCount():
+        raise SwError(f"SolidWorks cannot crop {v.Name}, as a detail view was made from it. Crop a view first, and make the detail from the cropped view.")
     box = _outline(v)
     if not _crop_meets(outline, box):
         raise SwError(f"The crop does not touch {v.Name}, which covers {[round(to_mm(c), 1) for c in box]} on the sheet.")
@@ -2526,8 +2529,7 @@ def _crop(doc: Any, drw: Any, v: Any, outline: list[tuple[float, float]] | tuple
         code = v.Crop2(False, False, 3)
         doc.ClearSelection2(True)
         if code != C.swCropViewErrors_NoError or not v.IsCropped():
-            why = "a detail view was made from it" if v.GetDetailCircleCount() else "it is shown exploded" if v.IsExploded() else const_name("swCropViewErrors_", code)
-            raise SwError(f"SolidWorks did not crop {v.Name}: {why}.")
+            raise SwError(f"SolidWorks did not crop {v.Name} ({const_name('swCropViewErrors_', code)}).")
     SW.rebuild(doc)
     return None
 
@@ -3211,35 +3213,45 @@ def _label_columns(labels: list[_Standing], standing: list[_Standing], area: tup
     """Stand texts with leaders beside their view, in the order of what they point at and where their leaders cross the fewest
     lines (shapes.place_labels), outside the rows of dimensions there. What has no room stays where it is; returns whether all
     have a place."""
-    from .tools_check import upright
+    from .tools_check import bounds, upright
 
     def through(boxes: Iterable[Any]) -> list[tuple]:
         """The diagonals of boxes: a leader that runs through one crosses one of them."""
         return [(b[i], b[i + 2]) for b in boxes for i in (0, 1)]
+
+    def size(s: _Standing, level: bool) -> tuple[float, float]:
+        """Width and height of a text, as it is or level."""
+        b = s.drawn.text()
+        if level:
+            (x0, y0), (x1, y1) = s.drawn.boxes[0][:2]  # along the text
+            turn = math.atan2(y1 - y0, x1 - x0)
+            b = bounds([(x * math.cos(turn) + y * math.sin(turn), y * math.cos(turn) - x * math.sin(turn)) for box in s.drawn.boxes for x, y in box])
+        return b[2] - b[0], b[3] - b[1]
 
     mine = {id(s) for s in labels}
     rest = [s for s in standing if id(s) not in mine]
     lines = [line for s in rest if s.drawn.thin for line in s.drawn.leaders]  # dimension lines
     walls = through(b for s in rest for b in s.drawn.boxes) + [line for s in rest if not s.drawn.thin for line in s.drawn.leaders]
     sheet, taken = taken, taken + [s.keep_clear() for s in rest]
-    placed = 0
+    without = 0
     for view in {s.view.Name: s.view for s in labels}.values():
         here = {str(i): s for i, s in enumerate(labels) if s.view.Name == view.Name}
-        items = [(n, s.points_at, (b := s.drawn.text())[2] - b[0], b[3] - b[1]) for n, s in here.items()]
         o = _outline(view)
         rows = [r for s in rest if s.view.Name == view.Name and s.drawn.kind == "dimension" and s.drawn.thin and (r := s.drawn.reach)[1] < o[3] and r[3] > o[1]]
         grown = min([o[0], *(r[0] for r in rows)]), o[1], max([o[2], *(r[2] for r in rows)]), o[3]
         others = through(upright(*b) for b in sheet if math.dist(b, o) > 1e-6)  # the other views, the title block, the tables
-        spots = shapes.place_labels(items, grown, area, taken, lines=lines, walls=walls + others)
-        placed += len(spots)
-        for n, (x, y) in spots.items():
-            for _ in range(2):  # the text's own reference point differs by kind, and it re-flows along its leader
-                b = here[n].drawn.text()
-                if math.hypot(x - b[0], y - b[1]) < 2e-4 or not here[n].shift(x - b[0], y - b[1]):
-                    break
+        for level in (True, False):  # ISO writes a text along its leader, steep on the view and nearly level beside it
+            items = [(n, s.points_at, *size(s, level)) for n, s in here.items()]
+            spots = shapes.place_labels(items, grown, area, taken, lines=lines, walls=walls + others)
+            for n, (x, y) in spots.items():
+                for _ in range(2):  # the text's own reference point differs by kind, and it re-flows along its leader
+                    b = here[n].drawn.text()
+                    if math.hypot(x - b[0], y - b[1]) < 2e-4 or not here[n].shift(x - b[0], y - b[1]):
+                        break
+        without += len(here) - len(spots)
         taken += [s.drawn.text() for s in here.values()]
         walls += through(b for s in here.values() for b in s.drawn.boxes) + [line for s in here.values() for line in s.drawn.leaders]
-    return placed == len(labels)
+    return not without
 
 
 def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False, view: str | None = None, only: set[str] | None = None) -> dict:
@@ -3770,7 +3782,7 @@ def _hole_table(doc: Any, at: tuple, v: Any, template: str | None, face: str | N
 @tool(WRITES)
 def drawing_dimension(
     view: Annotated[str, Field(description="View name.")],
-    refs: Annotated[list[str], Field(description="Model edges, faces or vertices seen in the view ('edge@x,y,z', 'face@x,y,z', 'vertex@x,y,z' in model mm; a face must be seen edge-on as a line). auto: one or two; hole_callout: the round edge or the wall of the hole; ordinate: the zero first, then the vertices, hole edges and lines to locate from it.")],
+    refs: Annotated[list[str], Field(description="Model edges, faces or vertices seen in the view ('edge@x,y,z', 'face@x,y,z', 'vertex@x,y,z' in model mm, in a flat pattern view those of the unfolded part; a face must be seen edge-on as a line). auto: one or two; hole_callout: the round edge or the wall of the hole; ordinate: the zero first, then the vertices, hole edges and lines to locate from it.")],
     position: Annotated[list[float] | None, Field(description="Dimension text position [x, y] in sheet mm; default is above the view, or left of it for a vertical dimension, outside those already there; a hole callout goes to the nearest free space.")] = None,
     orientation: Annotated[Literal["aligned", "horizontal", "vertical"], Field(description="Linear dimension direction on the sheet; ordinate dimensions need horizontal or vertical.")] = "aligned",
     kind: Annotated[Literal["auto", "hole_callout", "ordinate"], Field(description="auto: the dimension that suits the references; hole_callout: diameter, depth and THRU of a hole made with any cut, or the full callout of a Hole Wizard hole (seen end-on); ordinate: distances of many features from one zero, in one row.")] = "auto",
@@ -3825,20 +3837,31 @@ def _hole_callout(doc: Any, drw: Any, v: Any, ref: str, position: list[float] | 
     with _as_shown(v) as model:
         edges = _open_ends(g.resolve(model, ref), ref)
         xf = g.placement(model, g.component_of(ref))  # the edges of a component are in its own coordinates
-        dd = None
-        for edge in edges:  # of the two ends of a hole that goes through, the one that can be seen
+        dd, best = None, (False,)
+        for edge in edges:  # of the two ends of a hole that goes through, one that can be seen
             doc.ClearSelection2(True)
             if not v.SelectEntity(edge, False):
                 continue
             centre = _circle(edge)[:3]
             x, y = (mm(position[0]), mm(position[1])) if position else _to_sheet(v, [to_mm(c) for c in (xf.point(centre) if xf else centre)])
-            if (dd := drw.AddHoleCallout2(x, y, 0)) is not None:
+            made = SW.cast(drw.AddHoleCallout2(x, y, 0), "IDisplayDimension")
+            if made is None:
+                doc.SetPickMode()  # a failed add leaves its tool running
+                continue
+            # What SolidWorks writes depends on the edge. From one end of a hole that goes through it may be how deep it is and
+            # from the other THRU (through a boss and its plate). Under a chamfer the depth begins where the bore does (19.30 for
+            # 20.00); from the outer rim it is right and the chamfer is written as well, but a thread is not.
+            wizard, through = not made.ShowDimensionValue, "↧" not in _shown_text(SW.cast(made.GetAnnotation(), "IAnnotation"))
+            rank = (True, wizard, through, round(_circle(edge)[6], 7)) if made.IsHoleCallout() else (False,)
+            if dd is None or rank > best:
+                dd, made, best = made, dd, rank
+            if made is not None:
+                _delete(doc, SW.cast(made.GetAnnotation(), "IAnnotation"))
+            if best[0] and through:
                 break
-            doc.SetPickMode()  # a failed add leaves its tool running
         doc.ClearSelection2(True)
     if dd is None:
         raise SwError(f"SolidWorks could not add a hole callout to {ref} in {v.Name}; the hole must be seen end-on there.")
-    dd = SW.cast(dd, "IDisplayDimension")
     ann = SW.cast(dd.GetAnnotation(), "IAnnotation")
     name = next(n for n, d, _ in _view_dims(v) if SW.app.IsSame(d, dd) == 1)
     if not dd.IsHoleCallout():
@@ -3875,8 +3898,9 @@ def _is_open(edge: Any) -> bool:
 
 
 def _open_ends(ent: Any, ref: str) -> list[Any]:
-    """The round edges at the open ends of a hole, whichever edge or face of it is given. SolidWorks calls a hole out from any
-    round edge: a blind one as THRU from the edge around its bottom, and a boss or a rounded corner as if it were a hole."""
+    """The round edges at the open ends of a hole, whichever edge or face of it is given; an edge given comes first. SolidWorks
+    calls a hole out from any round edge: a blind one as THRU from the edge around its bottom, and a boss or a rounded corner
+    as if it were a hole."""
     def rims(face: Any) -> list[Any]:
         return [e for e in SW.cast_all(face.GetEdges() or [], "IEdge") if _circle(e)]
 
@@ -3889,7 +3913,8 @@ def _open_ends(ent: Any, ref: str) -> list[Any]:
         if _circle(edge) is None or not walls(edge) and any(_is_wall(f) is False for f in _beside(edge)):
             raise no_hole
         if not walls(edge) or _is_open(edge):  # without a round wall beside it, SolidWorks has to know
-            return [edge]
+            here = _circle(edge)[:3]
+            return [edge, *(e for f in walls(edge) for e in rims(f) if math.dist(_circle(e)[:3], here) > 1e-7 and _is_open(e))]
         found = walls(edge)
     elif ent.kind == "face" and _is_wall(ent.obj):
         found = [ent.obj]
@@ -3906,6 +3931,9 @@ def _open_ends(ent: Any, ref: str) -> list[Any]:
     else:
         raise no_hole
     edges = [e for f in found for e in rims(f) if _is_open(e)]
+    known = {tuple(round(c, 7) for c in _circle(e)) for e in edges}
+    edges += [e for rim in edges for f in walls(rim) if SW.cast(f.GetSurface(), "ISurface").IsCone() for e in rims(f)  # of the chamfer beside
+              if _is_open(e) and tuple(round(c, 7) for c in _circle(e)) not in known]
     if not edges:
         raise SwError(f"The hole of {ref} has no round edge at an open end, which a hole callout needs; dimension it with kind='auto' and add "
                       "the depth with view_dimensions(text=...).")
@@ -4138,7 +4166,7 @@ def breakout_section(
             raise SwError("SolidWorks could not create the break-out section; the region must overlap the part in the view.")
         after = _cut_faces(v)
         new = _new_faces(before, after)
-        nothing = not new and len(after) == len(before)  # over an earlier break-out, a deeper one takes that one's faces away
+        nothing = _same_areas(before, after)
         if nothing and not _only_surfaces(v):
             raise SwError(missed)
     out = _view_result(v)
@@ -4175,6 +4203,12 @@ def _cut_faces(view: Any) -> list[tuple[bool, list[float]]]:
 def _new_faces(before: list[tuple[bool, list[float]]], after: list[tuple[bool, list[float]]]) -> list[tuple[bool, list[float]]]:
     """The faces that were not there before, told by their place and size."""
     return [f for f in after if not any(max(abs(a - b) for a, b in zip(f[1], was[1])) < 1e-7 for was in before)]
+
+
+def _same_areas(before: list[tuple[bool, list[float]]], after: list[tuple[bool, list[float]]]) -> bool:
+    """Whether a break-out left the hatched faces as they were. The faces themselves do not tell: one inside an earlier
+    break-out may only divide the faces of that, and a deeper one over it can have fewer."""
+    return all(math.isclose(*(sum(f[6] for flat, f in faces if flat == kind) for faces in (before, after)), rel_tol=1e-7, abs_tol=1e-9) for kind in (True, False))
 
 
 def _room(outline: tuple, area: tuple, taken: list[tuple]) -> dict[str, float]:
@@ -4381,6 +4415,9 @@ def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, 
     if kind.startswith("fit"):
         if not any(classes):
             raise SwError(f"{name}: a fit needs hole (e.g. 'H7') and/or shaft (e.g. 'g6') classes.")
+        if kind == "fit_tolerance_only" and all(classes):
+            raise SwError(f"{name}: with a hole and a shaft class SolidWorks writes no limits, so of fit_tolerance_only nothing would be left on the sheet; "
+                          "use type fit, or give one class.")
         for text, hole in zip(classes, (True, False)):
             if text:
                 try:
@@ -4489,6 +4526,15 @@ def _dimension_tolerance(tol: Any) -> tuple[int, float, float, str, str]:
     return kind, tol.GetMinValue(), tol.GetMaxValue(), tol.GetHoleFitValue() or "", tol.GetShaftFitValue() or ""
 
 
+_TENTH = 0.00254  # mm, 0.0001 in: the step of the limits of fits in inches
+
+
+def _tenths(limits: tuple[float, float]) -> tuple[float, float]:
+    """Limits in mm as whole 0.0001 in."""
+    low, high = (round(round(v / _TENTH) * _TENTH, 6) + 0.0 for v in limits)
+    return low, high
+
+
 def _tolerance_row(doc: Any, dd: Any, held: tuple[int, float, float, str, str], size: float, angular: bool, text: str) -> dict[str, Any] | None:
     """A tolerance as view_dimensions lists it, None when there is none; `held` and `size` are in metres or radians, and
     `text` is what the sheet says."""
@@ -4504,6 +4550,11 @@ def _tolerance_row(doc: Any, dd: Any, held: tuple[int, float, float, str, str], 
         row.update(hole=hole or None, shaft=shaft or None)
         if not angular:
             row.update(fits.describe(hole, shaft, to_mm(abs(size))))
+        # a hole callout holds the limits that were written into it for one class: _outdated_fit looks at those
+        if (hole and shaft or not dd.IsHoleCallout()) and (said := _fit_limits_shown(name, hole, shaft, row.get("fit_limits_mm", {}), (to_mm(low), to_mm(high)))):
+            row[said[0]] = " ".join(filter(None, (row.get(said[0]), said[1])))
+        if hole and shaft:  # what it holds then is not on the sheet
+            return row
     if name in ("basic", "fit", "min", "max") or not (low or high):
         return row
     if name == "symmetric":  # only its plus side counts
@@ -4519,8 +4570,9 @@ def _tolerance_row(doc: Any, dd: Any, held: tuple[int, float, float, str, str], 
 
 def _outdated_fit(size: callout.Size, held: tuple) -> str | None:
     """What to say of a fit in a hole callout when the limits written with it are not those of its class: they are numbers there
-    (see _set_tolerances) and stay when the hole changes its size. `held` is the size's tolerance()."""
-    if held[0] not in (SW.C.swTolFITWITHTOL, SW.C.swTolFITTOLONLY) or size.angle:
+    (see _set_tolerances) and stay when the hole changes its size. With two classes the sheet has no limits. `held` is the size's
+    tolerance()."""
+    if held[0] not in (SW.C.swTolFITWITHTOL, SW.C.swTolFITTOLONLY) or size.angle or all(held[3:]):
         return None
     _, low, high, hole, shaft = held
     at, written = to_mm(abs(size.value)), (to_mm(low), to_mm(high))
@@ -4528,13 +4580,30 @@ def _outdated_fit(size: callout.Size, held: tuple) -> str | None:
         limits = fits.limits(hole or shaft, at, bool(hole))
     except SwError:  # no class of ISO 286, which the listing says
         return None
-    if limits is None or max(abs(a - b) for a, b in zip(written, limits)) < 1e-4:
+    if limits is None or any(max(abs(a - b) for a, b in zip(written, right)) < 1e-4 for right in (limits, _tenths(limits))):
         return None
 
     def said(pair: tuple[float, float]) -> str:
         return "/".join(f"{v:+g}" if (v := round(d, 4)) else "0" for d in reversed(pair))
 
     return f"the limits {said(written)} for {hole or shaft}, which are {said(limits)} at {at:g} mm"
+
+
+def _fit_limits_shown(kind: str, hole: str, shaft: str, iso: dict[str, list[float]], written: tuple[float, float]) -> tuple[str, str] | None:
+    """What to say (a warning or a note) of the limits a sheet gives for a fit: `iso` are those of ISO 286, `written` those
+    SolidWorks writes, all in mm. Its table has a few other numbers than the standard, and lacks classes, for which it writes 0.
+    An ASME document in inches has a table of its own, in whole 0.0001 in."""
+    if kind == "fit":  # the class alone
+        return None
+    if hole and shaft:
+        return "warning", f"With two classes SolidWorks writes {'nothing of the fit' if kind == 'fit_tolerance_only' else 'no limits'} on the sheet; fit_limits_mm has them."
+    if (own := iso.get("hole" if hole else "shaft")) is None or max(abs(v - w) for v, w in zip(written, own)) < 1e-5:
+        return None
+    if any(written) and max(abs(v - w) for v, w in zip(written, _tenths(written))) < 1e-5:
+        low, high = (f"{v / 25.4:+.4f}" if v else "0" for v in written)
+        return "note", f"The sheet gives the limits of the inch table in SolidWorks, {high}/{low} in; fit_limits_mm are those of ISO 286."
+    return "warning", (f"The sheet gives {written[1]:+g} and {written[0]:+g} mm for {hole or shaft}, but ISO 286 has {own[1]:+g} and {own[0]:+g}. Use type fit, which writes the "
+                       f"class alone, or bilateral with upper={own[1]:g} and lower={own[0]:g}.")
 
 
 def _callout_sizes(doc: Any, dd: Any, text: str) -> list[dict[str, Any]]:
@@ -4550,9 +4619,15 @@ def _callout_sizes(doc: Any, dd: Any, text: str) -> list[dict[str, Any]]:
     return out
 
 
-def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -> None:
-    """Put checked tolerances on (name, IDimension or callout.Size, spec); what puts the old ones back goes on the list `undo`."""
+def _set_tolerances(doc: Any, tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -> None:
+    """Put checked tolerances on (name, IDimension or callout.Size, spec); what puts the old ones back goes on the list `undo`.
+    Where the document is in inches, limits of ISO 286 are written in whole 0.0001 in, as SolidWorks does itself."""
     C = SW.C
+
+    def iso(code: str, size: float, hole: bool) -> tuple[float, float] | None:
+        found = fits.limits(code, to_mm(abs(size)), hole)
+        inches = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(C.swUnitsLinear, 0) in (3, 5)  # swINCHES, swFEETINCHES
+        return _tenths(found) if found and inches else found
 
     def back(tol: Any, kind: int, limits: tuple[float, float], fits: tuple[str, str]) -> None:
         tol.Type = kind
@@ -4566,9 +4641,10 @@ def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -
             was, low, high, *old = dim.tolerance()
             undo.append(partial(dim.set_tolerance, was, *((None, None) if was == C.swTolNONE else ((low, high), tuple(old)))))
             conv = math.radians if dim.angle else mm
-            if codes and kind != "fit":  # SolidWorks works out the limits of a class for a dimension, but writes +0/0 in a callout
+            # SolidWorks works out the limits of a class for a dimension, but writes +0/0 in a callout; those of two classes are on neither
+            if codes and kind != "fit" and not all(codes):
                 code, hole = (codes[0], True) if codes[0] else (codes[1], False)
-                if (limits := fits.limits(code, to_mm(abs(dim.value)), hole)) is None:
+                if (limits := iso(code, dim.value, hole)) is None:
                     raise SwError(f"ISO 286 has no limits for {code} at {to_mm(abs(dim.value)):g} mm, the {dim.name} of {name}; use another class, or type fit.")
             wanted = (conv(limits[0]), conv(limits[1])) if limits else None
             dim.set_tolerance(getattr(C, _TOLERANCES[kind]), wanted, codes)
@@ -4581,6 +4657,10 @@ def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -
         tol.Type = getattr(C, _TOLERANCES[kind])
         if codes and not tol.SetFitValues(*codes):
             raise SwError(f"SolidWorks rejected the fit {'/'.join(f for f in codes if f)} on {name}.")
+        if codes and kind != "fit" and not all(codes) and not (tol.GetMinValue() or tol.GetMaxValue()):  # and it takes no others
+            low, high = iso(codes[0] or codes[1], dim.SystemValue, bool(codes[0])) or (0.0, 0.0)
+            raise SwError(f"SolidWorks has no limits for {codes[0] or codes[1]} at this size and would write 0 on the sheet for {name}. Use type fit, which writes the class "
+                          f"alone, or {f'bilateral with upper={high:g} and lower={low:g}' if low or high else 'another class'}.")
         if limits:
             conv = math.radians if dim.GetType() == C.swDimensionParamTypeDoubleAngular else mm
             if not tol.SetValues(*[conv(v) for v in limits]):
@@ -4737,7 +4817,7 @@ def view_dimensions(
     arranged: dict[str, Any] = {}
     with _undone(doc) as undo:
         _set_decimals([(n, by_name[n][0], places) for n, places in precision.items()], undo)
-        _set_tolerances([(n, dim, spec) for n, _, dim, spec in tolerances], undo)
+        _set_tolerances(doc, [(n, dim, spec) for n, _, dim, spec in tolerances], undo)
         written_out = _write_out(doc, tolerances, precision, undo) if tolerances else {}
         _set_texts(texts, undo)
         if arrange:

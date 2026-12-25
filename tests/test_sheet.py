@@ -39,9 +39,9 @@ def rows(b):
 
 class Annotation:
     """An annotation with its lower left corner at `at`, where its texts are written; `lines`, which can depend on that place,
-    `heads` (tip, direction), which can as well, and `arcs` (centre, start) are what else it draws."""
+    `heads` (tip, direction), which can as well, and `arcs` (centre, start) are what else it draws. `angle` is that of its texts at a place."""
 
-    Visible, arcs = 1, ()
+    Visible, arcs, angle = 1, (), staticmethod(lambda x, y: 0.0)
 
     def __init__(self, name, kind, at=(0.0, 0.0), texts=(), lines=(), heads=(), owner=None, of=None):
         self.name, self.kind, self.pos, self.texts, self.lines, self.heads, self.OwnerType, self.of = name, kind, at, texts, lines, heads, owner, of
@@ -64,7 +64,7 @@ class Annotation:
         (x, y), texts, (heads, lines) = self.pos, self.texts, (d(*self.pos) if callable(d) else d for d in (self.heads, self.lines))
         return SimpleNamespace(
             GetTextCount=lambda: len(texts), GetTextAtIndex=lambda i: texts[i], GetTextPositionAtIndex=lambda i: (x, y, 0), GetTextHeightAtIndex=lambda i: 0.0035,
-            GetTextAngleAtIndex=lambda i: 0.0, GetTextRefPositionAtIndex=lambda i: 1, GetTextFontAtIndex=lambda i: "Arial", GetLineCount=lambda: len(lines),
+            GetTextAngleAtIndex=lambda i: self.angle(x, y), GetTextRefPositionAtIndex=lambda i: 1, GetTextFontAtIndex=lambda i: "Arial", GetLineCount=lambda: len(lines),
             GetLineAtIndex3=lambda i: (0, 0, 0, 0, *lines[i][0], 0, *lines[i][1], 0), GetArrowHeadCount=lambda: len(heads), GetArrowHeadAtIndex2=lambda i: (*heads[i][0], 0, *heads[i][1], 0),
             GetArcCount=lambda: len(self.arcs), GetArcAtIndex2=lambda i: (0, 0, 0, 0, *self.arcs[i][1], 0, *self.arcs[i][1], 0, *self.arcs[i][0], 0, 0, 0, 1, 1))
 
@@ -175,7 +175,7 @@ class Feature:
     GetOwnerFeature = lambda s: s.owner
     GetParents = lambda s: s.parents
     IsSuppressed = lambda s: s.active in s.off
-    IsSuppressed2 = lambda s, which, names: [n in s.off for n in names]
+    IsSuppressed2 = lambda s, which, names: [n in s.off for n in sorted(names)]  # in an order of its own
     GetFirstDisplayDimension = lambda s: s.dims[0] if s.dims else None
     GetNextDisplayDimension = lambda s, d: s.dims[s.dims.index(d) + 1] if d is not s.dims[-1] else None
     GetFirstSubFeature = lambda s: s.subs[0] if s.subs else None
@@ -572,6 +572,8 @@ def test_dimensions_of_the_configuration_drawn(paper):
             assert r["problems"][0]["what"].split(": ")[1] == ", ".join(f"{n}@p.Part" for n in wanted), (active, shown)
         both = [View("V1", A4, model=(model := hole(active)), configuration="-1"), View("V2", (0.2, 0.15, 0.3, 0.2), model=model, configuration="-2")]
         assert paper(both)["problems"][0]["what"].startswith("2 dimensions")
+        for order in (["-1", "-2"], ["-2", "-1"]):  # as the views come, and SolidWorks answers in an order of its own
+            assert {n.partition("@p.")[0]: m.shown_in for n, m in tc._marked_dimensions(hole(active), order).items()} == {"D1@S": order, "D1@H": ["-2"]}
     assert paper([View("V1", A4, model=Part(features=[("Mirror1", [], ("-1",))], active="-1"), configuration="-2")])["ok"] is True  # it has no dimensions, suppressed or not
 
 
@@ -630,10 +632,11 @@ def test_a_fit_with_the_limits_of_another_size_is_found(paper, monkeypatch):
         return paper([View("V1", A4, [Dimension("RD1@V1", value, "swDiameterDimension", sizes=[size], at=(0.1, 0.22), text="")])])
 
     assert told_of(0.0055)["ok"] is True
-    r = told_of(0.011, shaft="g6")
+    assert told_of(0.011, shaft="g6")["ok"] is True  # with two classes the sheet has none
+    r = told_of(0.011)
     assert told(r) == ["tolerance_outdated"] and r["problems"][0]["at"] == [100.0, 220.0]
     assert r["problems"][0]["what"] == "the thru hole diameter in the hole callout RD1@V1 has the limits +0.012/0 for H7, which are +0.018/0 at 11 mm"
-    assert "{'RD1@V1': {type: 'fit_with_tolerance', hole: 'H7', shaft: 'g6', of: 'thru hole diameter'}}" in r["problems"][0]["fix"]
+    assert "{'RD1@V1': {type: 'fit_with_tolerance', hole: 'H7', of: 'thru hole diameter'}}" in r["problems"][0]["fix"]
 
 
 def test_the_fix_fits_what_lies_there(paper):
@@ -693,20 +696,24 @@ def test_labels_keep_off_the_side_with_a_dimension(tidy):
     assert tidy(view, view="V1")[0]["moved"] == 0
 
 
-def test_leaders_rather_cross_dimension_lines_than_each_other(tidy):
+@pytest.mark.parametrize("along", [False, True], ids=["level", "along the leader"])
+def test_leaders_rather_cross_dimension_lines_than_each_other(tidy, along):
     """Seven holes with the rows of their places on one side and the width on the other: no leader gets by without crossing one of
-    them, and none goes round them all across the sheet, through the view below."""
+    them, and none goes round them all across the sheet, through the view below. ISO writes a text along its leader, which is
+    steep before the texts stand beside the view: the room they take is that of texts that are nearly level."""
     box = (0.06, 0.17, 0.18, 0.25)
     at = lambda x, y: (0.12 + x / 1000, 0.21 + y / 1000)
     circles = [(-45, -25), (-45, 10), (-20, 30), (10, -10), (40, 25), (45, -30), (30, -5)]
     labels = [diameter(f"D{i}@S", at(x, y), at(x + 2, y + 3)) for i, (x, y) in enumerate(circles)]
+    for d, (fx, fy) in zip(labels, (at(*c) for c in circles)) if along else ():
+        d.annotation.texts, d.annotation.angle = ("Ø18.00",), lambda x, y, fx=fx, fy=fy: math.atan((y - fy) / (x - fx))
     places = [upright_dimension(f"D{n + 10}@S", 0.188 + 0.008 * n, *sorted((0.21, 0.21 + y / 1000))) for n, y in enumerate((-5, 10, -10, 25, -25, 30, -30))]
     view = View("V1", box, [*labels, *places, upright_dimension("W@S", 0.052, 0.17, 0.25)])
     r, spots = tidy(view, View("V2", (0.06, 0.09, 0.18, 0.11)), view="V1")
     names = {d.name for d in labels}
     assert r["clear"] and r["moved"] == 7 and not [pair for pair in r["crossings"] if set(pair) <= names], r
     heights = {side: [spots[f"D{i}@S"][1] for i in sorted(range(7), key=lambda i: circles[i][1]) if (spots[f"D{i}@S"][0] > 120) is side] for side in (True, False)}
-    assert all(h == sorted(h) and 150 < min(h, default=200) and max(h, default=200) < 270 for h in heights.values()), spots
+    assert all(h == sorted(h) and 165 < min(h, default=200) and max(h, default=200) < 250 for h in heights.values()), spots
     assert tidy(view, View("V2", (0.06, 0.09, 0.18, 0.11)), view="V1")[0]["moved"] == 0
 
 
@@ -944,6 +951,19 @@ def test_a_crop_can_reach_past_the_view():
     assert meets([(0, 0), (400, 0), (400, 300), (0, 300)]) and meets((180, 130, 5))
     assert not meets((180, 201, 40)) and not meets((90, 90, 14)) and not meets([(260, 100), (300, 100), (300, 160), (260, 160)])
     assert not meets([(90, 120), (90, 90), (104, 90)])  # a slanted side passes the corner of the view
+
+
+def test_views_that_cannot_be_cropped(paper):
+    """SolidWorks crops an exploded view to nothing, and tells no reason for one that a detail was made from."""
+    def refused(kind=C.swDrawingStandardView, broken=False, exploded=False, details=0):
+        view = View("V1", (0.1, 0.1, 0.2, 0.2), kind=kind)
+        view.IsCropped, view.IsBroken, view.IsExploded, view.GetDetailCircleCount = lambda: False, lambda: broken, lambda: exploded, lambda: details
+        with pytest.raises(SwError) as e:
+            td._crop(None, None, view, (0.15, 0.15, 0.02))
+        return str(e.value)
+
+    assert "a detail view: V1" in refused(kind=C.swDrawingDetailView) and "a broken view: V1" in refused(broken=True) and "an exploded view: V1" in refused(exploded=True)
+    assert "a detail view was made from it. Crop a view first" in refused(details=1)
 
 
 def test_the_whole_view_again_keeps_what_was_drawn_in_it(paper, monkeypatch):

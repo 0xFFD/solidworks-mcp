@@ -99,7 +99,7 @@ All notable changes to this project are documented here. The format follows
   `coordinate_system`, principal axes and the share of each component (`by_component`).
 - **Mechanisms.** `motion_range` takes a mechanism through its travel by a mate, or by turning or pushing a component,
   and gives exact positions, ratios, clearances, overlaps, where the travel ends (`blocked_at`) and where a part
-  jumps. Parts inside a flexible sub-assembly may not come back and are then named. `motion_study` runs motors in
+  jumps. A component that does not come back is named. `motion_study` runs motors in
   Basic Motion, at constant speed or with `move`, `oscillate`, `table` or `formula`.
 - **Tolerance stacks.** `tolerance_stack` gives worst case and RSS for 1D to 3D stacks with GD&T zones, from model
   dimensions or numbers. `expression` takes a formula and adds a Monte Carlo run, `result` measures the gap in the

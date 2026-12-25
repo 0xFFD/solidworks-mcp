@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import pytest
 
 from solidworks_mcp import registry, tools_features
 from solidworks_mcp import tools_drawing as td
-from solidworks_mcp.com import SW
+from solidworks_mcp.com import SW, SolidWorks
 from solidworks_mcp.config import Settings
 from solidworks_mcp.errors import SwError
 
@@ -151,7 +152,9 @@ class Tolerance:
         return self.takes
 
     def SetFitValues(self, hole, shaft):
+        """SolidWorks takes any text; the limits come from its own table, the hole's when there are two, and 0 for what is not in it."""
         self.fits = (hole, shaft)
+        self.limits = {"H7": (0.0, 21e-6), "c8": (-188e-6, -140e-6)}.get(hole or shaft, (0.0, 0.0))  # 20 mm, 60 mm
         return True
 
 
@@ -228,7 +231,7 @@ def test_what_solidworks_refuses_of_a_dimension_changes_none(two_dimensions):
         assert state() == was
     undo = []
     td._set_decimals([("D1@S", one, 3)], undo)
-    td._set_tolerances([("D1@S", dim, td._tolerance_spec("D1@S", {"plus": 0.2, "minus": 0.05}))], undo)
+    td._set_tolerances(None, [("D1@S", dim, td._tolerance_spec("D1@S", {"plus": 0.2, "minus": 0.05}))], undo)
     td._set_texts([("D1@S", one, {"prefix": "4X ", "suffix": " TYP"})], undo)
     assert one.texts == {1: "4X <MOD-DIAM>", 2: " TYP"} and one.places == (3, 3) and dim.Tolerance.limits == pytest.approx((-0.00005, 0.0002))
 
@@ -285,6 +288,50 @@ def test_a_fine_tolerance_gets_the_decimals_it_needs(sheet, two_dimensions):
     assert ask({"plus": 0.02, "minus": 0.004})[3] == "On the sheet 0.004 reads 0.00 mm: set decimals to 3 to write it out."
 
 
+def test_limits_of_a_fit_that_are_not_those_of_iso_286(sheet, two_dimensions, monkeypatch):
+    """The table of SolidWorks has other limits for some classes and none for others, and it takes none from outside."""
+    one, dim = two_dimensions[0][1:3]
+
+    def ask(**spec):
+        return td.view_dimensions("V", tolerance={"D1@S": spec})["dimensions"][0]["tolerance"]
+
+    assert "warning" not in ask(type="fit_with_tolerance", hole="H7")
+    dim.SystemValue = 0.06  # ISO 286: c8 -0.140/-0.186, f10 -0.030/-0.150
+    assert "warning" not in ask(type="fit", shaft="c8")
+    for kind in ("fit_with_tolerance", "fit_tolerance_only"):
+        tol = ask(type=kind, shaft="c8")
+        assert tol["warning"].startswith("The sheet gives -0.14 and -0.188 mm for c8, but ISO 286 has -0.14 and -0.186. Use type fit")
+        assert "upper=-0.14 and lower=-0.186" in tol["warning"] and tol["fit_limits_mm"] == {"shaft": [-0.186, -0.14]}
+        before = (dim.Tolerance.Type, dim.Tolerance.fits)
+        with pytest.raises(SwError, match="no limits for f10 at this size and would write 0 on the sheet for D1@S.*bilateral with upper=-0.03 and lower=-0.15"):
+            ask(type=kind, shaft="f10")
+        assert (dim.Tolerance.Type, dim.Tolerance.fits) == before
+    assert ask(type="fit", shaft="f10")["fit_limits_mm"] == {"shaft": [-0.15, -0.03]}
+    dim.SystemValue = 0.02
+    assert "SolidWorks writes no limits on the sheet" in ask(type="fit_with_tolerance", hole="H7", shaft="g6")["warning"]
+    # an ASME document in inches has a table of its own in whole 0.0001 in, which lacks other classes
+    td.SW.active("drawing").settings[47] = 3
+    tables = Tolerance.SetFitValues
+    monkeypatch.setattr(Tolerance, "SetFitValues", lambda self, hole, shaft: tables(self, hole, shaft) and (setattr(self, "limits", (0.0, 20.32e-6)) if hole == "H7" else None, True)[1])
+    tol = ask(type="fit_with_tolerance", hole="H7")
+    assert tol["note"] == "The sheet gives the limits of the inch table in SolidWorks, +0.0008/0 in; fit_limits_mm are those of ISO 286." and tol["fit_limits_mm"] == {"hole": [0, 0.021]}
+    assert "warning" not in tol or "ISO 286" not in tol["warning"]
+    with pytest.raises(SwError, match=r"no limits for s8 at this size .* bilateral with upper=0.06858 and lower=0.03556"):  # 0.0027 and 0.0014 in; ISO 286: 0.068 and 0.035
+        ask(type="fit_with_tolerance", shaft="s8")
+    with pytest.raises(SwError, match="nothing would be left on the sheet"):
+        ask(type="fit_tolerance_only", hole="H7", shaft="g6")
+
+
+def test_break_outs_over_one_another_are_told_by_the_area_they_cut():
+    """The faces SolidWorks has after break-outs at one place of a bar: radius 14 to 25 mm deep, then to 15 mm, which only divides the wall."""
+    floor, wall = (True, [0.186, 0.001, -0.025, 0.214, 0.029, -0.025, 615.8e-6]), (False, [0.186, 0.001, -0.025, 0.214, 0.029, 0, 1778.2e-6])
+    parts = [(False, [0.186, 0.001, -0.025, 0.214, 0.029, -0.0145, 669.2e-6]), (False, [0.186, 0.001, -0.0155, 0.214, 0.029, 0, 1109.0e-6])]
+    assert td._same_areas([wall, floor], [*parts, floor]) and td._same_areas([], [])
+    assert not td._same_areas([], [wall, floor]) and not td._same_areas([wall, floor], [wall])  # the first one; one through the bar
+    deeper = [(False, [0.186, 0.001, -0.03, 0.214, 0.029, 0, 2218.0e-6]), (True, [0.186, 0.001, -0.03, 0.214, 0.029, -0.03, 615.8e-6])]
+    assert not td._same_areas([wall, floor], deeper)  # the same floor, lower
+
+
 def test_a_tolerance_in_inches_has_the_decimals_of_its_size(sheet, two_dimensions):
     one = two_dimensions[0][1]
     sheet.settings[47] = 3
@@ -323,18 +370,26 @@ def test_tolerances_from_the_tables_of_the_document_are_listed(sheet, two_dimens
         td.view_dimensions("V", tolerance={"D1@S": {"type": "block"}})
 
 
+class Variable:
+    """The tolerance of a size in a hole callout as SolidWorks keeps it: a fit, be it an empty one, sets the limits to 0."""
+
+    names = "ToleranceType", "ToleranceMin", "ToleranceMax", "HoleFit", "ShaftFit"
+
+    def __init__(self): self.on = dict(zip(self.names, (0, 0.0, 0.0, "", "")))
+    def integer(self, name): return self.on[name]
+    number = text = integer
+
+    def put(self, name, value):
+        self.on |= {name: value, **({"ToleranceMin": 0.0, "ToleranceMax": 0.0} if name.endswith("Fit") else {})}
+
+
 class Size(td.callout.Size):
-    """A size in a hole callout that holds what it is given."""
-
     def __init__(self, name, value, angle=False):
-        self.name, self.value, self.angle, self.held, self.decimals = name, value, angle, (0, 0.0, 0.0, "", ""), (2, 2)
+        self.name, self.value, self.angle, self.decimals, self._face = name, value, angle, (2, 2), Variable()
 
-    def tolerance(self): return self.held
+    held = property(lambda s: s.tolerance(), lambda s, values: s._face.on.update(zip(Variable.names, values)))
     def places(self): return self.decimals
     def set_places(self, size, tolerance): self.decimals = size, tolerance
-
-    def set_tolerance(self, kind, limits, fits):
-        self.held = kind, *(limits or self.held[1:3]), *(fits or self.held[3:])
 
 
 def test_the_tolerances_of_a_hole_callout(sheet, two_dimensions, monkeypatch):
@@ -356,6 +411,14 @@ def test_the_tolerances_of_a_hole_callout(sheet, two_dimensions, monkeypatch):
     assert depth.decimals == (2, 3)
     r = td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_with_tolerance", "hole": "H7"}})["dimensions"][0]  # SolidWorks would write H7 +0/0
     assert bore.held[1:] == (pytest.approx(0), pytest.approx(0.000015), "H7", "") and r["sizes"][0]["tolerance"]["plus"] == 0.015
+    r = td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_with_tolerance", "hole": "H7", "shaft": "g6"}})["dimensions"][0]["sizes"][0]["tolerance"]
+    assert "plus" not in r and r["warning"].startswith("With two classes SolidWorks writes no limits on the sheet")
+    bore.held = (*bore.held[:1], -0.000014, -0.000005, *bore.held[3:])  # those of the shaft, which SolidWorks was seen to put there
+    assert "set the fit again" not in td.view_dimensions("V")["dimensions"][0]["sizes"][0]["tolerance"]["warning"]
+    td.SW.active("drawing").settings[47] = 3
+    r = td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_with_tolerance", "hole": "H7"}})["dimensions"][0]["sizes"][0]["tolerance"]
+    assert bore.held[1:3] == (0, pytest.approx(0.00001524)) and "set the fit again" not in r.get("warning", "")  # 0.0006 in
+    td.SW.active("drawing").settings[47] = 0
     bore.value = 0.0005
     with pytest.raises(SwError, match="no limits for H14 at 0.5 mm, the counterbore diameter of D1@S"):
         td.view_dimensions("V", tolerance={"D1@S": {"type": "fit_tolerance_only", "hole": "H14"}})
@@ -400,7 +463,7 @@ def test_a_fit_in_a_hole_callout_has_the_limits_of_its_size(sheet, two_dimension
     assert said() is None
     (_, _, dim) = two_dimensions[1]
     dim.Tolerance.Type, dim.Tolerance.limits, dim.Tolerance.fits = SW.C.swTolFITWITHTOL, (0.0, 0.00002), ("H7", "")  # its table has other numbers here and there
-    assert "warning" not in td.view_dimensions("V")["dimensions"][1]["tolerance"]
+    assert td.view_dimensions("V")["dimensions"][1]["tolerance"]["warning"].startswith("The sheet gives +0.02 and +0 mm for H7, but ISO 286 has +0.021 and +0. Use type fit")
 
 
 class AnnotationView:
@@ -718,16 +781,65 @@ def test_a_hole_is_called_out_from_its_open_end(monkeypatch):
     def called(kind, obj):
         return td._open_ends(SimpleNamespace(kind=kind, obj=obj), "it")
 
-    assert called("face", through) == ends and called("edge", ends[1]) == ends[1:]
+    assert called("face", through) == ends == called("edge", ends[0]) and called("edge", ends[1]) == ends[::-1]  # the one given first
     assert called("face", blind) == called("edge", bottom) == called("face", floor) == called("edge", mouth) == [mouth]  # from the bottom it reads THRU
     assert called("face", drilled) == called("face", tip) == called("edge", tip_edge) == [drilled_mouth]
     assert called("face", boss_top) == bores  # the one hole in it
+    # a chamfer at the mouth of a blind hole is one more edge to ask, whatever is given
+    plate, sunk, cone = Face(20, [(100, 0, 5.7)]), Face(wall=(100, 0, 5)), Face(wall=(100, 0, 5.7), point=True)
+    cone.GetClosestPointOn = lambda x, y, z: (x + (5 if z < 20 else 5.7), y, z)
+    rim(100, 0, 5, 0, sunk, Face(0))
+    inner, outer = rim(100, 0, 5, 19.3, sunk, cone), rim(100, 0, 5.7, 20, cone, plate)
+    assert called("face", sunk) == [inner, outer] == called("edge", inner) and set(map(id, called("edge", outer))) == set(map(id, called("face", cone))) == {id(inner), id(outer)}
     for kind, obj in (("face", boss), ("edge", boss_rim), ("edge", boss_foot)):
         with pytest.raises(SwError, match="it is not a hole"):
             called(kind, obj)
     for flat in (top, under):
         with pytest.raises(SwError, match="several holes in it"):
             called("face", flat)
+
+
+@pytest.mark.parametrize("texts, seen, stays, asked", [
+    (["Ø10.00↧30.00", "Ø10.00 THRU"], (0, 1), 1, 2), (["Ø10.00 THRU", "Ø10.00↧30.00"], (0, 1), 0, 1), (["Ø10.00↧30.00", "Ø10.00 THRU"], (0,), 0, 1),
+    (["Ø6.6 THRU ALL ⌴Ø11.00 ↧6.40"] * 2, (0, 1), 0, 2), (["Ø6.00↧10.00"], (0,), 0, 1),
+    # a chamfer at the mouth, as SolidWorks was seen to write it: the outer rim has the depth of the hole, but neither THRU nor the thread
+    (["Ø10.00↧19.30", "Ø10.00↧20.00 ⌵Ø11.40 X 90°"], (0, 1), 1, 2), (["Ø10.00↧20.00 ⌵Ø11.40 X 90°", "Ø10.00↧19.30"], (0, 1), 0, 2),
+    (["Ø10.00↧30.00 ⌵Ø11.40 X 90°", "Ø10.00 THRU"], (0, 1), 1, 2), (["Ø10.00 THRU", "Ø10.00↧30.00 ⌵Ø11.40 X 90°"], (0, 1), 0, 1),
+    (["Ø5.00 ↧12.00 M6 - 6H ↧12.00", "Ø5.00↧12.00 ⌵Ø6.40 X 90°"], (0, 1), 0, 2), (["Ø5.00↧12.00 ⌵Ø6.40 X 90°", "Ø5.00 ↧12.00 M6 - 6H ↧12.00"], (0, 1), 1, 2),
+    (["7.00", "Ø5.00↧20.00"], (0, 1), 1, 2)])
+def test_a_hole_that_goes_through_is_called_out_as_such(monkeypatch, texts, seen, stays, asked):
+    """Through a boss and its plate, SolidWorks writes THRU from one end and a depth from the other; one callout stays."""
+    made, picked, there = [], [], []
+
+    class Callout:
+        def __init__(self, end):
+            self.text = texts[end]
+            self.ShowDimensionValue = "M6" not in self.text and "⌴" not in self.text  # not in that of a Hole Wizard hole
+            there.append(self)
+
+        def IsHoleCallout(self): return "Ø" in self.text
+        def GetAnnotation(self): return self
+        def GetPosition(self): return (0.1, 0.2, 0.0)
+
+    def add(x, y, z):
+        made.append(Callout(picked[-1]))
+        return made[-1]
+
+    view = SimpleNamespace(Name="V", SelectEntity=lambda end, append: end in seen and not picked.append(end))
+    monkeypatch.setattr(SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(SolidWorks, "app", SimpleNamespace(IsSame=lambda a, b: int(a is b)))
+    monkeypatch.setattr(td, "_as_shown", lambda v: contextlib.nullcontext("model"))
+    monkeypatch.setattr(td, "_open_ends", lambda ent, ref: list(range(len(texts))))
+    monkeypatch.setattr(td, "_circle", lambda end: [0, 0, 0, 0, 0, 1, 0.0057 if "⌵" in texts[end] else 0.005])
+    monkeypatch.setattr(td.g, "resolve", lambda model, ref: None)
+    monkeypatch.setattr(td.g, "component_of", lambda ref: None)
+    monkeypatch.setattr(td.g, "placement", lambda model, component: None)
+    monkeypatch.setattr(td, "_shown_text", lambda ann: ann.text)
+    monkeypatch.setattr(td, "_delete", lambda doc, ann: there.remove(ann))
+    monkeypatch.setattr(td, "_view_dims", lambda v: [("D1", d, None) for d in there])
+    doc = SimpleNamespace(ClearSelection2=lambda all: True, SetPickMode=lambda: None)
+    out = td._hole_callout(doc, SimpleNamespace(AddHoleCallout2=add), view, "edge@5,0,0", [100, 200])
+    assert there == [next(c for c in made if c.text == texts[stays])] and out["text"] == texts[stays] and len(made) == asked
 
 
 def test_edit_view_is_known_to_delete():

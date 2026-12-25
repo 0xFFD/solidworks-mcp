@@ -30,11 +30,11 @@ class Size:
     def set_tolerance(self, kind: int, limits: tuple[float, float] | None, fits: tuple[str, str] | None) -> None:
         f = self._face
         f.put("ToleranceType", int(kind))
-        if limits:
-            f.put("ToleranceMin", float(limits[0]))
-            f.put("ToleranceMax", float(limits[1]))
         for name, fit in zip(("HoleFit", "ShaftFit"), fits or ()):
             f.put(name, fit)
+        if limits:  # last: SolidWorks sets them to 0 when a fit is written, be it an empty one
+            f.put("ToleranceMin", float(limits[0]))
+            f.put("ToleranceMax", float(limits[1]))
 
     def places(self) -> tuple[int, int]:
         """The decimals of a length and of its tolerance, as numbers or as in swDimensionPrecisionSettings_e."""

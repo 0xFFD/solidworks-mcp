@@ -1165,8 +1165,8 @@ def _ring(r: float, ccw: bool = True, start: float = -89.0, sweep: float = 358.0
 
 @pytest.fixture
 def loft(monkeypatch, plain_objects):
-    """lofted_bend between two outlines 80 mm apart, whose wall SolidWorks puts on the side that `outer` says (first direction type, then the other),
-    past(outside, direction) mm outside the profiles there. Returns the result and on which side the wall was in each attempt."""
+    """lofted_bend between two outlines 80 mm apart, whose wall SolidWorks puts on the side that `outer` says (first direction type, then the other; None: it
+    builds nothing), past(outside, direction) mm outside the profiles there. Returns the result and on which side the wall was in each attempt."""
 
     def make(one, two, outer, past, reach, **given):
         side: list[bool] = []
@@ -1188,14 +1188,21 @@ def loft(monkeypatch, plain_objects):
         body = Obj(GetExtremePoint=extreme)
         made = Obj(GetFaces=lambda: [Obj(GetBody=lambda: body)], GetTypeName2=lambda: "ProfileFeature")
         part = Obj(SketchManager=Obj(ActiveSketch=None), ClearSelection2=lambda all_: None,
-                   FeatureManager=Obj(InsertSheetMetalLoftedBend2=lambda way, *_: side.append(outer[way]) or made))
+                   FeatureManager=Obj(InsertSheetMetalLoftedBend2=lambda way, *_: side.append(outer[way]) or (made if outer[way] is not None else None)))
         monkeypatch.setattr(SW, "_C", Obj(swSketchLINE=0, swSketchARC=1, swBendsPerTransitionSegment=1))
         monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
         monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: Obj(GetTypeName2=lambda: "ProfileFeature", GetSpecificFeature2=lambda: name) if name in height else made)
         for name, new in {"iter_features": lambda doc: [], "bodies": lambda doc, hidden=False: [], "select": lambda *_, **__: []}.items():
             monkeypatch.setattr(sm.g, name, new)
+
+
+        def result(doc, feat, what, hint=""):
+            if feat is None:
+                raise SwError(f"SolidWorks could not create the {what}.")
+            return {"feature": "Lofted Bend1", "type": "LoftedBend"}
+
         for name, new in {"SketchFrame": lambda name: Obj(to_model=lambda p: [p[0], p[1], p[2] + height[name]]), "_curve_pieces": pieces, "_take_back": lambda doc, before: [],
-                          "result": lambda *_: {"feature": "Lofted Bend1", "type": "LoftedBend"}, "_sheet_under": lambda doc, face: None, "_sheet_size": lambda sheet: (1.5, 2.0),
+                          "result": result, "_sheet_under": lambda doc, face: None, "_sheet_size": lambda sheet: (1.5, 2.0),
                           "_body_faults": lambda doc: 0, "_flat_of": lambda f: {"flat_size_mm": [200, 100], "bends": 3}, "_volume": lambda doc: 1.0}.items():
             monkeypatch.setattr(sm, name, new)
         return sm.lofted_bend(profiles=["Sketch1", "Sketch2"], thickness=1.5, **given), side
@@ -1235,6 +1242,19 @@ def test_thickness_that_stays_on_one_side_or_has_no_outside(loft):
     for one, two in ((flat, flat), (arch, trough)):
         made, sides = loft(one, two, (True, False), lambda out, d: 1.5 if (d[1] > 0) == out else 0.0, lambda d: 50.0)
         assert len(sides) == 1 and "thickness_side" not in made and "no outside in common" in made["note"] and "first piece" in made["note"]
+
+
+def test_a_transition_that_was_built_is_kept_when_the_other_side_cannot_be(loft):
+    """Bent rings are measured by comparing both sides. When there is only one to be had, it is kept, and the result says that its side is not known."""
+    cone, bent = (_ring(20), _ring(3)), {"method": "bent", "bend_radius": 2}
+    made, sides = loft(*cone, (True, None), lambda out, d: -0.5 * LEAN, lambda d: 20.0, **bent)
+    assert sides == [True, None, True] and "thickness_side" not in made and "does not build it (SolidWorks could not create the lofted bend)" in made["note"]
+    assert "not outside the profiles, draw both 1.5 mm larger" in made["note"]
+    made, sides = loft(*cone, (True, True), lambda out, d: -0.5 * LEAN, lambda d: 20.0, **bent)
+    assert len(sides) == 3 and "thickness_side" not in made and "measures the same" in made["note"]
+    # a rolled wall follows its arcs: it was seen on the wrong side, and stays refused
+    with pytest.raises(SwError, match="could not create the lofted bend.*on the other side"):
+        loft(*cone, (False, None), lambda out, d: 1.5 * LEAN if out else 0.0, lambda d: 20.0)
 
 
 # ------------------------------------------------------------------------------------------ cope templates

@@ -3765,34 +3765,18 @@ def thicken(
 
 
 def _with_split_halves(faces: list[Any]) -> list[Any]:
-    """Add the other pieces of split cylinders (STEP and IGES imports split each cylinder into halves), so a hole is
-    selected whole. The pieces are found across their shared edges: a hole on the same axis elsewhere is another hole."""
-    def cylinder(f: Any) -> tuple[list[float], list[float], float, bool] | None:
-        s = SW.cast(f.GetSurface(), "ISurface")
-        if not s.IsCylinder():
-            return None
-        p = list(s.CylinderParams)
-        return p[0:3], p[3:6], p[6], bool(f.FaceInSurfaceSense())
-
+    """Add the other pieces of split round faces (STEP and IGES imports split each cylinder, cone, sphere and torus into halves),
+    so a hole or its countersink is selected whole: SolidWorks moves no half. The pieces are found across their shared edges: a
+    hole on the same axis elsewhere is another hole."""
     out = list(faces)
     for f in out:  # grows while it is walked
-        if (a := cylinder(f)) is None:
+        if (a := _surface_of(f))[0] not in ("cylinder", "cone", "sphere", "torus"):
             continue
         for e in SW.cast_all(f.GetEdges() or [], "IEdge"):
             for n in SW.cast_all([x for x in e.GetTwoAdjacentFaces2() or [] if x is not None], "IFace2"):
-                if not any(SW.app.IsSame(n, x) == 1 for x in out) and (b := cylinder(n)) is not None and _same_cylinder(a, b):
+                if not any(SW.app.IsSame(n, x) == 1 for x in out) and _same_surface(a, _surface_of(n)):
                     out.append(n)
     return out
-
-
-def _same_cylinder(a: tuple, b: tuple) -> bool:
-    """Whether two (point on axis, axis, radius, is a hole) describe one cylinder, seen from the same side."""
-    (o1, d1, r1, h1), (o2, d2, r2, h2) = a, b
-    if h1 != h2 or abs(r1 - r2) > 1e-7 or abs(abs(sum(d1[i] * d2[i] for i in range(3))) - 1) > 1e-9:
-        return False
-    v = [o2[i] - o1[i] for i in range(3)]
-    t = sum(v[i] * d1[i] for i in range(3))
-    return math.dist(o2, [o1[i] + d1[i] * t for i in range(3)]) < 1e-7
 
 
 def _faces_from(doc: Any, refs: list[str]) -> list[Any]:
@@ -4003,7 +3987,7 @@ def _on_a_face(doc: Any, p: list[float]) -> bool:
 @tool(WRITES)
 def move_faces(
     faces: Annotated[list[str], Field(min_length=1, description=(
-        "Faces to move ('face@x,y,z'). One face of a hole is enough: the other halves of a split cylinder go with it, and with translate or angle the whole hole "
+        "Faces to move ('face@x,y,z'). One face of a hole is enough: the other halves of a split cylinder or cone go with it, and with translate or angle the whole hole "
         "(counterbore, countersink, floor). Of a pocket give all walls and the floor (`faces` in recognize_features)."))],
     distance: Annotated[float | None, Field(description="Offset along each face's outward normal, mm (negative moves inward; a hole gets wider).")] = None,
     translate: Annotated[list[float] | None, Field(description="Instead: shift the faces by [dx, dy, dz] mm and keep their size, e.g. [4, 0, 0] to move a hole, a boss or a wall.")] = None,

@@ -13,7 +13,7 @@ from typing import Any
 import pywintypes
 
 from . import geometry as g
-from . import pmi
+from . import pmi, vtable
 from .com import SW, doc_kind
 from .errors import SwError
 
@@ -30,7 +30,7 @@ def _links(doc: Any) -> list[Any]:
 
 
 def _data(feature: Any) -> Any:
-    code, data = feature.GetImportedFeatureParameters()
+    data, code = vtable.Interface(feature, "IFeature").handed_over("GetImportedFeatureParameters")  # through IDispatch it brings SolidWorks down
     if code or data is None:
         raise SwError(f"SolidWorks does not give the file of {feature.Name}: {_WHY.get(code, f'code {code}')}.")
     return SW.cast(data, "IImport3DInterconnectData")

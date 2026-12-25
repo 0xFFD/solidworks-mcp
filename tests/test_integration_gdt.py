@@ -142,10 +142,11 @@ def test_an_unequal_zone_is_data_of_the_frame(tmp_path: Path):
 
 
 def test_fits_are_checked_and_their_limits_given(tmp_path: Path):
-    """20 H7/g6 has a clearance of 0.007 to 0.041; SolidWorks' own deviations are the same; a mistyped class changes nothing."""
+    """20 H7/g6 has a clearance of 0.007 to 0.041; SolidWorks' own deviations are the same; a mistyped class changes nothing.
+    At 60 mm its table has no f10, and c8 two micrometres off ISO 286 (0.14 + 0.046)."""
 
     async def body(c: Session):
-        await plate(c, [(40, -25, 20)])
+        await plate(c, [(60, -25, 20)])
         await c.call("save_document", path="bore.sldprt")
         try:
             d = await c.call("create_drawing", sheet="A3", isometric=False, scale="1:1")
@@ -161,9 +162,60 @@ def test_fits_are_checked_and_their_limits_given(tmp_path: Path):
             pair = (await c.call("view_dimensions", view=view, tolerance={bore: {"type": "fit", "hole": "H7", "shaft": "g6"}}))["dimensions"]
             assert next(r["tolerance"] for r in pair if r["name"] == bore)["fit_limits_mm"] == {
                 "hole": [0, 0.021], "shaft": [-0.02, -0.007], "clearance": [0.007, 0.041]}
+            (place, _), view = next((k, v) for k, v in rows.items() if k[1] == pytest.approx(60))
+
+            async def ask(name=place, **spec):
+                seen = (await c.call("view_dimensions", view=view, **({"tolerance": {name: spec}} if spec else {})))["dimensions"]
+                return next(r for r in seen if r["name"] == name)
+
+            was = await ask()
+            for kind in ("fit_with_tolerance", "fit_tolerance_only"):
+                assert "upper=-0.03 and lower=-0.15" in await c.fails("view_dimensions", view=view, tolerance={place: {"type": kind, "shaft": "f10"}})
+                assert await ask() == was  # put back
+            off = await ask(type="fit_with_tolerance", shaft="c8")
+            assert "-0.188" in off["text"] and off["tolerance"]["fit_limits_mm"] == {"shaft": [-0.186, -0.14]}, off
+            assert "The sheet gives -0.14 and -0.188 mm for c8, but ISO 286 has -0.14 and -0.186" in off["tolerance"]["warning"], off
+            assert "warning" not in (await ask(type="fit", shaft="c8"))["tolerance"]
+            both = await ask(bore, type="fit_with_tolerance", hole="H7", shaft="g6")
+            assert "0.021" not in both["text"] and "no limits on the sheet" in both["tolerance"]["warning"], both
+            assert "one class" in await c.fails("view_dimensions", view=view, tolerance={bore: {"type": "fit_tolerance_only", "hole": "H7", "shaft": "g6"}})
         finally:
             await c.call("close_document")
             await c.call("close_document", name="bore.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_fits_on_an_inch_part(tmp_path: Path):
+    """An ASME part in inches has the limits of the inch table in SolidWorks: H7 at 0.75 in is +0.0008/0, where ISO 286 has
+    0.021 mm. A class that is not in it can be given by its limits in whole 0.0001 in."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("document_settings", units="ips", drafting_standard="asme")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [50.8, 38.1]}, {"type": "circle", "center": [25.4, 19.05], "diameter": 19.05}])
+        await c.call("finish_sketch", fully_define=True)
+        await c.call("extrude", depth=12.7)
+        await c.call("save_document", path="inch.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A3", isometric=False, scale="1:1")
+            rows = {(r["name"], r["value"]): v["name"] for v in d["views"] for r in (await c.call("view_dimensions", view=v["name"]))["dimensions"]}
+            (bore, _), view = next((k, v) for k, v in rows.items() if k[1] == pytest.approx(19.05))
+
+            async def ask(**spec):
+                return next(r for r in (await c.call("view_dimensions", view=view, tolerance={bore: spec}))["dimensions"] if r["name"] == bore)
+
+            row = await ask(type="fit_with_tolerance", hole="H7")
+            tol = row["tolerance"]
+            assert (tol["plus"], tol["minus"]) == (0.0203, 0) and tol["fit_limits_mm"] == {"hole": [0, 0.021]} and "+0.0008/0 in" in tol["note"] and "warning" not in tol, row
+            assert ".0008" in row["text"], row
+            assert "upper=0.06858 and lower=0.03556" in await c.fails("view_dimensions", view=view, tolerance={bore: {"type": "fit_with_tolerance", "shaft": "s8"}})
+            row = await ask(type="bilateral", upper=0.06858, lower=0.03556)
+            assert ".0027" in row["text"] and ".0014" in row["text"] and "warning" not in row["tolerance"], row
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="inch.SLDPRT")
 
     run(tmp_path, body)
 

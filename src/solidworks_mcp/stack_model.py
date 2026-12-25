@@ -15,13 +15,13 @@ from . import tools_assembly as ta
 from . import tools_inspect as ti
 from .com import SW, doc_kind, mm, rad
 from .errors import SwError
-from .tools_motion import by_hand, put_back
+from .tools_motion import by_hand, put_back, undragged
 
 Vec = list[float]
 
 VALUES = ("distance", "center_distance", "angle", "dx", "dy", "dz")
 _MOST = 20  # dimensions in one call: each takes two rebuilds
-_SMALL = 0.01  # mm or deg: how far a dimension is moved to a side on which it has no tolerance
+_LIMITS = 10  # limit mates that are tried for whether the gap depends on them
 _PARALLEL = 1e-6  # sine of the angle up to which two directions count as parallel or square
 _BACK = 1e-6  # mm or deg: the gap has to come back this closely at the end
 _REFUSED = {1: "it failed", 2: "the value is invalid, for example outside a limit mate's range", 3: "it is a driven dimension",
@@ -271,11 +271,10 @@ class Dial:
 
     @property
     def steps(self) -> tuple[float, float]:
-        """The two places to look at: the limits, or a little beside nominal where a limit is nominal itself."""
+        """The two places to look at: the limits, or half way where a limit is nominal itself (a limit mate that stands at one
+        end of its range takes nothing beyond it)."""
         lo, hi = self.limits
-        if abs(lo) < 1e-12:
-            return (-_SMALL if hi > 0 else _SMALL), hi
-        return lo, (hi if abs(hi) > 1e-12 else _SMALL if lo < 0 else -_SMALL)
+        return (lo if abs(lo) > 1e-12 else hi / 2), (hi if abs(hi) > 1e-12 else lo / 2)
 
     def put(self, offset: float) -> None:
         C = SW.C
@@ -324,8 +323,8 @@ def dials(doc: Any, contributors: list[dict[str, Any]]) -> list[Dial]:
 class Trial:
     """The model with its dimensions moved about; `restore` puts it back.
 
-    A dimension can also push along a component that the mates leave some freedom, and as the place it is pushed to satisfies
-    them as well, it stays there when the dimension goes back."""
+    A dimension can also take along a component that the mates leave some freedom, and as the place it is taken to satisfies
+    them as well, it can stay there when the dimension goes back."""
 
     def __init__(self, doc: Any, varied: list[Dial], measure: Callable[[], float]):
         self.doc, self.varied, self.measure = doc, varied, measure
@@ -448,6 +447,63 @@ def analyse(trial: Trial, others: list[tuple[float, float, float, float, str]], 
     return {**found, "bends": bends, "corners": corners, "names": names, "more": more}
 
 
+def _limit_mates(trial: Trial) -> tuple[list[tuple[dict[str, Any], Dial | None, str]], list[str]]:
+    """The limit mates of the assembly that no contributor names, as they stand with every dimension at nominal: the row of
+    list_mates, its value as something to move, or why it is none. Then the names of those inside flexible sub-assemblies."""
+    if not trial.comps:
+        return [], []
+    trial.read({})
+    named = {"@".join(d.dim.FullName.split("@")[:2]) for d in trial.varied if d.configuration is None}
+    out: list[tuple[dict[str, Any], Dial | None, str]] = []
+    for r in (ta._mate_row(f)[0] for f in g.mates(trial.doc) if "Limit" in f.GetTypeName2() and not f.IsSuppressed()):
+        if "minimum" not in r or r["dimension"] in named:
+            continue
+        try:
+            out.append((r, Dial(trial.doc, {"dimension": r["dimension"], "lower": r["minimum"] - r["value"], "upper": r["maximum"] - r["value"]}, r["name"]), ""))
+        except SwError as e:
+            out.append((r, None, str(e)))
+    return out, [n for n in undragged(trial.doc)[1] if "/" in n]
+
+
+def _plays(trial: Trial, mates: list[tuple[dict[str, Any], Dial | None, str]], inside: list[str]) -> list[str]:
+    """The limit mates that the gap depends on, in words. SolidWorks solves one as a mate of the value it has, at every rebuild, so
+    the stack knows nothing of its range: whether the gap would follow is seen by moving that value a little within it."""
+    out, held = [], []
+    varied, seen = trial.varied, dict(trial.seen)
+    for r, dial, why in mates[:_LIMITS]:
+        if dial is None:
+            out.append(f"Whether the gap depends on the limit mate {r['name']} could not be tried: {why}")
+            continue
+        down, up = dial.limits
+        step = min(1.0, up / 2) if up > -down else max(-1.0, down / 2)
+        if abs(step) < 1e-4:
+            continue
+        trial.varied = [*varied, dial]
+        try:
+            follows = abs(trial.read({len(varied): step}) - trial.base) > 1e-5
+        except SwError:
+            follows = False
+            if len(mates) + len(inside) > 1 or not dial.off():  # the only one goes back to its value when mates without play hold its parts
+                held.append(r["name"])
+        trial.seen = dict(seen)  # the next one is tried in the place of this one
+        try:
+            dial.put(0.0)
+        except SwError:
+            varied = trial.varied  # restore() says that it is not back
+        if follows:
+            out.append(f"The gap also depends on where {' and '.join(r['components'])} stand within the limit mate {r['name']} ({r['minimum']:g} to {r['maximum']:g} {r['unit']}): SolidWorks keeps it "
+                       f"at its present value, {r['value']:g}, and so does this stack. To count that play add the contributor {{dimension: '{r['dimension']}', lower: {round(down, 4) + 0.0:g}, upper: {round(up, 4) + 0.0:g}}}.")
+    trial.varied = varied
+    if held:
+        out.append(f"{g.some(held)} could not be moved within {'its' if len(held) == 1 else 'their'} range (other mates hold the parts, or something else sets the value): if a part can move there, "
+                   "that play is not counted.")
+    if len(mates) > _LIMITS:
+        out.append(f"Only {_LIMITS} of the {len(mates)} limit mates were tried for whether the gap depends on them.")
+    if inside:
+        out.append(f"Limit mates inside flexible sub-assemblies are not tried: {g.some(inside)}. If the gap depends on one, its play is not counted.")
+    return out
+
+
 def _not_back(names: list[str], poses: dict[str, tuple[list[Vec], Vec]]) -> str:
     return f"{g.some(names)} did not go back to where {'it' if len(names) == 1 else 'they'} stood. {by_hand(names, poses)}"
 
@@ -483,7 +539,9 @@ def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, di
     trial = Trial(doc, varied, lambda: gap(*(e.shape() for e in ends)))
     repair = "Set it right with set_dimensions" + ("." if doc_kind(doc) == "assembly" else ", or undo.")  # in an assembly SolidWorks keeps no step for it
     try:
+        tries = _limit_mates(trial)  # before anything moves: the value of one can follow the parts
         found = analyse(trial, others, limits, samples)
+        plays = _plays(trial, *tries)
     except BaseException as e:
         left, away = trial.restore()
         lost = f" {_not_back(away, trial.home)}" if away else ""
@@ -497,10 +555,10 @@ def stack(doc: Any, contributors: list[dict[str, Any]], given: Callable[[int, di
     if left:
         raise SwError(f"The stack was measured, but the model could not be put back completely: {left}. {repair}{lost}")
     if trial.pushed:
-        raise SwError(f"The gap depends on where {g.some(trial.pushed)} stands, and the mates leave that open: moved to its limits a dimension pushed it along, and it stayed there, so there "
+        raise SwError(f"The gap depends on where {g.some(trial.pushed)} stands, and the mates leave that open: moved to its limits a dimension took it along, and it stayed there, so there "
                       f"is no one result. Hold it with a mate where you mean it to be, and measure again. Every dimension is back at its value.{lost}")
     return _report(rows, varied, found, limits, {"between": list(refs), "value": value, "unit": unit}, gap,
-                   {"rebuilds": trial.rebuilds, "seconds": round(time.monotonic() - began, 1), "restored": not away}, [lost.strip()] if away else [])
+                   {"rebuilds": trial.rebuilds, "seconds": round(time.monotonic() - began, 1), "restored": not away}, plays + ([lost.strip()] if away else []))
 
 
 def _report(rows: list[Any], varied: list[Dial], found: dict[str, Any], limits: tuple[float, float] | None, what: dict[str, Any], gap: Gap, work: dict[str, Any],

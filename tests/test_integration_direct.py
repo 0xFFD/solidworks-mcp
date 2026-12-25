@@ -144,7 +144,7 @@ def test_holes_of_an_import_become_features(tmp_path: Path):
 
 def test_fillets_and_pockets_of_an_import_become_features(tmp_path: Path):
     """A rounded corner, a plain pocket, one with a fillet round its floor and a window come back as features; a new radius and a
-    new depth then change the volume by what was reckoned; a pocket with a hole in its floor stays."""
+    new depth then change the volume by what was reckoned; so does a pocket with a hole in its floor, and the hole stays."""
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
@@ -165,10 +165,13 @@ def test_fillets_and_pockets_of_an_import_become_features(tmp_path: Path):
             assert (await c.call("edit_feature", feature=out["converted"][0]["features"][0], radius=8))["volume_mm3"] - v == pytest.approx(-(1 - math.pi / 4) * 28 * 20, abs=0.02)
             v = await volume(c)
 
-            out = await c.call("convert_to_features", faces=["face@-40,14,-22", "face@0,12,-22", "face@50,15,-22", "face@-20,10,12"], what="pockets")
-            assert [r["was"] for r in out["converted"]] == ["pocket 30 x 16 R3, 6 deep", "pocket 30 x 16 R3, 8 deep", "pocket 30 x 15, through"]
-            assert ["hole in it" in s["why"] for s in out["skipped"]] == [True] and out["not_converted"] == {"pockets": 1}
+            out = await c.call("convert_to_features", faces=["face@-40,14,-22", "face@0,12,-22", "face@50,15,-22", "face@-20,10,12", "face@0,20,30"], what="pockets")
+            assert [r["was"] for r in out["converted"]] == ["pocket 30 x 16 R3, 6 deep", "pocket 30 x 16 R3, 8 deep", "pocket 30 x 16 R3, 5 deep", "pocket 30 x 15, through"]
+            assert ["belongs to no pocket" in s["why"] for s in out["skipped"]] == [True] and out["not_converted"] == {"pockets": 0}
             assert out["volume_change_mm3"] == pytest.approx(0, abs=0.03) and len(out["converted"][1]["features"]) == 2  # the cut and its fillet
+            assert [sorted(r["dimensions"].values()) for r in out["converted"]] == [[6], [1, 8], [5], []]  # a window has none
+            (hole,) = (await c.call("recognize_features", kinds=["holes"]))["holes"]
+            assert (hole["diameter"], hole["depth"], hole["through"], hole["positions"]) == (5, 15, True, [pytest.approx([40, 15, -22], abs=1e-3)])
             deeper = await c.call("edit_feature", feature=out["converted"][0]["features"][0], depth=9)
             assert deeper["volume_mm3"] - v == pytest.approx(-3 * (30 * 16 - (4 - math.pi) * 9), abs=0.05)
         finally:
@@ -313,25 +316,107 @@ def test_floors_under_points_and_grooves(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_webs_between_points_and_grooves(tmp_path: Path):
+    """What is left between two drills that come from both sides, two V grooves back to back, grooves that cross, and square openings
+    corner to corner, natively and from a STEP file; a plate full of openings is measured to the end."""
+
+    async def body(c: Session):
+        only = {"corner_depth_r": 1000, "hole_depth_d": 1000}
+
+        async def thin(limit: float) -> list[tuple[float, str]]:
+            machined = await c.call("dfm_check", process="machined", limits={**only, "wall": limit})
+            printed = await c.call("dfm_check", process="printed", limits={"overhang_deg": 0, "wall": limit})
+            rows = [sorted((f["value"], f["at"]) for f in out["findings"] if f["rule"] == "wall") for out in (machined, printed)]
+            assert rows[0] == rows[1] and "wall" not in machined.get("incomplete", []) and printed["ok"] is (rows[1] == [])
+            return rows[0]
+
+        async def groove(on: str, *points: list[float]) -> None:
+            await outline(c, {"type": "polyline", "closed": True, "points": list(points)}, on=on, coords="model")
+            await c.call("extrude", cut=True, end="through_all")
+
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 60, 40, 30)
+            tip = 5 / math.tan(math.radians(59))
+            for y in (30, 0):  # 5 are left between the two points
+                await c.call("hole", size="Ø10", fastener="drill", positions=[[0, y, 0]], depth=(30 - 5) / 2 - tip)
+            for from_step in (False, True):
+                if from_step:
+                    await imported(c)
+                ((value, at),) = await thin(6)
+                assert value == pytest.approx(5, abs=2e-3) and [float(x) for x in at.removeprefix("face@").split(",")] == pytest.approx([0, 12.5 if at.split(",")[1].startswith("12") else 17.5, 0], abs=2e-3)
+                assert await thin(4) == []
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 60, 40, 5)
+            await groove("face@25,2.5,20", [-2, 0, 20], [2, 0, 20], [0, 2, 20])
+            await groove("face@25,2.5,20", [-2.6, 5, 20], [2.6, 5, 20], [0, 2.4, 20])
+            ((value, at),) = await thin(1)
+            assert value == pytest.approx(0.4, abs=2e-3) and at.startswith("edge@0,2")
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:  # the grooves are nearest where they cross, at x 11 and z 7, and there alone
+            await block(c, 200, 200, 5)
+            await groove("face@50,2.5,100", [9, 0, 100], [13, 0, 100], [11, 2, 100])
+            await groove("face@100,2.5,50", [100, 5, 4.4], [100, 5, 9.6], [100, 2.4, 7])
+            for from_step in (False, True):
+                if from_step:
+                    await imported(c)
+                ((value, at),) = await thin(1)
+                assert value == pytest.approx(0.4, abs=2e-3) and [at.split(",")[0], at.split(",")[2]] == ["edge@11", "7"]
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 60, 60, 20)
+            await outline(c, *({"type": "rectangle", "corner1": [a, 20, a], "corner2": [b, 20, b]} for a, b in ((-20, 0), (0.3, 20))), on="face@25,20,-25", coords="model")
+            await c.call("extrude", cut=True, end="through_all")
+            ((value, _),) = await thin(1)
+            assert value == pytest.approx(0.3 * math.sqrt(2), abs=2e-3)
+        finally:
+            await c.call("close_document", save=False)
+
+        await c.call("new_document", kind="part")
+        try:  # 144 openings of 8 with 4 between them: 576 inside edges
+            await block(c, 160, 160, 6)
+            await outline(c, *({"type": "center_rectangle", "center": [x * 12 - 66, 6, z * 12 - 66], "size": [8, 8]} for x in range(12) for z in range(12)), on="face@78,6,78", coords="model")
+            await c.call("extrude", cut=True, end="through_all")
+            out = await c.call("dfm_check", process="printed", limits={"overhang_deg": 0, "wall": 3})
+            assert out["ok"] is True and "incomplete" not in out and out["checked"]["wall"]["tightest"]["value"] == pytest.approx(4, abs=1e-3)
+        finally:
+            await c.call("close_document", save=False)
+
+    run(tmp_path, body)
+
+
 def test_thin_walls_and_what_no_tool_reaches(tmp_path: Path):
     """Walls of 1.5 and 10 and a floor of 2 round a pocket, measured by rays; the undercut of a closed T-slot; a hole square to a
     slope, which takes a set-up of its own."""
 
     async def body(c: Session):
         only = {"corner_depth_r": 1000, "hole_depth_d": 1000}
+        sharp = [("corner_depth_r", 0)] * 4  # the corners of a square pocket, which no cutter makes whatever the limit
+        of = lambda out, rule: [f for f in out["findings"] if f["rule"] == rule]  # noqa: E731
         await c.call("new_document", kind="part")
         try:
             await block(c, 100, 60, 20)
             await outline(c, {"type": "rectangle", "corner1": [-48.5, 20, 20], "corner2": [48.5, 20, -20]}, on="face@0,20,0", coords="model")
             await c.call("extrude", cut=True, depth=18)
             out = await c.call("dfm_check", process="machined", limits={**only, "wall": 1.0}, reach=True)
-            assert out["ok"] is True and out["findings"] == [] and out["checked"]["wall"]["tightest"]["value"] == pytest.approx(1.5, abs=1e-3)
+            assert [(f["rule"], f["value"]) for f in out["findings"]] == sharp and out["checked"]["wall"]["tightest"]["value"] == pytest.approx(1.5, abs=1e-3)
             assert [s["tool_from"] for s in next(iter(out["set_ups"].values()))] == ["+y", "-y"]
             assert 1000 < out["sampled"]["rays"] <= 20000 and out["sampled"]["share_with_a_wall_behind"] > 0.95
             for limit, values in ((1.8, [1.5, 1.5]), (2.1, [1.5, 1.5, 2]), (10.1, [1.5, 1.5, 2, 10, 10])):
                 out = await c.call("dfm_check", process="machined", limits={**only, "wall": limit})
-                assert sorted(f["value"] for f in out["findings"]) == pytest.approx(values, abs=1e-3) and out["ok"] is False
-            thin = next(f for f in out["findings"] if f["value"] < 1.6)
+                assert sorted(f["value"] for f in of(out, "wall")) == pytest.approx(values, abs=1e-3) and out["ok"] is False
+                assert len(out["findings"]) == len(values) + len(sharp)
+            thin = next(f for f in of(out, "wall") if f["value"] < 1.6)
             assert (await c.call("measure", refs=[thin["at"]]))["area_mm2"] in (pytest.approx(60 * 20), pytest.approx(40 * 18))
             assert len((await c.call("dfm_check", process="printed", up="+y", limits={"wall": 1.8}))["findings"]) == 2
         finally:
@@ -342,12 +427,12 @@ def test_thin_walls_and_what_no_tool_reaches(tmp_path: Path):
             await block(c, 60, 60, 20)
             await outline(c, {"type": "rectangle", "corner1": [-5, 20, -25], "corner2": [5, 20, 25]}, on="face@20,20,0", coords="model")
             await c.call("extrude", cut=True, depth=14)
-            assert (await c.call("dfm_check", process="machined", limits=only, reach=True))["ok"] is True
+            assert [(f["rule"], f["value"]) for f in (await c.call("dfm_check", process="machined", limits=only, reach=True))["findings"]] == sharp
             for x in (5, -5):
                 await outline(c, {"type": "rectangle", "corner1": [x, 6, -25], "corner2": [x, 12, 25]}, on=f"face@{x},10,0", coords="model")
                 await c.call("extrude", cut=True, depth=10)
             out = await c.call("dfm_check", process="machined", limits=only, reach=True)
-            hidden = [f for f in out["findings"] if f["rule"] == "reach"]
+            hidden = of(out, "reach")
             whole = [round(f["value"], 1) for f in hidden if f["what"].startswith("100%")]
             assert out["ok"] is False and whole.count(300) == 2 and whole.count(500) >= 2  # the far walls and the ceilings
             # with the floor left and right of the opening, and both ends there
@@ -356,7 +441,7 @@ def test_thin_walls_and_what_no_tool_reaches(tmp_path: Path):
             await c.call("chamfer", distance=8, edges=["edge@30,20,0"])
             await c.call("hole", size="Ø5", positions=[[26, 16, 27]], depth=6)
             out = await c.call("dfm_check", process="machined", limits=only, reach=True)
-            assert len([f for f in out["findings"] if f["rule"] == "reach"]) == len(hidden) and "0.7071,0.7071,0" in [s["tool_from"] for s in next(iter(out["set_ups"].values()))]
+            assert len(of(out, "reach")) == len(hidden) and "0.7071,0.7071,0" in [s["tool_from"] for s in next(iter(out["set_ups"].values()))]
         finally:
             await c.call("close_document", save=False)
 

@@ -17,7 +17,9 @@ from .errors import SwError
 from .shapes import formula
 
 LAWS = ("oscillate", "move", "table", "formula")
-STEP = 1 / 16  # s between two positions of Basic Motion, whatever the frame rate; a solved pose is the mean of the law at this one and the last
+# s between two positions of Basic Motion, whatever the frame rate; a solved pose is the mean of the law at this one and the last. Solved to
+# another time than before it can take much shorter steps, so this is the longest
+STEP = 1 / 16
 _GRID = 1 / 32  # s between two points of a table given to SolidWorks
 _LONGEST = 150  # s of a study with a table
 TOP_SPEED = 720.0  # deg/s: Basic Motion turns no motor faster than 120 rpm

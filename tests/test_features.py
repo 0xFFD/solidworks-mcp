@@ -1230,15 +1230,20 @@ def test_a_knit_takes_the_surfaces_that_meet_and_no_others(fake, monkeypatch):
     assert tf._bordering(None, ["Patch"]) == ["Patch", "Skin", "Cap"]
 
 
-# ------------------------------------------------------------------------------------------ split cylinders
+# ------------------------------------------------------------------------------------------ split round faces
 
 
 class Face:
-    def __init__(self, point=(0, 0, 0), axis=(0, 0, 1), radius=0.005, hole=True, plane=False):
-        self.cyl, self.hole, self.plane, self.edges = (*point, *axis, radius), hole, plane, []
+    """A face on a cylinder, on a plane, or on a cone of 45 degrees that is so wide at `point`."""
+
+    Normal = (0.0, 0.0, 1.0)
+
+    def __init__(self, point=(0, 0, 0), axis=(0, 0, 1), radius=0.005, hole=True, plane=False, cone=False):
+        self.kind, self.cyl, self.hole, self.edges = "plane" if plane else "cone" if cone else "cylinder", (*point, *axis, radius), hole, []
 
     def GetSurface(self):
-        return SimpleNamespace(IsCylinder=lambda: not self.plane, CylinderParams=self.cyl)
+        return SimpleNamespace(IsPlane=lambda: self.kind == "plane", IsCylinder=lambda: self.kind == "cylinder", IsCone=lambda: self.kind == "cone",
+                               PlaneParams=(*self.Normal, 0, 0, 0), CylinderParams=self.cyl, ConeParams=(*self.cyl, math.pi / 4, 0, 0))
 
     def FaceInSurfaceSense(self):
         return self.hole
@@ -1267,13 +1272,25 @@ def test_split_halves_are_found_across_their_seams_only(fake):
     assert tf._with_split_halves([top]) == [top]
 
 
+def test_split_cones_are_found_across_their_seams(fake):
+    fake()
+    down = (0, 0, -1)
+    one, two = Face(axis=down, radius=0.006, cone=True), Face(point=(0, 0, -0.002), axis=down, radius=0.004, cone=True)  # one tip
+    bore, deeper = Face(radius=0.003), Face(point=(0, 0, -0.02), axis=down, radius=0.006, cone=True)
+    _touch(one, two)
+    _touch(one, bore)
+    _touch(two, bore)
+    _touch(two, deeper)
+    assert tf._with_split_halves([two]) == [two, one]  # neither the bore below nor another cone about the same axis
+
+
 @pytest.mark.parametrize("b, same", [
-    (((0, 0, 0.3), (0, 0, -1), 0.005, True), True), (((0, 0.001, 0), (0, 0, 1), 0.005, True), False),
-    (((0, 0, 0), (0, math.sin(0.1), math.cos(0.1)), 0.005, True), False), (((0, 0, 0), (0, 0, 1), 0.006, True), False),
-    (((0, 0, 0), (0, 0, 1), 0.005, False), False),
+    (Face((0, 0, 0.3), (0, 0, -1)), True), (Face((0, 0.001, 0)), False), (Face(axis=(0, math.sin(0.1), math.cos(0.1))), False), (Face(radius=0.006), False),
+    (Face(hole=False), False), (Face(cone=True), False), (Face(plane=True), False),
 ])
-def test_same_cylinder(b, same):
-    assert tf._same_cylinder(((0, 0, 0), (0, 0, 1), 0.005, True), b) is same
+def test_same_cylinder(fake, b, same):
+    fake()
+    assert tf._same_surface(tf._surface_of(Face()), tf._surface_of(b)) is same
 
 
 class Props:

@@ -153,6 +153,47 @@ def test_properties_through_the_table_of_methods(monkeypatch):
         pythoncom.CoUninitialize()
 
 
+def test_an_object_that_a_method_hands_over(monkeypatch):
+    """An object and a number through the arguments of a method: nothing of it is left behind when it is let go."""
+    import ctypes
+
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
+    shell = win32com.client.dynamic.Dispatch("WScript.Shell")
+    at = int(vtable._POINTER.search(repr(shell._oleobj_)).group(1), 16)
+    left = lambda: (vtable._unknown(at, 1), vtable._unknown(at, 2))[1]
+    kind = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_long))
+
+    def give(this, obj, answer):
+        vtable._unknown(at, 1)
+        obj[0], answer[0] = at, 5
+        return 0
+
+    def refuse(this, obj, answer):
+        return -2147467259
+
+    functions = kind(give), kind(lambda this, obj, answer: 0), kind(refuse)
+    table = (ctypes.c_void_p * 3)(*(ctypes.cast(f, ctypes.c_void_p).value for f in functions))
+    this = ctypes.c_void_p(ctypes.addressof(table))
+    face = object.__new__(vtable.Interface)
+    face._name, face._at, face._slots = "IFeature", ctypes.addressof(this), {(n, 1): i * ctypes.sizeof(ctypes.c_void_p) for i, n in enumerate(("Give", "Nothing", "Refuse"))}
+    try:
+        before = left()
+        got, answer = face.handed_over("Give")
+        assert answer == 5 and win32com.client.dynamic.Dispatch(got).ExpandEnvironmentStrings("as it is") == "as it is"
+        del got
+        assert left() == before and face.handed_over("Nothing") == (None, 0)
+        with pytest.raises(SwError, match=r"refused to call IFeature.Refuse \(0x80004005\)"):
+            face.handed_over("Refuse")
+        with pytest.raises(SwError, match="has no IFeature.Other"):
+            face.handed_over("Other")
+    finally:
+        shell = None
+        pythoncom.CoUninitialize()
+
+
 COMPOSITE = ("<GtolFrame><ToleranceSymbol>GTOL-POSI</ToleranceSymbol><ToleranceRangeInfo><PrimaryToleranceValue>0.508</PrimaryToleranceValue>"
              "<PrimaryRangeSymbol>phi</PrimaryRangeSymbol></ToleranceRangeInfo><MaterialCondition><MaximumMaterialCondition>true</MaximumMaterialCondition>"
              "</MaterialCondition><DatumCompartment><DatumDetail><DatumLetter>A</DatumLetter></DatumDetail></DatumCompartment></GtolFrame>")

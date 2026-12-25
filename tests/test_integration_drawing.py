@@ -477,6 +477,39 @@ def test_views_edited(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_callouts_of_holes_with_a_chamfer(tmp_path: Path):
+    """Under a chamfer of 0.7 mm the depth that SolidWorks writes begins at the bore, 19.30 for a hole 20 deep; whichever edge
+    or face is given, the sheet has the depth from the top, THRU for a hole that goes through, and the thread of a tapped one."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [100, 60]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=30)
+        for x, how in ((20, {"depth": 20}), (45, {"end": "through_all"})):
+            await c.call("start_sketch", on="face@5,30,-5")
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [x, 30, -30], "diameter": 10}])
+            await c.call("finish_sketch")
+            await c.call("extrude", cut=True, **how)
+        await c.call("hole", face="face@5,30,-5", positions=[[70, 30, -30]], kind="tapped", size="M6", depth=12)
+        for x, r in ((20, 5), (45, 5), (70, 2.5)):
+            await c.call("chamfer", distance=0.7, edges=[f"edge@{x + r},30,-30"])
+        await c.call("save_document", path="holes.sldprt")
+        try:
+            top = (await c.call("create_drawing", sheet="A3", annotations=False, isometric=False, scale="1:1"))["views"][1]["name"]
+            for x, r, has in ((20, 5, "20.00"), (45, 5, "THRU"), (70, 2.5, "M6")):
+                for ref in (f"edge@{x + r + 0.7},30,-30", f"edge@{x + r},29.3,-30", f"face@{x + r + 0.35},29.65,-30", f"face@{x + r},22,-30"):
+                    text = (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"]
+                    assert has in text and "19.30" not in text and "29.30" not in text, (ref, text)
+            assert len((await c.call("view_dimensions", view=top))["dimensions"]) == 12  # one stays of each call
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="holes.SLDPRT")
+
+    run(tmp_path, body)
+
+
 def test_callouts_ordinates_and_dimension_text(tmp_path: Path):
     """Holes made with a plain cut get a callout with their diameter; ordinate rows hold the distances from the zero; text
     goes around a value, which stays."""
@@ -575,7 +608,9 @@ def test_holes_called_out_and_marked(tmp_path: Path):
             top, right = d["views"][1]["name"], d["views"][2]["name"]
             for ref in ("face@83,15,-30", "edge@83,20,-30", "edge@83,10,-30", "face@80,10,-30"):  # its wall, its rim, the edge around its floor, the floor
                 assert (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"] == "Ø6.00↧10.00", ref
-            assert (await c.call("drawing_dimension", view=top, refs=["face@42,30,-30"], kind="hole_callout"))["text"] == "Ø10.00 THRU"
+            for ref in ("face@42,30,-30", "edge@35,30,-30", "face@35,15,-30", "edge@35,0,-30"):  # SolidWorks calls it 30 deep from below
+                assert (await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout"))["text"] == "Ø10.00 THRU", ref
+            assert solidworks(lambda SW: sum(bool(SW.cast(d, "IDisplayDimension").IsHoleCallout()) for d in drawing_view(SW, top).GetDisplayDimensions() or [])) == 8
             assert (await c.call("drawing_dimension", view=right, refs=["face@90,14,-50"], kind="hole_callout"))["text"] == "Ø8.00↧20.00"
             for ref in ("edge@45,30,-30", "face@45,25,-30"):
                 assert "not a hole" in await c.fails("drawing_dimension", view=top, refs=[ref], kind="hole_callout")

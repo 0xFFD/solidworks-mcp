@@ -675,9 +675,10 @@ def _revisions_in_block(rt: Any) -> list[tuple[int, str]]:
 
 
 def _last_in_block(rt: Any) -> str | None:
-    """The last revision in a revision table, None without one, or when its row says something that no release could be called."""
-    added = _revisions_in_block(rt)
-    return added[-1][1].upper() if added and re.fullmatch(r"[A-Z0-9-]{1,8}", added[-1][1].upper()) else None
+    """The last revision in a revision table, None without one. A row that no release could be called, or that holds a word
+    (DRAFT, INITIAL) in place of a revision, is passed over."""
+    said = [text.upper() for _, text in _revisions_in_block(rt)]
+    return next((r for r in reversed(said) if re.fullmatch(r"[A-Z0-9-]{1,8}", r) and not re.search("[A-Z]{3}", r)), None)
 
 
 def _row_to_fill(name: str, rt: Any, rev: str) -> int | None:

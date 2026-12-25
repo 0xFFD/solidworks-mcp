@@ -74,10 +74,12 @@ def _local(pose: Pose, p: Vec, direction: bool = False) -> Vec:
 
 
 def put_back(doc: Any, comps: dict[str, Any], poses: dict[str, Pose]) -> list[str]:
-    """Put the components of an assembly in poses that satisfy the mates; the names of those that are not there afterwards."""
+    """Put the components of an assembly in poses that satisfy the mates; the names of those that are not there afterwards.
+    Those inside a flexible sub-assembly as well: left where they are, they take what is mated to them along again."""
     for _ in range(2):  # the first rebuild can bring a mate's value back and take the components the other way round
-        for n, c in comps.items():
-            if "/" not in n and not _same(ta._pose(c), poses[n]):
+        for n, c in sorted(comps.items(), key=lambda e: e[0].count("/")):
+            inside = comps.get(n.rpartition("/")[0])  # a rigid one has carried them back by now
+            if (inside is None or inside.Solving == SW.C.swComponentFlexibleSolving) and not _same(ta._pose(c), poses[n]):
                 rows, at = poses[n]
                 c.Transform2 = ta._transform([*rows[0], *rows[1], *rows[2], *at, 1, 0, 0, 0])
         SW.rebuild(doc)
@@ -113,7 +115,7 @@ class Drive:
     name = ""
     about: Vec | None = None  # the axis it is turned about
     longest = 30.0  # a longer step is made in parts, as the solver can change to another solution of the mates in it
-    astray: list[str] = []  # what did not come back with parts inside a sub-assembly, which cannot be put in a place: it is not led on after that
+    astray: list[str] = []  # what did not come back together with parts inside a sub-assembly: it is not led on after that
 
     def __init__(self, doc: Any, value: float):
         self.doc = doc
@@ -434,8 +436,9 @@ def _dimension(mate: Any) -> Any:
 class DragDrive(Drive):
     """Led by a component that is turned about a line or pushed along a direction, as with the mouse but exactly.
 
-    A drag leaves what a gear, screw or rack mate ties to the component where it is, and only the value of a mate takes it
-    along. Where there are such mates one is added for the time and leads the component (see lead_by_mate)."""
+    A drag leaves what a gear, screw or rack mate ties to the component where it is, and the rebuild after it takes a component
+    with a limit mate back to the value that mate has. Only the value of another mate moves them: where there are such mates
+    one is added for the time and leads the component (see lead_by_mate)."""
 
     def __init__(self, doc: Any, name: str, line: tuple[Vec | None, Vec], unit: str):
         comp = g.find_component(doc, name.removeprefix("comp:").strip())
@@ -464,7 +467,10 @@ class DragDrive(Drive):
         it stands; '' or why that is not possible."""
         doc, C, turn, start = self.doc, SW.C, self.unit == "deg", self.trail[0][1]
         fits = (lambda n: abs(_dot(n, self.direction)) < 1e-6) if turn else (lambda n: math.hypot(*_cross(n, self.direction)) < 1e-6)
-        pairs = [(abs(_dot(u, v)), a, b, u, v) for a, u in _planes(doc, self.name) if fits(u) for b, v in _planes(doc) if fits(v)]
+        try:
+            pairs = [(abs(_dot(u, v)), a, b, u, v) for a, u in _planes(doc, self.name) if fits(u) for b, v in _planes(doc) if fits(v)]
+        except SwError as e:
+            return f"the default planes of {self.name} and of the assembly cannot be read: {e}"
         if not pairs:
             return f"the default planes of {self.name} and of the assembly do not lie {'along the axis' if turn else 'square to the direction'}"
         _, a, b, u, v = min(pairs)  # of an angle the one nearest to 90 deg, as one of 0 or 180 opens either way
@@ -523,7 +529,9 @@ class DragDrive(Drive):
             self._set(value, self.sign)
 
     def home(self) -> list[str]:
-        self.restore(0.0)
+        if self.dim is not None:
+            self.restore(0.0)
+            SW.rebuild(self.doc)  # with the mate still there: a limit mate keeps the value that the last rebuild gave it
         self.dim, kept = None, self._take_out(self.added)
         return super().home() + kept
 
@@ -595,22 +603,26 @@ class Tie(NamedTuple):
     name: str  # after the flexible sub-assembly it is in
     left_out: bool  # whether SolidWorks is known not to solve its kind in a drag
     parts: list[str]  # the components by their full names, '' for the assembly itself
-    inner: list[str]  # those of them that move by themselves inside a flexible sub-assembly
 
 
-def _tied(doc: Any) -> list[Tie]:
-    """The mates that a drag may not solve, those inside flexible sub-assemblies included."""
-    C, out = SW.C, []
+def undragged(doc: Any) -> tuple[list[Tie], list[str]]:
+    """The mates that a drag may not solve: those that tie one component to another, and the names of the limit mates. Those
+    inside flexible sub-assemblies are included, and named after them."""
+    C, tied, limits = SW.C, [], []
     kinds = {C.swMateGEAR: True, C.swMateSCREW: True, C.swMateRACKPINION: True, C.swMateLINEARCOUPLER: False, C.swMateUNIVERSALJOINT: False}
     subs = [(f"{c.Name2}/", c.GetModelDoc2()) for c in g.components(doc) if not g.is_suppressed(c) and c.Solving == C.swComponentFlexibleSolving]
     for prefix, model in [("", doc), *((p, SW.cast(m, "IModelDoc2")) for p, m in subs if m is not None)]:
         for f in g.mates(model) if g.doc_kind(model) == "assembly" else []:
             mate = SW.try_cast(f.GetSpecificFeature2(), "IMate2")
-            if mate is not None and mate.Type in kinds and not f.IsSuppressed():
+            if mate is None or f.IsSuppressed():
+                continue
+            if mate.Type in kinds:
                 comps = [SW.cast(SW.cast(mate.MateEntity(i), "IMateEntity2").ReferenceComponent, "IComponent2") for i in range(mate.GetMateEntityCount())]
                 parts = [prefix[:-1] if c is None or c.IsRoot() else prefix + c.Name2 for c in comps]  # a sub-assembly names its own without itself
-                out.append(Tie(prefix + f.Name, kinds[mate.Type], parts, [p for p in parts if p.startswith(tuple(s for s, _ in subs))]))
-    return out
+                tied.append(Tie(prefix + f.Name, kinds[mate.Type], parts))
+            elif "Limit" in f.GetTypeName2():
+                limits.append(prefix + f.Name)
+    return tied, limits
 
 
 def _line_of(doc: Any, ref: str) -> tuple[Vec | None, Vec]:
@@ -933,10 +945,10 @@ def motion_range(
         return got
 
     start = look()  # what cannot be measured is said before anything moves
-    tied = _tied(doc) if isinstance(mv, DragDrive) else []
+    tied, limits = undragged(doc) if isinstance(mv, DragDrive) else ([], [])
     unled = ""
     try:
-        if tied:
+        if tied or limits:
             unled = mv.lead_by_mate(max(map(abs, values)))
         rows, stops, left_out = sweep(mv, values, look)
         nearest = []
@@ -999,7 +1011,7 @@ def motion_range(
         out["positions_left_out"] = left_out
         notes.append(f"blocked_at is where the travel ends{'' if mv.astray else f', to about {_EDGE:g} {mv.unit}'}; the positions beyond it were left out.")
     if mv.astray:
-        warnings.append(f"{g.some(mv.astray)} did not come back to {mv.at:g} {mv.unit}, as a part inside a sub-assembly cannot be put in its place. So the travel was given up there: "
+        warnings.append(f"{g.some(mv.astray)} did not come back to {mv.at:g} {mv.unit}, so the travel was given up there: "
                         "what was still to be looked at is left out, and where exactly the travel ends or a distance is smallest was not looked for.")
     if mv.jumps:
         out["jumps"] = mv.jumps
@@ -1016,10 +1028,7 @@ def motion_range(
         notes.append(f"What {mv.name} holds is not a pair of planes, lines or points that its value could be checked against, so only the mates' own errors were looked at.")
     moved = {n for n, p in mv.trail[0][1].items() if any(not _same(p, t[1][n]) for t in mv.trail)}  # in the assembly: a pinion that is carried along its rack has moved
     acting = [t for t in tied if moved & set(t.parts)]
-    if inner := sorted({n for t in acting for n in t.inner}):
-        warnings.append(f"{g.some([t.name for t in acting if t.inner])} ties {g.some(inner)} inside a flexible sub-assembly, where a part cannot be put in its place: the turns of the parts in there "
-                        "are not certain, so compare them with the ratio of the mate, and they may not come back to where they stood (returned_to_start).")
-    if unled and acting:
+    if unled and (acting or limits and stops):
         half, whole = ([t for t in acting if moved.issuperset(t.parts) is both] for both in (False, True))
         said = []
         if names := [t.name for t in half if t.left_out]:
@@ -1028,6 +1037,8 @@ def motion_range(
             said.append(f"{g.some(names)} may not have acted when the component was dragged: only one of the components it ties moved.")
         if names := [t.name for t in whole]:
             said.append(f"Both components of {g.some(names)} moved, which other mates can do as well: check that they moved in its ratio.")
+        if limits and stops:
+            said.append(f"SolidWorks takes a component that was dragged back to the value of its limit mate, so with {g.some(limits)} blocked_at can say that it does not move at all.")
         warnings.append(f"{' '.join(said)} No mate could lead {mv.name} instead ({unled}): add {'an angle' if mv.unit == 'deg' else 'a distance'} mate on it, drive={{mate, to}}, and delete the mate afterwards.")
     out["returned_to_start"] = not left
     if left:

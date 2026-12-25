@@ -318,9 +318,36 @@ def test_stack_measured_in_an_assembly(tmp_path: Path):
     run(tmp_path, body)
 
 
-def test_stack_puts_a_part_back_that_was_pushed_along(tmp_path: Path):
-    """A slide kept 1 to 5 mm above a plate that moves by 0.2 mm: at the upper limit the plate pushes it along, and both places
-    satisfy the mates when the plate is back."""
+def test_stack_beside_the_stop_of_a_part_that_is_held(tmp_path: Path):
+    """A plate held at 10 mm by one mate, with a limit mate that says how far it may go: SolidWorks gives the limit mate the
+    distance there is at every rebuild, so it has no play to tell of."""
+
+    async def body(c: Session):
+        await part(c, "floor.sldprt", [rectangle((0, 0), (40, 40))], 5)
+        await c.call("new_document", kind="assembly")
+        try:
+            for i, z in ((1, 0), (2, 15)):
+                await c.call("insert_component", path="floor.sldprt", position=[0, 0, z], fix=i == 1)
+                for plane in ("Top", "Right") if i > 1 else ():
+                    await c.call("add_mate", type="coincident", refs=[f"plane:floor-{i}/{plane}", f"plane:{plane}"])
+            faces = ["face@floor-2/20,20,15", "face@floor-1/20,20,5"]
+            height = (await c.call("add_mate", type="distance", refs=faces, distance=10))["mate"]
+            stop = (await c.call("add_mate", type="limit_distance", refs=faces, distance=10, minimum=5, maximum=15))["mate"]
+            start = await places(c)
+            out = await c.call("tolerance_stack", contributors=[{"dimension": f"D1@{height}", "plus": 0.2, "minus": 0.1}], result={"between": faces[::-1]})
+            assert out["nominal"] == 10 and out["worst_case_measured"] == pytest.approx([9.9, 10.2], abs=1e-5) and out["restored"] is True and "warning" not in out, out
+            assert same_places(start, await places(c))
+            values = {m["name"]: m.get("value") for m in (await c.call("list_mates"))["mates"]}
+            assert values[height] == values[stop] == 10, values
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_stack_with_a_limit_mate(tmp_path: Path):
+    """A slide kept 1 to 5 mm above a plate that moves by 0.2 mm: it stays 1 mm above it, and the stack says that this is a choice.
+    The range counts as a contributor."""
 
     async def body(c: Session):
         await part(c, "floor.sldprt", [rectangle((0, 0), (40, 40))], 5)
@@ -331,15 +358,65 @@ def test_stack_puts_a_part_back_that_was_pushed_along(tmp_path: Path):
                 for plane in ("Top", "Right") if i > 1 else ():
                     await c.call("add_mate", type="coincident", refs=[f"plane:floor-{i}/{plane}", f"plane:{plane}"])
             height = f"D1@{(await c.call('add_mate', type='distance', refs=['face@floor-2/20,20,15', 'face@floor-1/20,20,5'], distance=10))['mate']}"
-            await c.call("add_mate", type="limit_distance", refs=["face@floor-3/20,20,21", "face@floor-2/20,20,20"], distance=1, minimum=1, maximum=5)
+            stop = (await c.call("add_mate", type="limit_distance", refs=["face@floor-3/20,20,21", "face@floor-2/20,20,20"], distance=1, minimum=1, maximum=5))["mate"]
             start = await places(c)
             assert start["floor-3"][0][2] == pytest.approx(21, abs=1e-6), start
             moved = [{"dimension": height, "plus": 0.2, "minus": 0.2}]
             out = await c.call("tolerance_stack", contributors=moved, result={"between": ["face@floor-1/20,20,5", "face@floor-2/20,20,15"]})
             assert out["nominal"] == 10 and out["worst_case_measured"] == pytest.approx([9.8, 10.2], abs=1e-5) and out["restored"] is True and "warning" not in out, out
             assert same_places(start, await places(c)), (start, await places(c))
-            why = await c.fails("tolerance_stack", contributors=moved, result={"between": ["face@floor-1/20,20,5", "face@floor-3/20,20,21"]})
-            assert "depends on where floor-3 stands" in why and "Hold it with a mate" in why and same_places(start, await places(c)), why
+            slide = {"between": ["face@floor-1/20,20,5", "face@floor-3/20,20,21"]}
+            out = await c.call("tolerance_stack", contributors=moved, result=slide)
+            assert out["nominal"] == 16 and out["worst_case_measured"] == pytest.approx([15.8, 16.2], abs=1e-5) and out["restored"] is True, out
+            assert f"within the limit mate {stop} (1 to 5 mm)" in out["warning"] and f"{{dimension: 'D1@{stop}', lower: 0, upper: 4}}" in out["warning"], out
+            assert same_places(start, await places(c)), (start, await places(c))
+            out = await c.call("tolerance_stack", contributors=[*moved, {"dimension": f"D1@{stop}", "lower": 0, "upper": 4}], result=slide)
+            assert out["worst_case"] == pytest.approx([15.8, 20.2], abs=1e-5) == out["worst_case_measured"] and out["restored"] is True and "warning" not in out, out
+            assert same_places(start, await places(c)), (start, await places(c))
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_motion_range_to_the_ends_of_a_limit_mate(tmp_path: Path):
+    """A slide 1 to 5 mm above a plate and a flap that turns from -10 to 40 deg, pushed and turned by themselves: SolidWorks takes a
+    dragged component back to the value of its limit mate, so a mate leads them for the time."""
+
+    async def body(c: Session):
+        await part(c, "plate.sldprt", [rectangle((0, 0), (40, 40))], 5)
+        await part(c, "shaft.sldprt", [circle(10)], 20)
+        await part(c, "flap.sldprt", [rectangle((-8, -8), (60, 8)), circle(10)], 5)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("insert_component", path="plate.sldprt", position=[0, 0, 6])
+            for plane in ("Top", "Right"):
+                await c.call("add_mate", type="coincident", refs=[f"plane:plate-2/{plane}", f"plane:{plane}"])
+            await c.call("add_mate", type="limit_distance", refs=["face@plate-2/20,20,6", "face@plate-1/20,20,5"], distance=1, minimum=1, maximum=5)
+            await c.call("insert_component", path="shaft.sldprt", position=[200, 0, 0], fix=True)
+            await c.call("insert_component", path="flap.sldprt", position=[200, 0, 0])
+            await c.call("add_mate", type="concentric", refs=["face@flap-1/205,0,2.5", "face@shaft-1/205,0,10"])
+            await c.call("add_mate", type="coincident", refs=["plane:flap-1/Front", "plane:Front"])
+            await c.call("add_mate", type="limit_angle", refs=["plane:flap-1/Top", "plane:Top"], angle=0, minimum=-10, maximum=40)
+            start, before, mates = await places(c), await tree(c), (await c.call("list_mates"))["mates"]
+
+            async def led(ends: list[float], **drive) -> dict:
+                out = await c.call("motion_range", drive=drive)
+                assert [b["value"] for b in out.get("blocked_at", [])] == pytest.approx(ends, abs=0.03) and out["returned_to_start"] and "warning" not in out, out
+                assert same_places(start, await places(c)) and await tree(c) == before and (await c.call("list_mates"))["mates"] == mates
+                return out
+
+            push = {"component": "plate-2", "along": "z"}
+            free = await led([], **push, to=3, steps=3)
+            assert [s["components"]["plate-2"]["origin_mm"][2] for s in free["steps"]] == pytest.approx([6, 7, 8, 9], abs=1e-3), free
+            await led([4], **push, to=6, steps=3)
+            await led([0], **{**push, "from": 3}, to=-2, steps=5)
+            turn = {"component": "flap-1", "about": "face@shaft-1/205,0,10", "steps": 4}
+            one = (await c.call("motion_range", drive={**turn, "to": 60}))["blocked_at"][0]["value"]
+            assert one == pytest.approx(40, abs=0.03) or one == pytest.approx(10, abs=0.03), one  # which way is up to the axis
+            await led([one], **turn, to=60)
+            await led([one - 50], **turn, to=-60)
         finally:
             await c.call("close_document")
 
@@ -503,10 +580,16 @@ def test_motors_that_swing_and_move(tmp_path: Path):
         try:
             start = await places(c)
             assert "they would jump" in await c.fails("motion_study", motors=[{**motor, "formula": "5*cos(t)"}])
-            swing = await c.call("motion_study", motors=[{**motor, "oscillate": {"travel": 30, "frequency": 1}}], times=[0.25, 1.0])
+            swinging = [{**motor, "oscillate": {"travel": 30, "frequency": 1}}]
+            swing = await c.call("motion_study", motors=swinging, times=[0.25, 1.0])
             rows = [r["motors"][0] for r in swing["results"]]
-            assert [r["law_deg"] for r in rows] == [15, 0] and [r["reached_deg"] for r in rows] == pytest.approx([12.130, 0.571], abs=0.01), swing
-            assert "1/32 s" in swing["law_note"] and "motor_note" not in swing and swing["study"].endswith("1")  # the refused one made none
+            # each between the law and its mean over a step of 1/16 s, (9.260 + 15) / 2 and (1.142 + 0) / 2
+            assert [r["law_deg"] for r in rows] == [15, 0] and 12.12 < rows[0]["reached_deg"] < 15.01 and -0.01 < rows[1]["reached_deg"] < 0.58 and "motor_note" not in swing, swing
+            # solved to its end at once it takes the steps of 1/16 s
+            once = await c.call("motion_study", motors=swinging)
+            assert once["results"][0]["motors"][0]["reached_deg"] == pytest.approx(0.571, abs=0.01) and "up to 1/32 s" in once["law_note"], once
+            # a new assembly has a study of its own, and the refused one made none
+            assert [int(s["study"].split()[-1]) for s in (swing, once)] == [2, 3], (swing["study"], once["study"])
             move = {"by": 90, "start": 0.2, "duration": 0.5}
             there = await c.call("motion_study", motors=[{**motor, "move": move}], times=[0.2, 1.0])
             assert [r["motors"][0]["reached_deg"] for r in there["results"]] == pytest.approx([0, 90], abs=0.01) and not {"motor_note", "law_note"} & there.keys(), there
@@ -534,9 +617,10 @@ def test_motors_that_follow_a_table_or_a_formula(tmp_path: Path):
             rest = await c.call("motion_study", motors=[{**motor, "table": [[0, 0], [1, 10], [3, 10]]}], duration=3.0, times=[2.0, 3.0])
             assert [r["motors"][0]["reached_deg"] for r in rest["results"]] == pytest.approx([10, 10], abs=0.01) and "motor_note" not in rest, rest
             wave = await c.call("motion_study", motors=[{**motor, "formula": "25*sin(2*pi*t)"}], times=[0.25, 0.75])
-            middle = 25 * (1 + math.sin(math.radians(67.5))) / 2  # of the law at two steps
-            assert [r["motors"][0]["reached_deg"] for r in wave["results"]] == pytest.approx([middle, -middle], abs=0.03) and "motor_note" not in wave, wave
-            both = await c.call("motion_study", motors=[{**motor, "oscillate": {"amplitude": 25, "frequency": 1}}], times=[0.25])
+            middle = 25 * (1 + math.sin(math.radians(67.5))) / 2  # of the law at the last two steps of 1/16 s; it can take shorter ones
+            up, down = (r["motors"][0]["reached_deg"] for r in wave["results"])
+            assert middle - 0.03 < up < 25.01 and middle - 0.03 < -down < 25.01 and "motor_note" not in wave, wave
+            both = await c.call("motion_study", motors=[{**motor, "oscillate": {"amplitude": 25, "frequency": 1}}], duration=0.25)
             assert both["results"][0]["motors"][0]["reached_deg"] == pytest.approx(middle, abs=0.03), both
             await c.call("insert_component", path="rail.sldprt", position=[0, 100, 0], fix=True)
             await c.call("insert_component", path="slider.sldprt", position=[-20, 110, 5])

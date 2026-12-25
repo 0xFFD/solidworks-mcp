@@ -35,7 +35,7 @@ CONSTANTS = {
     "swComponentRigidSolving": 0, "swComponentFlexibleSolving": 1, "swRefPlaneReferenceConstraint_Distance": 8,
     "swSelEDGES": 1, "swSelFACES": 2, "swSelVERTICES": 3, "swSelDATUMPLANES": 4, "swSelDATUMAXES": 5, "swSelDATUMPOINTS": 6, "swSelCOMPONENTS": 20,
     "swSelSKETCHSEGS": 10, "swSelSKETCHPOINTS": 11, "swSelEXTSKETCHSEGS": 24, "swSelEXTSKETCHPOINTS": 25,
-    "swMateAlignCLOSEST": 2, "swHingeMateEntityType_Concentric": 0, "swHingeMateEntityType_Coincident": 1, "swDistancePerRevolution": 1, "swMateWidth_Centered": 0,
+    "swMateAlignCLOSEST": 2, "swHingeMateEntityType_Concentric": 0, "swHingeMateEntityType_Coincident": 1, "swDistancePerRevolution": 1, "swRevolutionsPerUnitLength": 0, "swMateWidth_Centered": 0,
     "swSlotMateConstraintOption_Free": 0, "swSlotMateConstraintOption_Centered": 1, "swSlotMateConstraintOption_Distance": 2, "swSlotMateConstraintOption_Percent": 3,
     "swFmAEMRotationalMotor": 78, "swFmAEMLinearMotor": 77, "swMotionStudyTypePhysicalSimulation": 2,
     "swMassPropertyMomentAboutCenterOfMass": 0, "swUsePositiveInertiaTensorNotation": 770, "swDetailingNoOptionSpecified": 0,
@@ -1049,9 +1049,15 @@ def test_study_names_what_turns_too_fast_to_count(sw):
     screw.GetDefinition, rack.GetDefinition = lambda: SimpleNamespace(RevolutionType=1), lambda: SimpleNamespace(DiameterType=0)
     sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[gear("Gear1", a, b, 40, 10), gear("Gear2", b, c, 28, 8), gear("Gear3", a, far, 9, 1, suppressed=True),
                                                             mate("Lock1", "MateLock", 16, (a, 0), (b, 0)), mate("Coincident1", "MateCoincident", 0, (a, 2), (b, 2)), screw, rack])]))
-    SW._C.swRevolutionsPerUnitLength, SW._C.swPinionPitchDiameter = 0, 0
+    SW._C.swPinionPitchDiameter = 0
     links = ta._couplings(ta.SW.active())
     assert links == [("a-1", "b-1", "gear", 4), ("b-1", "Kit-1/c-1", "gear", 3.5), ("a-1", "b-1", "gear", 1), ("a-1", "b-1", "screw", 4), ("a-1", "b-1", "rack", pytest.approx(20 * math.pi))]
+
+    # one that a person gave as 2 turns per mm: SolidWorks has the 2 as the value of its dimension, which is no length
+    turns = mate("Screw2", "MateScrew", 17, (a, 2), (b, 2), value=2.0)
+    turns.GetDefinition = lambda: SimpleNamespace(RevolutionType=0, RevolutionVal=2.0)
+    sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[turns])]))
+    assert ta._couplings(ta.SW.active()) == [("a-1", "b-1", "screw", 0.5)] and [ta._mate_row(f)[0][k] for f in (screw, turns) for k in ("value", "unit")] == [4, "mm", 2, "turns per unit of length"]
 
     def path(**laws):  # turned (deg) about z and moved (mm) along it, or along x, per frame
         spin = lambda deg, z=0.0, x=0.0: (turned_about((0, 0, 1), deg), [x / 1000, 0.0, z / 1000])

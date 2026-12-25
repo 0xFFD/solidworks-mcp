@@ -1,9 +1,10 @@
-"""Properties of a SolidWorks object read and set at their place in its table of methods.
+"""Properties and methods of a SolidWorks object used at their place in its table of methods.
 
 Some objects have two interfaces, but their IDispatch answers for one of them whichever was asked for. An annotation view is
 an IFeature as well, and the number that means Name there is the annotation count of the view; the sizes in a hole callout
-answer 'Member not found' to ICalloutVariable. The interface pointers are the right ones, so their functions are called
-directly, at the places that SolidWorks' type library gives.
+answer 'Member not found' to ICalloutVariable. Asked for the parameters of an import, IDispatch even brings SolidWorks
+down. The interface pointers are the right ones, so their functions are called directly, at the places that SolidWorks'
+type library gives.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from .com import SLDWORKS_TLB, SW
 from .errors import SwError
 
 _POINTER = re.compile(r"obj at 0x([0-9A-Fa-f]+)")
-_GET, _PUT = 2, 4  # INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT
+_METHOD, _GET, _PUT = 1, 2, 4  # INVOKE_FUNC, INVOKE_PROPERTYGET, INVOKE_PROPERTYPUT
 _NO_NAMES = "SolidWorks does not give the names of annotation views in the way this server knows, so they cannot be named from here."
 
 
@@ -42,6 +43,12 @@ def _strings() -> Any:
     return ole
 
 
+def _unknown(at: int, place: int) -> int:
+    """AddRef (1) or Release (2) of the object at this address; the references that are left."""
+    function = ctypes.cast(ctypes.cast(at, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))[place]
+    return ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(function)(at)
+
+
 class Interface:
     """One interface of an object, with its properties read and set by name."""
 
@@ -55,14 +62,15 @@ class Interface:
             raise SwError(f"SolidWorks does not give {iface} in the way this server knows.")
         self._at = int(at.group(1), 16)
 
-    def _call(self, name: str, kind: int, argument: Any, value: Any) -> None:
+    def _call(self, name: str, kind: int, argument: Any, value: Any, *more: tuple[Any, Any]) -> None:
         if (offset := self._slots.get((name, kind))) is None:
             raise SwError(f"This version of SolidWorks has no {self._name}.{name}.")
         table = ctypes.cast(self._at, ctypes.POINTER(ctypes.c_void_p))[0]
         function = ctypes.cast(table + offset, ctypes.POINTER(ctypes.c_void_p))[0]
-        hr = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, argument)(function)(self._at, value)
+        types, values = zip((argument, value), *more)
+        hr = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *types)(function)(self._at, *values)
         if hr < 0:
-            raise SwError(f"SolidWorks refused to {'read' if kind == _GET else 'set'} {self._name}.{name} ({hr & 0xFFFFFFFF:#010x}).")
+            raise SwError(f"SolidWorks refused to {({_GET: 'read', _PUT: 'set'}).get(kind, 'call')} {self._name}.{name} ({hr & 0xFFFFFFFF:#010x}).")
 
     def _get(self, name: str, kind: Any) -> Any:
         got = kind()
@@ -81,6 +89,19 @@ class Interface:
             return ctypes.wstring_at(at, ole.SysStringLen(at)) if at else ""
         finally:
             ole.SysFreeString(at)
+
+    def handed_over(self, name: str) -> tuple[Any, int]:
+        """The object that a method gives through its only argument, None for none, and the number it answers with."""
+        import pythoncom
+
+        at, answer = ctypes.c_void_p(), ctypes.c_long()
+        self._call(name, _METHOD, ctypes.POINTER(ctypes.c_void_p), ctypes.byref(at), (ctypes.POINTER(ctypes.c_long), ctypes.byref(answer)))
+        if not at.value:
+            return None, answer.value
+        try:
+            return pythoncom.ObjectFromAddress(at.value, pythoncom.IID_IDispatch), answer.value  # which counts a reference of its own
+        finally:
+            _unknown(at.value, 2)
 
     def put(self, name: str, value: float | int | str) -> None:
         if isinstance(value, str):

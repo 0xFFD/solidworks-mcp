@@ -178,16 +178,14 @@ def characteristics(annotated: list[dict], more: dict[str, dict]) -> list[list[A
 
 
 def _frame(annotation: Any) -> dict[str, str]:
-    """The datum references of a DimXpert tolerance, primary first, and its zone and material condition."""
+    """The datum references of a DimXpert tolerance, primary first, and its zone and material condition. The datums are read
+    from the frame that shows it: IDimXpertTolerance counts none, also for a tolerance that has them."""
     C, out = SW.C, {}
     sign = {C.swDimXpertMCM_MMC: "(M)", C.swDimXpertMCM_LMC: "(L)"}
-    t = SW.try_cast(annotation, "IDimXpertTolerance")
-    if t is not None:
-        cells = []
-        for which in ("Primary", "Secondary", "Tertiary"):
-            datums = SW.cast_all(getattr(t, f"Get{which}Datums")(), "IDimXpertDatum")
-            signs = list(getattr(t, f"Get{which}DatumModifiers")() or ()) if datums else []
-            cells.append("-".join(d.Identifier + sign.get(m, "") for d, m in zip(datums, signs + [None] * len(datums))))
+    if SW.try_cast(annotation, "IDimXpertTolerance") is not None:
+        shown = SW.cast(SW.cast(annotation.GetDisplayEntity(), "IAnnotation").GetSpecificAnnotation(), "IGtol")
+        letters, signs = shown.GetFrameValues(1)[2:5], shown.GetFrameSymbols3(1)[3:6]  # after the tolerances, and the symbols of these
+        cells = [d + "".join(f"({m[0]})" for m in ("MMC", "LMC") if m in s) if d else "" for d, s in zip(letters, signs)]
         out["datums"] = " | ".join(filter(None, cells))
         for kind in ("Position", "SurfaceProfile", "LineProfile"):
             if (c := SW.try_cast(annotation, f"IDimXpertComposite{kind}Tolerance")) is not None:

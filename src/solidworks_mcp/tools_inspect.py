@@ -280,7 +280,7 @@ def set_dimensions(
         from .tools_drawing import _set_tolerances, _tolerance_spec
 
         try:
-            _set_tolerances([(n, dims[n], _tolerance_spec(n, spec)) for n, spec in tolerances.items()], undo)
+            _set_tolerances(doc, [(n, dims[n], _tolerance_spec(n, spec)) for n, spec in tolerances.items()], undo)
         except SwError as e:
             for back in reversed(undo):
                 back()
@@ -1248,7 +1248,7 @@ def tolerance_stack(
     result: Annotated[dict[str, Any] | None, Field(description=(
         "Take the result from the active part or assembly instead of adding up a chain: {between: [ref, ref], value: 'distance' (default) | "
         "'center_distance' | 'angle' | 'dx' | 'dy' | 'dz'}. Each contributor's dimension (a part's as 'D1@Sketch1@Bracket-1' in an assembly; no "
-        "direction, angle or sensitivity) is moved to its limits, the model rebuilt and the gap measured, two rebuilds a dimension and four "
+        "direction, angle or sensitivity) is moved to its limits, the model rebuilt and the gap measured, two rebuilds a dimension, one a limit mate and four "
         "more; then everything is put back. between takes flat and round faces, straight edges, corners (vertex@x,y,z), planes, axes and points. "
         "For an 'angle' the other contributors are in degrees (unit: 'deg') or have a sensitivity (deg per mm)."))] = None,
 ) -> dict:

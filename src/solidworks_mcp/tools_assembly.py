@@ -110,6 +110,8 @@ def _mate_row(f: Any) -> tuple[dict, set[str]]:
             d = SW.cast(shown.GetDimension2(0), "IDimension")
             unit, conv = ("deg", to_deg) if d.GetType() == C.swDimensionParamTypeDoubleAngular else ("mm", to_mm)
             row["value"], row["unit"], row["dimension"] = round(conv(d.SystemValue), 4), unit, "@".join(d.FullName.split("@")[:2])
+            if mate.Type == C.swMateSCREW and SW.cast(f.GetDefinition(), "IScrewMateFeatureData").RevolutionType == C.swRevolutionsPerUnitLength:
+                row["value"], row["unit"] = round(d.SystemValue, 6), "turns per unit of length"  # not the lead, which add_mate gives
             if "Limit" in f.GetTypeName2():
                 row["type"] = f"limit_{row['type']}"
                 row["minimum"], row["maximum"] = (round(conv(d.SystemValue + v), 4) for v in (mate.MinimumVariation, mate.MaximumVariation))
@@ -1520,7 +1522,7 @@ def motion_study(
     calculates it and reports how far every component has moved and turned at the given times, to check travel,
     ratios and clearances. turned_deg counts whole turns: 450 is a turn and a quarter about axis. The study stays in the
     assembly for playback and video; one that fails is taken out again. For a motor with a move, oscillate, table or formula each
-    time also gives its law and what the solved pose reached, which lags it by about 1/32 s. For exact positions, ratios and
+    time also gives its law and what the solved pose reached, which lags it by up to 1/32 s. For exact positions, ratios and
     clearances without a time (and with limit mates on) use motion_range."""
     doc = SW.active("assembly")
     C = SW.C
@@ -1768,7 +1770,7 @@ def _follow_laws(laws: dict[int, motor_laws.Law], driven: dict[int, str], start:
         info.append(about)
     out: dict[str, Any] = {"motor_laws": info}
     if late:
-        out["law_note"] = ("Basic Motion moves in steps of 1/16 s and gives the mean of two of them, so a pose lags the law by about 1/32 s. The same motion over a longer "
+        out["law_note"] = ("Basic Motion moves in steps of up to 1/16 s and gives the mean of two of them, so a pose lags the law, by up to 1/32 s. The same motion over a longer "
                            "duration comes closer to it; motion_range gives exact positions.")
     if held:
         out["motor_note"] = "; ".join(held) + "."

@@ -626,7 +626,8 @@ def _marked_dimensions(model: Any, configurations: Iterable[str]) -> dict[str, _
     for f in g.iter_features(model):
         shown_in, owner = list(configurations), f
         while owner is not None and shown_in:
-            suppressed = dict(zip(named, owner.IsSuppressed2(SW.C.swSpecifyConfiguration, _name_array(named)) or [])) if named else {}
+            # one at a time: for several SolidWorks answers in the order of the document, not in the order asked
+            suppressed = {c: any(owner.IsSuppressed2(SW.C.swSpecifyConfiguration, _name_array([c])) or []) for c in named}
             here = bool(owner.IsSuppressed())
             shown_in = [c for c in shown_in if not suppressed.get(c, here)]
             owner = SW.cast(owner.GetOwnerFeature(), "IFeature")

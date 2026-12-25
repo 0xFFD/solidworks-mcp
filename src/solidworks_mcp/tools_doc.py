@@ -654,6 +654,9 @@ def import_file(
             if set(kinds) == {"freeform"}:
                 out["hint"] = ("Every face came in as a free-form one. Holes are then not listed as cylinders, recognised, mated or removed as a whole: "
                                "ask for a STEP or Parasolid file of this part if you need that.")
+            elif n := kinds.get("revolved"):  # those stay as they are, but ACIS knows a cylinder and a cone in them
+                out["hint"] = (f"{n} faces came in as surfaces of revolution. The holes among them are not listed as cylinders, recognised, mated or removed as a whole. "
+                               f"To get real cylinders and cones: export(path='{p.stem}.sat'), close this import, and import_file the .sat file.")
         if out["surface_bodies"] and not out["solid_bodies"] and not options:
             out["hint"] = (f"It came in as {out['surface_bodies']} open surface bodies and no solid. knit_surfaces(form_solid=true) joins them where their edges meet, fill_surface closes "
                            "a face that is missing; run check_geometry afterwards.")
@@ -674,7 +677,7 @@ def import_file(
 def _face_kinds(doc: Any) -> dict[str, int]:
     """How many plane, cylindrical, ... and free-form faces a part has."""
     C = SW.C
-    kinds = {C.PLANE_TYPE: "plane", C.CYLINDER_TYPE: "cylinder", C.CONE_TYPE: "cone", C.SPHERE_TYPE: "sphere", C.TORUS_TYPE: "torus"}
+    kinds = {C.PLANE_TYPE: "plane", C.CYLINDER_TYPE: "cylinder", C.CONE_TYPE: "cone", C.SPHERE_TYPE: "sphere", C.TORUS_TYPE: "torus", C.SREV_TYPE: "revolved"}
     return dict(Counter(kinds.get(SW.cast(f.GetSurface(), "ISurface").Identity(), "freeform") for f in g.faces(doc)))
 
 

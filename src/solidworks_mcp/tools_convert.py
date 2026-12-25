@@ -377,6 +377,17 @@ def _made_by(f: Face) -> str | None:
     return feat.Name if feat is not None and (kind := feat.GetTypeName2()) in _DEFINITIONS and kind not in ("MoveFace", "BaseBody") else None
 
 
+def _dimensions(f: Any) -> list[dict]:
+    """The dimensions of a feature that change it. A cut that goes through, or to the next face, still lists a depth, and nothing
+    follows that."""
+    dims = [d for d in _dims_of(f) if not d.get("driven")]
+    if _DEFINITIONS.get(f.GetTypeName2()) != "IExtrudeFeatureData2":
+        return dims
+    if SW.cast(f.GetDefinition(), "IExtrudeFeatureData2").GetEndCondition(True) == SW.C.swEndCondBlind:
+        return dims
+    return [d for d in dims if d["name"].rsplit("@", 1)[0] != f"D1@{f.Name}"]
+
+
 @tool(WRITES)
 def convert_to_features(
     faces: Annotated[list[str], Field(min_length=1, description="One face of each thing to convert ('face@x,y,z'), e.g. from `faces` in recognize_features. There is no way to say 'all'.")],
@@ -468,7 +479,7 @@ def convert_to_features(
                 break
             continue
         made = [f for m in answers for f in m.get("features") or [m["feature"]]]
-        dims = [d for f in made for d in _dims_of(g.feature_by_name(doc, f)) if not d.get("driven")]
+        dims = [d for f in made for d in _dimensions(g.feature_by_name(doc, f))]
         row = {"was": j.what, "count": j.count, "features": made, "dimensions": {d["name"].rsplit("@", 1)[0]: tr._rounded(float(d["value"])) for d in dims}}
         if told := [t for t in (j.note, *(m.get("told") for m in answers)) if t]:
             row["note"] = " ".join(told)

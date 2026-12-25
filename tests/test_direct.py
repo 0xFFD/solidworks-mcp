@@ -313,7 +313,7 @@ def imported(monkeypatch):
     deleted. `behind` are the places (m) where the rays from the far end of a through hole meet the part again."""
 
     def install(b, volumes=(), native=(), stuck=(), behind=()):
-        log, left, undone, doc = [], list(volumes), [], Tree("Imported1", stuck=stuck)
+        log, left, undone, doc, ends = [], list(volumes), [], Tree("Imported1", stuck=stuck), {}
         for i, f in enumerate(b.faces):
             owner = SimpleNamespace(Name="Hole1", GetTypeName2=lambda: "HoleWzd") if i in native else None
             f.obj = SimpleNamespace(i=i, GetFeature=lambda owner=owner: owner)
@@ -332,6 +332,7 @@ def imported(monkeypatch):
                     if name != "delete_faces":
                         state["volume"] = left.pop(0) if left else 1000.0
                     doc.names.append(f"{name.capitalize()}{len(log)}")
+                    ends[doc.names[-1]] = "swEndCondBlind" if "depth" in more else more.get("end")
                 return {"feature": f"{name.capitalize()}{len(log)}", **answer}
             return call
 
@@ -354,8 +355,9 @@ def imported(monkeypatch):
         monkeypatch.setattr(tc.g, "face_info", lambda obj, i: {"point": [float(obj.i), 0.0, 0.0]})
         monkeypatch.setattr(tc.g, "resolve", lambda doc, ref: geometry.Ref(b.faces[int(ref[5:].split(",")[0])].obj, "face", ref) if ref.startswith("face@")
                             else geometry.Ref(SimpleNamespace(GetClosestPointOn=lambda *p: p), "edge", ref))
-        monkeypatch.setattr(tc.g, "feature_by_name", lambda doc, name: name)
-        monkeypatch.setattr(tc, "_dims_of", lambda f: [{"name": f"D1@{f}@Part1.Part", "value": 6.6}])
+        monkeypatch.setattr(tc.g, "feature_by_name", lambda doc, name: SimpleNamespace(
+            Name=name, GetTypeName2=lambda: "ICE" if name.startswith("Extrude") else "HoleWzd", GetDefinition=lambda: SimpleNamespace(GetEndCondition=lambda forward: ends[name])))
+        monkeypatch.setattr(tc, "_dims_of", lambda f: [{"name": f"D1@{f.Name}@Part1.Part", "value": 6.6}])  # whatever the end is
         monkeypatch.setattr(tc, "_volume", lambda doc: state["volume"])
         monkeypatch.setattr(tc, "_or_nothing", or_nothing)
         monkeypatch.setattr(tc, "_surface_of", lambda f: f.i)
@@ -592,6 +594,7 @@ def test_a_pocket_is_sketched_before_its_faces_go(imported):
     # the undone cut took its sketch along: it is drawn again on the edges that are back, before the faces go once more
     assert [c[0] for c in sw.log[5:]] == ["start_sketch", "modify_sketch", "finish_sketch", "delete_faces", "extrude"] * 2 and len(sw.tree.names) == 5
     assert ["only its depth has" in r["note"] and "move_faces" in r["note"] for r in out["converted"]] == [True, False] and "no dimensions of its own" in out["converted"][1]["note"]
+    assert [list(r["dimensions"]) for r in out["converted"]] == [["D1@Extrude5"], []]  # what goes through has a depth in SolidWorks too, which changes nothing
     assert [r["was"] for r in out["converted"]] == ["pocket 40 x 20 R3, 8 deep", "pocket 24 x 14, through"] and out["not_converted"] == {"pockets": 2}  # nothing changes in this block
     with pytest.raises(SwError, match="belongs to no pocket"):
         tc.convert_to_features([f"face@{b.top},0,0"], "pockets")
@@ -877,10 +880,93 @@ def test_more_inside_edges_than_rays(check, monkeypatch):
     ((root,), dark) = dfm._roots(skin, body.read(), 5.0, 1)  # one point is the middle
     assert dark == 0 and root.at == pytest.approx([0, 0.0004, 0]) and root.way == pytest.approx([0, -1, 0])
     assert [round(1000 * r.at[2], 2) for r in dfm._roots(skin, body.read(), 5.0, 3)[0]] == [-29.95, 0, 29.95]
-    few = dfm._Rays(left=39)
-    monkeypatch.setattr(dfm, "_Rays", lambda: few)
+    # the bottom is 0.4 thick and nothing else is near: an edge that was left out is missed only by a limit above that
+    assert dfm._roots(skin, body.read(), 5.0, 0, 0.3) == ([], 0) and dfm._roots(skin, body.read(), 5.0, 9, 0.3, 0.3) == ([], 0)
+    monkeypatch.setattr(dfm, "_spread", lambda spots, most: (spots[:19], 0))
+    monkeypatch.setattr(dfm, "_Rays", lambda left=20, R=dfm._Rays: R(left=left))
     out = check(body, "printed", limits={"wall": 1.0})
-    assert out["incomplete"] == ["wall"] and any("walls behind 1 points of holes and inside edges" in text for text in out["not_checked"])
+    assert out["incomplete"] == ["wall"]
+    assert out["not_checked"][0] == "Part: walls behind 1 points of holes and inside edges, because the check stops at 20000 rays"  # one body: nothing to check one by one
+
+
+def scored(left, above, below, off=0.0):
+    """A plate 5 thick with a V groove from below, 2 deep, and one from above, `off` mm beside it, that leave so much between their points."""
+    a, b = 2 * math.tan(math.radians(below / 2)), (3 - left) * math.tan(math.radians(above / 2))
+    return Prism((0, 2), (a, 0), (30, 0), (30, 5), (off + b, 5), (off, 2 + left), (off - b, 5), (-30, 5), (-30, 0), (-a, 0))
+
+
+def test_what_is_left_between_two_inside_edges(check):
+    for above, below, off in ((90, 90, 0), (60, 60, 0), (60, 45, 0), (30, 30, 0), (90, 60, 0), (90, 89, 0), (90, 90, 0.1)):
+        for process in ("printed", "machined"):
+            (thin,) = [f for f in check(scored(0.4, above, below, off), process, limits={"wall": 1.0})["findings"] if f["rule"] == "wall"]
+            assert thin["value"] == round(math.hypot(0.4, off), 3) and thin["at"] == "edge@0,2,0" and thin["what"].endswith(f"through to edge@{off:g},2.4,0"), (above, below, off)
+    out = check(scored(1.2, 60, 60), "printed", limits={"wall": 1.0})
+    assert out["ok"] is True and out["checked"]["wall"]["tightest"]["value"] == 1.2  # it is told all the same
+    # two square openings, corner to corner: everything is square, and no face looks at another one across what is left
+    knee = Prism((0.3, 4.7), (20, 4.7), (20, 30), (0, 30), (0, 5), (-20, 5), (-20, -20), (0.3, -20))
+    assert rows(check(knee, "printed", limits={"wall": 1.0}), "wall") == [round(0.3 * math.sqrt(2), 3)]
+    # on a stair the inside edges are as near to each other, with nothing thin between them
+    stair = Prism((0, 0), (20, 0), (20, 6), (19.5, 6), (19.5, 6.5), (19, 6.5), (19, 7), (18.5, 7), (18.5, 7.5), (0, 7.5))
+    assert check(stair, "printed", limits={"wall": 1.0})["ok"] is True
+
+
+def test_edges_that_meet_in_a_corner_say_its_wall_once():
+    """The square pocket in a round bar: behind each of its corners the upright edge and both edges of the floor find the same wall."""
+    def wall(of, thick, at, out, face=None):
+        ref = dfm.Edge("line", [at, at])
+        return dfm.Wall(thick, ts.Spot(-1 - of if face is None else face, [c / 1000 for c in at], [0.0, 0.0, 1.0], 0.0), 9, [c / 1000 for c in out],
+                        dfm.Root(of, at, [0.0, 0.0, 1.0], {}, ref, "wall behind an inside edge"))
+    upright, floor = wall(0, 0.808, [6.5, 10.05, 6.5], [7.07, 10.05, 7.07]), wall(1, 0.845, [6.5, 10.0, 6.45], [7.15, 10.0, 7.0])
+    other, flank = wall(2, 0.808, [-6.5, 10.05, 6.5], [-7.07, 10.05, 7.07]), wall(3, 0.9, [6.5, 10.0, 6.4], [7.15, 10.0, 6.9], face=4)
+    said = lambda *walls: sorted((r.value, round(r.at[0])) for r in dfm._wall_readings(list(walls), 1.0))
+    assert said(floor, upright, other) == [(0.808, -7), (0.808, 7)]
+    assert said(upright, flank) == [(0.808, 7), (0.9, 7)]  # with the readings of a flat face it stands for that whole wall
+    through = wall(4, 0.9, [6.5, 9.95, 6.5], [6.5, 5.0, 6.5])  # from the same place another way: down through the floor
+    assert said(upright, through) == [(0.808, 7), (0.9, 6)]
+
+
+def test_where_two_edges_are_nearest():
+    line = lambda a, b: dfm.Edge("line", [a, b])
+    ring = lambda r, y, k=73, of=72: dfm.Edge("circle", [[r * math.cos(math.tau * n / of), y, r * math.sin(math.tau * n / of)] for n in range(k)], [0, y, 0], r)
+    near = lambda a, b: [math.dist(p, q) for p, q in dfm._nearest_places(a, b)]
+    # crossing far from their ends and from any point one would look from
+    ((p, q),) = dfm._nearest_places(line([-200, 2.4, 12], [200, 2.4, 12]), line([9.5, 2, -200], [9.5, 2, 200]))
+    assert (p, q) == (pytest.approx([9.5, 2.4, 12]), pytest.approx([9.5, 2, 12]))
+    assert near(line([0, 0, 0], [10, 0, 0]), line([13, 4, 0], [20, 4, 0])) == [pytest.approx(5)]
+    side = dfm._nearest_places(line([0, 0, 0], [10, 0, 0]), line([14, 3, 0], [4, 3, 0]))  # they run beside each other from 4 to 10
+    assert side[0][0][0] == 7 and sorted(p[0] for p, _ in side) == pytest.approx([4.12, 5.5, 7, 8.5, 9.88]) and all(math.dist(p, q) == pytest.approx(3) for p, q in side)
+    # two ring grooves, one outside and one in the bore, and a half one beside a line that its middle comes nearest to
+    assert near(ring(10, 0), ring(9.7, 0.4)) == pytest.approx([0.5] * 5)
+    assert near(ring(10, 0, 37), line([-5, 0, 10.3], [5, 0, 10.3])) == [pytest.approx(0.3, abs=1e-6)]
+    assert near(ring(10, 0, 37), line([-5, 0, -1], [5, 0, -1])) == [pytest.approx(math.sqrt(26), abs=1e-6)] * len(near(ring(10, 0, 37), line([-5, 0, -1], [5, 0, -1])))
+
+
+@pytest.mark.parametrize("at_tip", [[0.0, 0.0, 0.0], None])
+def test_two_drill_points_that_face_each_other(monkeypatch, at_tip):
+    """Drilled on one axis from both sides, 5 left: the ray from one point comes out at the other, where a cone has no normal."""
+    half = math.radians(59)
+
+    def cone(tip, way):  # way: from the point to the mouth
+        foot = tip + way * 2.5e-3 / math.tan(half)
+
+        def closest(x, y, z):
+            r, d = math.hypot(x, z), (y - tip) * way
+            q = min(max(r * math.sin(half) + d * math.cos(half), 0), 2.5e-3 / math.sin(half))
+            u = (x / r, z / r) if r > 1e-12 else (1, 0)
+            return [u[0] * q * math.sin(half), tip + way * q * math.cos(half), u[1] * q * math.sin(half)]
+
+        normal = lambda x, y, z: at_tip if (r := math.hypot(x, z)) < 1e-9 else [math.cos(half) * x / r, -way * math.sin(half), math.cos(half) * z / r]
+        surf = SimpleNamespace(IsPlane=lambda: False, IsCylinder=lambda: False, IsCone=lambda: True, ConeParams=[0, foot, 0, 0, -way, 0, 2.5e-3, half], EvaluateAtPoint=normal)
+        return SimpleNamespace(GetSurface=lambda: surf, FaceInSurfaceSense=lambda: True, GetClosestPointOn=closest,
+                               GetBox=[-2.5e-3, min(tip, foot), -2.5e-3, 2.5e-3, max(tip, foot), 2.5e-3])
+
+    monkeypatch.setattr(dfm, "SW", FakeSW(None))
+    beside = lambda p: math.hypot(p[0], p[2]) / math.tan(half)
+    monkeypatch.setattr(dfm, "_hits", lambda doc, bodies, base, ways: [  # a slanted ray goes on into the plate
+        (n, [p[0], 5e-3 + beside(p) if w[1] > 0 else -beside(p), p[2]]) for n, (p, w) in enumerate(zip(base, ways)) if abs(w[1]) == 1])
+    gaps = []
+    walls, used = dfm._at_roots(None, SimpleNamespace(Name="Part"), dfm._Skin([cone(0.0, -1), cone(5e-3, 1)]), [ts.Spot(0, [0, 0, 0], [0, 1, 0], 1e-6)], [], [], 1.0, 100, 1, gaps, ("wall",))
+    assert gaps == [] and [w.thick for w in walls] == pytest.approx([5, 5], abs=dfm._FINE) and {r.rule for r in dfm._wall_readings(walls, 1.0)} == {"wall"} and used > 2
 
 
 def test_what_no_straight_tool_gets_to(check):

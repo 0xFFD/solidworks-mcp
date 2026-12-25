@@ -321,28 +321,42 @@ def test_a_copied_project_folder(tmp_path: Path):
 
 
 def test_holes_in_an_iges_file(tmp_path: Path):
-    """A 100 x 60 x 20 plate with an M6 counterbore (6.6 and 11): it comes back with its cylinders, and the hole can be
-    taken out as a whole, which leaves 120000 mm3."""
+    """A 100 x 60 x 20 plate with an M6 counterbore (6.6 and 11). From a file of NURBS surfaces, as many programs write it, it
+    comes back with its cylinders; from one of surfaces of revolution with those, and the hint says how to get cylinders.
+    The hole can then be taken out as a whole, which leaves 120000 mm3."""
     option = lambda sw: sw.app.GetUserPreferenceToggle(sw.C.swImportNeutralAnalyticalConversion)
+    system = lambda sw, to=None: (sw.app.GetUserPreferenceIntegerValue(sw.C.swIGESSystem), to is None or sw.app.SetUserPreferenceIntegerValue(sw.C.swIGESSystem, to))[0]
 
     async def body(c: Session):
         await block(c, 100, 60, 20)
         await c.call("hole", size="M6", positions=[[50, 20, -30]], kind="counterbore")
-        await c.call("export", path="m.igs")
+        for file, kind in (("m.igs", "swIGES_STANDARD"), ("nurbs.igs", "swIGES_NURBS")):
+            raw(lambda sw, kind=kind: system(sw, getattr(sw.C, kind)))
+            await c.call("export", path=file)
         await c.call("close_document")
         was = raw(option)
-        try:
-            out = await c.call("import_file", path="m.igs")
-            assert out["faces"]["cylinder"] >= 2 and out["faces"]["plane"] == 7 and "hint" not in out, out
-            assert raw(option) == was
-            bores = (await c.call("list_faces", type="cylinder"))["faces"]
-            assert {round(f["radius"], 3) for f in bores} == {3.3, 5.5}
-            await c.call("delete_faces", faces=[f"face:{bores[0]['i']}"])
-            assert (await c.call("mass_properties"))["volume_mm3"] == pytest.approx(120000, abs=0.5)
-        finally:
-            await c.call("close_document")
 
-    run(tmp_path, body)
+        for file in ("nurbs.igs", "m.igs", "m.sat"):
+            out = await c.call("import_file", path=file)
+            try:
+                assert raw(option) == was
+                if file == "m.igs":
+                    assert out["faces"] == {"plane": 7, "revolved": 2} and "export(path='m.sat')" in out["hint"], out
+                    await c.call("export", path="m.sat")
+                    continue
+                assert out["faces"] == {"plane": 7, "cylinder": 2} and "hint" not in out, out
+                bores = (await c.call("list_faces", type="cylinder"))["faces"]
+                assert {round(f["radius"], 3) for f in bores} == {3.3, 5.5}
+                await c.call("delete_faces", faces=[f"face:{bores[0]['i']}"])
+                assert (await c.call("mass_properties"))["volume_mm3"] == pytest.approx(120000, abs=0.5)
+            finally:
+                await c.call("close_document")
+
+    asked = raw(system)
+    try:
+        run(tmp_path, body)
+    finally:
+        raw(lambda sw: system(sw, asked))
 
 
 def test_a_new_revision_behind_an_import(tmp_path: Path):
