@@ -12,6 +12,7 @@ afterwards for each member by itself (see _turned).
 from __future__ import annotations
 
 import math
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
@@ -26,6 +27,9 @@ GRAVITY = 9806.65  # mm/s2
 DIRECTIONS = ("x", "y", "z", "rx", "ry", "rz")
 _MEET = 0.5  # mm: ends and points this near to each other are one
 _SLACK = 1.0  # mm beyond a member's surface that still counts as on it
+# From 3.12 on Python's sum keeps the digits that adding floats one by one loses. A long slender member needs them: without, the reactions of a 12 m
+# tube missed its loads by more than frame_check allows.
+_sum = sum if sys.version_info >= (3, 12) else math.fsum
 
 
 def _add(a: Vec, b: Vec, f: float = 1.0) -> Vec:
@@ -33,7 +37,7 @@ def _add(a: Vec, b: Vec, f: float = 1.0) -> Vec:
 
 
 def _dot(a: Vec, b: Vec) -> float:
-    return sum(map(mul, a, b))
+    return _sum(map(mul, a, b))
 
 
 def _dot_row(row: dict[tuple, float] | None, u: dict[tuple, float]) -> float:
@@ -87,7 +91,7 @@ class Skyline:
                         for p, q in {(i, j), (j, i)}:
                             self.full[p][0].append(q)
                             self.full[p][1].append(v)
-        return [sum([v * x[j] for j, v in zip(*row)]) for row in self.full]
+        return [_sum([v * x[j] for j, v in zip(*row)]) for row in self.full]
 
     def factor(self, indefinite: bool = False, known: Factors | None = None, start: int = 0, zero: float = 1e-10) -> Factors:
         """The factors; a pivot of zero (beside its diagonal) raises Mechanism. With `indefinite` negative pivots are taken as well. `known` are those of
@@ -102,7 +106,7 @@ class Skyline:
                 other, fj = low[j], first[j]
                 k = max(f, fj)
                 if k < j:
-                    row[j - f] -= sum(map(mul, row[k - f:j - f], other[k - fj:j - fj]))
+                    row[j - f] -= _sum(map(mul, row[k - f:j - f], other[k - fj:j - fj]))
             pivot = row[-1]
             for j in range(f, i):
                 v = row[j - f]
@@ -128,7 +132,7 @@ class Factors:
         x = list(b)
         for i, (f, row) in enumerate(zip(self.first, self.low)):
             if f < i:
-                x[i] -= sum(map(mul, row[:-1], x[f:i]))
+                x[i] -= _sum(map(mul, row[:-1], x[f:i]))
         x = [v / d for v, d in zip(x, self.d)]
         _back(self.low, self.first, x, len(x) - 1)
         return x
