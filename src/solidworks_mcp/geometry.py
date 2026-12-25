@@ -151,6 +151,27 @@ def vertices(doc: Any, component: str | None = None) -> list[Any]:
 # ---------------------------------------------------------------------------------------------- descriptors
 
 
+def _inner_point(face: Any, middle: list[float], flat: bool) -> list[float]:
+    """A point of the face away from its rim, so that it names this face and no other: the one nearest the middle of its
+    box, or the middle of the largest triangle it is shaded with (on a washer the nearest one lies on the bore)."""
+    p = list(face.GetClosestPointOn(*middle))[:3]
+    rim = math.dist(p, middle) > 1e-7 if flat else False
+    if rim or any((q := e.GetClosestPointOn(*p)) is not None and math.dist(p, q[:3]) < 1e-7 for e in SW.cast_all(face.GetEdges(), "IEdge")):
+        t = list(face.GetTessTriangles(True) or ())
+        corners = [[t[i:i + 3], t[i + 3:i + 6], t[i + 6:i + 9]] for i in range(0, len(t) - 8, 9)]
+        if corners:
+            a, b, c = max(corners, key=lambda k: abs(_cross_size(k)))
+            inner = face.GetClosestPointOn(*[(x + y + z) / 3 for x, y, z in zip(a, b, c)])
+            if inner is not None:
+                return list(inner)[:3]
+    return p
+
+
+def _cross_size(corners: list[list[float]]) -> float:
+    (ax, ay, az), (bx, by, bz) = ([p - q for p, q in zip(corners[k], corners[0])] for k in (1, 2))
+    return math.hypot(ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+
+
 def face_info(face: Any, index: int, xf: Placement | None = None) -> dict:
     """Describe a face; with `xf` (an assembly component) coordinates are in assembly space."""
     P = (lambda v: _pt(xf.point(v))) if xf else _pt  # noqa: E731
@@ -187,9 +208,7 @@ def face_info(face: Any, index: int, xf: Placement | None = None) -> dict:
     box = face.GetBox
     if callable(box):
         box = box()
-    c = [(box[i] + box[i + 3]) / 2 for i in range(3)]
-    on = face.GetClosestPointOn(*c)
-    info["point"] = P(on)
+    info["point"] = P(_inner_point(face, [(box[i] + box[i + 3]) / 2 for i in range(3)], surf.IsPlane()))
     feat = face.GetFeature()
     if feat is not None:
         info["feature"] = SW.cast(feat, "IFeature").Name
@@ -329,6 +348,26 @@ def _nearest(items: list[Any], p: tuple[float, float, float]) -> tuple[int, floa
     return best, best_d
 
 
+def _round_surface(face: Any) -> list[float] | None:
+    """The measures of a round face (cylinder, cone, sphere, torus), None for others."""
+    s = SW.cast(face.GetSurface(), "ISurface")
+    for n, shape in enumerate(("Cylinder", "Cone", "Sphere", "Torus")):
+        if getattr(s, f"Is{shape}")():
+            return [n, *getattr(s, f"{shape}Params")]
+    return None
+
+
+def _tied(items: list[Any], p: tuple[float, float, float], best: int, d: float, kind: str) -> list[int]:
+    """Which faces or edges a point belongs to: more than one when it lies on their boundary. The parts of one round
+    surface count as one (a bore from a STEP file comes in halves)."""
+    near = [i for i, it in enumerate(items) if i == best or ((q := it.GetClosestPointOn(*p)) is not None and math.dist(p, list(q)[:3]) - d < 1e-6)]
+    if len(near) > 1 and kind == "face":
+        first = _round_surface(items[best])
+        near = [i for i in near if i == best or first is None or (other := _round_surface(items[i])) is None or len(other) != len(first)
+                or any(abs(a - b) > 1e-7 for a, b in zip(first, other))]
+    return near
+
+
 def component_of(ref: str) -> str | None:
     """Component name in a 'face:Comp-1/3' or 'face@Comp-1/x,y,z' reference, else None."""
     m = _IDX_RE.match(ref.strip()) or _AT_RE.match(ref.strip())
@@ -355,6 +394,10 @@ def resolve(doc: Any, ref: str) -> Ref:
         if d > 0.0005:
             exact = "the ends in list_edges give" if kind == "vertex" else f"list_{kind}s gives"
             raise SwError(f"{ref}: the nearest {kind} is {to_mm(d):.3f} mm away from that point; {exact} exact positions.")
+        if kind != "vertex" and len(tied := _tied(items, p, i, d, kind)) > 1:
+            at = f"{kind}:{comp}/" if comp else f"{kind}:"
+            raise SwError(f"{ref}: the point lies where {len(tied)} {kind}s meet ({', '.join(f'{at}{n}' for n in tied)}). Give a point inside "
+                          f"the {kind} you mean, or its index from list_{kind}s.")
         return Ref(items[i], kind, ref)
     if m := re.match(r"(face|edge|vertex)@", ref, re.I):
         kind = m.group(1).lower()

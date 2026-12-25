@@ -65,6 +65,8 @@ def entry_for(fmt: str, spec: Launch) -> dict:
         return {"type": "stdio", "command": spec.command, "args": spec.args}
     if fmt == "opencode":
         return {"type": "local", "command": spec.argv, "enabled": True}
+    if fmt == "codex":
+        return {"command": spec.command, "args": spec.args, "startup_timeout_sec": 60, "tool_timeout_sec": 600}
     if fmt == "gemini":
         return {"command": spec.command, "args": spec.args, "timeout": 600000}
     return {"command": spec.command, "args": spec.args}
@@ -74,20 +76,29 @@ def _section_key(fmt: str) -> str:
     return {"vscode": "servers", "opencode": "mcp"}.get(fmt, "mcpServers")
 
 
-def _codex_table(spec: Launch):
+def _codex_table(entry: dict):
     tbl = tomlkit.table()
-    tbl.add("command", spec.command)
-    tbl.add("args", spec.args)
-    tbl.add("startup_timeout_sec", 60)
-    tbl.add("tool_timeout_sec", 600)
+    for k, v in entry.items():
+        tbl.add(k, v)
     tbl.add(tomlkit.nl())
     return tbl
+
+
+def _own_settings(entry: object, ours: dict) -> dict:
+    """What the user added to the server's entry (environment, tool approvals, timeouts); installing again keeps it."""
+    if not isinstance(entry, dict):
+        return {}
+    return {k: v for k, v in entry.items() if k not in ("type", "command", "args", "enabled", "url") and v not in ({}, ours.get(k))}
+
+
+def _written(own: dict) -> str:
+    return f"written (kept your {', '.join(own)})" if own else "written"
 
 
 def snippet(t: Target, spec: Launch) -> str:
     if t.fmt == "codex":
         doc = tomlkit.document()
-        doc.add("mcp_servers", {NAME: _codex_table(spec)})
+        doc.add("mcp_servers", {NAME: _codex_table(entry_for(t.fmt, spec))})
         return tomlkit.dumps(doc)
     return json.dumps({_section_key(t.fmt): {NAME: entry_for(t.fmt, spec)}}, indent=2)
 
@@ -124,10 +135,14 @@ def _load_json(path: Path) -> dict:
 
 
 def apply(t: Target, spec: Launch, remove: bool = False) -> str:
+    entry, own = entry_for(t.fmt, spec), {}
     if t.fmt == "claude-code":
         cli = shutil.which("claude")
-        if remove and NAME not in (_load_json(t.path).get("mcpServers") or {}):
+        there = (_load_json(t.path).get("mcpServers") or {}).get(NAME)
+        if remove and there is None:
             return "not present"
+        own = _own_settings(there, entry)
+        env = [x for k, v in (own.get("env") or {}).items() for x in ("--env", f"{k}={v}")]
         if cli:
             _backup(t.path)
             kw = {"capture_output": True, "text": True, "encoding": "utf-8", "errors": "replace", "timeout": 60}
@@ -135,7 +150,7 @@ def apply(t: Target, spec: Launch, remove: bool = False) -> str:
             if remove and gone.returncode == 0:
                 return "removed (claude mcp remove)"
             if not remove:
-                r = subprocess.run([cli, "mcp", "add", "--scope", "user", NAME, "--", *spec.argv], **kw)
+                r = subprocess.run([cli, "mcp", "add", "--scope", "user", NAME, *env, "--", *spec.argv], **kw)
                 if r.returncode == 0:
                     return "added (claude mcp add --scope user)"
         # Fall back to editing ~/.claude.json directly.
@@ -145,6 +160,9 @@ def apply(t: Target, spec: Launch, remove: bool = False) -> str:
         except tomlkit.exceptions.ParseError as e:
             raise ValueError(f"{t.path} is not valid TOML ({e}); add the snippet by hand") from None
         servers = doc.get("mcp_servers")
+        before = servers.unwrap() if servers is not None else {}
+        own = _own_settings(before.get(NAME), entry)
+        others = {k: v for k, v in before.items() if k != NAME}
         if remove:
             if servers is None or NAME not in servers:
                 return "not present"
@@ -153,10 +171,16 @@ def apply(t: Target, spec: Launch, remove: bool = False) -> str:
             if servers is None:
                 servers = tomlkit.table(is_super_table=True)
                 doc.add("mcp_servers", servers)
-            servers[NAME] = _codex_table(spec)
+            if NAME in servers:  # replacing an entry that is split over the file takes the tables after it along
+                del servers[NAME]
+            servers[NAME] = _codex_table({**entry, **own})
+        text = tomlkit.dumps(doc)
+        kept = tomlkit.parse(text).get("mcp_servers")
+        if {k: v for k, v in (kept.unwrap() if kept is not None else {}).items() if k != NAME} != others:
+            raise ValueError(f"{t.path} is laid out in a way that would lose another server's entry; add the snippet by hand")
         _backup(t.path)
-        _atomic_write(t.path, tomlkit.dumps(doc))
-        return "removed" if remove else "written"
+        _atomic_write(t.path, text)
+        return "removed" if remove else _written(own)
 
     data = _load_json(t.path)
     key = _section_key(t.fmt)
@@ -165,17 +189,18 @@ def apply(t: Target, spec: Launch, remove: bool = False) -> str:
     section = data[key]
     if not isinstance(section, dict):
         raise ValueError(f"'{key}' in {t.path} is not a JSON object; add the snippet by hand")
+    own = own or _own_settings(section.get(NAME), entry)
     if remove:
         if NAME not in section:
             return "not present"
         del section[NAME]
     else:
-        section[NAME] = entry_for(t.fmt, spec)
+        section[NAME] = {**entry, **own}
     if t.fmt == "opencode":
         data.setdefault("$schema", "https://opencode.ai/config.json")
     _backup(t.path)
     _atomic_write(t.path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    return "removed" if remove else "written"
+    return "removed" if remove else _written(own)
 
 
 def run_install(clients: list[str] | None, server_args: list[str], dry_run: bool, remove: bool, force: bool) -> int:

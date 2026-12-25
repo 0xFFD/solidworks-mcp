@@ -19,7 +19,7 @@ from mcp.server.mcpserver import Image
 from mcp_types import ToolAnnotations
 
 from .audit import AuditLog
-from .com import SW, Waiting, low_memory, on_com
+from .com import BUSY, SW, Waiting, is_busy, low_memory, on_com
 from .com import configure as configure_com
 from .config import Settings
 from .errors import SwError
@@ -141,20 +141,18 @@ def _active_title() -> str | None:
         return None
 
 
-# what COM reports when SolidWorks refuses a call because it is busy, when it is gone, and when it failed inside the call
-_BUSY = {0x80010001, 0x8001010A}  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
+# what COM reports when SolidWorks is gone, and when it failed inside the call
 _GONE = {0x800706BA, 0x800706BE, 0x80010007, 0x80010012, 0x80010108}  # server unavailable, call failed, server died (twice), disconnected
 _FAULT = 0x80010105  # RPC_E_SERVERFAULT; a fault inside SolidWorks can also come back as one of the above
 
 
-def _com_message(e: Exception) -> str:
+def _com_message(e: Exception, running: bool) -> str:
+    if is_busy(e):
+        return BUSY
     try:
         hr, msg, exc, _ = e.args
         code = hr & 0xFFFFFFFF
-        if code in _BUSY:
-            return ("SolidWorks is busy and refused the call: a command or dialog is open in its window, or it is still "
-                    "working. Finish or close that, then call again.")
-        if (code in _GONE or code == _FAULT) and on_com(SW.alive):
+        if (code in _GONE or code == _FAULT) and running:
             return ("SolidWorks failed inside this call but is still running. The operation may be partly done: check the model "
                     "(list_features, screenshot), undo what should not be there, and do not repeat the same call.")
         if code in _GONE:
@@ -167,13 +165,15 @@ def _com_message(e: Exception) -> str:
         return f"SolidWorks COM error: {e}"
 
 
-def _explain(name: str, e: BaseException) -> str:
+def _explain(name: str, e: BaseException, running: bool | None = None) -> str:
+    """What to tell the agent about an error; `running` says whether the SolidWorks session it came from still answers.
+    A tool that explains an error of its own (on the COM thread) leaves it out."""
     import pywintypes
 
     if isinstance(e, SwError):
         return str(e)
     if isinstance(e, pywintypes.com_error):
-        return _com_message(e)
+        return _com_message(e, SW.session() is not None if running is None else running)
     return f"Internal error in {name}: {type(e).__name__}: {e}"
 
 
@@ -216,10 +216,11 @@ def tool(annotations: ToolAnnotations, changes: Callable[[dict[str, Any]], bool]
         def wrapper(*args, **kwargs):
             a = app()
             call_args = dict(sig.bind_partial(*args, **kwargs).arguments)
-            seen: dict[str, str | None] = {}  # the active document when the call began, and when it ended
+            seen: dict[str, Any] = {}  # the active document when the call began and when it ended, and whether SolidWorks outlived an error
 
             def record(ok: bool, **what: Any) -> None:
-                a.audit.record(fn.__name__, call_args, ok, document=seen.get("document"), document_after=seen.get("after"), **what)
+                before = seen.get("document")
+                a.audit.record(fn.__name__, call_args, ok, document=before, document_after=seen.get("after", before), **what)
 
             def refuse(err: str) -> SwError:
                 record(False, error=err)
@@ -227,9 +228,14 @@ def tool(annotations: ToolAnnotations, changes: Callable[[dict[str, Any]], bool]
 
             def job() -> Any:
                 with SW.batch():
+                    session = SW.session()
                     seen["document"] = _active_title()
                     try:
                         return fn(*args, **kwargs)
+                    except Exception:  # looked at here, before a call that waits can start SolidWorks again
+                        now = SW.session()
+                        seen["running"] = now is not None and session in (None, now)
+                        raise
                     finally:
                         seen["after"] = _active_title()
 
@@ -241,7 +247,7 @@ def tool(annotations: ToolAnnotations, changes: Callable[[dict[str, Any]], bool]
                     if e is None:
                         record(True, result=_auditable(done.result()), note=note)
                     else:
-                        record(False, error=_explain(fn.__name__, e), note=note)
+                        record(False, error=_explain(fn.__name__, e, seen.get("running", False)), note=note)
                 except OSError:
                     pass
 
@@ -260,7 +266,7 @@ def tool(annotations: ToolAnnotations, changes: Callable[[dict[str, Any]], bool]
                     e.running.add_done_callback(late)
                 raise
             except Exception as e:  # noqa: BLE001 - report and audit unexpected failures instead of an empty error
-                msg = _explain(fn.__name__, e)
+                msg = _explain(fn.__name__, e, seen.get("running", False))
                 low = low_memory()
                 if low:
                     msg = f"{msg} {low}"

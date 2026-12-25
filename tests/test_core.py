@@ -1,7 +1,9 @@
 """The runtime under the tools: audit log, path policy, read-only mode, dialogs, command line and client setup."""
 
 import asyncio
+import contextlib
 import json
+import math
 import subprocess
 import sys
 import threading
@@ -9,6 +11,7 @@ import types
 from pathlib import Path
 
 import pytest
+import tomlkit
 
 from solidworks_mcp import audit, cli, com, config, geometry, install, registry
 from solidworks_mcp.config import Settings
@@ -227,6 +230,37 @@ def test_refused_arguments_and_unknown_tools_are_recorded(tmp_path: Path, monkey
     assert [(r["tool"], r["args"], r["ok"]) for r in records] == [("extrude", {"depth": "deep"}, False), ("no_such_tool", {"x": 1}, False)]
 
 
+def test_unknown_parameters_are_refused_not_dropped(tmp_path: Path, monkeypatch):
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from solidworks_mcp import server as srv
+
+    monkeypatch.setattr(registry, "APP", None)
+    registry.configure(Settings(workspace=tmp_path))
+    sent = {"save_changes": True}
+    with pytest.raises(ToolError, match=r"no parameter save_changes \(did you mean save\?\), so nothing was done"):
+        asyncio.run(srv.mcp.call_tool("close_document", sent))
+    record = json.loads((tmp_path / "audit" / "audit.jsonl").read_text(encoding="utf-8"))
+    assert (record["tool"], record["args"], record["ok"]) == ("close_document", sent, False)
+
+
+def test_the_live_tests_use_parameters_that_exist():
+    import ast
+    import inspect
+
+    from solidworks_mcp import server as srv
+
+    params = {fn.__name__: set(inspect.signature(fn).parameters) for fn, _ in srv.TOOLS}
+    wrong, seen = [], 0
+    for path in sorted(Path(__file__).parent.glob("test_integration*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in ("call", "fails") and node.args \
+                    and isinstance(node.args[0], ast.Constant) and node.args[0].value in params:
+                seen += 1
+                wrong += [f"{path.name}:{node.lineno} {node.args[0].value}({k.arg})" for k in node.keywords if k.arg and k.arg not in params[node.args[0].value]]
+    assert seen > 500 and not wrong
+
+
 # ------------------------------------------------------------------------------------------ dialogs
 
 
@@ -259,6 +293,31 @@ def test_a_call_behind_a_dialog_is_given_up_and_a_waiting_one_withdrawn(monkeypa
     assert thread.run(lambda: 5) == 5 and not ran
 
 
+def test_the_record_of_a_call_left_at_a_dialog_names_its_document(server, monkeypatch):
+    monkeypatch.setattr(com, "LOOK_EVERY", 0.02)
+    dialog = Dialog(hwnd=7, pid=1, title="SOLIDWORKS", text="Continue?", buttons=("OK",))
+    monkeypatch.setattr(com, "Watch", lambda patience: types.SimpleNamespace(look=lambda: dialog))
+    monkeypatch.setattr(registry, "on_com", com._ComThread().run)
+    answered = threading.Event()
+
+    @registry.tool(WRITES)
+    def rebuild():
+        answered.wait(10)
+        return "done"
+
+    server.start()
+    with pytest.raises(com.Waiting, match="Continue"):
+        server.tool("rebuild")()
+    first = server.log()[0]
+    assert first["ok"] is False and first["document"] == "Part1" and first.get("document_after", "Part1") == "Part1"
+    answered.set()
+    for _ in range(200):
+        if len(server.log()) == 2:
+            break
+        threading.Event().wait(0.02)
+    assert (server.log()[1]["ok"], server.log()[1]["note"]) == (True, "finished after its dialog was answered")
+
+
 # ------------------------------------------------------------------------------------------ references
 
 
@@ -279,6 +338,44 @@ def test_component_names_are_not_guessed(monkeypatch):
     assert find("Nut-1") == "Sub-1/Nut-1" and find("Sub-2/Bolt-1") == "Sub-2/Bolt-1"
     with pytest.raises(SwError, match="several sub-assemblies: Sub-1/Bolt-1, Sub-2/Bolt-1"):
         find("Bolt-1")
+
+
+def _plate(z: float):
+    """A 50 x 40 mm face at height z, as SolidWorks answers for it (metres)."""
+    surface = types.SimpleNamespace(IsCylinder=lambda: False, IsCone=lambda: False, IsSphere=lambda: False, IsTorus=lambda: False)
+    return types.SimpleNamespace(GetClosestPointOn=lambda x, y, _: (min(max(x, 0), 0.05), min(max(y, 0), 0.04), z), GetSurface=lambda: surface)
+
+
+def _half_bore(side: int):
+    surface = types.SimpleNamespace(IsCylinder=lambda: True, CylinderParams=[0, 0, 0, 0, 0, 1, 0.005])
+    return types.SimpleNamespace(GetClosestPointOn=lambda x, y, z: (side * abs(x), y, z), GetSurface=lambda: surface)
+
+
+def test_the_point_given_for_a_face_lies_inside_it(monkeypatch):
+    monkeypatch.setattr(geometry.SW, "cast_all", lambda objs, iface: list(objs))
+    bore = types.SimpleNamespace(GetClosestPointOn=lambda x, y, z: (0.01, 0.0, 0.01))
+    outside = types.SimpleNamespace(GetClosestPointOn=lambda x, y, z: (0.03, y, 0.01))
+    # a washer 60 x 60 with a 20 mm bore: the nearest point to its middle is on the bore
+    triangles = [0.01, 0, 0.01, 0.03, -0.03, 0.01, 0.03, 0.03, 0.01, 0.01, 0, 0.01, 0.03, 0.03, 0.01, 0.007, 0.007, 0.01]
+    washer = types.SimpleNamespace(GetClosestPointOn=lambda x, y, z: (x, y, 0.01) if math.hypot(x, y) >= 0.01 else (0.01, 0.0, 0.01),
+                                   GetEdges=lambda: [bore, outside], GetTessTriangles=lambda metres: triangles)
+    assert geometry._inner_point(washer, [0, 0, 0.01], True) == pytest.approx([0.07 / 3, 0, 0.01])
+    assert geometry._inner_point(washer, [0.02, 0, 0.01], True) == [0.02, 0, 0.01]
+
+
+def test_a_point_on_a_boundary_is_not_a_guess(monkeypatch):
+    side = _plate(0)
+    side.GetClosestPointOn = lambda x, y, z: (min(max(x, 0), 0.05), 0.0, min(max(z, 0), 0.01))
+    monkeypatch.setattr(geometry.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(geometry, "faces", lambda doc, comp=None: [_plate(0.01), side])
+    assert geometry.resolve(None, "face@25,20,10").obj is not None
+    with pytest.raises(SwError, match=r"where 2 faces meet \(face:0, face:1\)"):
+        geometry.resolve(None, "face@25,0,10")
+    monkeypatch.setattr(geometry, "faces", lambda doc, comp=None: [_half_bore(1), _half_bore(-1)])
+    assert geometry.resolve(None, "face@0,5,3").obj is not None  # the seam of one bore
+    monkeypatch.setattr(geometry, "edges", lambda doc, comp=None: [_plate(0), _plate(0)])
+    with pytest.raises(SwError, match="where 2 edges meet"):
+        geometry.resolve(None, "edge@0,0,0")
 
 
 # ------------------------------------------------------------------------------------------ command line
@@ -303,6 +400,8 @@ def test_verify_audit_command(tmp_path: Path, capsys):
     assert cli.main(["verify-audit", str(log), "--expect-seq", "1", "--expect-hash", head[:12]]) == 0
     assert cli.main(["verify-audit", str(log), "--expect-seq", "2", "--expect-hash", head[:12]]) == 1
     assert cli.main(["verify-audit", str(log), "--expect-seq", "1"]) == 2
+    for blank in ("", "  "):  # an empty variable in a script proves nothing
+        assert cli.main(["verify-audit", str(log), "--expect-seq", "1", "--expect-hash", blank]) == 2
 
 
 # ------------------------------------------------------------------------------------------ client setup
@@ -313,20 +412,31 @@ def _claude(tmp_path: Path, monkeypatch, answers: dict[str, int]):
 
     def run(cmd, **kw):
         calls.append(cmd[2])
+        if cmd[2] == "remove" and answers["remove"] == 0:
+            data = json.loads(t.path.read_text(encoding="utf-8-sig"))
+            data["mcpServers"].pop("solidworks", None)
+            t.path.write_text(json.dumps(data), encoding="utf-8")
+        if cmd[2] == "add":
+            calls.append(cmd[cmd.index("solidworks") + 1:cmd.index("--")])
         return types.SimpleNamespace(returncode=answers[cmd[2]], stdout="", stderr="")
 
     monkeypatch.setattr(install.shutil, "which", lambda name: "claude")
     monkeypatch.setattr(install.subprocess, "run", run)
     t = install.Target("claude-code", "Claude Code", tmp_path / ".claude.json", tmp_path, "claude-code")
-    t.path.write_text(json.dumps({"mcpServers": {"solidworks": {"command": "old"}, "ü": {"command": "x"}}}), encoding="utf-8-sig")
+    t.path.write_text(json.dumps({"mcpServers": {"solidworks": {"command": "old", "env": {"A": "1"}}, "ü": {"command": "x"}}}), encoding="utf-8-sig")
     return t, calls
 
 
 def test_claude_code_configuration_is_backed_up_and_the_answer_told(tmp_path: Path, monkeypatch):
     spec = install.Launch("python", ["-m", "solidworks_mcp"])
     t, calls = _claude(tmp_path, monkeypatch, {"remove": 0, "add": 0})
-    assert "claude mcp add" in install.apply(t, spec) and calls == ["remove", "add"]
+    assert "claude mcp add" in install.apply(t, spec) and calls == ["remove", "add", ["--env", "A=1"]]
     assert (tmp_path / ".claude.json.bak-solidworks-mcp").exists()
+    t, _ = _claude(tmp_path, monkeypatch, {"remove": 0, "add": 1})  # taken out, but not put in again: the file is edited
+    assert install.apply(t, spec) == "written (kept your env)"
+    entry = json.loads(t.path.read_text(encoding="utf-8"))["mcpServers"]["solidworks"]
+    assert (entry["command"], entry["env"]) == ("python", {"A": "1"})
+    t, _ = _claude(tmp_path, monkeypatch, {"remove": 0, "add": 0})
     assert "claude mcp remove" in install.apply(t, spec, remove=True)
 
     t, _ = _claude(tmp_path, monkeypatch, {"remove": 1, "add": 1})  # the command fails: the file is edited instead
@@ -351,28 +461,153 @@ def test_client_files_that_are_not_what_they_should_be(tmp_path: Path):
         install.apply(codex, spec)
 
 
+def test_codex_keeps_every_other_server_or_changes_nothing(tmp_path: Path):
+    spec = install.Launch("python", [])
+    codex = install.Target("codex", "Codex CLI", tmp_path / "config.toml", tmp_path, "codex")
+    split = '[mcp_servers.solidworks]\ncommand = "old"\n\n[mcp_servers.other]\ncommand = "keep"\n\n[mcp_servers.solidworks.env]\nA = "1"\n'
+    codex.path.write_text(split, encoding="utf-8")
+    assert install.apply(codex, spec) == "written (kept your env)"
+    servers = tomlkit.parse(codex.path.read_text(encoding="utf-8")).unwrap()["mcp_servers"]
+    assert servers["other"] == {"command": "keep"} and servers["solidworks"]["command"] == "python" and servers["solidworks"]["env"] == {"A": "1"}
+    assert install.apply(codex, spec, remove=True) == "removed" and "other" in codex.path.read_text(encoding="utf-8")
+    codex.path.unlink()
+    assert install.apply(codex, spec) == install.apply(codex, spec) == "written"  # nothing of the user's own in it
+    inline = 'mcp_servers = { solidworks = { command = "old" }, other = { command = "keep" } }\n'
+    codex.path.write_text(inline, encoding="utf-8")
+    with contextlib.suppress(ValueError):
+        install.apply(codex, spec)
+    assert tomlkit.parse(codex.path.read_text(encoding="utf-8")).unwrap()["mcp_servers"]["other"] == {"command": "keep"}
+
+
 # ------------------------------------------------------------------------------------------ SolidWorks failing
 
 
 class _Session:
-    def __init__(self, answers: bool):
-        self.answers = answers
+    """A SolidWorks that answers, is busy, or is gone."""
+
+    def __init__(self):
+        self.state, self.CommandInProgress = "answers", False
 
     def RevisionNumber(self):  # noqa: N802 - the SolidWorks name
-        if not self.answers:
-            raise OSError("gone")
+        import pywintypes
+
+        if self.state != "answers":
+            raise pywintypes.com_error({"busy": -2147418111, "gone": -2147023174}[self.state], self.state, None, None)
         return "34.4.1"
 
 
+@pytest.fixture
+def session(server, monkeypatch):
+    pytest.importorskip("pywintypes")
+    sw = _Session()
+    monkeypatch.setattr(com.SW, "_app", sw)
+    server.start()
+    return sw
+
+
 @pytest.mark.parametrize("code", [-2147417848, -2147417851])  # disconnected, server fault
-@pytest.mark.parametrize("running", [True, False])
-def test_a_fault_inside_a_call_is_told_from_a_crash(monkeypatch, code, running):
+def test_a_fault_inside_a_call_is_told_from_a_crash(server, session, monkeypatch, code):
+    import pywintypes
+
+    @registry.tool(WRITES)
+    def fault():
+        raise pywintypes.com_error(code, "x", None, None)
+
+    @registry.tool(WRITES)
+    def crash():
+        session.state = "gone"
+        raise pywintypes.com_error(-2147023174, "x", None, None)
+
+    @registry.tool(WRITES)
+    def crash_and_restart():  # the tool's own clean-up, or a call that waited, starts SolidWorks again
+        monkeypatch.setattr(com.SW, "_app", _Session())
+        raise pywintypes.com_error(code, "x", None, None)
+
+    with pytest.raises(SwError, match="still running"):
+        server.tool("fault")()
+    with pytest.raises(SwError) as e:
+        server.tool("crash_and_restart")()
+    assert "still running" not in str(e.value)
+    monkeypatch.setattr(com.SW, "_app", session)
+    with pytest.raises(SwError, match="closed or crashed"):
+        server.tool("crash")()
+
+
+def test_a_call_that_waited_behind_a_crash_does_not_hide_it(server, session, monkeypatch):
+    import pywintypes
+
+    crashed, queued = threading.Event(), threading.Event()
+
+    @registry.tool(WRITES)
+    def crash():
+        crashed.set()
+        queued.wait(5)
+        session.state = "gone"
+        raise pywintypes.com_error(-2147023174, "x", None, None)
+
+    @registry.tool(READ_ONLY)
+    def look():
+        com.SW._app = _Session()  # connects again
+
+    def wait_in_line():
+        crashed.wait(5)
+        t = threading.Timer(0.3, queued.set)  # after this call has been handed over
+        t.start()
+        server.tool("look")()
+
+    other = threading.Thread(target=wait_in_line)
+    other.start()
+    with pytest.raises(SwError, match="closed or crashed"):
+        server.tool("crash")()
+    other.join(5)
+
+
+def test_a_busy_solidworks_is_not_taken_for_a_closed_one(server, session, monkeypatch):
+    monkeypatch.setattr(com.SW, "_connect", lambda: pytest.fail("connected again"))
+
+    @registry.tool(READ_ONLY)
+    def look():
+        return com.SW.app.RevisionNumber()
+
+    session.state = "busy"
+    with pytest.raises(SwError, match="SolidWorks is busy"):
+        server.tool("look")()
+    assert com.SW._app is session
+    session.state = "answers"
+    assert server.tool("look")() == "34.4.1" and session.CommandInProgress is False
+
+
+def test_a_refused_end_of_a_batch_is_made_up_for(monkeypatch):
     pywintypes = pytest.importorskip("pywintypes")
-    monkeypatch.setattr(com.SW, "_app", _Session(running))
-    text = registry._explain("breakout_section", pywintypes.com_error(code, "x", None, None))
-    assert ("still running" in text) == running
-    if code == -2147417848:
-        assert ("closed or crashed" in text) != running
+
+    class Counting(_Session):
+        def __setattr__(self, name, value):
+            if name == "CommandInProgress" and "count" in self.__dict__:
+                if self.state == "busy":
+                    raise pywintypes.com_error(-2147418111, "busy", None, None)
+                self.count += 1 if value else -1
+            else:
+                super().__setattr__(name, value)
+
+    app, sw = Counting(), com.SolidWorks()
+    app.count, sw._app = 0, app
+    with sw.batch():
+        assert sw.app.count == 1
+        app.state = "busy"
+    app.state = "answers"
+    for _ in range(2):
+        with sw.batch():
+            assert sw.app.count == 1
+        assert app.count == 0
+
+
+def test_an_error_a_tool_explains_itself(session):
+    import pywintypes
+
+    lost = pywintypes.com_error(-2147023170, "call failed", None, None)
+    assert "still running" in registry._explain("release", lost)
+    session.state = "gone"
+    assert "closed or crashed" in registry._explain("release", lost)
 
 
 def test_low_memory_is_reported_with_results_and_errors(monkeypatch, tmp_path: Path):

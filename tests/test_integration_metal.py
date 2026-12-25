@@ -228,7 +228,7 @@ def test_weldment_in_inches(tmp_path: Path):
             assert "two arcs" in await c.fails("structural_member", shape="round_tube", size=[30, 2])
             assert len(await _names(c)) == len(before) + 1  # the circle
             await _sketch(c, "plane:Front", _rect([100, -115], [200, -15]))
-            await c.call("extrude", depth=5, midplane=True, merge=False)
+            await c.call("extrude", depth=5, end="midplane", merge=False)
             await c.call("end_cap", thickness=4)
             cut = await c.call("cut_list")
             assert (cut["members"], cut["plates"], cut["total_length_mm"]) == (1, 3, pytest.approx(300, abs=1e-3))

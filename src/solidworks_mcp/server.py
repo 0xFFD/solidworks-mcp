@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import difflib
+import inspect
 from functools import partial
 from typing import Any
 
@@ -85,10 +87,35 @@ Results are proposals for an engineer to review; check every model and drawing b
 """
 
 
+def _nearest(name: str, known: list[str]) -> str | None:
+    """The parameter a wrong name most likely means: a similar spelling, else one that shares a word ('save_changes': save)."""
+    if close := difflib.get_close_matches(name, known, 1):
+        return close[0]
+    return next((k for k in known if set(k.split("_")) & set(name.split("_"))), None)
+
+
+def _unknown_arguments(name: str, arguments: dict[str, Any]) -> str | None:
+    """What is wrong when a call names parameters the tool does not have. They would be dropped without a word, and the tool
+    would do something else than it was asked, with its defaults."""
+    fn = next((fn for fn, _ in TOOLS if fn.__name__ == name), None)
+    known = list(inspect.signature(fn).parameters) if fn is not None else []
+    unknown = [a for a in arguments or {} if a not in known]
+    if fn is None or not unknown:
+        return None
+    hints = [f"{u} (did you mean {near}?)" if (near := _nearest(u, known)) else u for u in unknown]
+    return f"{name} has no parameter {', '.join(hints)}, so nothing was done. Its parameters: {', '.join(known) or 'none'}."
+
+
 class Server(MCPServer):
-    """Also writes the calls that never reach a tool to the audit log: an unknown tool, or arguments that do not fit."""
+    """Also refuses unknown parameters, and writes the calls that never reach a tool to the audit log: an unknown tool, or
+    arguments that do not fit."""
 
     async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        wrong = _unknown_arguments(name, arguments)
+        if wrong:
+            with contextlib.suppress(OSError):
+                await anyio.to_thread.run_sync(partial(app().audit.record, name, arguments, False, error=wrong))
+            raise ToolError(wrong)
         try:
             return await super().call_tool(name, arguments, context)
         except ToolError as e:

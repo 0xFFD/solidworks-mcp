@@ -153,12 +153,15 @@ def cmd_verify_audit(ns: argparse.Namespace) -> int:
     if (ns.expect_seq is None) != (ns.expect_hash is None):
         print("Give --expect-seq and --expect-hash together: the number and hash of a record noted earlier.")
         return 2
+    if ns.expect_hash is not None and not ns.expect_hash.strip():
+        print("--expect-hash is empty, so there is nothing to compare with. Was the noted hash read?")
+        return 2
     heads, unread = {}, []
     if own := s.audit_path is not None and path.resolve() == s.audit_path:  # what this workspace's releases noted is in its own log
         from .tools_release import audit_heads
 
         heads, unread = audit_heads(s.releases)
-    ok, _, msg = verify(path, (ns.expect_seq, ns.expect_hash) if ns.expect_hash else None, heads)
+    ok, _, msg = verify(path, (ns.expect_seq, ns.expect_hash.strip()) if ns.expect_hash is not None else None, heads)
     print(f"{'OK' if ok else 'TAMPERED'}: {path}: {msg}")
     if ok and heads:
         print(f"The records noted in the manifests of {len(heads)} release(s) are all in it.")

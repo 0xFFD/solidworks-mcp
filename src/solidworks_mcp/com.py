@@ -31,6 +31,9 @@ LOOK_EVERY = 5.0  # seconds between looks for a dialog while a call is running
 DIALOG_PATIENCE = 20.0  # seconds a dialog may wait for its answer before the agent is told
 STARTUP_TIMEOUT = 240.0  # seconds SolidWorks may take from its first answer until it has started
 LOW_MEMORY = 2.0  # GB left in Windows below which results carry a warning
+_BUSY = {0x80010001, 0x8001010A}  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER: what COM reports when SolidWorks refuses a call
+BUSY = ("SolidWorks is busy and refused the call: a command or dialog is open in its window, or it is still working. Finish or "
+        "close that and call again; if this call was already changing something, check the model first.")
 
 
 def mm(v: float | None) -> float:
@@ -72,6 +75,12 @@ def _windows_directory() -> str:
     except (AttributeError, OSError):  # not on Windows
         return ""
     return buf.value if 0 < n < len(buf) else ""
+
+
+def is_busy(e: BaseException) -> bool:
+    """Whether an error means that SolidWorks is there but does not take calls at the moment."""
+    code = e.args[0] if e.args else None
+    return isinstance(code, int) and code & 0xFFFFFFFF in _BUSY
 
 
 def memory_left() -> float | None:
@@ -167,8 +176,10 @@ class SolidWorks:
         if self._app is not None:
             try:
                 self._app.RevisionNumber()
-            except Exception:  # SolidWorks was closed; reconnect
-                self._app = None
+            except Exception as e:
+                if is_busy(e):
+                    raise
+                self._app = None  # SolidWorks was closed; reconnect
         if self._app is None:
             self._quick = False
             self._connect()
@@ -177,13 +188,13 @@ class SolidWorks:
             self._quick = True
         return self._app
 
-    def alive(self) -> bool:
-        """Whether the session that was connected still answers. Never starts SolidWorks."""
+    def session(self) -> Any:
+        """The connected session if it still answers, else None. Never starts SolidWorks."""
         try:
             self._app.RevisionNumber()
-        except Exception:
-            return False
-        return True
+        except Exception as e:
+            return self._app if is_busy(e) else None
+        return self._app
 
     @contextlib.contextmanager
     def batch(self) -> Iterator[None]:
@@ -198,20 +209,23 @@ class SolidWorks:
             yield
         finally:
             self._batch = False
-            if self._quick:
-                self._quick = False
-                try:
-                    self._app.CommandInProgress = False
-                except Exception:  # SolidWorks was closed or crashed meanwhile
-                    pass
+            self._end_quick()
+
+    def _end_quick(self) -> None:
+        """Take CommandInProgress back. It counts, so one that a busy SolidWorks refused is remembered for the next time."""
+        if self._quick:
+            try:
+                self._app.CommandInProgress = False
+            except Exception as e:  # busy, or SolidWorks was closed or crashed meanwhile
+                if is_busy(e):
+                    return
+            self._quick = False
 
     @contextlib.contextmanager
     def unbatched(self) -> Iterator[None]:
         """Inside batch(), for the few commands that need SolidWorks' idle work to finish."""
         batch, self._batch = self._batch, False
-        if self._quick:
-            self._quick = False
-            self._app.CommandInProgress = False
+        self._end_quick()
         try:
             yield
         finally:
@@ -231,8 +245,11 @@ class SolidWorks:
                 raw = wc.Dispatch("SldWorks.Application")
             except pythoncom.com_error as e:
                 raise SwError(f"Could not start SolidWorks through COM: {e}") from None
-        rev = raw.RevisionNumber
-        rev = rev() if callable(rev) else rev
+        try:
+            rev = raw.RevisionNumber
+            rev = rev() if callable(rev) else rev
+        except AttributeError:  # a late-bound name cannot be looked up while SolidWorks refuses calls
+            raise SwError(BUSY) from None
         major = _typelib_version(SLDWORKS_TLB, int(str(rev).split(".")[0]))
         self._mod = wc.gencache.EnsureModule(SLDWORKS_TLB, 0, major, 0)
         if self._mod is None:
