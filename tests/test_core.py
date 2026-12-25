@@ -368,6 +368,7 @@ def test_a_point_on_a_boundary_is_not_a_guess(monkeypatch):
     side = _plate(0)
     side.GetClosestPointOn = lambda x, y, z: (min(max(x, 0), 0.05), 0.0, min(max(z, 0), 0.01))
     monkeypatch.setattr(geometry.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(geometry, "surface_bodies", lambda doc: [])
     monkeypatch.setattr(geometry, "faces", lambda doc, comp=None: [_plate(0.01), side])
     assert geometry.resolve(None, "face@25,20,10").obj is not None
     with pytest.raises(SwError, match=r"where 2 faces meet \(face:0, face:1\)"):

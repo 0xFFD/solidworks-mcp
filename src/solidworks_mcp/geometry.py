@@ -178,8 +178,9 @@ def placement(doc: Any, component: str | None) -> Placement | None:
 
 
 def faces(doc: Any, component: str | None = None) -> list[Any]:
+    """Faces of the solid bodies, then of a part's surface bodies (after them, so solid face indices stay put)."""
     out: list[Any] = []
-    for b in bodies(doc, component):
+    for b in bodies(doc, component) + ([] if component else surface_bodies(doc)):
         out += SW.cast_all(b.GetFaces(), "IFace2")
     return out
 
@@ -287,6 +288,24 @@ def _edge_mid(edge: Any, curve: Any, u0: float, u1: float, start: list[float], e
     return list(q)[:3] if q is not None else start
 
 
+def edge_ends(edge: Any, prm: Any) -> tuple[list[float], list[float]]:
+    """Where an edge starts and ends (m), with its curve's parameters (ICurveParamData) at hand. Its start is its start vertex,
+    from where SolidWorks measures along it; the start of its curve is the other end when the two run against each other."""
+    start, end = list(prm.StartPoint)[:3], list(prm.EndPoint)[:3]
+    v = edge.GetStartVertex()  # None when it is closed
+    if v is not None:
+        p = list(SW.cast(v, "IVertex").GetPoint())[:3]
+        if math.dist(p, end) < math.dist(p, start):
+            return end, start
+    return start, end
+
+
+def edge_length(edge: Any) -> float:
+    """How long an edge is (m)."""
+    prm = SW.cast(edge.GetCurveParams3(), "ICurveParamData")
+    return SW.cast(edge.GetCurve(), "ICurve").GetLength3(prm.UMinValue, prm.UMaxValue)
+
+
 def edge_info(edge: Any, index: int, xf: Placement | None = None) -> dict:
     """Describe an edge; with `xf` (an assembly component) coordinates are in assembly space."""
     P = (lambda v: _pt(xf.point(v))) if xf else _pt  # noqa: E731
@@ -294,7 +313,7 @@ def edge_info(edge: Any, index: int, xf: Placement | None = None) -> dict:
     curve = SW.cast(edge.GetCurve(), "ICurve")
     prm = SW.cast(edge.GetCurveParams3(), "ICurveParamData")
     u0, u1 = prm.UMinValue, prm.UMaxValue
-    start, end = list(prm.StartPoint)[:3], list(prm.EndPoint)[:3]
+    start, end = edge_ends(edge, prm)
     info: dict[str, Any] = {"i": index}
     if curve.IsLine():
         info["type"] = "line"
@@ -474,7 +493,12 @@ def resolve(doc: Any, ref: str) -> Ref:
         if d > 0.0005:
             exact = "the ends in list_edges give" if kind == "vertex" else f"list_{kind}s gives"
             raise SwError(f"{ref}: the nearest {kind} is {to_mm(d):.3f} mm away from that point; {exact} exact positions.")
-        if kind != "vertex" and len(tied := _tied(items, p, i, d, kind)) > 1:
+        tied = _tied(items, p, i, d, kind) if kind != "vertex" else []
+        if kind == "face" and len(tied) > 1 and not comp and (sheets := surface_bodies(doc)):
+            solid = len(items) - sum(b.GetFaceCount() for b in sheets)  # a surface can lie on the solid it was copied from: the solid's face is meant
+            tied = [n for n in tied if n < solid] or tied
+            i = i if i in tied else tied[0]
+        if len(tied) > 1:
             at = f"{kind}:{comp}/" if comp else f"{kind}:"
             raise SwError(f"{ref}: the point lies where {len(tied)} {kind}s meet ({', '.join(f'{at}{n}' for n in tied)}). Give a point inside "
                           f"the {kind} you mean, or its index from list_{kind}s.")

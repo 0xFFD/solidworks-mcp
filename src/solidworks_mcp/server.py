@@ -26,6 +26,7 @@ from . import (  # noqa: F401
     tools_release,
     tools_sheetmetal,
     tools_sketch,
+    tools_surface,
     tools_tube,
     tools_weldment,
 )

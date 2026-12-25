@@ -292,7 +292,15 @@ def set_dimensions(
         doc.GraphicsRedraw2()  # a rebuild would close the open sketch; it solves on its own
         return {"changed": changed, "note": "The open sketch was updated; features update when it is closed."}
     SW.rebuild(doc)
-    return {"changed": changed, "rebuild_errors": rebuild_errors(doc)}
+    out = {"changed": changed, "rebuild_errors": rebuild_errors(doc)}
+    touched = sorted({n.split("@")[1] for n in values if "@" in n}) if doc_kind(doc) == "part" else []
+    if plates := [n for n in touched if (f := g.feature_by_name(doc, n)) is not None and f.GetTypeName2() in ("EndCap", "Gusset")]:
+        # their thickness is in the text of the cut list
+        from .tools_weldment import describe_plates
+
+        if notes := describe_plates(doc, *plates):
+            out["note"] = " ".join(notes)
+    return out
 
 
 @tool(DESTRUCTIVE)

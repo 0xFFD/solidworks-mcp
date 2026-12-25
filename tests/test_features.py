@@ -2,11 +2,12 @@
 
 import math
 import re
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from solidworks_mcp import geometry
+from solidworks_mcp import geometry, tools_doc, tools_inspect, tools_weldment
 from solidworks_mcp import tools_features as tf
 from solidworks_mcp.errors import SwError
 
@@ -434,7 +435,7 @@ def test_an_edited_pattern_tells_of_copies_off_the_part(edit_f1):
     (lambda: tf.circular_pattern(features=["Cut1"], axis="axis:A", count=6), 1, 6, "5 copies should have 5 faces and have 1"),
     (lambda: tf.driven_pattern(features=["Cut1"], points=[[0, 5, 0], [70, 5, 0]]), 1, 3, "2 copies should have 2 faces and have 1: some may have missed the part or run into each other"),
     (lambda: tf.driven_pattern(features=["Cut1"], sketch="Sketch2"), 2, 3, None),
-    (lambda: tf.driven_pattern(features=["Cut1"], curve="edge@0,5,30", count=4), 3, 4, None),
+    (lambda: tf.driven_pattern(features=["Cut1"], curve="edge@0,5,30", count=4, spacing=12), 3, 4, None),
 ])
 def test_patterns_count_the_seed_and_tell_of_copies_off_the_part(fake, monkeypatch, call, made, instances, note):
     doc, row = Tree("Box"), SimpleNamespace(Name="Pattern1", GetFaceCount=lambda: made)
@@ -445,6 +446,7 @@ def test_patterns_count_the_seed_and_tell_of_copies_off_the_part(fake, monkeypat
     monkeypatch.setattr(geometry, "resolve", lambda doc, r: geometry.Ref(SimpleNamespace(GetFaceCount=lambda: 1), "feature", r))
     monkeypatch.setattr(geometry, "feature_by_name", lambda doc, name: row)
     monkeypatch.setattr(geometry, "select", lambda *a, **k: None)
+    monkeypatch.setattr(geometry, "iter_features", lambda doc: [])
     monkeypatch.setattr(tf, "_point_sketch", lambda *a: "Sketch2")
     monkeypatch.setattr(tf, "_sketch_of", lambda *a: SimpleNamespace(GetSketchPoints2=lambda: points))
     for name in ("result", "created_since"):
@@ -453,6 +455,65 @@ def test_patterns_count_the_seed_and_tell_of_copies_off_the_part(fake, monkeypat
     assert out["instances"] == instances and ("note" in out) is (note is not None)
     if note:
         assert re.search(note, out["note"])
+
+
+def _drawn(*lines, kind="swSketchLINE", construction=False):
+    """Sketch lines (mm), from [x, y, z] to [x, y, z]; a closed curve has no ends, only a length."""
+    at = lambda p: SimpleNamespace(X=p[0] / 1000, Y=p[1] / 1000, Z=p[2] / 1000)  # noqa: E731
+    return [SimpleNamespace(GetType=lambda: kind, ConstructionGeometry=construction, GetLength=lambda x=x: x / 1000 if isinstance(x, (int, float)) else math.dist(*x) / 1000,
+                            IsCircle=lambda x=x: isinstance(x, (int, float)), GetStartPoint2=lambda x=x: at(x[0]), GetEndPoint2=lambda x=x: at(x[1])) for x in lines]
+
+
+Z, A, B, C = (0, 0, 0), (30, 0, 0), (30, 40, 0), (0, 40, 0)
+
+
+@pytest.fixture
+def along(fake, monkeypatch):
+    """driven_pattern along a curve: an edge, or a sketch with the given segments. Returns the result and what SolidWorks was asked for."""
+    def run(curve, others=(), **args):
+        doc, asked = Tree("Box", "Cut1"), []
+        doc.FeatureCurvePattern = lambda *a: asked.append(a) or doc.names.append("CrvPattern1")
+        fake(doc)
+        sketch = SimpleNamespace(Is3D=lambda: True, GetSketchSegments=lambda: curve)
+        line = SimpleNamespace(GetTypeName2=lambda: "3DProfileFeature", GetSpecificFeature2=lambda: sketch)
+        seed = SimpleNamespace(GetFaceCount=lambda: 1)
+        found = {"feature:Cut1": geometry.Ref(seed, "feature", ""), "edge:1": geometry.Ref(curve, "edge", ""), "sketch:Line": geometry.Ref(line, "feature", "")}
+        monkeypatch.setattr(geometry, "resolve", lambda doc, r: found[r])
+        monkeypatch.setattr(geometry, "select", lambda *a, **k: None)
+        monkeypatch.setattr(geometry, "iter_features", lambda doc: others)
+        monkeypatch.setattr(geometry, "feature_by_name", lambda doc, n: SimpleNamespace(GetFaceCount=lambda: 9) if n == "CrvPattern1" else None)
+        monkeypatch.setattr(tf, "created_since", lambda *a: {"feature": "CrvPattern1"})
+        try:
+            return tf.driven_pattern(features=["Cut1"], curve="Line" if isinstance(curve, list) else "edge:1", **args), asked
+        finally:
+            run.names = doc.names
+
+    return run
+
+
+def test_instances_are_spread_over_the_length_of_the_curve(along):
+    """SolidWorks' own equal spacing hung it for good, so it is given the spacing and never that flag."""
+    for curve, count, step in ((Edge(Z, (60, 0, 0)), 4, 20), (Edge((60, 0, 0), Z, against=True), 4, 20), (_drawn((Z, A), (B, A)), 6, 14), (_drawn(120, kind="swSketchARC"), 4, 30),
+                               (_drawn((Z, A), (A, B), (B, C), (C, Z)), 4, 35), (_drawn((Z, A)) + _drawn((A, B), construction=True), 3, 15)):
+        out, ((n, spacing, _, _, _, _, equal, equal2, *_),) = along(curve, count=count)
+        assert (n, spacing, equal, equal2) == (count, pytest.approx(step / 1000), False, False)
+        assert (out["instances"], out["spacing"]) == (count, pytest.approx(step))
+    out, ((n, spacing, *_),) = along(_drawn((Z, A)), count=5, spacing=7)
+    assert (n, spacing, out["spacing"]) == (5, 0.007, 7)
+
+
+@pytest.mark.parametrize("curve, args, says", [
+    (_drawn((Z, A), (B, C)), {}, "not one line from end to end.*give spacing"), (_drawn((Z, A), (A, B), (A, C)), {}, "give spacing"),
+    (_drawn((Z, A), (A, B), (B, Z)) + _drawn(50, kind="swSketchARC"), {}, "give spacing"), (_drawn((Z, A), kind="swSketchELLIPSE"), {}, "other than lines, arcs and splines.*give spacing"),
+    ([], {}, "give spacing"), (_drawn((Z, A)), {"spacing": 0}, "above 0, got 0"), (_drawn((Z, A)), {"spacing": -5}, "reverse goes the other way"),
+    (_drawn((Z, A)), {"spacing": 5, "others": ["Cut0", "Cut1"]}, "Edge row copies Cut1 along a curve already.*points="),
+])
+def test_a_curve_pattern_is_refused_before_solidworks_is_asked(along, curve, args, says):
+    rows = SimpleNamespace(PatternFeatureArray=[SimpleNamespace(Name=n) for n in args.pop("others", [])])
+    row = SimpleNamespace(Name="Edge row", GetTypeName2=lambda: "CurvePattern", GetDefinition=lambda: rows)
+    with pytest.raises(SwError, match=says):
+        along(curve, others=[row], **args)
+    assert along.names == ["Box", "Cut1"]
 
 
 class Extrusion(Definition):
@@ -646,6 +707,421 @@ def test_setback_corners_are_checked_against_the_edges(fake):
         tf._setback_corners([edge], [{"vertex": [40, 10, -25]}])
 
 
+# ------------------------------------------------------------------------------------------ fillets along edges
+
+
+class Edge:
+    """A straight edge from one point to another (mm), between two faces whose normals are given. When its curve runs `against`
+    it, SolidWorks' StartPoint is the end of the edge."""
+
+    def __init__(self, a, b, normals=((0, 0, 1), (0, 1, 0)), against=False):
+        self.ends, self.chain = [[c / 1000 for c in p] for p in (a, b)], []
+        self.GetTangentEdges = lambda: [e for e in self.chain if e is not self]
+        self.corners = [SimpleNamespace(GetPoint=lambda p=p: p) for p in self.ends]
+        self.GetStartVertex, self.GetEndVertex = (lambda c=c: c for c in self.corners)
+        self.Select4 = lambda *a: True
+        self.GetCurve = lambda: SimpleNamespace(IsLine=lambda: True, GetLength3=lambda u, v: v - u)
+        first, last = self.ends[::-1] if against else self.ends
+        self.GetCurveParams3 = lambda: SimpleNamespace(StartPoint=first, EndPoint=last, UMinValue=0.0, UMaxValue=math.dist(*self.ends))
+        # the first face lies against its surface, whose normal then points the other way
+        self.GetTwoAdjacentFaces2 = lambda: [SimpleNamespace(FaceInSurfaceSense=lambda i=i: i == 0, GetSurface=lambda n=n, i=i: SimpleNamespace(
+            EvaluateAtPoint=lambda *p: [(-c if i == 0 else c) for c in n] + [0.0] * 8)) for i, n in enumerate(normals)]
+
+    def GetClosestPointOn(self, *p):
+        a, b = self.ends
+        d = [y - x for x, y in zip(a, b)]
+        t = min(1.0, max(0.0, sum((q - x) * c for q, x, c in zip(p, a, d)) / sum(c * c for c in d)))
+        return [x + c * t for x, c in zip(a, d)]
+
+
+class Arc:
+    """A quarter circle of 10 mm from (10, 0) to (0, 10), whose parameters mean the angle `at` gives from them."""
+
+    def __init__(self, low, high, at, against=False):
+        point = lambda deg: [0.01 * math.cos(math.radians(deg)), 0.01 * math.sin(math.radians(deg)), 0.0]  # noqa: E731
+        ends = [point(0), point(90)]
+        self.GetStartVertex, self.GetEndVertex = (lambda p=p: SimpleNamespace(GetPoint=lambda: p) for p in ends)
+        self.GetCurve = lambda: SimpleNamespace(IsLine=lambda: False, Evaluate2=lambda u, n: [9.0, 9.0, 9.0, 0.0])
+        self.Evaluate2 = lambda u, n: [*point(at(u)), 0.0]
+        self.GetCurveParams3 = lambda: SimpleNamespace(StartPoint=ends[against], EndPoint=ends[not against], UMinValue=low, UMaxValue=high)
+        self.GetClosestPointOn = lambda *p: [*p, 0.0]
+
+
+def test_an_edge_is_measured_from_its_start_vertex(fake):
+    """Whichever way its curve and the parameters run: list_edges, control points and radii all go by that end."""
+    fake()
+    for against in (False, True):
+        edge = Edge((-30, 20, 0), (30, 20, 0), against=against)
+        info = geometry.edge_info(edge, 0)
+        assert (info["start"], info["end"], info["length"]) == ([-30, 20, 0], [30, 20, 0], 60)
+        assert tf._along(edge, 25) == pytest.approx([-0.015, 0.02, 0])
+    for arc in (Arc(0, 90, lambda u: u), Arc(-90, 0, lambda u: -u, against=True), Arc(-90, 0, lambda u: u + 90, against=True)):
+        assert tf._along(arc, 25) == pytest.approx([0.01 * math.cos(math.pi / 8), 0.01 * math.sin(math.pi / 8), 0])
+    ring = SimpleNamespace(GetStartVertex=lambda: None)
+    assert geometry.edge_ends(ring, SimpleNamespace(StartPoint=(1, 2, 3), EndPoint=(1, 2, 3))) == ([1, 2, 3], [1, 2, 3])
+
+
+class Blend(Definition):
+    """A variable fillet on one edge. SolidWorks counts its control points from the edge's start vertex; the radii it is made
+    with are for its vertices in the `order` given."""
+
+    FilletEdgeCount = 1
+
+    def __init__(self, edge, order=(0, 1)):
+        super().__init__(edge=edge, order=order, picked=[], radii=[0.0, 0.0], control=[])
+
+    def make(self, *args):
+        self.radii, self.control = [args[7][i] for i in self.order], [[r, 100 * math.dist(p, self.edge.ends[0]) / math.dist(*self.edge.ends)] for p, r in zip(self.picked, args[11] or [])]
+        return SimpleNamespace(Name="VarFillet1")
+
+    def pick(self, name, kind, x, y, z, *rest):
+        self.picked.append((x, y, z))
+        return True
+
+    def GetFilletEdgeAtIndex(self, i):
+        return self.edge
+
+    def GetRadius(self, v):
+        return self.radii[self.edge.corners.index(v)]
+
+    def SetRadius(self, v, r):
+        self.radii[self.edge.corners.index(v)] = r
+
+    def GetControlPointsCount(self):
+        return len(self.control)
+
+    def GetControlPointRadiusAtIndex(self, i):
+        return (*self.control[i], self.edge)
+
+    def SetControlPointRadiusAtIndex(self, i, percent, r):
+        self.control[i] = [r, percent]
+
+
+@pytest.fixture
+def blend(fake, monkeypatch):
+    def run(against=False, order=(0, 1), stuck=False):
+        edge = Edge((-30, 20, 20), (30, 20, 20), against=against)
+        data, doc = Blend(edge, order), Tree("Box")
+        if stuck:  # it takes no other radius for a vertex or a control point
+            data.SetRadius = data.SetControlPointRadiusAtIndex = lambda *a: None
+        feat = SimpleNamespace(Name="VarFillet1", GetTypeName2=lambda: "VarFillet", GetDefinition=lambda: data, ModifyDefinition=lambda *a: True)
+        doc.Extension.SelectByID2, doc.FeatureManager = data.pick, SimpleNamespace(FeatureFillet3=data.make)
+        fake(doc, swFeatureFilletPropagate=1, swFeatureFilletVarRadiusType=2)
+        monkeypatch.setattr(tf, "_edges_from", lambda *a: [edge])
+        monkeypatch.setattr(geometry, "feature_by_name", lambda doc, n: feat)
+        monkeypatch.setattr(tf, "_doubles", list)
+        monkeypatch.setattr(tf, "result", lambda *a: {"feature": "VarFillet1"})
+        monkeypatch.setattr(tf, "_errors_after", lambda *a: {})
+        return data
+
+    return run
+
+
+@pytest.mark.parametrize("against", [False, True])
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_a_variable_fillet_has_its_radii_at_the_ends_they_are_given_for(blend, against, order):
+    """Whichever way SolidWorks takes the edge; radii= says that the fillet is variable, also with control points."""
+    data = blend(against, order)
+    out = tf.fillet(edges=["edge:1"], radii=[2, 6], control_points=[{"position": 25, "radius": 8}], transition="straight")
+    assert data.radii == pytest.approx([0.002, 0.006])
+    assert out["vertex_radii"] == [{"vertex": [-30, 20, 20], "radius": 2}, {"vertex": [30, 20, 20], "radius": 6}]
+    assert out["control_points"] == [{"index": 0, "at": [-15, 20, 20], "position": 25, "radius": 8}]
+    out = tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "position": 80, "radius": 10}], vertex_radii=[{"vertex": [30, 20, 20], "radius": 7}])
+    assert data.control == [[pytest.approx(0.01), 80]] and data.radii == pytest.approx([0.002, 0.007])
+    assert out["control_points"] == [{"index": 0, "at": [18, 20, 20], "position": 80, "radius": 10}]
+
+
+def test_a_variable_fillet_that_solidworks_makes_otherwise_is_refused(blend):
+    blend(order=(1, 0), stuck=True)
+    with pytest.raises(SwError, match="vertex radii came out as"):
+        tf.fillet(edges=["edge:1"], radii=[2, 6])
+    blend(stuck=True)
+    tf.fillet(edges=["edge:1"], radii=[2, 6], control_points=[{"position": 25, "radius": 8}])
+    with pytest.raises(SwError, match="its control points are now .*'position': 25"):
+        tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "position": 80}])
+
+
+def test_setback_edges_run_on_tangentially(fake):
+    fake()
+    one, two, other, corner = Edge((0, 0, 0), (20, 0, 0)), Edge((20, 0, 0), (50, 0, 0)), Edge((50, 0, 0), (60, 0, 0)), Edge((0, 0, 0), (0, 0, 9))
+    seam = Edge((60, 0, 0), (70, 0, 0), normals=((0, 0, 1), (0, 0, 1)))  # nothing to round there
+    for e in (one, two, other, seam):
+        e.chain = [one, two, other, seam]
+    assert tf._with_tangent_edges([one, corner]) == [one, corner, two, other]
+    assert tf._with_tangent_edges([two, one]) == [two, one, other] and tf._with_tangent_edges([corner]) == [corner]
+
+
+def test_control_points_go_edge_by_edge(fake, monkeypatch):
+    fake()
+    a, b = Edge((0, 0, 0), (40, 0, 0)), Edge((40, 0, 0), (40, 0, 20))
+    monkeypatch.setattr(tf, "_edges_from", lambda doc, edges, faces: [{"edge:1": a, "edge:2": b, "edge:3": Edge((0, 0, 0), (0, 9, 0))}[e] for e in edges])
+    got = tf._control_points(None, [a, b], [{"at": [40, 0, 5], "radius": 2}, {"edge": "edge:1", "position": 25, "radius": 3}, {"edge": "edge:2", "position": 50, "radius": 4}])
+    assert [(n, r) for n, _, r in got] == [(0, 3), (1, 2), (1, 4)]
+    assert [p for _, p, _ in got] == [pytest.approx([0.01, 0, 0]), pytest.approx([0.04, 0, 0.005]), pytest.approx([0.04, 0, 0.01])]
+    assert tf._control_points(None, [a], [{"position": 75, "radius": 3}])[0][1] == pytest.approx([0.03, 0, 0])
+    for cp, says in (({"at": [10, 0, 0]}, "radius above 0"), ({"radius": 3}, "where it is"), ({"at": [10, 0, 0], "position": 3, "radius": 3}, "where it is"),
+                     ({"at": [10, 1, 0], "radius": 3}, "not on the filleted edges"), ({"edge": "edge:1", "position": 100, "radius": 3}, "between 0 and 100"),
+                     ({"position": 50, "radius": 3}, "which of the edges|on which"), ({"edge": "edge:3", "position": 50, "radius": 3}, "not one of the filleted"),
+                     ({"vertex": [0, 0, 0], "radius": 3}, "has no vertex")):
+        with pytest.raises(SwError, match=says):
+            tf._control_points(None, [a, b], [cp])
+    with pytest.raises(SwError, match="goes with kind='variable'"):
+        tf.fillet(radius=3, edges=["edge:1"], control_points=[{"position": 50, "radius": 3}])
+
+
+# ------------------------------------------------------------------------------------------ edits checked by the shape of the part
+
+
+class Copy(SimpleNamespace):
+    """A definition as SolidWorks hands it out: one of its own every time, and what is set in it counts once it is given back."""
+
+    def GetDepth(self, forward):
+        return self.depth
+
+    def SetDepth(self, forward, depth):
+        self.depth = depth
+
+    def IsDirection2Specified(self):
+        return "D2TotalInstances" in vars(self)
+
+
+@pytest.fixture
+def edit(fake, monkeypatch):
+    """edit_feature on a part with one feature of the given type, whose definition is `now`; `moves` says whether the part
+    changes with it, and `keeps` names what SolidWorks leaves as it was. `edit.open` tells whether a definition was left open."""
+
+    def run(kind, moves=True, now=None, faces=9, keeps=(), dots=0, **args):
+        run.open, kept = False, dict(now or {})
+        dims = {"D1@It": "D1", "D3@It": "D1Spacing", "D4@It": "D2Spacing"}
+
+        def opened(is_open):
+            run.open = is_open
+            return True
+
+        def take(data, *rest):
+            kept.update({k: v for k, v in vars(data).items() if k in kept and k not in keeps})
+            return opened(True)
+
+        def parameter(name):
+            key = dims.get(name if "@" in name else f"{name}@It")
+            return SimpleNamespace(SystemValue=kept[key], SetSystemValue3=lambda v, *a: None if key in keeps else kept.update({key: v})) if key in kept else None
+
+        doc = SimpleNamespace(Parameter=parameter)
+        sw = fake(doc)
+        sw.rebuild = lambda doc: opened(False)
+        names = ["Seed1", "Seed2", "PtsA", "PtsB", "Late1"]
+        copy = lambda: Copy(**kept, AccessSelections=lambda *a: opened(True), ReleaseSelectionAccess=lambda: opened(False))  # noqa: E731
+        feat = SimpleNamespace(Name="It", GetTypeName2=lambda: kind, GetDefinition=copy, ModifyDefinition=take, GetFaceCount=lambda: faces, Parameter=parameter)
+        sketch = lambda n: SimpleNamespace(Name=n, GetTypeName2=lambda: "ProfileFeature", GetSpecificFeature2=lambda: SimpleNamespace(Name=n))  # noqa: E731
+        shapes = iter([[1], [2 if moves else 1]])
+        monkeypatch.setattr(geometry, "iter_features", lambda doc: [SimpleNamespace(Name=n, GetTypeName2=lambda: "ICE") for n in (*names[:4], "It", names[4])])
+        monkeypatch.setattr(geometry, "feature_by_name", lambda doc, n: feat if n == "It" else sketch(n) if n.startswith("Pts") else None)
+        monkeypatch.setattr(geometry, "resolve", lambda doc, r: SimpleNamespace(obj=SimpleNamespace(Name=r.partition(":")[2], GetFaceCount=lambda: 1)))
+        monkeypatch.setattr(tf, "_sketch_of", lambda doc, n: SimpleNamespace(GetSketchPoints2=lambda: [SimpleNamespace(Type="swSketchPointType_User")] * dots))
+        monkeypatch.setattr(tf, "_errors_after", lambda doc, name: {})
+        monkeypatch.setattr(tf, "_shape", lambda doc: next(shapes))
+        monkeypatch.setattr(tf, "_dispatch_array", list)
+        monkeypatch.setattr(tf, "_doubles", list)
+        monkeypatch.setattr(tf, "_skip_array", list)
+        monkeypatch.setattr(tf, "result", lambda doc, f, what: {"feature": f.Name})
+        return tf.edit_feature(feature="It", **args), Copy(**kept)
+
+    return run
+
+
+BEND = {"BendAngle": 1.5, "BendRadius": 0.001, "UseDefaultBendRadius": True}
+
+
+@pytest.mark.parametrize("kind, now, args, then", [
+    ("Rib", {"Thickness": 0.003}, {"thickness": 4}, {"Thickness": 0.004}),
+    ("Dome", {"Height": 0.003}, {"height": 4}, {"Height": 0.004}),
+    ("Hem", {"Length": 0.006}, {"length": 9}, {"Length": 0.009}),
+    ("EdgeFlange", {"OffsetDistance": 0.015, **BEND}, {"length": 25, "angle": 60, "radius": 4},
+     {"OffsetDistance": 0.025, "BendAngle": math.pi / 3, "BendRadius": 0.004, "UseDefaultBendRadius": False}),
+    ("EdgeFlange", {"OffsetDistance": 0.015, **BEND}, {"length": 25}, {"OffsetDistance": 0.025, **BEND}),
+    ("SM3dBend", {"ReverseDirection": False, **BEND}, {"angle": 45, "reverse": True}, {"BendAngle": math.pi / 4, "ReverseDirection": True, "UseDefaultBendRadius": True}),
+    ("SMBaseFlange", {"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.04}, {"thickness": 2, "radius": 3, "depth": 60}, {"Thickness": 0.002, "BendRadius": 0.003, "D1OffsetDistance": 0.06}),
+    ("CurvePattern", {"D1Spacing": 0.01, "D1InstanceCount": 3, "D1ReverseDirection": False, "D1IsEqualSpaced": False, "PatternFeatureArray": None},
+     {"count": 4, "spacing": 12, "reverse": True}, {"D1Spacing": 0.012, "D1InstanceCount": 4, "D1ReverseDirection": True}),
+    ("OffsetRefSurface", {"Distance": 0.005, "Flip": False}, {"distance": 8}, {"Distance": 0.008, "Flip": False}),
+    ("CombineBodies", {"OperationType": 1, "MainBody": "A", "BodiesToCombine": ["B"]}, {"operation": "common"}, {"OperationType": 2, "MainBody": "A"}),
+    ("ExtruRefSurface", {"depth": 0.01, "ReverseDirection": False}, {"depth": 20, "reverse": True}, {"depth": 0.02, "ReverseDirection": True}),
+    ("MoveFace", {"D1": 0.005, "MoveType": "swMoveFaceTypeOffset", "ReverseDirection": False}, {"distance": 8}, {"D1": 0.008, "ReverseDirection": False}),
+])
+def test_measures_go_to_the_definition(edit, kind, now, args, then):
+    out, data = edit(kind, now=now, **args)
+    assert {k: getattr(data, k) for k in then} == pytest.approx(then)
+    assert set(out["changed"]) == set(args) and {k: out["now"][k] for k in args} == pytest.approx(args)
+
+
+@pytest.mark.parametrize("kind, now, args, says", [
+    ("Rib", {"Thickness": 0.003}, {"length": 9}, "length does not apply to a Rib feature"),
+    ("Hem", {"Length": 0.006}, {"length": 9, "angle": 30}, "angle does not apply"),
+    ("EdgeFlange", {"OffsetDistance": 0.015, **BEND}, {"angle": 180}, "below 180 degrees"),
+    ("OffsetRefSurface", {"Distance": 0.005, "Flip": False}, {"distance": -8}, "reverse goes the other way"),
+    ("CurvePattern", {"D1Spacing": 0.01, "D1InstanceCount": 3, "D1ReverseDirection": False, "D1IsEqualSpaced": True, "PatternFeatureArray": None}, {"spacing": 9}, "spreads its copies evenly"),
+    ("CurvePattern", {"D1Spacing": 0.01, "D1InstanceCount": 3, "D1ReverseDirection": False, "D1IsEqualSpaced": True, "PatternFeatureArray": None}, {"reverse": True}, "can hang SolidWorks"),
+    ("MirrorPattern", {"PatternFeatureArray": None}, {"count": 3}, "count does not apply to a MirrorPattern"),
+    ("MirrorPattern", {"PatternFeatureArray": None}, {"features": ["Seed1", "Late1"]}, "Late1 comes after It in the tree"),
+    ("MirrorPattern", {"PatternFeatureArray": None}, {"features": ["body:Seed1"]}, "copies features"),
+    ("MirrorSolid", {}, {"features": ["Seed1"]}, "copies bodies"),
+    ("Rib", {"Thickness": 0.003}, {"features": ["Seed1"]}, "features does not apply"),
+    ("CurveInFile", {}, {"points": [[0, 0, 0]]}, "two or more"),
+    ("CurveInFile", {}, {"points": [[0, 0, 0], [0, 0, 1], [0, 0, 1]]}, "twice in a row"),
+])
+def test_edits_refuse_what_does_not_fit_the_kind(edit, kind, now, args, says):
+    with pytest.raises(SwError, match=says):
+        edit(kind, now=now, **args)
+    assert not edit.open  # the model would stay rolled back to before the feature
+
+
+def test_a_subtraction_gets_a_main_body(edit):
+    bodies = [SimpleNamespace(Name="Plate"), SimpleNamespace(Name="Pin")]
+    out, data = edit("CombineBodies", now={"OperationType": 0, "MainBody": None, "BodiesToCombine": bodies}, operation="subtract")
+    assert data.MainBody is bodies[0] and data.BodiesToCombine == bodies[1:] and data.OperationType == 1
+    assert out["note"].startswith("Pin is cut out of Plate") and out["now"] == {"operation": "subtract"}
+
+
+def test_an_edit_without_effect_is_no_success(edit):
+    with pytest.raises(SwError, match="same volume and size"):
+        edit("Rib", moves=False, now={"Thickness": 0.003}, thickness=4)
+    with pytest.raises(SwError, match=r"left thickness at 3\.0\. Take it back"):
+        edit("Rib", now={"Thickness": 0.003}, keeps=["Thickness"], thickness=4)
+    with pytest.raises(SwError, match=r"left angle at 90\.0"):
+        edit("SM3dBend", now={"ReverseDirection": False, **BEND, "BendAngle": math.pi / 2}, keeps=["BendAngle"], angle=45, radius=3)
+    with pytest.raises(SwError, match=r"left distance at 5\.0"):
+        edit("MoveFace", now={"D1": 0.005, "MoveType": "swMoveFaceTypeOffset", "ReverseDirection": False}, keeps=["D1"], distance=8)
+    out, _ = edit("Rib", moves=False, now={"Thickness": 0.004}, thickness=4)
+    assert "like that before" in out["note"]
+    out, _ = edit("SMBaseFlange", moves=False, now={"Thickness": 0.001, "BendRadius": 0.001, "D1OffsetDistance": 0.0}, radius=2)
+    assert "No bend has changed" in out["note"]
+    out, data = edit("MirrorPattern", now={"PatternFeatureArray": [SimpleNamespace(Name="Seed1")]}, features=["Seed1", "Seed2"])
+    assert out["now"] == {"features": ["Seed1", "Seed2"]} and len(data.PatternFeatureArray) == 2 and "note" not in out
+    out, _ = edit("MirrorPattern", faces=1, now={"PatternFeatureArray": [SimpleNamespace(Name="Seed1")]}, features=["Seed1", "Seed2"])
+    assert "should have 2 faces and have 1" in out["note"]
+
+
+ROW = {"PatternFeatureArray": [SimpleNamespace(Name="Seed1")], "BodyPattern": False, "D1TotalInstances": 3, "D1Spacing": 0.01, "D1ReverseDirection": False, "SkippedItemArray": None}
+GRID = {**ROW, "D2TotalInstances": 2, "D2Spacing": 0.02}
+RING = {"PatternFeatureArray": [SimpleNamespace(Name="Seed1")], "BodyPattern": False, "TotalInstances": 4, "TotalInstances2": 1, "Spacing": 2 * math.pi, "EqualSpacing": True,
+        "Direction2": False, "Symmetric": False, "ReverseDirection": False, "SkippedItemArray": None}
+
+
+@pytest.mark.parametrize("kind, now, args, faces, instances", [
+    ("LPattern", GRID, {"count2": 4}, 11, 12), ("LPattern", GRID, {"skip": [[2, 1]]}, 4, 5), ("LPattern", GRID, {"spacing2": 5}, 5, 6), ("LPattern", ROW, {"count": 5, "spacing": 7}, 4, 5),
+    ("LPattern", {**ROW, "SkippedItemArray": [1]}, {"skip": []}, 2, 3), ("CirPattern", RING, {"skip": [3.0]}, 2, 3), ("CirPattern", RING, {"count": 6, "angle": 180}, 5, 6),
+])
+def test_a_pattern_that_copies_the_same_can_still_change(edit, kind, now, args, faces, instances):
+    out, _ = edit(kind, now=now, faces=faces, features=["Seed1"], **args)
+    assert "note" not in out and out["instances"] == instances and set(out["changed"]) == {"features", *args}
+    assert {k: out["now"][k] for k in args} == args
+
+
+@pytest.mark.parametrize("kind, now, args", [
+    ("LPattern", ROW, {"count": 3}), ("LPattern", GRID, {"count2": 2, "spacing2": 20}), ("LPattern", {**GRID, "SkippedItemArray": [2]}, {"skip": [[2, 1]]}),
+    ("CirPattern", RING, {"count": 4, "angle": 360}), ("CirPattern", {**RING, "SkippedItemArray": [2, 7]}, {"skip": [3], "reverse": False}),
+])
+def test_a_pattern_edit_can_be_repeated(edit, kind, now, args):
+    out, _ = edit(kind, now=now, moves=False, features=["Seed1"], **args)
+    assert out["note"] == "It was like that before: nothing has changed."
+
+
+def test_an_edit_of_a_pattern_at_points_counts_them(edit):
+    points = {"PatternFeatureArray": [SimpleNamespace(Name="Seed1")], "BodyPattern": False, "Sketch": SimpleNamespace(Name="PtsA")}
+    out, data = edit("SketchPattern", now=points, faces=5, dots=8, path="sketch:PtsB")
+    assert data.Sketch.Name == out["now"]["path"] == "PtsB" and out["instances"] == 9
+    assert "8 copies should have 8 faces and have 5" in out["note"]
+    out, _ = edit("SketchPattern", now=points, faces=5, dots=4, features=["Seed1", "Seed2"])
+    assert out["instances"] == 5 and "4 copies should have 8 faces and have 5" in out["note"]
+    out, _ = edit("SketchPattern", now=points, faces=8, dots=8, path="PtsB")
+    assert out["instances"] == 9 and "note" not in out
+    unnamed = {**points, "Sketch": None}  # SolidWorks does not always name it
+    out, _ = edit("SketchPattern", now=unnamed, faces=1, features=["Seed1", "Seed2"])
+    assert not {"instances", "note"} & set(out)
+
+
+def test_the_points_of_a_curve_are_read_back(edit):
+    line, now = [[0, 0, 0], [0, 10, 0], [5, 20, 0]], {"PointArray": [0, 0, 0, 0, 0, 0.01]}
+    out, data = edit("CurveInFile", now=now, points=line)
+    assert data.PointArray == pytest.approx([0, 0, 0, 0, 0.01, 0, 0.005, 0.02, 0]) and out["points"] == 3
+    with pytest.raises(SwError, match=r"its points are now \[\[0.0, 0.0, 0.0\], \[0.0, 0.0, 10.0\]\]"):
+        edit("CurveInFile", now=now, keeps=["PointArray"], points=line)
+
+
+# ------------------------------------------------------------------------------------------ coordinate systems
+
+
+@pytest.fixture
+def making(fake, monkeypatch):
+    """A block of 1000 mm3 on which each new feature leaves the volume that `volumes` gives next."""
+
+    def install(*volumes):
+        tree, left = Tree("Block"), list(volumes)
+        make = lambda *a: tree.names.append(f"New{len(volumes) - len(left) + 1}") or left.pop(0)  # noqa: E731
+        tree.InsertDome, tree.FeatureManager = make, SimpleNamespace(InsertRib=make, CreateCoordinateSystemUsingNumericalValues=lambda *a: make() and tree.FeatureByPositionReverse(0))
+        now = lambda doc: 1000.0 if len(tree.names) == 1 else volumes[int(tree.names[-1].removeprefix("New")) - 1]  # noqa: E731
+        fake(tree)
+        monkeypatch.setattr(tf, "doc_kind", lambda doc: "part")
+        monkeypatch.setattr(tf, "_volume", now)
+        monkeypatch.setattr(tf, "_select_sketch", lambda doc, name: "Sketch1")
+        monkeypatch.setattr(tf, "feature_error", lambda f: None)
+        monkeypatch.setattr(geometry, "resolve", lambda doc, r: SimpleNamespace(kind="face", select=lambda doc, mark: None))
+        monkeypatch.setattr(tf, "result", lambda doc, f, what, *hint: {"feature": f.Name, "type": what, "volume_mm3": now(doc)})
+        monkeypatch.setattr(tf, "created_since", lambda doc, start, what, hint: {"feature": doc.names[-1], "volume_mm3": now(doc)})
+        return tree
+
+    return install
+
+
+def test_a_rib_without_material_is_taken_out(making):
+    tree = making(1000.0, 1200.0)
+    out = tf.rib(thickness=3)
+    assert tree.names == ["Block", "New2"] and out["added_mm3"] == 200 and "the other way" in out["note"]
+    tree = making(1000.0, 1000.0)
+    with pytest.raises(SwError, match="Sketch1 must be an open outline"):
+        tf.rib(thickness=3)
+    assert tree.names == ["Block"]
+
+
+@pytest.mark.parametrize("concave, volume, made", [(False, 1100.0, True), (False, 900.0, False), (False, 1000.0, False), (True, 900.0, True), (True, 1100.0, False)])
+def test_a_dome_adds_and_a_hollow_takes_away(making, concave, volume, made):
+    tree = making(volume)
+    if made:
+        assert tf.dome("face@0,0,0", height=3, concave=concave)["added_mm3"] == volume - 1000
+    else:
+        with pytest.raises(SwError, match="taken out again"):
+            tf.dome("face@0,0,0", height=3, concave=concave)
+    assert tree.names == ["Block", "New1"][:1 + made]
+
+
+@pytest.mark.parametrize("off", [None, "origin_mm", "y_axis"])
+def test_a_coordinate_system_is_where_it_was_asked_for(making, monkeypatch, off):
+    tree, at = making(1000.0), {"origin_mm": [1, 2, 3], "x_axis": [1, 0, 0], "y_axis": [0, 1, 0], "z_axis": [0, 0, 1]}
+    monkeypatch.setattr(tf, "_frame_at", lambda f: at | ({off: [0, 0, 1]} if off else {}))
+    if off:
+        with pytest.raises(SwError, match="removed again"):
+            tf.coordinate_system(origin=[1, 2, 3])
+    else:
+        assert tf.coordinate_system(origin=[1, 2, 3])["origin_mm"] == [1, 2, 3]
+    assert tree.names == ["Block", "New1"][:1 + (off is None)]
+
+
+def test_a_turned_frame_as_solidworks_turns_it():
+    flat = lambda r: [round(c, 4) + 0.0 for axis in tf._turned_axes(r) for c in axis]  # noqa: E731
+    assert flat([30, 20, 40]) == [0.7198, 0.6877, 0.0945, -0.604, 0.5535, 0.5734, 0.342, -0.4698, 0.8138]  # as SolidWorks 2026 made it
+    assert flat([90, 0, 0]) == [1, 0, 0, 0, 0, 1, 0, -1, 0]
+
+
+@pytest.mark.parametrize("args, says", [
+    ({"x": "edge:1", "y": "edge:2", "z": "edge:3"}, "leave one of"), ({"rotate": [0, 0, 30], "x": "edge:1"}, "not both"),
+    ({"flip": ["x"], "z": "face:1"}, "x is not one of them"), ({"origin": [1, 2]}, "origin is"), ({"rotate": [30]}, "three angles"),
+    ({"origin": "vertex@0,0,0", "rotate": [0, 0, 30]}, "origin in numbers"),
+])
+def test_coordinate_system_refuses_what_contradicts_itself(args, says):
+    with pytest.raises(SwError, match=says):
+        tf.coordinate_system(**args)
+
+
 # ------------------------------------------------------------------------------------------ surfaces that meet
 
 
@@ -718,3 +1194,135 @@ def test_split_halves_are_found_across_their_seams_only(fake):
 ])
 def test_same_cylinder(b, same):
     assert tf._same_cylinder(((0, 0, 0), (0, 0, 1), 0.005, True), b) is same
+
+
+class Props:
+    """The properties of a cut list item."""
+
+    def __init__(self, **text):
+        self.text = text
+
+    def GetNames(self):
+        return list(self.text)
+
+    def Get6(self, name, cached):
+        return True, self.text[name], self.text[name], True, False
+
+    def Add3(self, name, kind, value, how):
+        self.text[name] = value
+
+
+@pytest.fixture
+def frame(fake, monkeypatch):
+    """A frame with plates of 6 mm: two end caps, a gusset and a tube, each in the cut list with the description given."""
+
+    def install(**described):
+        thick = {"End cap1": ("EndCap", 0.006), "End cap2": ("EndCap", 0.004), "Gusset1": ("Gusset", 0.006), "Tube": ("WeldMemberFeat", None)}
+        feats = {n: SimpleNamespace(Name=n, GetTypeName2=lambda k=k: k, GetDefinition=lambda t=t: SimpleNamespace(Thickness=t)) for n, (k, t) in thick.items()}
+        items = {n: Props(**({"DESCRIPTION": text} if text else {})) for n, text in described.items()}
+        body = lambda n: SimpleNamespace(GetFaces=lambda: [SimpleNamespace(GetFeature=lambda: feats[n])])  # noqa: E731
+        monkeypatch.setattr(tools_weldment, "SW", fake())
+        monkeypatch.setattr(geometry, "iter_features", lambda doc: list(feats.values()))
+        monkeypatch.setattr(tools_weldment, "_cut_list_folders", lambda doc: [
+            (SimpleNamespace(Name=f"Item {n}", CustomPropertyManager=cpm), SimpleNamespace(GetBodies=lambda n=n: [body(n.replace("_", " "))])) for n, cpm in items.items()])
+        return lambda: {n: next(iter(cpm.text.values()), "") for n, cpm in items.items()}
+
+    return install
+
+
+def test_the_cut_list_follows_the_thickness_of_a_plate(frame):
+    now = frame(End_cap1="END CAP 4 THK", End_cap2="END CAP 4 THK", Gusset1="GUSSET 0.5 THK", Tube="TUBE 30 X 3")
+    assert tools_weldment.describe_plates(None, "End cap1") == []
+    assert now() == {"End_cap1": "END CAP 6 THK", "End_cap2": "END CAP 4 THK", "Gusset1": "GUSSET 6 THK", "Tube": "TUBE 30 X 3"}
+    now = frame(End_cap1="", Tube="")  # an item that SolidWorks made when the plates began to differ
+    tools_weldment.describe_plates(None, "End cap1")
+    assert now() == {"End_cap1": "END CAP 6 THK", "Tube": ""}
+    now = frame(End_cap1="LID, 4 mm", Gusset1="RIB")
+    (note,) = tools_weldment.describe_plates(None, "End cap1")
+    assert "'LID, 4 mm'" in note and now() == {"End_cap1": "LID, 4 mm", "Gusset1": "RIB"}
+
+
+@pytest.mark.parametrize("kind", ["EndCap", "Gusset"])
+def test_a_plate_made_thicker_is_described_anew(edit, monkeypatch, kind):
+    monkeypatch.setattr(tools_weldment, "describe_plates", lambda doc, *names: [f"{names} told"])
+    out, _ = edit(kind, now={"Thickness": 0.004}, thickness=6)
+    assert out["now"]["thickness"] == pytest.approx(6) and out["note"] == "('It',) told"
+
+
+def test_a_plate_made_thicker_by_its_dimension_is_described_anew(fake, monkeypatch):
+    told, kinds = [], {"End cap1": "EndCap", "Boss1": "Extrusion"}
+    dim = SimpleNamespace(GetType=lambda: "swDimensionParamTypeDoubleLinear", SetSystemValue3=lambda *a: 0)
+    doc = SimpleNamespace(Parameter=lambda n: dim, SketchManager=SimpleNamespace(ActiveSketch=None))
+    monkeypatch.setattr(tools_inspect, "SW", fake(doc))
+    monkeypatch.setattr(tools_inspect, "doc_kind", lambda doc: "part")
+    monkeypatch.setattr(tools_inspect, "_config_names", lambda doc: [])
+    monkeypatch.setattr(tools_inspect, "_config_scope", lambda *a: (None, None))
+    monkeypatch.setattr(tools_inspect, "_value_in", lambda *a: 0)
+    monkeypatch.setattr(tools_inspect, "rebuild_errors", lambda doc: [])
+    monkeypatch.setattr(geometry, "feature_by_name", lambda doc, n: SimpleNamespace(Name=n, GetTypeName2=lambda: kinds[n]) if n in kinds else None)
+    monkeypatch.setattr(tools_weldment, "describe_plates", lambda doc, *names: told.append(names) or ["check it"])
+    assert "note" not in tools_inspect.set_dimensions({"D1@Boss1": 5, "D1@Sketch1": 5}) and not told
+    assert tools_inspect.set_dimensions({"D1@Boss1": 5, "D1@End cap1": 6})["note"] == "check it" and told == [("End cap1",)]
+
+
+@pytest.fixture
+def framed(fake, monkeypatch):
+    """export of a part with the coordinate system 'CNC zero'. `framed.frame` is what the user's option names, `framed.used`
+    what it named while SolidWorks wrote, with the arguments of the export then."""
+    state = SimpleNamespace(frame="Mine", used=None, takes=True, answer={"file": "x", "bytes": 1})
+
+    def put(option, value):
+        assert option == "swExportOutputCoordinateSystem"
+        if state.takes:
+            state.frame = value
+        return state.takes
+
+    def written(path, step_ap="auto", all_sheets=True, mesh=None):
+        state.used = (state.frame, step_ap, mesh)
+        if isinstance(state.answer, Exception):
+            raise state.answer
+        return dict(state.answer)
+
+    sw = fake(SimpleNamespace())
+    sw.app = SimpleNamespace(GetUserPreferenceStringValue=lambda option: state.frame, SetUserPreferenceStringValue=put)
+    feats = {"CNC zero": "CoordSys", "Boss1": "Extrusion"}
+    monkeypatch.setattr(tools_doc, "SW", sw)
+    monkeypatch.setattr(tools_doc, "app", lambda: SimpleNamespace(path=Path))
+    monkeypatch.setattr(tools_doc, "doc_kind", lambda doc: "part")
+    monkeypatch.setattr(geometry, "feature_by_name", lambda doc, n: SimpleNamespace(Name=n, GetTypeName2=lambda: feats[n]) if n in feats else None)
+    state.export, _ = tools_doc.export, monkeypatch.setattr(tools_doc, "export", written)
+    return state
+
+
+def test_an_export_in_a_coordinate_system_of_the_part(framed):
+    out = framed.export("x.step", coordinate_system="CNC zero")
+    assert framed.used == ("CNC zero", "214", None) and framed.frame == "Mine" and out["coordinate_system"] == "CNC zero"
+    framed.export("x.step", step_ap="203", coordinate_system="CNC zero")
+    assert framed.used == ("CNC zero", "203", None)
+    framed.answer |= {"size_mm": [1, 2, 3], "moved_mm": [5, 0, 0], "note": "The mesh does not lie where the model is"}
+    out = framed.export("x.stl", mesh={"deviation": 0.1}, coordinate_system="CNC zero")
+    assert framed.used == ("CNC zero", "214", {"deviation": 0.1, "keep_position": True}) and framed.frame == "Mine"
+    assert out["size_mm"] == [1, 2, 3] and not {"moved_mm", "note"} & set(out)
+    framed.answer = {"size_mm": [1, 2, 3]}
+    assert "size_mm" not in framed.export("x.wrl", coordinate_system="CNC zero")  # it is the model's, along its own axes
+
+
+def test_an_export_that_fails_gives_the_user_their_coordinate_system_back(framed):
+    framed.answer = SwError("no room on the disk")
+    with pytest.raises(SwError, match="no room"):
+        framed.export("x.x_t", coordinate_system="CNC zero")
+    assert framed.used[0] == "CNC zero" and framed.frame == "Mine"
+    framed.takes, framed.used = False, None
+    with pytest.raises(SwError, match="did not take CNC zero"):
+        framed.export("x.x_t", coordinate_system="CNC zero")
+    assert framed.used is None and framed.frame == "Mine"
+
+
+@pytest.mark.parametrize("name, args, says", [
+    ("x.pdf", {}, "applies to .step"), ("x.step", {"step_ap": "242"}, "use step_ap='214'"), ("x.stl", {"mesh": {"keep_position": False}}, "leave one of them out"),
+    ("x.step", {"coordinate_system": "Boss1"}, "Boss1 is not a coordinate system"), ("x.step", {"coordinate_system": "Zero"}, "Zero is not a coordinate system"),
+])
+def test_an_export_in_a_coordinate_system_is_refused_before_it_is_written(framed, name, args, says):
+    with pytest.raises(SwError, match=says):
+        framed.export(name, **{"coordinate_system": "CNC zero", **args})
+    assert framed.used is None and framed.frame == "Mine"

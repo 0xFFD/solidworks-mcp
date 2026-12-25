@@ -856,6 +856,34 @@ def gusset(
     return out
 
 
+_PLATES = {"EndCap": ("END CAP", "IEndCapFeatureData"), "Gusset": ("GUSSET", "IGussetFeatureData")}
+
+
+def describe_plates(doc: Any, *features: str) -> list[str]:
+    """Bring the descriptions that end_cap and gusset wrote into the cut list up to date with the thickness the plates have now,
+    and describe plates in an item without one: SolidWorks moves those that differ now into an item of their own. Returns what to
+    tell of the given features whose plates have a description of the user's own, which stays."""
+    now = {}  # what each of these features would be described as
+    for f in g.iter_features(doc):
+        if f.GetTypeName2() in _PLATES:
+            what, iface = _PLATES[f.GetTypeName2()]
+            now[f.Name] = f"{what} {to_mm(SW.cast(f.GetDefinition(), iface).Thickness):g} THK"
+    notes = []
+    for item, folder in list(_cut_list_folders(doc)):
+        faces = [x for b in SW.cast_all(folder.GetBodies() or [], "IBody2") for x in SW.cast_all(b.GetFaces() or [], "IFace2")]
+        made_by = {SW.cast(m, "IFeature").Name for x in faces if (m := x.GetFeature()) is not None}
+        plates = sorted(made_by & set(now), key=lambda n: n not in features)
+        if not plates:
+            continue
+        cpm = SW.cast(item.CustomPropertyManager, "ICustomPropertyManager")
+        text, want = _read_props(cpm).get("DESCRIPTION", ""), now[plates[0]]  # the plates of an item are all alike
+        if text != want and re.fullmatch(r"((END CAP|GUSSET) \S+ THK)?", text):
+            cpm.Add3("DESCRIPTION", SW.C.swCustomInfoText, want, SW.C.swCustomPropertyReplaceValue)
+        elif text != want and plates[0] in features:
+            notes.append(f"{item.Name} in the cut list keeps its own description '{text}': check that it still fits.")
+    return notes
+
+
 _TRIM_CORNER = {"miter": 1, "butt": 2, "butt_other": 3}  # weldment trim/extend corner types (measured)
 
 

@@ -14,6 +14,7 @@ from typing import Annotated, Any, Literal
 from pydantic import Field
 
 from . import __version__
+from . import geometry as g
 from .com import SW, const_name, const_names, doc_kind, memory_left, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .mesh import read_mesh
@@ -699,6 +700,9 @@ def export(
         "distance between facet and true surface in mm; angle: largest angle between neighbouring facets, 0.5 to 30 degrees; "
         "or quality: 'coarse' or 'fine' (SolidWorks' presets). keep_position (default true once mesh is given): leave the mesh where the "
         "model is; an STL can otherwise be moved into positive coordinates. Without mesh the user's SolidWorks options apply."))] = None,
+    coordinate_system: Annotated[str | None, Field(description=(
+        "STEP, IGES, Parasolid, ACIS, STL, 3MF, VRML: write the model in this coordinate system of the document (its name in the tree), "
+        "whose origin and axes are then those of the file: a machine's zero, the datums of a fixture."))] = None,
 ) -> dict:
     """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged). An
     existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
@@ -715,6 +719,8 @@ def export(
     fineness = _mesh_options(mesh)
     if fineness and sfx not in (".stl", ".3mf"):
         raise SwError(f"mesh applies to .stl and .3mf, not to {sfx}.")
+    if coordinate_system:
+        return _export_in_frame(doc, coordinate_system, path, sfx, step_ap, mesh)
     if kind == "drawing":  # a picture shows the active sheet, an eDrawing holds them all
         all_sheets = sfx == ".edrw" or (all_sheets and sfx not in IMAGES)
     mark, warnings = export_marking(doc, sfx, all_sheets)
@@ -768,6 +774,36 @@ def _written(p: Path) -> tuple[int, int] | None:
     """When a file was written, and its size; None when there is none. An export has made a file when this has changed:
     one of the same name can have been there before."""
     return ((s := p.stat()).st_mtime_ns, s.st_size) if p.exists() else None
+
+
+_FRAMED = (".step", ".stp", ".igs", ".iges", ".x_t", ".x_b", ".sat", ".stl", ".3mf", ".wrl")  # formats with SolidWorks' output coordinate system
+
+
+def _export_in_frame(doc: Any, name: str, path: str, sfx: str, step_ap: str, mesh: dict[str, Any] | None) -> dict:
+    """An export whose file has the origin and axes of a coordinate system of the document."""
+    if sfx not in _FRAMED:
+        raise SwError(f"coordinate_system applies to {', '.join(_FRAMED)}, not to {sfx}.")
+    if step_ap == "242":
+        raise SwError("SolidWorks has no coordinate system setting for STEP AP242; use step_ap='214' with coordinate_system.")
+    if (mesh or {}).get("keep_position") is False:
+        raise SwError("keep_position=false moves the mesh away from the origin of its coordinate system; leave one of them out.")
+    f = g.feature_by_name(doc, name.removeprefix("coord:"))
+    if f is None or f.GetTypeName2() != "CoordSys":
+        raise SwError(f"{name} is not a coordinate system of the active document; the coordinate_system tool makes one, list_features shows them.")
+    sw, option = SW.app, SW.C.swExportOutputCoordinateSystem
+    was = sw.GetUserPreferenceStringValue(option)
+    try:
+        sw.SetUserPreferenceStringValue(option, f.Name)
+        if sw.GetUserPreferenceStringValue(option) != f.Name:
+            raise SwError(f"SolidWorks did not take {f.Name} as the coordinate system to export in; nothing was written.")
+        out = export(path, "214" if step_ap == "auto" else step_ap, mesh={**(mesh or {}), "keep_position": True} if sfx in (".stl", ".3mf") else mesh)
+    finally:
+        sw.SetUserPreferenceStringValue(option, was)  # the user's own, for what is saved in the SolidWorks window as well
+    if out.pop("moved_mm", None):  # away from the model's own frame, as asked
+        del out["note"]
+    if sfx == ".wrl":
+        del out["size_mm"]  # measured along the model's own axes; that of the others is read from their file
+    return {**out, "coordinate_system": f.Name}
 
 
 def _mesh_options(given: dict[str, Any] | None) -> dict[str, Any]:
