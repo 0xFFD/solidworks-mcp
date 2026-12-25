@@ -51,3 +51,26 @@ def test_switching_documents_and_vertex_references(tmp_path: Path):
     switch = next(r for r in records if r["tool"] == "activate_document")
     assert switch["document"] != switch["document_after"] and switch["document_after"].endswith("one.SLDPRT")
     assert "document_after" not in next(r for r in records if r["tool"] == "mass_properties")
+
+
+def test_every_listed_point_names_its_own_face(tmp_path: Path):
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Top")
+            await c.call("sketch", entities=[{"type": "center_rectangle", "center": [0, 0], "size": [60, 60]},
+                                             {"type": "circle", "center": [0, 0], "radius": 10}])
+            await c.call("finish_sketch")
+            await c.call("extrude", depth=10)
+            await c.call("fillet", edges=["edge@30,5,30"], radius=5)
+            await c.call("fillet", edges=["edge@10,10,0"], radius=2)
+            faces = (await c.call("list_faces"))["faces"]
+            assert len(faces) == 9  # 4 sides, top, bottom, bore, and the two fillets
+            for f in faces:  # the nearest point to the middle of the top lies on the bore, where two faces meet
+                got = await c.call("measure", refs=["face@" + ",".join(map(str, f["point"]))])
+                assert got["area_mm2"] == pytest.approx(f["area_mm2"], rel=1e-4), f
+            assert "where 2 faces meet" in await c.fails("measure", refs=["face@30,10,0"])
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)

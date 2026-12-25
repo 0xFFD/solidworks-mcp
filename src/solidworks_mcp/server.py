@@ -46,14 +46,17 @@ Typical part workflow:
    start_sketch(on="3d") opens a 3D sketch for sweep paths; its relations (along_x/y/z) and dimensions (true length) fully define routes.
    finish_sketch(fully_define=true) closes it and reports whether it is fully defined; after an edit it also returns the new
    volume and rebuild_errors, the features that fail now.
-3. Features use the latest sketch unless one is named: extrude (boss or cut), revolve, sweep, loft, then
+3. Features use the latest sketch unless one is named: extrude (boss or cut; up_to a face, plane or body with an offset,
+   thin= for walls from open profiles), revolve, sweep, loft, then
    fillet, chamfer, shell, hole (Hole Wizard: plain, counterbore, countersink, tapped, at exact
-   positions), draft, linear_pattern, circular_pattern, driven_pattern (table/sketch/curve), mirror, ref_plane, ref_axis, cosmetic_thread,
-   helix (springs, modelled threads). Multibody: list_bodies, combine, move_body, split_body, delete_body,
+   positions), draft, linear_pattern, circular_pattern (skip= leaves instances out), driven_pattern (table/sketch/curve), mirror, ref_plane (also square
+   to a path for sweep profiles, tangent to a cylinder, through three points), ref_axis, cosmetic_thread,
+   helix (springs, modelled threads), wrap (text and outlines round a shaft or cone). Multibody: list_bodies, combine, move_body, split_body, delete_body,
    surface (surface bodies as split tools), knit_surfaces (into a solid when closed), thicken (skins), fill_surface, trim_surface, mould_split (core/cavity
    blocks for layup tools and moulds, flat or along a parting surface), delete_faces and move_faces (direct
    editing, e.g. defeaturing imported STEP parts), 'body:Name' references.
-   edit_feature changes an existing feature's end condition, depth, radius, thickness, pattern count or hole size and thread depth, and re-bases reference planes and axes.
+   edit_feature changes an existing feature's end, depth, radius, thickness, pattern count or gaps, hole size and thread depth, helix pitch, body move
+   or wrap depth, and re-bases reference planes and axes; broken_later in its result names later features the change broke.
    Sheet metal: sheet_metal_base (closed outline or open profile), edge_flange, miter_flange, jog (joggles), hem, forming_tool (dimples, flanged holes, louvres, ribs), create_forming_tool (custom punches), sketched_bend, closed_corner, convert_to_sheet_metal, flat_pattern (blank size,
    flatten, DXF export); design_guide('sheet_metal') has bend radii and a tray recipe.
 4. Pick faces and edges with list_faces / list_edges (indices change after every feature) or by point:

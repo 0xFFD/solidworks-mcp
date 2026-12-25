@@ -762,7 +762,7 @@ def finish_sketch(
     if note:
         out["note"] = note
     if regions == 0 and not is3d:
-        out["hint"] = "No closed region: extrude and revolve need a closed profile (sweep paths and guide curves do not)."
+        out["hint"] = "No closed region: extrude and revolve need a closed profile, or thin= to make a wall along an open one (sweep paths and guide curves need neither)."
     if built:
         SW.rebuild(doc)
         if failed := {f.Name: err for f in g.iter_features(doc) if (err := feature_error(f))}:

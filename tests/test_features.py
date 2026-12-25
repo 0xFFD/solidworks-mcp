@@ -83,10 +83,78 @@ class Tree:
 @pytest.mark.parametrize("args, says", [
     ({"end": "midplane", "depth2": 5}, "depth2 does not apply to end='midplane'"),
     ({"end": "through_all_both", "depth2": 5}, "depth2 does not apply to end='through_all_both'"),
+    ({"end": "up_to"}, "needs up_to"),
+    ({"end": "through_all", "up_to": "plane:Top"}, "up_to does not apply to end='through_all'"),
+    ({"offset": 2}, "distance from the face or plane in up_to"),
+    ({"bend_radius": 3}, "give thin as well"),
+    ({"thin_side": "inside"}, "give their thickness"),
+    ({"bodies": ["body:A"], "merge": False}, "does not go with merge=false"),
 ])
-def test_extrude_refuses_a_second_depth_it_would_ignore(args, says):
+def test_extrude_refuses_what_it_would_ignore(args, says):
     with pytest.raises(SwError, match=says):
         tf.extrude(depth=10, **args)
+
+
+def test_revolve_takes_a_side_only_with_a_wall():
+    with pytest.raises(SwError, match="give their thickness"):
+        tf.revolve(thin_side="outside")
+
+
+@pytest.mark.parametrize("met, sign, way", [
+    ([[20.0], [22.3]], 1, (1, 20.0)),  # a skin over the whole profile
+    ([[-20.0], [-22.3]], 1, (-1, 20.0)),  # the same behind it: the extrusion turns round
+    ([[30.0, -30.0], [28.0, -28.0]], -1, (-1, 28.0)),  # inside a tube the direction asked for counts
+    ([[20.0], []], 1, None), ([[20.0], [-5.0]], 1, None),  # not covered, and a plane that crosses the profile
+    ([[0.0], [7.0]], -1, (1, 0.0)),  # a slanting plane that meets the profile at its edge
+])
+def test_which_way_and_how_far_an_extrusion_meets_its_target(met, sign, way):
+    assert tf._way_to(met, sign) == way
+
+
+def test_the_free_ends_of_a_chain():
+    a, b, c = [0.0, 0.0], [0.04, 0.0], [0.04, 0.03]
+    assert tf._free_ends([b, a, c, b]) == [1, 2]  # two lines, each drawn its own way
+    assert tf._free_ends([a, b, b, c, c, a]) == []
+
+
+@pytest.mark.parametrize("skip, size, items", [
+    ([3], (6, None), [2]), ([[2, 1], [3, 2]], (4, 3), [3, 7]), ([[4]], (4, None), [3]), ([[1, 3], [1, 3]], (4, 3), [2]), ([], (4, 3), []),
+])
+def test_skipped_instances_as_solidworks_numbers_them(skip, size, items):
+    assert tf._skipped(skip, *size) == items
+
+
+@pytest.mark.parametrize("skip, size, says", [
+    ([1], (6, None), "seed itself"), ([[1, 1]], (4, 3), "seed itself"), ([7], (6, None), "no instance 7; the pattern has 6"),
+    ([[2, 4]], (4, 3), "has 4 by 3"), ([2], (4, 3), "give \\[i, j\\]"), ([[2, 2]], (6, None), "no instance"), (["2"], (6, None), "whole numbers"),
+])
+def test_skip_refuses_instances_that_are_not_there(skip, size, says):
+    with pytest.raises(SwError, match=says):
+        tf._skipped(skip, *size)
+
+
+def test_gaps_in_a_pattern_to_both_sides():
+    assert tf._skipped_around([3, 2], 5, 3) == [1, 2] and tf._skipped_around([5], 5, None) == [4]
+    with pytest.raises(SwError, match="on its own side only, here 2 to 3"):
+        tf._skipped_around([4], 5, 3)
+    with pytest.raises(SwError, match="symmetric needs an odd count"):
+        tf.circular_pattern(features=["Cut1"], axis="axis:A", count=4, symmetric=True)
+    with pytest.raises(SwError, match="meet itself"):
+        tf.circular_pattern(features=["Cut1"], axis="axis:A", count=5, symmetric=True)
+
+
+@pytest.mark.parametrize("args, says", [
+    ({"mode": "three_points", "refs": ["vertex@0,0,0"]}, "needs three points, got 1"),
+    ({"mode": "tangent", "refs": ["face@0,0,0"]}, "needs a cylindrical or conical face"),
+    ({"mode": "midplane", "refs": ["plane:Top", "plane:Front"], "distance": 3}, "distance does not apply to mode='midplane'"),
+    ({"mode": "normal_to_curve", "refs": ["edge@0,0,0"], "angle": 3}, "angle does not apply"),
+    ({"mode": "normal_to_curve", "refs": ["edge@0,0,0"], "distance": -3}, "cannot be negative"),
+    ({"mode": "normal_to_curve", "refs": ["edge@0,0,0", "vertex@0,0,0"], "distance": 3}, "not both"),
+])
+def test_ref_plane_refuses_what_does_not_fit_the_mode(fake, args, says):
+    fake(SimpleNamespace(ClearSelection2=lambda all_: None))
+    with pytest.raises(SwError, match=says):
+        tf.ref_plane(**args)
 
 
 @pytest.mark.parametrize("args, says", [
@@ -96,6 +164,38 @@ def test_extrude_refuses_a_second_depth_it_would_ignore(args, says):
 def test_helix_refuses_measures_that_disagree(args, says):
     with pytest.raises(SwError, match=says):
         tf.helix(**args)
+
+
+PITCHED, TALL, SPACED, SPIRAL = 0, 1, 2, 3  # swHelixDefinedBy_e: pitch and turns, height and turns, height and pitch, flat
+
+
+@pytest.mark.parametrize("kind, given, defined_by, now", [
+    (PITCHED, {"pitch": 6}, PITCHED, (6, 4, 24)), (PITCHED, {"revolutions": 8}, PITCHED, (5, 8, 40)), (PITCHED, {"height": 30}, SPACED, (5, 6, 30)),
+    (TALL, {"revolutions": 10}, TALL, (2, 10, 20)), (TALL, {"height": 40}, TALL, (10, 4, 40)), (TALL, {"pitch": 10}, PITCHED, (10, 4, 40)),
+    (SPACED, {"pitch": 4}, SPACED, (4, 5, 20)), (SPACED, {"revolutions": 8}, PITCHED, (5, 8, 40)),
+    (PITCHED, {"revolutions": 5, "height": 30}, TALL, (6, 5, 30)), (TALL, {"pitch": 2, "revolutions": 3, "height": 6}, PITCHED, (2, 3, 6)),
+    (SPIRAL, {"pitch": 6}, SPIRAL, (6, 4, None)),
+])
+def test_a_helix_keeps_the_measure_it_was_made_with(kind, given, defined_by, now):
+    got, m = tf._helix_measures(kind, {"pitch": 5.0, "revolutions": 4.0, "height": 20.0}, given)
+    assert (got, m["pitch"], m["revolutions"], m["height"]) == (defined_by, *now)
+
+
+@pytest.mark.parametrize("kind, given, says", [
+    (SPIRAL, {"height": 6}, "A spiral is flat"), (PITCHED, {"pitch": 2, "revolutions": 3, "height": 7}, "3 turns of 2 mm are 6 mm high, not 7"),
+])
+def test_a_helix_edit_refuses_measures_that_disagree(kind, given, says):
+    with pytest.raises(SwError, match=says):
+        tf._helix_measures(kind, {"pitch": 5.0, "revolutions": 4.0, "height": 20.0}, given)
+
+
+@pytest.mark.parametrize("args, says", [
+    ({"faces": ["face:1"]}, "engrave needs depth"), ({"faces": ["face:1"], "kind": "scribe", "depth": 1}, "takes no depth"),
+    ({"faces": ["face:1"], "kind": "scribe", "direction": "plane:Top"}, "scribe has none"), ({"faces": [], "depth": 1}, "Give the face"),
+])
+def test_wrap_refuses_what_it_would_ignore(args, says):
+    with pytest.raises(SwError, match=says):
+        tf.wrap(**args)
 
 
 def test_linear_pattern_needs_a_second_direction_for_count2():
@@ -109,6 +209,7 @@ def test_linear_pattern_needs_a_second_direction_for_count2():
     ({"end": "through_all", "depth": 5}, "depth does not apply to end='through_all'"),
     ({"end": "midplane", "depth": 5, "depth2": 5}, "depth2 does not apply to end='midplane'"),
     ({"distance": -20, "reverse": True}, "positive distance with reverse"),
+    ({"radius": 0}, "radius must be above 0, got 0"), ({"radius": -3}, "radius must be above 0, got -3"), ({"thickness": 0}, "thickness must be above 0"),
 ])
 def test_edit_feature_refuses_contradictions(args, says):
     with pytest.raises(SwError, match=says):

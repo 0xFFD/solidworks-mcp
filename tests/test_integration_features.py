@@ -145,6 +145,12 @@ def test_mould_shrinkage_and_block_height(tmp_path: Path):
             assert m["cavity"]["volume_mm3"] == pytest.approx(plan * 30 - scaled)
             left = {b["name"]: b for b in (await c.call("list_bodies"))["bodies"]}
             assert len(left) == 4 and other in left
+            shrink = next(n for n in await names(c) if n.startswith("Scale"))
+            out = await c.call("edit_feature", feature=shrink, scale=1.01)
+            assert out["changed"] == ["scale"] and "broken_later" not in out
+            now = [b["volume_mm3"] for b in (await c.call("list_bodies"))["bodies"]]
+            for v in (part * 1.01**3, plan * 30 - part * 1.01**3):  # the part, and the cavity made with it
+                assert min(abs(v - x) for x in now) < 0.1, now
         finally:
             await c.call("close_document")
 
@@ -383,7 +389,7 @@ def test_tapped_hole_depths(tmp_path: Path):
             out = await c.call("hole", size="M6", kind="tapped", thread_depth=12, positions=[[0, 30, 0]])
             assert v - out["volume_mm3"] == pytest.approx(math.pi * 2.5**2 * 30, abs=0.01)  # through, with 12 mm of thread
             out = await c.call("edit_feature", feature=out["feature"], depth=13)
-            assert v - out["volume_mm3"] == pytest.approx(math.pi * 2.5**2 * 13, abs=0.01) and "note" not in out
+            assert v - out["volume_mm3"] == pytest.approx(math.pi * 2.5**2 * 13, abs=0.01) and "flat bottom" in out["note"] and "thread" not in out["note"]
             plain = await c.call("hole", size="M6", positions=[[20, 30, 0]])
             assert "thread_depth does not apply" in await c.fails("edit_feature", feature=plain["feature"], thread_depth=5)
         finally:
@@ -427,6 +433,302 @@ def test_many_flat_patterns(tmp_path: Path):
                 await c.call("sheet_metal_base", thickness=2, bend_radius=2)
             out = await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=10)
             assert out["type"] == "RefPlane"
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+async def edits(c: Session, feature: str, *steps: tuple[dict, float]) -> None:
+    """Each edit of the feature in turn, and the volume of the part after it."""
+    for args, expected in steps:
+        out = await c.call("edit_feature", feature=feature, **args)
+        assert set(args) <= set(out["changed"]), args
+        assert out["volume_mm3"] == pytest.approx(expected, rel=1e-5), args
+
+
+def test_extrude_up_to_from_and_into(tmp_path: Path):
+    """Ends at a plane or a skin, with an offset short of it or past it, a start beside the sketch, and chosen bodies."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            high = "plane:" + (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=50))["feature"]
+            low = "plane:" + (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=-30))["feature"]
+            await outline(c, {"type": "circle", "center": [0, 0], "diameter": 20})
+            area = math.pi * 100
+            boss = await c.call("extrude", up_to=high, offset=5, start_offset=10)
+            assert boss["volume_mm3"] == pytest.approx(35 * area) and boss["solid_bodies"] == 1
+            await edits(c, boss["feature"], ({"offset": -5}, 45 * area), ({"start_offset": 0}, 55 * area), ({"depth": 20}, 20 * area))
+            box = await c.call("bounding_box")
+            assert [box["min"][1], box["max"][1]] == pytest.approx([0, 20])
+            assert "nothing to measure offset from" in await c.fails("edit_feature", feature=boss["feature"], offset=2)
+            await edits(c, boss["feature"], ({"up_to": low}, 30 * area), ({"start_offset": 4, "offset": 1}, 25 * area))
+            box = await c.call("bounding_box")
+            assert [box["min"][1], box["max"][1]] == pytest.approx([-29, -4])
+            assert "the end would come before the start" in await c.fails("edit_feature", feature=boss["feature"], start_offset=29)
+            await edits(c, boss["feature"], ({"up_to": high}, 46 * area))  # turned round, the start with it
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            slab = (await block(c, 80, 50, 10))["feature"]
+            await outline(c, {"type": "circle", "center": [0, 60], "diameter": 60}, on="plane:Front")
+            bar = await c.call("extrude", depth=100, end="midplane", merge=False)
+            assert bar["solid_bodies"] == 2
+            top = "plane:" + (await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=100))["feature"]
+            pocket = await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [20, 20]}, on=top)
+            under = lambda r: 10 * math.sqrt(r**2 - 100) + r**2 * math.asin(10 / r)  # below a circle, 10 to either side  # noqa: E731
+            out = await c.call("extrude", sketch=pocket, cut=True, up_to="face@0,90,0", offset=-5)  # a floor that follows the skin
+            assert out["volume_mm3"] == pytest.approx(bar["volume_mm3"] - 20 * (under(30) - under(25)), abs=0.05)
+            wide = await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [70, 20]}, on=top)
+            before = await names(c)
+            assert "does not cover the whole profile" in await c.fails("extrude", sketch=wide, cut=True, up_to="face@0,30,0")
+            assert await names(c) == before
+            hole = await c.call("extrude", sketch=pocket, cut=True, end="through_all", bodies=[f"body:{slab}"])
+            assert hole["volume_mm3"] == pytest.approx(out["volume_mm3"] - 4000) and hole["solid_bodies"] == 2  # the bar over it is whole
+            word = {"type": "text", "text": "PN 77", "height": 5}
+            await outline(c, {**word, "at": [-8, -30]}, on=top)
+            curved = await c.call("extrude", cut=True, up_to="face@0,90,30", offset=-0.3)
+            await outline(c, {**word, "at": [15, -20]}, on="face@30,10,20")
+            flat = await c.call("extrude", cut=True, depth=0.3)
+            assert hole["volume_mm3"] - curved["volume_mm3"] == pytest.approx(curved["volume_mm3"] - flat["volume_mm3"], rel=0.02)  # as deep everywhere
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_thin_walls(tmp_path: Path):
+    """Walls along closed and open outlines, on either side, with bends; thin cuts and thin revolves; and their thickness edited."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            for side, two, three in (("outside", 44 * 24 - 800, 46 * 26 - 800), ("inside", 800 - 36 * 16, 800 - 34 * 14), ("middle", 42 * 22 - 38 * 18, 43 * 23 - 37 * 17)):
+                await outline(c, {"type": "center_rectangle", "center": [0, 0], "size": [40, 20]})
+                tube = await c.call("extrude", depth=10, thin=2, thin_side=side)
+                assert tube["volume_mm3"] == pytest.approx(10 * two), side
+                await edits(c, tube["feature"], ({"thickness": 3}, 10 * three))
+                await c.call("feature_action", features=[tube["feature"]], action="delete")
+            await outline(c, {"type": "polyline", "points": [[0, 0], [30, 0], [30, 20]]})
+            angle = await c.call("extrude", depth=10, thin=2, bend_radius=3)  # outside radius 5 at the corner
+            assert angle["volume_mm3"] == pytest.approx(10 * (100 - (1 - math.pi / 4) * (25 - 9)), rel=1e-5)
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            slab = await block(c, 80, 50, 10)
+            await outline(c, {"type": "circle", "center": [0, 0], "diameter": 20}, on="face@0,10,0")
+            groove = await c.call("extrude", cut=True, depth=3, thin=2, thin_side="inside")
+            left = 40000 - math.pi * (100 - 64) * 3
+            assert groove["volume_mm3"] == pytest.approx(left)
+            assert "not made with thin" in await c.fails("edit_feature", feature=slab["feature"], thickness=2)
+            await outline(c, {"type": "centerline", "from": [100, 0], "to": [100, 30]}, {"type": "line", "from": [110, 0], "to": [110, 20]}, on="plane:Front")
+            ring = await c.call("revolve", thin=2, thin_side="outside")
+            assert ring["volume_mm3"] == pytest.approx(left + math.pi * (144 - 100) * 20) and ring["solid_bodies"] == 2
+            await edits(c, ring["feature"], ({"thickness": 1}, left + math.pi * (121 - 100) * 20))
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_plane_modes(tmp_path: Path):
+    """Square to a curve at its start, its end and along it, through three points, touching a cylinder, parallel through a point."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 80, 50, 10)
+            await outline(c, {"type": "circle", "center": [0, 100], "diameter": 30})
+            await c.call("extrude", depth=40, merge=False)  # a post, its axis at z = -100
+            path = "sketch:" + await outline(c, {"type": "polyline", "points": [[100, 0], [130, 40], [160, 40]]}, on="plane:Front")
+
+            async def plane(mode: str, *refs: str, **args) -> tuple[list[float], list[float]]:
+                p = (await c.call("ref_plane", mode=mode, refs=list(refs), **args))["plane"]
+                return p["origin_mm"], p["normal"]
+
+            def lies(p: tuple[list[float], list[float]], normal: list[float], *points: list[float]) -> bool:
+                at, n = p
+                along = sum(a * b for a, b in zip(n, normal)) / math.hypot(*normal)
+                return abs(abs(along) - 1) < 1e-5 and all(abs(sum((q - o) * k for q, o, k in zip(pt, at, n))) < 1e-3 for pt in points)
+
+            assert lies(await plane("normal_to_curve", path), [3, 4, 0], [100, 0, 0])
+            assert lies(await plane("normal_to_curve", path, "vertex@160,40,0"), [1, 0, 0], [160, 40, 0])
+            assert lies(await plane("normal_to_curve", "edge@0,10,25", distance=25), [1, 0, 0], [-15, 0, 0])
+            assert "several pieces" in await c.fails("ref_plane", mode="normal_to_curve", refs=[path], distance=10)
+            corners = [40, 10, 25], [-40, 10, 25], [-40, 0, -25]
+            assert lies(await plane("three_points", *("vertex@" + ",".join(map(str, p)) for p in corners)), [0, 5, -1], *corners)
+            assert lies(await plane("tangent", "face@15,20,-100", "plane:Right"), [1, 0, 0], [15, 0, 0])
+            assert lies(await plane("tangent", "face@15,20,-100", "plane:Right", flip=True), [1, 0, 0], [-15, 0, 0])
+            lean = [math.cos(math.radians(30)), 0, 0.5]  # and 15 from the axis, on the side of the picked point
+            assert lies(await plane("tangent", "face@15,20,-100", "plane:Right", angle=30), lean, [15 * lean[0], 0, -100 + 15 * lean[2]])
+            assert lies(await plane("parallel_at_point", "plane:Front", "vertex@40,10,25"), [0, 0, 1], [0, 0, 25])
+            before = await names(c)
+            assert "flat" in await c.fails("ref_plane", mode="parallel_at_point", refs=["edge@0,10,25", "vertex@40,10,25"])
+            assert "500 mm along" in await c.fails("ref_plane", mode="normal_to_curve", refs=["edge@0,10,25"], distance=500)
+            assert await names(c) == before
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_patterns_with_gaps_and_to_both_sides(tmp_path: Path):
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "circle", "center": [0, 0], "diameter": 80})
+            disc = (await c.call("extrude", depth=5))["volume_mm3"]
+            await outline(c, {"type": "circle", "center": [30, 0], "diameter": 4}, on="face@0,5,0")
+            cut = (await c.call("extrude", cut=True, end="through_all"))["feature"]
+
+            async def turns() -> list[int]:
+                holes = [f["axis_point"] for f in (await c.call("list_faces", type="cylinder"))["faces"] if f.get("hole")]
+                return sorted(round(math.degrees(math.atan2(-z, x))) % 360 for x, _, z in holes)
+
+            ring = await c.call("circular_pattern", features=[cut], axis="face@40,2.5,0", count=6, skip=[4])
+            assert ring["instances"] == 5 and await turns() == [0, 60, 120, 240, 300]
+            hole = math.pi * 4 * 5
+            await edits(c, ring["feature"], ({"skip": [2, 6]}, disc - 4 * hole), ({"skip": []}, disc - 6 * hole))
+            assert "seed itself" in await c.fails("edit_feature", feature=ring["feature"], skip=[1])
+            await c.call("feature_action", features=[ring["feature"]], action="delete")
+            assert "odd count" in await c.fails("circular_pattern", features=[cut], axis="face@40,2.5,0", count=4, angle=80, symmetric=True)
+            fan = await c.call("circular_pattern", features=[cut], axis="face@40,2.5,0", count=5, angle=80, symmetric=True)
+            assert fan["instances"] == 5 and await turns() == [0, 20, 40, 320, 340]
+            await edits(c, fan["feature"], ({"skip": [2]}, disc - 4 * hole))
+            assert "own side only" in await c.fails("edit_feature", feature=fan["feature"], skip=[5])
+            out = await c.call("edit_feature", feature=fan["feature"], count=3, angle=30, skip=[])
+            assert out["instances"] == 3 and await turns() == [0, 30, 330]
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            slab = (await block(c, 100, 60, 5))["volume_mm3"]
+            await outline(c, {"type": "circle", "center": [-40, 20], "diameter": 4}, on="face@0,5,0")
+            cut = (await c.call("extrude", cut=True, end="through_all"))["feature"]
+            grid = await c.call("linear_pattern", features=[cut], direction="edge@0,5,30", count=4, spacing=20, direction2="edge@50,5,0", count2=3,
+                                spacing2=15, reverse2=True, skip=[[2, 1], [3, 2]])
+            hole = math.pi * 4 * 5
+            assert grid["instances"] == 10 and grid["volume_mm3"] == pytest.approx(slab - 10 * hole)
+            await edits(c, grid["feature"], ({"count2": 2}, slab - 6 * hole), ({"count2": 3, "skip": [[4, 3]]}, slab - 11 * hole), ({"skip": []}, slab - 12 * hole))
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_wrap_round_a_shaft(tmp_path: Path):
+    """Engraved and raised outlines keep their length round the shaft; what misses the face or goes all the way round is refused."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "circle", "center": [0, 0], "diameter": 40})
+            shaft = (await c.call("extrude", depth=60))["volume_mm3"]
+            front = "plane:" + (await c.call("ref_plane", mode="offset", refs=["plane:Front"], distance=30))["feature"]
+            patch = await outline(c, {"type": "center_rectangle", "center": [0, 30], "size": [20, 10]}, on=front)
+            ring = lambda inner, outer: 10 * (20 / 20) * (outer**2 - inner**2) / 2  # 20 mm round a radius of 20 is one radian  # noqa: E731
+            cut = await c.call("wrap", sketch=patch, faces=["face@0,30,20"], depth=0.5)
+            assert cut["volume_mm3"] == pytest.approx(shaft - ring(19.5, 20))
+            await edits(c, cut["feature"], ({"depth": 1}, shaft - ring(19, 20)))
+            await outline(c, {"type": "center_rectangle", "center": [0, 45], "size": [20, 10]}, on=front)
+            pad = await c.call("wrap", faces=["face@0,45,20"], kind="emboss", depth=0.5)
+            assert pad["volume_mm3"] == pytest.approx(shaft - ring(19, 20) + ring(20, 20.5))
+            low = await outline(c, {"type": "circle", "center": [0, 10], "diameter": 12}, on=front)
+            line = await c.call("wrap", faces=["face@0,10,20"], kind="scribe")
+            assert line["volume_mm3"] == pytest.approx(pad["volume_mm3"], rel=1e-5) and line["faces_added"] == 1  # its curves are fitted
+            before = await names(c)
+            assert "made nothing" in await c.fails("wrap", sketch=low, faces=["face@0,60,0"], depth=0.5)
+            long = await outline(c, {"type": "text", "text": "SERIAL NUMBER 0123456789 ABCDEF", "at": [-70, 50], "height": 7}, on=front)
+            assert "125.7 mm round" in await c.fails("wrap", faces=["face@0,50,20"], depth=0.5)
+            assert await names(c) == [*before, long]
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "circle", "center": [0, 0], "diameter": 60})
+            nose = (await c.call("extrude", depth=60, draft=10))["volume_mm3"]
+            front = "plane:" + (await c.call("ref_plane", mode="offset", refs=["plane:Front"], distance=40))["feature"]
+            await outline(c, {"type": "center_rectangle", "center": [0, 30], "size": [20, 10]}, on=front)
+            r = 30 - 30 * math.tan(math.radians(10))
+            cut = await c.call("wrap", faces=[f"face@0,30,{r}"], depth=0.5)
+            bent = r / math.cos(math.radians(10))  # how the cone curves there
+            assert cut["volume_mm3"] == pytest.approx(nose - 200 * 0.5 * (1 - 0.5 / (2 * bent)), abs=0.5)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_edits_of_helix_moves_fillets_and_chamfers(tmp_path: Path):
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "circle", "center": [0, 0], "diameter": 20})
+            spring = (await c.call("helix", pitch=5, revolutions=4))["feature"]
+            for args, measures in (({"pitch": 6}, (6, 4, 24)), ({"height": 30}, (6, 5, 30)), ({"revolutions": 8, "height": 24}, (3, 8, 24)), ({"revolutions": 6}, (4, 6, 24))):
+                out = await c.call("edit_feature", feature=spring, **args)
+                assert (out["pitch"], out["revolutions"], out["height"]) == pytest.approx(measures)
+                assert out["end_point"][1] == pytest.approx(measures[2])
+            for turn, at in ((90, [10, 0, 0]), (0, out["start_point"])):  # and back to where it was
+                assert (await c.call("edit_feature", feature=spring, start_angle=turn))["start_point"] == pytest.approx(at, abs=1e-3)
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            name = (await block(c, 20, 10, 5))["feature"]
+            out = await c.call("move_body", bodies=[f"body:{name}"], translate=[50, 0, 0], rotate=[0, 90, 0])
+            turn, shift = out["features"]
+            await c.call("edit_feature", feature=turn, rotate=[0, 180, 0])
+            await c.call("edit_feature", feature=shift, translate=[0, 0, 40])
+            box = await c.call("bounding_box")
+            assert box["min"] == pytest.approx([-10, 0, 35]) and box["max"] == pytest.approx([10, 5, 45])
+            assert "only turns its bodies" in await c.fails("edit_feature", feature=turn, translate=[1, 0, 0])
+            copies = (await c.call("move_body", bodies=[f"body:{out['bodies'][0]}"], translate=[30, 0, 0], copy=True))["feature"]
+            await edits(c, copies, ({"count": 3}, 4000))
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            await block(c, 80, 50, 10)
+            bevel = (await c.call("chamfer", edges=["edge@-40,10,0"], distance=2))["feature"]
+            await edits(c, bevel, ({"distance2": 3}, 40000 - 50 * 3), ({"angle": 30}, 40000 - 50 * 2 * math.tan(math.radians(30))), ({"distance": 1, "distance2": 1}, 40000 - 25))
+            ends = [{"vertex": [40, 10, 25], "radius": 3}, {"vertex": [40, 10, -25], "radius": 2}]
+            blend = (await c.call("fillet", kind="variable", edges=["edge@40,10,0"], vertex_radii=ends))["feature"]
+            out = await c.call("edit_feature", feature=blend, vertex_radii=[{"vertex": [40, 10, 25], "radius": 2}])  # the same all along now
+            assert out["volume_mm3"] == pytest.approx(40000 - 25 - 50 * 4 * (1 - math.pi / 4), rel=1e-5)
+            assert sorted(v["radius"] for v in out["vertex_radii"]) == pytest.approx([2, 2])
+            assert "has no vertex at" in await c.fails("edit_feature", feature=blend, vertex_radii=[{"vertex": [0, 10, 25], "radius": 2}])
+            await outline(c, {"type": "centerline", "from": [0, 0], "to": [0, 30]}, {"type": "rectangle", "corner1": [0, 5], "corner2": [10, 30]}, on="plane:Front")
+            knob = await c.call("revolve")
+            assert knob["solid_bodies"] == 1
+            await edits(c, knob["feature"], ({"merge": False}, out["volume_mm3"] + math.pi * 100 * 25))  # its own body: the overlap counts twice
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_an_edit_tells_what_it_broke_and_what_it_leaves_flat(tmp_path: Path):
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            slab = (await block(c, 80, 50, 20))["feature"]
+            hole = await c.call("hole", size="M6", kind="simple", positions=[[20, 20, 0]])
+            out = await c.call("edit_feature", feature=hole["feature"], depth=8)
+            assert "flat bottom" in out["note"]
+            assert out["volume_mm3"] == pytest.approx(80000 - math.pi * hole["diameter_mm"] ** 2 / 4 * 8)
+            await outline(c, {"type": "circle", "center": [0, 15], "diameter": 6}, on="face@0,10,25")
+            side = (await c.call("extrude", cut=True, depth=5))["feature"]
+            out = await c.call("edit_feature", feature=slab, depth=10)  # the side hole, 15 up, is in the air now
+            assert list(out["broken_later"]) == [side] and "broken_later" in out["note"]
+            assert "broken_later" not in await c.call("edit_feature", feature=slab, depth=9)  # it was broken before
+            out = await c.call("edit_feature", feature=slab, depth=20)
+            assert "broken_later" not in out
+            for radius in (0, -2):
+                assert "radius must be above 0" in await c.fails("edit_feature", feature=slab, radius=radius)
         finally:
             await c.call("close_document")
 
