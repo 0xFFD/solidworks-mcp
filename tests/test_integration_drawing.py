@@ -506,8 +506,8 @@ def test_callouts_of_holes_with_a_chamfer(tmp_path: Path):
         try:
             top = (await c.call("create_drawing", sheet="A3", annotations=False, isometric=False, scale="1:1"))["views"][1]["name"]
             here, apart, instead = "⌵", "does not give the chamfer ⌵Ø", "THRU stands in its place"
-            for x, z, r, has, rim, bore in ((20, -30, 5, "20.00", {here}, {here}), (45, -30, 5, "THRU", {here, instead}, set()), (70, -30, 2.5, "M6", {apart}, set()),
-                                            (88, -15, 5, "THRU", {apart}, set()), (88, -45, 5, "THRU", {here, instead}, {instead})):
+            for x, z, r, has, rim, bore in ((20, -30, 5, "20.00", {here}, {here}), (45, -30, 5, "THRU", {apart}, set()), (70, -30, 2.5, "M6", {apart}, set()),
+                                            (88, -15, 5, "THRU", {apart}, set()), (88, -45, 5, "THRU", {apart, instead}, {instead})):
                 for ref, at_chamfer in ((f"edge@{x + r + 0.7},30,{z}", True), (f"edge@{x + r},29.3,{z}", False), (f"face@{x + r + 0.35},29.65,{z}", True), (f"face@{x + r},22,{z}", False)):
                     out = await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout")
                     assert has in out["text"] and not re.search(r"19\.30|2[89]\.[36]0", out["text"]), (ref, out)
@@ -516,6 +516,97 @@ def test_callouts_of_holes_with_a_chamfer(tmp_path: Path):
         finally:
             await c.call("close_document")
             await c.call("close_document", name="holes.SLDPRT")
+
+    run(tmp_path, body)
+
+
+def test_callouts_of_holes_with_grooves_and_gaps(tmp_path: Path):
+    """A groove inside a blind hole makes SolidWorks write THRU for it, whichever face is given; the sheet has its depth. Texts
+    and tolerances on a callout leave the sizes of the hole, which go on following the model."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [0, 0], "corner2": [240, 60]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=30)
+
+        async def cut(x, d=10, **how):
+            await c.call("start_sketch", on="face@5,30,-5")
+            await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [x, 30, -30], "diameter": d}])
+            await c.call("finish_sketch")
+            return (await c.call("extrude", cut=True, **how))["feature"]
+
+        await c.call("start_sketch", on="plane:Front")
+        await c.call("sketch", entities=[{"type": "rectangle", "corner1": [100, 12], "corner2": [130, 18]}])
+        await c.call("finish_sketch")
+        await c.call("extrude", cut=True, end="through_all_both")
+        for x, how in ((20, {"depth": 20}), (50, {"depth": 20}), (115, {"depth": 25}), (160, {"end": "through_all"})):
+            await cut(x, **how)
+        depths = [await cut(x, depth=20) for x in (200, 225)]
+        for x in (20, 50, 160):
+            await cut(x, 11, depth=1.1, start_offset=3)
+        for x, y in ((20, 30), (115, 30), (160, 30), (160, 0), (200, 30)):
+            await c.call("chamfer", distance=0.7, edges=[f"edge@{x + 5},{y},-30"])
+        await c.call("save_document", path="grooves.sldprt")
+        try:
+            top = (await c.call("create_drawing", sheet="A2", annotations=False, isometric=False, scale="1:1"))["views"][1]["name"]
+            await c.call("save_document", path="grooves.slddrw")
+
+            async def called(ref):
+                return await c.call("drawing_dimension", view=top, refs=[ref], kind="hole_callout")
+
+            sunk = "\n⌵Ø11.40 X 90°"
+            for refs, text, note in ((("edge@25.7,30,-30", "face@25,20,-30", "face@25.5,26.45,-30", "face@20,10,-30"), "Ø10.00↧20.00" + sunk, "The hole is blind, though"),
+                                     (("edge@55,30,-30", "face@55,20,-30"), "Ø10.00↧20.00", "The hole is blind, though"),
+                                     (("edge@120.7,30,-30", "edge@120,18,-30"), "Ø10.00↧12.00" + sunk, "beyond a gap and ends 25.00"),
+                                     (("face@165,20,-30",), "Ø10.00 THRU", None), (("edge@165.7,30,-30",), "Ø10.00 THRU", "does not give the chamfer ⌵Ø11.40"),
+                                     (("face@205,20,-30",), "Ø10.00↧20.00" + sunk, None), (("face@230,20,-30",), "Ø10.00↧20.00", None)):
+                for ref in refs:
+                    out = await called(ref)
+                    assert out["text"] == text and (note in out["note"] if note else "note" not in out), (ref, out)
+            last = {r["position_mm"][0]: r["name"] for r in (await c.call("view_dimensions", view=top))["dimensions"]}
+            sunk_one, plain = (last[x] for x in sorted(last)[-2:])
+
+            async def shown():
+                return {r["name"]: r for r in (await c.call("view_dimensions", view=top))["dimensions"]}
+
+            # behind two numbers SolidWorks would not find the depth of the chamfered one again
+            around = {"prefix": "4X ", "suffix": " TYP", "above": "NOTE 1", "below": "BOTH SIDES"}
+            await c.call("view_dimensions", view=top, text={sunk_one: around, plain: around})
+            texts = await shown()
+            assert texts[sunk_one]["text"] == f"NOTE 1\n4X Ø10.00↧20.00 TYP{sunk}\nBOTH SIDES" and texts[plain]["text"] == "NOTE 1\n4X Ø10.00↧20.00 TYP\nBOTH SIDES"
+            assert "'NOTE 1 4X'" in texts[sunk_one]["warning"] and "warning" not in texts[plain]
+            assert "warning" not in next(r for r in (await c.call("view_dimensions", view=top, text={sunk_one: {"above": "NOTE"}}))["dimensions"] if r["name"] == sunk_one)
+            assert "is the chamfer" in await c.fails("view_dimensions", view=top, tolerance={sunk_one: {"type": "fit_with_tolerance", "hole": "H7"}})
+
+            async def deepen(depth):
+                await c.call("activate_document", name="grooves.SLDPRT")
+                await c.call("set_dimensions", values={f"D1@{f}": depth for f in depths})
+                await c.call("activate_document", name="grooves.SLDDRW")
+                await c.call("rebuild")
+
+            await deepen(24)
+            texts = await shown()
+            assert texts[sunk_one]["text"] == f"NOTE\n4X Ø10.00↧24.00 TYP{sunk}\nBOTH SIDES" and texts[plain]["text"] == "NOTE 1\n4X Ø10.00↧24.00 TYP\nBOTH SIDES"
+            # TYP alone, which SolidWorks would drop with the next change of the depth
+            await c.call("view_dimensions", view=top, text={n: {**dict.fromkeys(around, ""), "suffix": " TYP"} for n in (sunk_one, plain)})
+            await deepen(22)
+            texts = await shown()
+            assert texts[sunk_one]["text"] == f"Ø10.00↧22.00 TYP{sunk}" and texts[plain]["text"] == "Ø10.00↧22.00 TYP"
+            await c.call("view_dimensions", view=top, text={n: {"suffix": ""} for n in (sunk_one, plain)})
+            await deepen(24)
+            texts = await shown()
+            assert texts[sunk_one]["text"] == "Ø10.00↧24.00" + sunk and texts[plain]["text"] == "Ø10.00↧24.00"
+            # a fit goes on the diameter of a hole that was cut, and drawing_check finds the depth in its callout
+            fitted = await c.call("view_dimensions", view=top, tolerance={plain: {"type": "fit_with_tolerance", "hole": "H7"}})
+            row = next(r for r in fitted["dimensions"] if r["name"] == plain)
+            assert row["tolerance"]["plus"] == 0.015 and row["tolerance"]["minus"] == 0 and "0.015" in row["text"] and "↧24.00" in row["text"], row
+            by = {r["dimension"].split("@")[1]: r["given_by"] for r in (await c.call("drawing_check"))["by_reference"]}
+            assert set(depths) <= set(by)
+        finally:
+            await c.call("close_document")
+            await c.call("close_document", name="grooves.SLDPRT")
 
     run(tmp_path, body)
 

@@ -4,6 +4,7 @@ import inspect
 import math
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1129,6 +1130,46 @@ def test_check_says_what_is_wrong_and_where(fake, monkeypatch):
         assert got["usable_for_extrude"] and got["usable_for_revolve"] is usable and ("both sides" in got.get("problem", "")) is not usable
 
 
+def test_a_weight_stands_beside_its_control_point(fake, monkeypatch):
+    """A quarter circle; with points multiplied by their weights SolidWorks draws another curve."""
+    ts, _ = fake()
+    monkeypatch.setattr(ts, "_doubles", list)
+    data = SimpleNamespace(SetControlPoints=lambda v: setattr(data, "points", v), SetKnotPoints=lambda v: None)
+    sm = SimpleNamespace(CreateSplineParamData=lambda: data, CreateSplinesByEqnParams2=lambda d: ["drawn"])
+    assert ts._curve(sm, ("spline", 2, [0, 0, 0, 1, 1, 1], [(20, 0), (20, 20), (0, 20)], (1, 0.5, 1))) == "drawn"
+    assert data.Dimension == 4 and data.points == pytest.approx([0.02, 0, 0, 1, 0.02, 0.02, 0, 0.5, 0, 0.02, 0, 1])
+
+
+def test_the_handles_of_a_spline_are_on_while_its_tangent_is_set(fake, monkeypatch):
+    """With the user's option for them off, the handles take neither angle nor weight, and SolidWorks says nothing."""
+    from solidworks_mcp import tools_doc
+
+    ts, _ = fake()
+    monkeypatch.setattr(tools_doc, "SW", ts.SW)
+    monkeypatch.setattr(ts.SW.C, "swDisplayAllSplineHandles", 233, raising=False)
+    handle = SimpleNamespace(X=0.0, Y=0.0, Z=0.0)
+    seg = SimpleNamespace(GetType=lambda: 3, GetSplineHandles=lambda: [handle])
+    monkeypatch.setattr(ts, "_sketch_item", lambda sk, ref: seg)
+    op = {"op": "spline_tangent", "items": ["seg:0"], "at": [0, 0], "angle": 20}
+    for option in (False, True):
+        ts.SW.toggles[233], seen = option, []
+        monkeypatch.setattr(ts, "_tangent", lambda *a, seen=seen: seen.append(ts.SW.toggles[233]) or {"tangent_deg": 20})
+        assert ts.modify_sketch([op])["done"][0]["tangent_deg"] == 20 and seen == [True] and ts.SW.toggles[233] is option
+        with pytest.raises(SwError, match="not a fit point"):
+            ts.modify_sketch([{**op, "at": [5, 5]}])
+        assert ts.SW.toggles[233] is option
+
+
+def test_a_construction_line_through_an_outline_parts_no_region(fake):
+    ts, sk = fake()
+    ts.SW.C = type("C", (FakeSW.C,), {"swSketchCheckFeature_BOSSEXTRUDE": 1, "swSketchCheckFeatureStatus_OK": 0, "swSelFACES": 2})
+    sk.GetReferenceEntity = lambda kind: (None, 4)
+    sk.GetSketchRegionCount = lambda: 3  # SolidWorks counts one on either side of the line
+    for answer, regions in (((0, 0, 2), 2), ((12, 0, 0), 3)):  # the outlines counted by the check, and one that finds a fault
+        sk.CheckFeatureUse = lambda *what, answer=answer: answer
+        assert ts._closed_regions(sk) == regions
+
+
 def test_grid_of_one_row_needs_one_pitch(fake):
     ts, sk = fake()
     ts.sketch([{"type": "circle_grid", "origin": [0, 0], "count": [3, 1], "pitch": [-5, 0], "diameter": 2}])
@@ -1201,12 +1242,11 @@ def test_all_operations_are_looked_at_before_the_first_is_done(fake):
 
 
 class FakeBlock(Thing):
-    """A block definition, an instance of it and its feature in one object."""
+    """A block definition and its feature in one object; it has no `Definition`, as an instance would."""
 
     def __init__(self, name, file="", content=b""):
         super().__init__(name)
         self.FileName, self.content, self.LinkToFile, self.placed = file, content, False, 0
-        self.Definition = self
 
     def GetInstanceCount(self):
         return self.placed

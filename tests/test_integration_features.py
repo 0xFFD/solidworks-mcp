@@ -285,11 +285,14 @@ def test_copies_over_the_whole_length_of_a_curve(tmp_path: Path):
         await c.call("new_document", kind="part")
         try:
             await block(c, 100, 60, 5)
-            line = await outline(c, {"type": "polyline", "points": [[-40, 20], [40, 20], [40, -20]]})
+            sharp, line = [await outline(c, {"type": "polyline", "points": [[-40, 20], [40, 20], [40, -20]], **more}) for more in ({}, {"radius": 10})]
             cut = await hole(-40, 20)
+            assert "without a corner" in await c.fails("driven_pattern", features=[cut], curve=f"sketch:{sharp}", count=4)
             out = await c.call("driven_pattern", features=[cut], curve=f"sketch:{line}", count=4)
-            assert (out["instances"], out["spacing"]) == (4, 40) and "note" not in out
-            assert await holes() == [(-40, 20), (0, 20), (40, -20), (40, 20)]
+            step = (70 + 5 * math.pi + 30) / 3
+            assert out["instances"] == 4 and out["spacing"] == pytest.approx(step, abs=1e-3) and "note" not in out
+            turn = (2 * step - 70) / 10  # the third one stands this far round the corner
+            assert await holes() == [(-40, 20), (round(step - 40, 2), 20), (round(30 + 10 * math.sin(turn), 2), round(10 + 10 * math.cos(turn), 2)), (40, -20)]
             await edits(c, out["feature"], ({"spacing": 20}, 30000 - 4 * 20 * math.pi))
             before = await names(c)
             assert "hang for good" in await c.fails("driven_pattern", features=[cut], curve=f"sketch:{line}", count=2, spacing=5)

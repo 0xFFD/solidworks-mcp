@@ -135,7 +135,7 @@ def test_holes_of_an_import_become_features(tmp_path: Path):
             assert tapped["converted"][0]["was"] == "M6 tapped hole, 12 deep" and tapped["not_converted"] == {"holes": 0}
             assert await volume(c) == pytest.approx(v, abs=0.05)
             assert "belongs to" in await c.fails("convert_to_features", faces=["face@22.5,15,25"], what="holes")  # it is a feature now
-            assert not [f for f in (await c.call("list_features"))["features"] if f.get("error")]
+            assert (await c.call("list_features"))["rebuild_errors"] == 0
         finally:
             await c.call("close_document", save=False)
 
@@ -262,7 +262,7 @@ def test_holes_and_windows_of_one_wall_stay_in_it(tmp_path: Path):
                 assert "note" not in row
                 await c.call("set_dimensions", values={next(k for k, d in row["dimensions"].items() if d == 8): 10})
                 assert await volume(c) - v == pytest.approx(-n * (cyl(10, 10) - cyl(8, 10)), abs=0.02)
-            assert not [f for f in (await c.call("list_features"))["features"] if f.get("error")]
+            assert (await c.call("list_features"))["rebuild_errors"] == 0
         finally:
             await c.call("close_document", save=False)
 

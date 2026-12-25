@@ -2,7 +2,9 @@
 
 import datetime as dt
 import json
+import math
 import os
+import re
 import subprocess
 import types
 import zipfile
@@ -10,6 +12,7 @@ import zlib
 from pathlib import Path
 
 import pytest
+import pywintypes
 import test_doc
 from test_doc import Doc, Properties, RevisionTable, component
 
@@ -974,7 +977,13 @@ def test_a_step_file_without_the_tolerances_of_its_model_is_told(sw, annotated, 
     plain, top = Doc(sw.ws / "pin.sldprt"), Doc(sw.ws / "top.sldasm", 2)
     plain.GetAnnotations = top.GetAnnotations = lambda: None
     top.components = [component("brk-1", annotated), component("brk-2", annotated), component("pin-1", plain)]
-    assert pmi.carried(top) == {"brk.sldprt": 3} and "annotations of brk.sldprt (3) are not" in pmi.left_out(top, "AP203") and "(.easm)" in pmi.left_out(top, "AP203")
+    assert pmi.carried(top) == {"brk.sldprt": 3} and "annotations of brk.sldprt (3) are not" in pmi.left_out(top, "AP203") and "(an .eprt of each part, as an .easm has only" in pmi.left_out(top, "AP203")
+    parts = "tolerances and other annotations of brk.sldprt (3) are not in this file, which has only those of the assembly itself"
+    assert parts in pmi.shown(top, _edrawings(tmp_path / "x.easm", 2))["pmi_note"] and "pmi" not in pmi.shown(top, tmp_path / "x.easm")
+    top.GetAnnotations = lambda: [_annotation(2, "DetailItem1")]
+    assert pmi.shown(top, _edrawings(tmp_path / "x.easm", 3))["pmi"] == "present" and parts in pmi.shown(top, tmp_path / "x.easm")["pmi_note"]
+    top.components = top.components[2:]
+    assert pmi.shown(top, tmp_path / "x.easm") == {"pmi": "present"} and "(.easm)" in pmi.left_out(top, "AP203")
     assert pmi.left_out(plain, "AP214") is None and pmi.shown(plain, tmp_path / "x.eprt") == {}
     assert pmi.shown(annotated, _edrawings(tmp_path / "x.eprt", 3)) == {"pmi": "present"}
     assert pmi.shown(annotated, _edrawings(tmp_path / "x.eprt", 2))["pmi"] == "not confirmed"
@@ -1078,19 +1087,62 @@ def test_the_list_is_written(sw, annotated, tmp_path: Path):
 # ------------------------------------------------------------------------------------------ a new revision of an import
 
 
-class ImportedFace:
-    """The top of a plate (its height and length in mm, along x) or the bore 8 x 15 in its end, as an import brings it."""
+OWN = (100, 0, 5.5), (60, 0, 5)  # the hole and the boss on the plate: x, z and radius
 
-    def __init__(self, height=None, length=None):
-        self.height, self.length, self.Normal = height, length, (0.0, 1.0, 0.0) if height else None
-        self.info = {"type": "plane", "normal": [0, 1, 0], "point": [30, height, 0]} if height else {"type": "cylinder", "radius": 4.0, "axis": [1, 0, 0], "hole": True, "point": [7.5, 14, 0]}
+
+class ImportedFace:
+    """The top of a plate or the bore 8 x 15 in its end, as an import brings it. The top is 80 wide and runs along x from start to
+    length, up a slope of tilt degrees. Discs are gone from it, as in SolidWorks where a feature cuts or covers a face: the middle of
+    a hole is its radius away from the face. The bores are those of the import."""
+
+    def __init__(self, height=None, length=None, gone=OWN, start=0, tilt=0.0, middle=30, bores=()):
+        self.height, self.start, self.length, self.own, self.gone = height, start, length, gone, (*gone, *bores)
+        t = math.radians(tilt)
+        self.along, self.Normal = (math.cos(t), math.sin(t), 0.0), (-math.sin(t), math.cos(t), 0.0) if height else None
+        self.info = {"type": "plane", "normal": relink.g._vec(self.Normal), "point": relink.g._pt(self.at(middle, 0))} if height else {
+            "type": "cylinder", "radius": 4.0, "axis": [1, 0, 0], "hole": True, "point": [7.5, 14, 0]}
         self.info["feature"] = "motor.step<1>"
+
+    def at(self, u, z):
+        return [u * self.along[0] / 1000, (self.height + u * self.along[1]) / 1000, z / 1000]
 
     def GetSurface(self):
         return types.SimpleNamespace(IsPlane=lambda: self.height is not None)
 
+    def GetFeature(self):
+        return types.SimpleNamespace(Name=self.info["feature"])
+
+    def walls(self):
+        """The faces of the features of one's own, as far as they meet this one."""
+        def closest(a, b, r, x, y, z):
+            u, v = self.on(x, y, z)
+            d = math.dist((u, v), (a, b)) or 1
+            return *self.at(a + r * (u - a) / d, b + r * (v - b) / d), 0, 0
+
+        return [types.SimpleNamespace(GetFeature=lambda: types.SimpleNamespace(Name="own"), GetSurface=lambda: types.SimpleNamespace(IsPlane=lambda: False), info={"type": "cylinder", "feature": "own"},
+                                      GetClosestPointOn=lambda *p, d=d: closest(*d, *p)) for d in self.own if self.height]
+
+    def on(self, x, y, z):
+        return 1000 * x * self.along[0] + (1000 * y - self.height) * self.along[1], 1000 * z
+
+    def has(self, u, z):
+        return self.start - 1e-9 <= u <= self.length + 1e-9 and abs(z) < 40 + 1e-9 and all(math.dist((u, z), (a, b)) > r - 1e-9 for a, b, r in self.gone)
+
     def GetClosestPointOn(self, x, y, z):
-        return (min(x, self.length / 1000), self.height / 1000, z, 0, 0) if self.height else (min(x, 0.015), 0.014, 0.0, 0, 0)
+        if not self.height:
+            return min(x, 0.015), 0.014, 0.0, 0, 0
+        p = self.on(x, y, z)
+        near = [(min(max(p[0], self.start), self.length), min(max(p[1], -40), 40))]
+        for a, b, r in self.gone:
+            d = math.dist(p, (a, b))
+            near += [(a + r * (p[0] - a) / d, b + r * (p[1] - b) / d)] if d else []
+            near += [(a + r * math.cos(t), b + r * math.sin(t)) for t in range(7)]  # one is there also when others are in another disc
+            near += [(end, b + side * math.sqrt(r * r - (end - a) ** 2)) for end in (self.start, self.length) if abs(end - a) < r for side in (-1, 1)]
+        return *self.at(*min((q for q in near if self.has(*q)), key=lambda q: math.dist(p, q))), 0, 0
+
+    def GetTessTriangles(self, metres):
+        a, b, c, d = (self.at(u, z) for u, z in ((self.start, -40), (self.length, -40), (self.length, 40), (self.start, 40)))
+        return a + b + c + a + c + d
 
     def Select4(self, append, data):
         self.selected = append
@@ -1102,40 +1154,58 @@ def bought(sw, symbols, monkeypatch):
     """A saved part with an import that is linked to motor.step: a plate 120 long and 20 high with a bore in its end. On its
     top are a hole and a boss of one's own; there is an old warning, too. b.save puts one of the revisions into the file, and
     reading it makes all its faces anew, so that whatever is on them hangs."""
-    monkeypatch.setattr(relink, "SW", sw)
+    for module in (relink, tools_sketch):
+        monkeypatch.setattr(module, "SW", sw)
     shapes = {"A": (1000.0, lambda: [ImportedFace(20, 120), ImportedFace()]), "B": (1100.0, lambda: [ImportedFace(20, 120)]), "short": (500.0, lambda: [ImportedFace(20, 80)]),
               "thick": (1300.0, lambda: [ImportedFace(26, 120)]), "noise": None}
-    vars(sw.C).update(swMultiCAD_Enable3DInterconnect=691, swImportNeutralAnalyticalConversion=769, swSelFACES=2, swThisConfiguration=1)
+    vars(sw.C).update(swMultiCAD_Enable3DInterconnect=691, swImportNeutralAnalyticalConversion=769, swSelFACES=2, swThisConfiguration=1, swSketchLINE=0, swSketchARC=1)
     part = Doc(sw.ws / "bracket.sldprt")
-    b = types.SimpleNamespace(part=part, linked=True, toggles={691: False, 769: False}, during=[], reopened=0, users=[], uses=["motor.step"], file=sw.ws / "motor.step", chosen=[], shift=0.0, errors={})
+    Path(part.path).write_text("")
+    b = types.SimpleNamespace(part=part, linked=True, toggles={691: False, 769: False}, during=[], reopened=0, users=[], uses=["motor.step"], file=sw.ws / "motor.step", chosen=[], errors={},
+                              shapes=shapes, landed=lambda sketch: None, suppressed=set(), more=[])
+
+    def segment(aid, *points):
+        """A line by its two ends, an arc by its centre and its ends, a circle by its centre."""
+        at = [types.SimpleNamespace(X=x / 1000, Y=y / 1000, Z=0.0) for x, y in points]
+        return types.SimpleNamespace(ConstructionGeometry=aid, GetType=lambda: 0 if len(at) == 2 else 1, IsCircle=lambda: len(at) == 1, GetCenterPoint2=lambda: at[0],
+                                     GetStartPoint2=lambda: at[-2], GetEndPoint2=lambda: at[-1])
 
     class Sketch:
-        def __init__(self, name, owner, x):
-            self.Name, self.owner, self.at, self.R, self.T, self.Is3DInterconnectFeature = name, owner, types.SimpleNamespace(X=x, Y=0.02, Z=0.0), [[1.0], [0.0]], [0.0], False
+        """Its x runs along the face and its y to -z, from the end of the plate."""
 
+        def __init__(self, name, owner, *points):
+            self.Name, self.owner, self.points, self.on, self.Is3DInterconnectFeature, self.segments = name, owner, points, None, False, []
+
+        def lie_on(self, face):
+            (a, c, _), (u, v, _), h = face.along, face.Normal, face.height / 1000
+            self.on, self.frame = face, [a, 0, u, c, 0, v, 0, -1, 0, -h * c, 0, -h * v, 1]
+
+        ModelToSketchTransform = property(lambda self: types.SimpleNamespace(ArrayData=self.frame))
         GetTypeName2 = lambda self: "ProfileFeature"
         GetSpecificFeature2 = lambda self: self
-        GetSketchPoints2 = lambda self: [self.at]
+        GetSketchPoints2 = lambda self: [types.SimpleNamespace(X=x / 1000, Y=y / 1000, Z=0.0) for x, y in self.points]
+        GetSketchSegments = lambda self: [segment(*s) for s in self.segments]
         GetFirstSubFeature = GetNextSubFeature = lambda self: None
         GetReferenceEntity = lambda self, kind: (self.on, 2) if self.on in b.faces else (None, 0)
+        IsSuppressed = lambda self: False  # nor is the sketch of a suppressed feature
 
         def Select2(self, append, mark):
             b.chosen = [self]
             return True
 
-    b.spot, b.outline = Sketch("Sketch2", "Hole1", 0.1), Sketch("Sketch3", "Boss1", 0.06)
+    b.spot, b.outline = Sketch("Sketch2", "Hole1", (100, 0)), Sketch("Sketch3", "Boss1", (60, 0))
+    b.Sketch = Sketch
 
     def change_plane(where, names):
-        face = next(f for f in b.faces if getattr(f, "selected", False))
-        b.chosen[0].on, b.chosen[0].T = face, [b.shift]
+        b.chosen[0].lie_on(next(f for f in b.faces if getattr(f, "selected", False)))
+        b.landed(b.chosen[0])
         return True
 
     part.Extension.ChangeSketchPlane = change_plane
     part.ClearSelection2 = lambda everything: b.chosen.clear() or [setattr(f, "selected", False) for f in b.faces]
-    monkeypatch.setattr(tools_sketch, "SketchFrame", lambda sketch: types.SimpleNamespace(R=sketch.R, T=sketch.T, to_model=lambda p: p, describe=lambda at=sketch.T[0]: {"origin_mm": [at * 1000, 20, 0]}))
     monkeypatch.setattr(tools_features, "_dispatch_array", lambda objects: objects)
     sw.try_cast = lambda obj, iface: obj
-    monkeypatch.setattr(relink.g, "faces", lambda doc: b.faces)
+    monkeypatch.setattr(relink.g, "faces", lambda doc: [*b.faces, *(w for f in b.faces for w in f.walls())])
     monkeypatch.setattr(relink.g, "face_info", lambda face, n: face.info)
 
     def annotation(kind, name, face, label=""):
@@ -1146,10 +1216,11 @@ def bought(sw, symbols, monkeypatch):
     def as_saved():
         b.loaded, b.faces, part.changed = "A", shapes["A"][1](), False
         for s in (b.spot, b.outline):
-            s.on, s.T = b.faces[0], [0.0]
+            s.lie_on(b.faces[0])
         b.annotations = [annotation(2, "DetailItem1", b.faces[1], "A"), annotation(5, "DetailItem2", b.faces[0]), annotation(4, "D1", None)]
 
     as_saved()
+    b.as_saved = as_saved
     part.GetAnnotations = lambda: b.annotations
 
     def save(which):
@@ -1169,13 +1240,14 @@ def bought(sw, symbols, monkeypatch):
     feature = types.SimpleNamespace(Name="motor.step<1>", GetImportedFeatureParameters=lambda: pytest.fail("this brings SolidWorks down"), Update3DInterconnectModel=update)
 
     def tree(doc):
-        plain = lambda name, sub=none: types.SimpleNamespace(Name=name, Is3DInterconnectFeature=False, GetTypeName2=lambda: "Feature", GetFirstSubFeature=sub)
+        plain = lambda name, sub=none: types.SimpleNamespace(Name=name, Is3DInterconnectFeature=False, GetTypeName2=lambda: "Feature", GetFirstSubFeature=sub, IsSuppressed=lambda: name in b.suppressed)
         return [types.SimpleNamespace(**vars(feature), Is3DInterconnectFeature=b.linked, Is3DInterconnectUpdateAvailable=b.on_disk != b.loaded, GetTypeName2=lambda: "MBimport", GetFirstSubFeature=none),
-                plain("Sketch9"), plain("Hole1", lambda: b.spot), b.outline, plain("Boss1", lambda: b.outline)]
+                plain("Sketch9"), plain("Hole1", lambda: b.spot), b.outline, plain("Boss1", lambda: b.outline),
+                *(plain(s.owner, lambda s=s: s) for s in b.more)]
 
     def error(f):
         hangs = {n for s in (b.spot, b.outline) if s.on not in b.faces for n in (s.Name, s.owner)}
-        return {"Sketch9": "warning: old", **b.errors}.get(f.Name) or ("warning: Unknown" if f.Name in hangs else None)
+        return {"Sketch9": "warning: old", **b.errors}.get(f.Name) or ("warning: Unknown" if f.Name in hangs - b.suppressed else None)
 
     monkeypatch.setattr(relink.g, "iter_features", tree)
     monkeypatch.setattr(tools_features, "feature_error", error)
@@ -1232,7 +1304,7 @@ def test_an_import_stays_with_its_file(bought):
 
 def test_a_file_that_does_not_fit_is_taken_back(bought):
     bought.annotations = []
-    with pytest.raises(SwError, match=r"The new motor.step was not taken into 'Motor.step<1>': these features have no face there any more, or fail: Hole1 \(hangs where it was\)\. "
+    with pytest.raises(SwError, match=r"The new motor.step was not taken into 'Motor.step<1>': these features lose their place or fail: Hole1 \(hangs where it was\)\. "
                                       r"keep_broken=true.*opened again as it was saved\. On disk motor.step is still the new one"):
         bought.read("short")  # the top is there, but not as far as the hole; the old warning is not named
     assert bought.loaded == "A" and bought.reopened == 1 and bought.toggles == {691: False, 769: False}
@@ -1258,11 +1330,183 @@ def test_a_feature_that_fails_with_the_new_file(bought):
         relink._put_back = real
 
 
-def test_a_sketch_that_moves_on_its_new_face_is_taken_back(bought):
-    bought.shift = 0.005
-    with pytest.raises(SwError, match=r"Sketch2 of Hole1 moved when it was put on the new face: its origin went from \[0.0, 20, 0\] to \[5.0, 20, 0\]\. The part was opened again as it was saved"):
+def plates(b, *new, old=None):
+    """The part holds the plate `old`, and revision B brings these ones. The bore in the end is in both."""
+    if old:
+        b.shapes["A"] = (1000.0, lambda: [old, ImportedFace()])
+        b.as_saved()
+    b.shapes["B"] = (1100.0, lambda: [*new, ImportedFace()])
+
+
+ON_IT = ["Hole1", "Boss1", "datum A (DetailItem1)", "feature control frame (DetailItem2)"]
+BEYOND = "reaches beyond the edge of its new face"
+
+
+@pytest.mark.parametrize("length, why", [(105.5, ""), (105, BEYOND), (96, BEYOND), (94.4, "hangs where it was")])
+def test_a_hole_needs_the_new_face_all_round(bought, length, why):
+    """The hole is 11 wide at x = 100, so its middle was 5.5 off the face, and is no further off one that ends at 94.5."""
+    plates(bought, ImportedFace(20, length))
+    if not why:
+        assert bought.read("B")["reattached"] == ON_IT
+        return
+    with pytest.raises(SwError, match=rf"these features lose their place or fail: Hole1 \({why}\)\. keep_broken=true.*opened again as it was saved"):
+        bought.read("B")
+    bought.more = [bought.Sketch("Sketch1", "Hole1", (10, 0))]  # a second sketch of the hole, which does fit
+    bought.more[0].lie_on(bought.faces[0])
+    out = bought.read("B", keep_broken=True)
+    assert out["broken"] == [f"Hole1 ({why})"] and out["reattached"] == ON_IT[1:] and (bought.spot.on in bought.faces) is (why == BEYOND)
+
+
+def test_a_sketch_that_runs_over_the_edge_is_put_back(bought):
+    """An open slot with a centre line past both ends, and a cut that trims the end without a point on the plate: the new one is 1
+    shorter, which takes it away from the points past its edge only."""
+    bought.spot.points, bought.outline.points = [(100, -5), (125, -5), (125, 5), (100, 5), (-10, 0), (130, 0)], [(110, -45), (125, -45), (125, 45), (110, 45)]
+    plates(bought, ImportedFace(20, 119, gone=()), old=ImportedFace(20, 120, gone=()))
+    out = bought.read("B")
+    assert out["reattached"] == ON_IT and "broken" not in out
+    bought.spot.points, notch = [(120, 0), (130, 0)], [(120, 0, 10)]  # half a hole in the edge: its rim ends straight above and below its middle, at 45 degrees from the other point
+    plates(bought, ImportedFace(20, 112, gone=notch), old=ImportedFace(20, 120, gone=notch))
+    assert bought.read("B")["reattached"] == ON_IT
+    bought.spot.points, slot = [(110, 0)], [(110, 0, 5), (104, 0, 5)]  # the round end of a slot, which has no point where it comes nearest to the edge
+    plates(bought, ImportedFace(20, 114, gone=slot), old=ImportedFace(20, 120, gone=slot))
+    assert bought.read("B", keep_broken=True)["broken"] == [f"Hole1 ({BEYOND})"]
+    bought.as_saved()
+    plates(bought, ImportedFace(20, 200, gone=(), start=126))  # another pad in the same plane, and no more of the first
+    assert bought.read("B", keep_broken=True)["broken"] == ["Hole1 (hangs where it was)", "Sketch3 (hangs where it was)", "Boss1 (hangs where it was)", f"{ON_IT[3]}: lost its face"]
+
+
+def test_what_is_no_part_of_a_feature_does_not_count(bought):
+    """The hole is placed by a centre line from a bore of the import, which gets wider, to the edge, which comes nearer; the other
+    outline has an arc round a point near that edge."""
+    old, new = ImportedFace(20, 120, bores=[(20, 0, 6)]), ImportedFace(20, 119, bores=[(20, 0, 7)])
+    line, arc = [(20, 0), (120, 0)], [(119.5, 30), (90, 30), (100, 20)]
+    bought.spot.points, bought.outline.points = [(100, 0), *line], [(60, 0), *arc]
+    bought.spot.segments, bought.outline.segments = [(True, *line)], [(False, (60, 0)), (False, *arc)]
+    plates(bought, new, old=old)
+    out = bought.read("B")
+    assert out["reattached"] == ON_IT and "broken" not in out
+    bought.as_saved()
+    bought.spot.segments.append((False, (120, 0), (120, 9)))  # now a corner stands there, too
+    bought.outline.segments = [(False, (119.5, 30))]
+    assert bought.read("B", keep_broken=True)["broken"] == [f"Hole1 ({BEYOND})", f"Boss1 ({BEYOND})"]
+
+
+def test_faces_beside_each_other_in_one_plane(bought):
+    """A hole on each of two pads, from one sketch: a groove that parts them takes nothing away, but one of the pads may go."""
+    holes = (100, 0, 5.5), (20, 0, 5.5), (60, 20, 5)
+    bought.spot.points, bought.outline.points = [(20, 0), (100, 0)], [(60, 20)]
+    left, right = lambda: ImportedFace(20, 40, gone=holes), lambda: ImportedFace(20, 120, gone=holes, start=42)
+    plates(bought, left(), right(), old=ImportedFace(20, 120, gone=holes))
+    out = bought.read("B")
+    assert out["reattached"] == ON_IT and "broken" not in out
+    bought.shapes["A"] = (1000.0, lambda: [left(), right(), ImportedFace()])
+    bought.as_saved()
+    plates(bought, left())
+    assert bought.read("B", keep_broken=True)["broken"] == ["Sketch3 (hangs where it was)", "Boss1 (hangs where it was)", f"Hole1 ({BEYOND})"]
+
+
+def test_a_new_bore_where_a_frame_was_noted(bought):
+    """The top is noted by a point 30 from its end, which is in the new bore 20 wide: it is the same face all the same."""
+    plates(bought, ImportedFace(20, 120, bores=[(30, 0, 10)], middle=80))
+    out = bought.read("B")
+    assert out["reattached"] == ON_IT and "broken" not in out and bought.annotations[1].on is bought.faces[0]
+    old = relink._noted(ImportedFace(20, 120))
+    bought.faces = [ImportedFace(20, 35), ImportedFace(20, 120, start=38)]  # a groove across: the point noted is on the first, more of the others on the second
+    assert relink._in_place(None, "motor.step<1>", old, old["spots"]) == (bought.faces, bought.faces[1:])
+    bought.as_saved()
+    bought.outline.points = [(130, 0)]  # nothing of it is on the plate
+    plates(bought, ImportedFace(20, 120), ImportedFace(20, 120))  # nothing says which of the two it was, and only for the hole either will do
+    out = bought.read("B", keep_broken=True)
+    assert out["broken"] == ["Sketch3 (hangs where it was)", "Boss1 (hangs where it was)", f"{ON_IT[3]}: lost its face"] and out["reattached"] == ["Hole1", ON_IT[2]]
+
+
+def shifted(sketch):
+    sketch.frame[9] -= 0.005
+
+
+def turned(sketch):
+    f, x = sketch.frame, sketch.points[0][0] / 1000
+    sketch.frame = [c for k in (0, 3, 6) for c in (f[k + 1], -f[k], f[k + 2])] + [x, x, *f[11:]]  # by 90 degrees, about its point
+
+
+@pytest.mark.parametrize("landed, why", [(shifted, "moved 5 mm on its new face"), (turned, "turned on its new face")])
+def test_a_sketch_that_moves_on_its_new_face_is_told(bought, landed, why):
+    plates(bought, ImportedFace(20, 120))
+    bought.landed = lambda sketch: landed(sketch) if sketch is bought.spot else None
+    with pytest.raises(SwError, match=rf"these features lose their place or fail: Hole1 \({why}\)\. keep_broken=true.*The part was opened again as it was saved"):
         bought.read("B")
     assert bought.reopened == 1 and bought.toggles == {691: False, 769: False}
+    out = bought.read("B", keep_broken=True)
+    assert out["broken"] == [f"Hole1 ({why})"] and out["reattached"] == ON_IT[1:] and "change its sketch" in out["note"] and bought.reopened == 1
+
+
+@pytest.mark.parametrize("old, new", [
+    (ImportedFace(20, 800, tilt=40, middle=400), ImportedFace(20, 2600, tilt=40, middle=1300)),  # rounded to five places, the normal is 6 um out from the new middle to the hole
+    (ImportedFace(20, 120), ImportedFace(20, 120, tilt=2e-4))])  # as another export can have it: 3.5e-6 rad
+def test_the_same_plane_told_with_other_numbers(bought, old, new):
+    plates(bought, new, old=old)
+    out = bought.read("B")
+    assert out["reattached"] == ON_IT and "broken" not in out
+
+
+def test_an_error_of_one_call_is_told_for_its_item(bought):
+    plates(bought, ImportedFace(20, 120))
+    change = bought.part.Extension.ChangeSketchPlane
+
+    def fails(*a):
+        raise pywintypes.com_error(-2147417851, "The server threw an exception.", None, None)
+
+    bought.part.Extension.ChangeSketchPlane = lambda *a: fails() if bought.chosen[0] is bought.spot else change(*a)
+    bought.annotations[1].SetAttachedEntities = fails
+    out = bought.read("B", keep_broken=True)
+    assert out["broken"] == ["Hole1 (hangs where it was: SolidWorks did not put it on the new face)", f"{ON_IT[3]}: lost its face"] and out["reattached"] == ON_IT[1:3]
+
+
+def test_what_the_tree_does_not_show_is_told(bought):
+    """A suppressed feature has no error, and one that had a warning before has the same one now."""
+    plates(bought, ImportedFace(20, 80, gone=OWN[1:]), old=ImportedFace(20, 120, gone=OWN[1:]))
+    bought.spot.segments = [(True, (20, 0), (100, 0))]  # a construction line to the middle of the hole
+    bought.suppressed, bought.more = {"Hole1", "Hole3"}, [bought.Sketch(s, h, (10, 0)) for s, h in (("Sketch7", "Hole3"), ("Sketch8", "Hole3"), ("Sketch1", "Hole1"))]  # for these SolidWorks names no face
+    with pytest.raises(SwError, match=r"lose their place or fail: Hole1 \(suppressed, hangs where it was\)\. keep_broken"):
+        bought.read("B")
+    out = bought.read("B", keep_broken=True)
+    assert out["broken"] == ["Hole1 (suppressed, hangs where it was)"] and "did not say before which face they are on: Hole3." in out["note"]
+    plates(bought, ImportedFace(20, 120, gone=OWN[1:]))
+    bought.as_saved()
+    assert "broken" not in (out := bought.read("B")) and out["reattached"] == ON_IT and "face they are on: Hole3." in out["note"]
+    plates(bought, ImportedFace(20, 80), old=ImportedFace(20, 120))
+    bought.suppressed, bought.errors = set(), {"Hole1": "warning: Unknown", "Sketch2": "warning: Unknown"}
+    assert bought.read("B", keep_broken=True)["broken"] == ["Hole1 (hangs where it was)"]
+
+
+def test_whatever_goes_wrong_after_reading_is_taken_back(bought, monkeypatch):
+    plates(bought, ImportedFace(20, 120))
+    size, closest = tools_inspect.bounding_box, ImportedFace.GetClosestPointOn
+    monkeypatch.setattr(tools_inspect, "bounding_box", lambda: {}["box"])
+    with pytest.raises(SwError, match=r"was not taken into 'Motor.step<1>': KeyError: 'box'\. The part was opened again as it was saved"):
+        bought.read("B")
+    monkeypatch.setattr(tools_inspect, "bounding_box", size)
+    monkeypatch.setattr(ImportedFace, "GetClosestPointOn", lambda self, *p: None if bought.loaded == "B" else closest(self, *p))
+    with pytest.raises(SwError, match=r"fail: Hole1 \(hangs where it was\).*The part was opened again as it was saved"):
+        bought.read()
+    assert bought.loaded == "A" and bought.reopened == 2 and bought.toggles == {691: False, 769: False}
+
+
+def test_the_file_of_one_of_two_imports(bought, sw):
+    (sw.ws / "encoder.step").write_text("")
+    bought.uses = ["encoder.step", "motor.step"]
+    for other in ("encoder.step", "motor_b.step"):
+        with pytest.raises(SwError, match=rf"'motor.step<1>' is linked to \S*motor.step, and .*Save {other} over that file.*import_file\(path='\S*motor.step', replace='motor.step<1>'\)"):
+            bought.read(path=other)
+    assert "The part is linked to" not in bought.read("B", keep_broken=True)["note"]
+    bought.as_saved()
+    bought.uses = ["encoder.step", "motor_b.step"]  # the import has another name now
+    said = r"The part is linked to \S*encoder.step and \S*motor_b.step, and SolidWorks does not say which of them 'motor.step<1>' is read from"
+    with pytest.raises(SwError, match=rf"has not changed since.*{said}"):
+        bought.read("A", path="encoder.step")
+    with pytest.raises(SwError, match=r"import_file\(path=<that file>, replace="):
+        bought.read()
+    assert re.search(said, bought.read("B", path="encoder.step", keep_broken=True)["note"])
 
 
 def test_datums_that_lose_their_face_count_as_broken(bought):
@@ -1296,6 +1540,10 @@ def test_an_update_needs_a_way_back(bought, sw):
                       (lambda: bought.read(feature="Hole1"), r"'Hole1' is not an import that is linked.*Linked imports in this part: 'motor.step<1>'")):
         with pytest.raises(SwError, match=said):
             ask()
+    inside, bought.part.path = bought.part.path, str(sw.ws.parent / "bracket.sldprt")
+    with pytest.raises(SwError, match="bracket.sldprt is outside the allowed folders"):
+        bought.read()
+    bought.part.path = inside
     bought.users = ["top.sldasm"]
     with pytest.raises(SwError, match="top.sldasm uses this part and is open. Close it first"):
         bought.read()

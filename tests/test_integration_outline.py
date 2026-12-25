@@ -12,12 +12,15 @@ needs_solidworks()
 
 
 async def _thicker_by(c: Session, entity: dict, **more) -> tuple[float, dict]:
-    """The area (mm2) an outline encloses, from a body 1 mm thick made of it, and what the sketch tool said about it."""
+    """The area (mm2) an outline encloses, from a body 1 mm thick made of it, and what the sketch tool said about it, with the
+    length of the edges round the body's face as edges_mm. SolidWorks measures that exactly, but the area of a face beside an
+    ellipse to some 3 in 100 000 only, of half an ellipse to 2 in 10 000 and of a thin wall along one to 2 in 1000."""
     await c.call("start_sketch", on="plane:Front")
     said = (await c.call("sketch", entities=[entity]))["added"][0]
     await c.call("finish_sketch")
     made = await c.call("extrude", depth=1, merge=False, **more)
     volume = made["volume_mm3"]
+    said["edges_mm"] = sum(e["length"] for e in (await c.call("list_edges"))["edges"] if abs(e["mid"][2]) < 1e-6)
     await c.call("feature_action", features=[made["feature"]], action="delete")
     return volume, said
 
@@ -61,7 +64,8 @@ def test_dxf_outlines(tmp_path: Path):
 
             # half an ellipse of 1 x 0.5 inch in a turned block; turned again and mirrored
             size, said = await _thicker_by(c, {"type": "dxf", "file": "half.dxf", "origin": "corner", "at": [40, 0], "angle": 40, "mirror": "left_right"})
-            assert size == pytest.approx(2 * math.pi * 25.4 * 12.7 / 2, rel=1e-5) and said["segments"] == 4 and said["dxf"]["units"] == "inch"
+            assert size == pytest.approx(2 * math.pi * 25.4 * 12.7 / 2, rel=3e-4) and said["segments"] == 4 and said["dxf"]["units"] == "inch"
+            assert said["edges_mm"] == pytest.approx(2 * (25.4 / 20 * 96.88448 / 2 + 50.8), abs=1e-3)
             # B-splines by their own definition
             total, said = await _thicker_by(c, {"type": "dxf", "file": "curves.dxf", "origin": "center", "scale": 2})
             assert total == pytest.approx(4 * sum(want), rel=1e-5) and said["dxf"]["closed_outlines"] == 3
@@ -88,7 +92,7 @@ def test_dxf_files_that_are_not_clean(tmp_path: Path):
             assert size == pytest.approx(1500 - 90 * 0.25 * math.sin(math.radians(2)), abs=1e-3)  # 180 sides are left of the hole
             assert said["dxf"]["merged_short_sides"] == 360 and said["dxf"]["closed_outlines"] == 2 and said["dxf"]["line_types"] == {"AXIS": 1}
             size, said = await _thicker_by(c, {"type": "dxf", "file": "oval.dxf"})
-            assert size == pytest.approx(math.pi * 5000, rel=1e-5) and said["dxf"]["closed_gaps"]["count"] == 1
+            assert size == pytest.approx(math.pi * 5000, rel=5e-5) and said["edges_mm"] == pytest.approx(5 * 96.88448, abs=1e-3) and said["dxf"]["closed_gaps"]["count"] == 1
             size, said = await _thicker_by(c, {"type": "dxf", "file": "half.dxf", "mirror": "left_right"})
             assert size == pytest.approx(400, abs=1e-3) and said["dxf"]["closed_outlines"] == 1 and said["dxf"]["box"] == [-20, 0, 20, 10]
         finally:
@@ -98,18 +102,20 @@ def test_dxf_files_that_are_not_clean(tmp_path: Path):
 
 
 def test_thin_walls_on_ellipses(tmp_path: Path):
-    """Walls 1 mm thick beside an ellipse of 40 x 20 mm, whose length is 96.8845 mm: outside they are longer by pi, inside shorter;
-    beside a quarter of it with a line of 30 mm on from its top, by a quarter of that."""
+    """Walls 1 mm thick beside an ellipse of 40 x 20 mm, whose length is 96.88448 mm: in their middle they are longer by pi outside
+    and shorter by it inside, and along their other side by twice that; beside a quarter of it with a line of 30 mm on from its
+    top, by a quarter of that."""
     quarter = entity("ELLIPSE", g10=0, g20=0, g11=20, g21=0, g40=0.5, g41=0, g42=math.pi / 2)
     (tmp_path / "hook.dxf").write_bytes(document(quarter, line(0, 10, -30, 10)))
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
         try:
-            for shape, middle, turn in (({"type": "ellipse", "center": [0, 0], "radius_x": 20, "radius_y": 10}, 96.8845, math.pi), ({"type": "dxf", "file": "hook.dxf"}, 96.8845 / 4 + 30, math.pi / 4)):
+            for shape, long, turn, ends in (({"type": "ellipse", "center": [0, 0], "radius_x": 20, "radius_y": 10}, 96.88448, math.pi, 0), ({"type": "dxf", "file": "hook.dxf"}, 96.88448 / 4 + 30, math.pi / 4, 2)):
                 for side, sign in (("outside", 1), ("inside", -1)):
-                    size, _ = await _thicker_by(c, shape, thin=1, thin_side=side)
-                    assert size == pytest.approx(middle + sign * turn, abs=0.01), (shape["type"], side)
+                    size, said = await _thicker_by(c, shape, thin=1, thin_side=side)
+                    assert said["edges_mm"] == pytest.approx(2 * (long + sign * turn) + ends, abs=1e-3), (shape["type"], side)
+                    assert size == pytest.approx(long + sign * turn, rel=3e-3), (shape["type"], side)
         finally:
             await c.call("close_document")
 

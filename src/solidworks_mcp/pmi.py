@@ -120,10 +120,17 @@ def left_out(doc: Any, protocol: str) -> str | None:
         have = carried(doc)
     if not have:
         return None
-    whose = ", ".join(f"{name} ({n})" for name, n in sorted(have.items())[:10]) + (" and others" if len(have) > 10 else "")
-    kind = ".easm" if doc_kind(doc) == "assembly" else ".eprt"
-    return (f"The datums, tolerances and other annotations of {whose} are not in this file: SolidWorks writes only the shape into {protocol}. "
-            f"Whoever works from it does not see them. Send a drawing or an eDrawings file ({kind}) with it.")
+    parts = doc_kind(doc) == "assembly" and set(have) - {_file_of(doc)}
+    return (f"The datums, tolerances and other annotations of {_whose(have)} are not in this file: SolidWorks writes only the shape into {protocol}. Whoever works from it does not see "
+            f"them. Send a drawing or an eDrawings file ({'an .eprt of each part, as an .easm has only those of the assembly itself' if parts else '.easm' if doc_kind(doc) == 'assembly' else '.eprt'}) with it.")
+
+
+def _file_of(doc: Any) -> str:
+    return Path(doc.GetPathName() or doc.GetTitle()).name
+
+
+def _whose(have: dict[str, int]) -> str:
+    return ", ".join(f"{name} ({n})" for name, n in sorted(have.items())[:10]) + (" and others" if len(have) > 10 else "")
 
 
 def shown(doc: Any, path: Path) -> dict[str, str]:
@@ -131,12 +138,15 @@ def shown(doc: Any, path: Path) -> dict[str, str]:
     have = {}
     with contextlib.suppress(Exception):
         have = carried(doc)
-    if not have:
-        return {}
-    if in_edrawings(path):
-        return {"pmi": "present"}
-    return {"pmi": "not confirmed", "pmi_note": f"The model has annotations ({sum(have.values())}), but whether they are in this file could not be read back. Open it in "
-                                                "eDrawings before it goes out."}
+    own = have.pop(_file_of(doc), 0) if have else 0
+    out, notes = {}, []
+    if own:
+        out["pmi"] = "present" if in_edrawings(path) else "not confirmed"
+        if out["pmi"] != "present":
+            notes.append(f"The model has annotations ({own}), but whether they are in this file could not be read back. Open it in eDrawings before it goes out.")
+    if have:  # the parts of an assembly
+        notes.append(f"The datums, tolerances and other annotations of {_whose(have)} are not in this file, which has only those of the assembly itself. Export these parts to .eprt as well.")
+    return {**out, **({"pmi_note": " ".join(notes)} if notes else {})}
 
 
 # ------------------------------------------------------------------------------------------ inspection list

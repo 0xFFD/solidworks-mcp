@@ -394,21 +394,25 @@ def test_holes_in_an_iges_file(tmp_path: Path):
 def test_a_new_revision_of_an_import(tmp_path: Path):
     """A is a 120 x 80 x 20 plate with a hole 8 x 15 in its end, B the same without it, C only 60 long, D without the hole and 26 thick.
     SolidWorks leaves our own features, a hole 4.5 through the plate at x = 100 and a boss 10 x 4 on top, without a face whatever the
-    file says. They are put on the top of B again. C is refused, because the hole would hang in the air, and D too: they do not go up
-    with its top, so the boss is inside the plate and the hole ends 6 below its top. So is any file once there is a fillet on an edge
-    of the import, which SolidWorks does not find again."""
+    file says. They are put on the top of B again. C is refused, because the hole would hang in the air and half of the boss is over its
+    edge, and D too: they do not go up with its top, so the boss is inside the plate and the hole ends 6 below its top. E is 1 shorter
+    than B and has a bore 20 through its middle: with an open slot of our own at the end, drawn 5 past the edge of B, a centre line in
+    its sketch that ends on that edge, and a datum on the top, which is known by its middle, it is taken all the same. No file is once
+    there is a fillet on an edge of the import, which SolidWorks does not find again."""
     boss, hole = math.pi * 5 ** 2 * 4, math.pi * 4.5 ** 2 / 4 * 20
-    volume = {"A": 192000 - math.pi * 16 * 15 + boss - hole, "B": 192000 + boss - hole, "D": 249600 - hole}
+    volume = {"A": 192000 - math.pi * 16 * 15 + boss - hole, "B": 192000 + boss - hole, "D": 249600 - hole, "E": 119 * 80 * 20 - math.pi * 100 * 20 + boss - hole}
+    bores = {"A": ([0, 10, -40], 4, {"depth": 15}), "E": ([60, 20, -40], 10, {"end": "through_all"})}
     link = lambda sw, on=None: (sw.app.GetUserPreferenceToggle(sw.C.swMultiCAD_Enable3DInterconnect), on is None or sw.app.SetUserPreferenceToggle(sw.C.swMultiCAD_Enable3DInterconnect, on))[0]
 
     async def body(c: Session):
-        for name, x, thick in (("A", 120, 20), ("B", 120, 20), ("C", 60, 20), ("D", 120, 26)):
+        for name, x, thick in (("A", 120, 20), ("B", 120, 20), ("C", 60, 20), ("D", 120, 26), ("E", 119, 20)):
             await block(c, x, 80, thick)
-            if name == "A":
-                await c.call("start_sketch", on="face@0,10,-40")
-                await c.call("sketch", coords="model", entities=[{"type": "circle", "center": [0, 10, -40], "radius": 4}])
+            if name in bores:
+                centre, radius, how = bores[name]
+                await c.call("start_sketch", on=f"face@{','.join(map(str, centre))}")
+                await c.call("sketch", coords="model", entities=[{"type": "circle", "center": centre, "radius": radius}])
                 await c.call("finish_sketch")
-                await c.call("extrude", cut=True, depth=15)
+                await c.call("extrude", cut=True, **how)
             await c.call("export", path=f"{name}.step", step_ap="214")
             await c.call("close_document")
         (tmp_path / "noise.step").write_text("no STEP file")
@@ -439,6 +443,7 @@ def test_a_new_revision_of_an_import(tmp_path: Path):
                 err = await c.fails("import_file", path="motor.step", replace=name)
                 assert "was not taken into" in err and "opened again as it was saved" in err, err
                 assert ("could not read" if bad == "noise" else "hangs where it was" if bad == "D" else "error") in err, err
+                assert ("Boss-Extrude1 (reaches beyond the edge of its new face)" in err) is (bad == "C"), err
                 assert (await size())["volume_mm3"] == pytest.approx(volume["B"], abs=0.1)
             arrives("D")
             out = await c.call("import_file", path="motor.step", replace=name, keep_broken=True)
@@ -446,10 +451,20 @@ def test_a_new_revision_of_an_import(tmp_path: Path):
             assert any(b.startswith("M4") for b in out["broken"]) and any(b.startswith("Boss") for b in out["broken"]), out
             await c.call("close_document", save=False)
             await c.call("open_document", path="motor.sldprt")
-            arrives("B")
-            await c.call("import_file", path="motor.step", replace=name)
-            await c.call("fillet", edges=["edge@120,10,-80"], radius=5)
-            assert (await size())["volume_mm3"] == pytest.approx(volume["B"] - (1 - math.pi / 4) * 25 * 20, abs=0.1)
+            await c.call("start_sketch", on="face@90,20,-60")
+            await c.call("sketch", coords="model", entities=[
+                {"type": "rectangle", "corner1": [110, 20, -55], "corner2": [125, 20, -65]}, {"type": "line", "from": [90, 20, -72], "to": [120, 20, -72], "construction": True}])
+            await c.call("finish_sketch")
+            await c.call("extrude", cut=True, depth=5)
+            await c.call("add_datum", face="face@30,20,-40", label="B")
+            assert (await size())["volume_mm3"] == pytest.approx(volume["B"] - 10 * 10 * 5, abs=0.1)
+            await c.call("save_document")
+            arrives("E")
+            out = await c.call("import_file", path="motor.step", replace=name)
+            assert [n[:2] for n in out["reattached"]] == ["M4", "Bo", "Cu", "da"] and "broken" not in out, out
+            assert out["volume_after_mm3"] == pytest.approx(volume["E"] - 9 * 10 * 5, abs=0.1) and out["size_mm"] == pytest.approx([119, 24, 80], abs=0.01), out
+            await c.call("fillet", edges=["edge@119,10,-80"], radius=5)
+            assert (await size())["volume_mm3"] == pytest.approx(volume["E"] - 9 * 10 * 5 - (1 - math.pi / 4) * 25 * 20, abs=0.1)
             await c.call("save_document")
             arrives("A")
             assert "Fillet1 (error" in await c.fails("import_file", path="motor.step", replace=name)

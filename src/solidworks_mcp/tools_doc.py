@@ -86,7 +86,7 @@ def find_doc(name: str):
     kind = NATIVE.get(given.suffix.lower())
     if in_folder:
         a = app()
-        paths = {os.path.normcase(os.path.abspath(root / given)) for root in (a.settings.workspace, a.settings.workspace.resolve())}
+        paths = {os.path.normcase(known_as(Path(os.path.abspath(root / given)))) for root in (a.settings.workspace, a.settings.workspace.resolve())}
     else:
         paths = set()
     for test in (
@@ -611,7 +611,7 @@ def import_file(
         "supplier's new revision, saved over the file that was imported (path). Your own holes and features on faces that are still in the same place stay. The part has "
         "to be saved."))] = None,
     keep_broken: Annotated[bool, Field(description=(
-        "replace: keep the new geometry even when features (such as fillets on imported edges), datums or tolerances of your own lose their place. Otherwise the part is put back."))] = False,
+        "replace: keep the new geometry even when features (such as fillets on imported edges), datums or tolerances of your own lose their place or reach beyond the edge of their new face. Otherwise the part is put back."))] = False,
 ) -> dict:
     """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data), or with replace read
     its new revision into the part that is there. Look at size_mm: it shows a wrong mesh_units at once. Run check_geometry
@@ -808,9 +808,9 @@ def export(
     """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged). An
     existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
     the result gives the triangles and the size read back from the file, and moved_mm when the mesh does not lie where
-    the model is. pmi_warning says that datums and tolerances of the model did not get into a STEP file; an eDrawings file
-    (.eprt, .easm) shows them (pmi: 'present'). An exploded assembly goes into STEP, mesh and other model files as
-    assembled; a warning names sheet metal that goes out flat or unfolded."""
+    the model is. pmi_warning says that datums and tolerances of the model did not get into a STEP file; an eDrawings
+    file (.eprt; an .easm for those of the assembly itself only) shows them (pmi: 'present'). An exploded assembly goes
+    into STEP, mesh and other model files as assembled; a warning names sheet metal that goes out flat or unfolded."""
     if coordinate_system:
         return _export_in_frame(SW.active(), coordinate_system, path, app().path(path).suffix.lower(), step_ap, mesh)
     return _export(path, step_ap, all_sheets, mesh)

@@ -246,6 +246,19 @@ def test_a_file_that_is_open_through_a_junction_is_known_by_that(sw, tmp_path: P
     assert tools_doc._users(str(pin)) == ["top.sldasm"]
 
 
+def test_a_document_that_is_open_through_a_junction_is_found_by_its_path(sw, tmp_path: Path):
+    z, pin = tmp_path / "Z", sw.ws / "sub" / "pin.sldprt"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(z), str(sw.ws)], check=True, capture_output=True)
+    pin.parent.mkdir()
+    pin.write_text("")
+    sw.docs = [Doc(z / "sub" / "pin.sldprt")]
+    for name in ("pin.sldprt", "sub/pin.sldprt", str(pin), str(z / "sub" / "pin.sldprt")):
+        assert tools_doc.find_doc(name) is sw.docs[0]
+    sw.docs[0].Visible = False
+    with pytest.raises(SwError, match="has no window of its own"):
+        tools_doc.find_doc("sub/pin.sldprt")
+
+
 def test_a_document_without_a_window_is_named(sw):
     sw.docs = [Doc(sw.ws / "bracket.SLDDRW", 3, title="bracket - Sheet1"), Doc(sw.ws / "bracket.SLDPRT", visible=False)]
     with pytest.raises(SwError, match="has no window of its own.*open_document"):
@@ -1262,6 +1275,20 @@ def test_what_the_revision_block_does_not_show_is_told(sw, shop, monkeypatch):
     assert done["warnings"] == [lost, "With the new row the revision block of brk.slddrw overlaps Drawing View1; move the view with edit_view."]
     monkeypatch.setattr(tools_drawing, "_view_things", lambda drw: 1 / 0)
     assert "could not be checked; look at the drawing" in shop.release("B")["warnings"][1] and d.sheet == "Sheet1"
+
+
+def test_the_columns_of_a_revision_block_by_its_titles(sw, monkeypatch):
+    """A template can leave the types of the columns out; the titles stand under that of the block, or at the bottom."""
+    monkeypatch.setattr(tools_drawing, "SW", sw)
+    vars(sw.C).update({f"swRevisionTableColumnType_{n}": i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"), 1)})
+    table, rows = RevisionTable(), [["B", "DATE OF ISSUE", "1/2/2026"], ["A", "FIRST", "1/1/2026"]]
+    named = {"rev": 0, "description": 1, "date": 2}
+    assert tools_drawing._revision_columns(table) == named
+    for cells in ([*rows, *reversed(table.cells)], [*rows, table.cells[1]], [table.cells[1], *rows], [table.cells[1]]):
+        table.cells = cells
+        assert tools_drawing._revision_columns(table) == named
+    table.cells = [["", "", ""]]
+    assert tools_drawing._revision_columns(table) == {}
 
 
 def test_what_is_shown_flat_is_not_released(family):

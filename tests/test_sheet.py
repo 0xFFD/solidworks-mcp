@@ -85,7 +85,7 @@ class Note(Annotation):
 class Dimension:
     """A dimension and its display in one; `value` can differ by configuration."""
 
-    Diametric, MarkedForDrawing = True, True
+    Diametric, MarkedForDrawing, ShowDimensionValue = True, True, False  # the last: in a callout, whether it is of a hole that was cut
     GetType = lambda s: s.kind  # the kinds of a dimension and of its display have different numbers
     GetAnnotation = lambda s: s.annotation
     GetDimension2 = lambda s, i: s
@@ -343,6 +343,15 @@ def test_two_dimensions_in_one_row_are_found(paper):
     assert paper([View("V1", A4, [size("D1@S", 0.05, 0.09), size("D2@S", 0.055, 0.14, y=0.218)])])["ok"] is True
 
 
+def test_every_kind_of_dimension_is_looked_at(paper):
+    """An angle, a chamfer or the length of an arc has no dimension line to compare with others, but its text can lie on something."""
+    for kind in ("swAngularDimension", "swChamferDimension", "swArcLengthDimension", "swOrdinateDimension", "swDiameterDimension", "swLinearDimension"):
+        one = Dimension("D1@S", 0.8, kind, text="45", at=(0.1, 0.25))
+        assert paper([View("V1", A4, [one])])["ok"] is True, kind
+        r = paper([View("V1", A4, [one])], [Note("FIRST", 0.1, 0.25)])
+        assert told(r) == ["text_overlap"], kind
+
+
 def test_box_of_a_text():
     turned = tc.text_box("25", (10, 20), 3, math.pi / 2, 1, 6)  # reads upwards, held at its lower left corner
     assert tc.bounds(turned) == pytest.approx((7, 20, 10, 26))
@@ -555,6 +564,15 @@ def test_dimensions_given_on_the_drawing(paper, monkeypatch):
     monkeypatch.setattr(tc.callout, "sizes", lambda dd: dd.sizes)
     r = sheet(ref("RD5", 0.01, "swDiameterDimension", sizes=[size("thru hole diameter", 0.01, C.swTolNONE), size("counterbore depth", 0.05, 7)]))
     assert [x["given_by"].split(" in ")[0] for x in r["by_reference"]] == ["the counterbore depth", "the thru hole diameter"]
+    # the callout of a hole that was cut has its diameter as value, and its depth in the text; with a chamfer the hole is text above that
+    monkeypatch.setattr(tc.td, "_written_in", lambda doc, dd, angular: (1.0, "mm"))
+    for value, texts in ((0.01, {C.swDimensionTextCalloutAbove: "", C.swDimensionTextSuffix: "<HOLE-DEPTH>50.00 TYP"}),
+                         (0.0114, {C.swDimensionTextCalloutAbove: "4X <MOD-DIAM>10.00<HOLE-DEPTH>50.00", C.swDimensionTextSuffix: " X 90°"})):
+        cut = ref("RD5", value, "swDiameterDimension", sizes=[])
+        cut.ShowDimensionValue, cut.GetText = True, texts.get
+        r = sheet(cut)
+        assert [(x["dimension"], x["given_by"]) for x in r["by_reference"]] == [("D1@S@p.Part", "RD5@V1@Draw1.Drawing"), ("D3@S@p.Part", "RD5@V1@Draw1.Drawing")]
+        assert not r.get("not_checked")
     monkeypatch.setattr(tc.callout, "sizes", lambda dd: 1 / 0)
     assert sheet(ref("RD5", 0.01, sizes=[]))["not_checked"][-1].startswith("the sizes in the hole callout RD5")
 

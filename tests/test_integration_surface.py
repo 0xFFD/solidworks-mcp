@@ -388,6 +388,13 @@ def test_smooth_ends(tmp_path: Path):
             await c.call("feature_action", action="delete", features=[flat["feature"]])
             dome = await c.call("fill_surface", edges=["edge@120,20,0"], continuity="tangent")
             assert dome["patch"]["edge_angle_deg"] < 1 and dome["patch"]["area_mm2"] > 1.5 * 400 * math.pi
+            await c.call("fill_surface", edges=["edge@120,0,0"], continuity="tangent")
+            box = await c.call("bounding_box")
+            assert box["max"][1] > 45 and box["min"][1] < -25, box  # out of the tube at both ends, not back into it
+            # four flat walls take no smooth patch; SolidWorks lays it flat, and that is told
+            await outline(c, {"type": "rectangle", "center": [200, 0], "width": 40, "height": 30})
+            await c.call("surface", kind="extrude", depth=20)
+            assert "kink of 90.0" in await c.fails("fill_surface", edges=["edge@220,20,0", "edge@180,20,0", "edge@200,20,15", "edge@200,20,-15"], continuity="tangent")
         finally:
             await c.call("close_document")
 

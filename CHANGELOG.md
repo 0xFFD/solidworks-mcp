@@ -28,8 +28,9 @@ All notable changes to this project are documented here. The format follows
   shifts them (`translate`) or tilts them (`about`, `angle`). Both work on native and imported bodies.
 - **Imports.** `import_file(replace=...)` reads a STEP, IGES or SAT file again after its new revision was saved over
   it, and puts your sketches, holes, datums and tolerances back on faces that are still in the same place; when
-  something loses its place the part is put back, unless `keep_broken=true`. `mesh_as` makes meshes solids (the
-  default), surfaces or graphics; `mesh_units` is the unit of an STL.
+  something loses its place or reaches beyond the edge of its new face, the part is put back and it is named, unless
+  `keep_broken=true`. `mesh_as` makes meshes solids (the default), surfaces or graphics; `mesh_units` is the unit of an
+  STL.
 - **Working with the user.** `selection` reads what the user has selected in SolidWorks, highlights things there, and
   turns pixels of the last screenshot into references. `screenshot(labels=...)` numbers faces, holes or components, and
   `screenshot(section=...)` cuts the model open for the picture, to look at walls, blind holes and fits.
@@ -114,7 +115,9 @@ All notable changes to this project are documented here. The format follows
 - **Dimensions in drawings.** `drawing_dimension` measures between edges, faces and vertices, and makes hole callouts
   for any cut and ordinate rows (`kind`). `view_dimensions` lists, moves and arranges dimensions and sets decimals,
   `text` such as 4X or TYP, tolerances and fits, also of single sizes in a hole callout (`of`). ISO fits are checked,
-  with their limits in `fit_limits_mm`.
+  with their limits in `fit_limits_mm`. A hole reads its depth or THRU from whichever edge or face it is called out,
+  also with chamfers or a groove inside, where SolidWorks writes something else. Added text leaves the sizes in a
+  callout, and is drawn on as many lines as it has.
 - **Tables in drawings.** `drawing_table` makes parts lists with balloons (`bom_type`), revision blocks that take
   further rows and symbols, hole, general, dash-number and cut list tables, and bend tables (`kind='bend'`).
 - **Weld symbols, notes and a check of the sheet.** `add_weld_symbol` (ISO 2553 or AWS); `add_note` with a leader
@@ -189,8 +192,10 @@ All notable changes to this project are documented here. The format follows
 - **Patterns.** `driven_pattern` counts the seed in `instances` (4 points give 5) and works out `spacing` along a
   curve itself; a feature that another curve pattern copies already is refused, because it can hang SolidWorks.
   Circular sketch patterns over part of a circle run counterclockwise; a negative angle gives the old direction.
+  A curve with sharp corners is refused with what to do instead, as SolidWorks does not follow one.
 - **Fillets.** `radii` or `vertex_radii` alone make a variable fillet, `faces2` a face fillet. Setback fillets also
-  round the edges that run on tangentially (`edges_used`), unless `tangent_propagation=false`.
+  round the edges that run on tangentially (`edges_used`), unless `tangent_propagation=false`. A variable fillet wider
+  than a flat face beside its edge says so, as a constant one does.
 - **Edits.** `edit_feature` lists later features that a change breaks (`broken_later`) and checks that most kinds of
   change took effect. `move_faces` checks where the faces ended up and otherwise removes the feature.
 - **Views.** New sections, details and auxiliary views take the next letter free on all sheets. Sections and
@@ -238,7 +243,8 @@ All notable changes to this project are documented here. The format follows
 - **Rounded polylines** refused corner radii that fit (#2, #3); two corners share the side between them, also in 3D.
 - **Sketch shapes.** Rectangles turned into squares while Shift was held, polygons came out in the wrong size,
   mirrored hole grids and airfoils were wrong, arcs with rounded ends were not drawn, and an arc given as 'clockwise'
-  ran the other way. Text is spaced from its outlines, and a font that is not installed is refused.
+  ran the other way. Text is spaced from its outlines, and a font that is not installed is refused. An outline with a
+  centre line through it no longer counts as two `closed_regions`.
 - **Sketch editing.** Chamfers damaged the corner, circular patterns turned about another point, moves in 3D sketches
   ignored coordinates, and a conflicting relation stayed or cost an older one. Over-defining dimensions could open a
   dialog that blocked the server. `delete` could reach features outside the sketch. `insert_block` placed old versions
@@ -291,7 +297,8 @@ All notable changes to this project are documented here. The format follows
   lost one of two equal frames.
 - **Exports.** Assemblies failed to export to STL, STEP files could hold wireframe or lack components without a word,
   and exports changed your SolidWorks options. `open_document` and `export` name missing files.
-- **Closing.** `close_document` reported changes as discarded although an open assembly kept the part loaded.
+- **Closing.** `close_document` reported changes as discarded although an open assembly kept the part loaded. A document
+  opened through a mapped drive or a junction was not found by its path.
 - **Releases.** A release that failed left the revision stamped, and a retry added a second row; it is taken back now.
   The first view's model was released whatever was active, and B after A1 was refused.
 - **Properties and equations.** Date, Number and Yes/No properties could end up empty. `equations` flagged SW-Mass and

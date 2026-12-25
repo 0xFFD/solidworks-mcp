@@ -285,15 +285,15 @@ def row_of(tips: list[Point], texts: list[Box]) -> Segment | None:
 
 
 def _dimension(view: str, name: str, dd: Any, data: Any) -> Item:
-    C, lines = SW.C, _lines(data)
+    C, lines, texts = SW.C, _lines(data), _texts(data)
     if dd.GetType() in (C.swOrdinateDimension, C.swHorOrdinateDimension, C.swVertOrdinateDimension):
-        return Item(view, name, _texts(data), thin=lines, kind="dimension")
+        return Item(view, name, texts, thin=lines, kind="dimension")
     if dd.IsHoleCallout() or dd.GetType() in (C.swDiameterDimension, C.swRadialDimension):
-        return Item(view, name, _texts(data), lines, kind="dimension")
+        return Item(view, name, texts, lines, kind="dimension")
     heads = [list(data.GetArrowHeadAtIndex2(i)) for i in range(data.GetArrowHeadCount())]
     leaders = [s for s in lines if any(on_arrow(s, (h[0], h[1]), (h[3], h[4])) for h in heads)]
     linear = dd.GetType() in (C.swLinearDimension, C.swHorLinearDimension, C.swVertLinearDimension, C.swDiametricLinearDimension)
-    row = row_of([(h[0], h[1]) for h in heads], texts := _texts(data)) if linear else None
+    row = row_of([(h[0], h[1]) for h in heads], texts) if linear else None
     return Item(view, name, texts, leaders, [s for s in lines if s not in leaders], "dimension", row)
 
 
@@ -687,7 +687,7 @@ def _called_out(dd: Any) -> frozenset[str]:
     return frozenset(out)
 
 
-def _given_sizes(views: list[Any], not_checked: list[str]) -> list[_Given]:
+def _given_sizes(doc: Any, views: list[Any], not_checked: list[str]) -> list[_Given]:
     """The sizes in views of a model that are not dimensions of that model."""
     out = []
     for v in views:
@@ -695,7 +695,9 @@ def _given_sizes(views: list[Any], not_checked: list[str]) -> list[_Given]:
         for name, dd, dim in td._view_dims(v):
             if SW.cast(dd.GetAnnotation(), "IAnnotation").Visible == SW.C.swAnnotationHidden:
                 continue
-            if dd.IsHoleCallout():
+            if dd.IsHoleCallout() and dd.ShowDimensionValue:  # of a hole that was cut: its sizes are the value and what is text around it
+                out += [_Given(name, v.Name, configuration, kind, value, _toleranced(dim) and i == 0) for i, (kind, value) in enumerate(td.sizes_written(doc, dd, dim))]
+            elif dd.IsHoleCallout():
                 try:
                     holes = _called_out(dd)
                     for s in callout.sizes(dd):
@@ -740,7 +742,7 @@ def _given_instead(missing: dict[str, _Marked], given: list[_Given]) -> dict[str
     return out
 
 
-def _model_dimensions(drw: Any, wanted: list[str]) -> tuple[list[dict], list[dict], list[str], list[str]]:
+def _model_dimensions(doc: Any, drw: Any, wanted: list[str]) -> tuple[list[dict], list[dict], list[str], list[str]]:
     """Dimensions of the parts drawn that are marked for the drawing and on none of its sheets, or on them more than once;
     then those that a size made on the drawing stands for, what could not be compared, and what never is."""
     shown: dict[tuple[str, str], list[tuple[str, str]]] = {}  # (full name, configuration): where
@@ -773,7 +775,7 @@ def _model_dimensions(drw: Any, wanted: list[str]) -> tuple[list[dict], list[dic
             never.append(file)
             continue
         missing = {n: m for n, m in _marked_dimensions(model, configurations).items() if n not in names}
-        instead = _given_instead(missing, _given_sizes(views_of[path], not_checked)) if missing else {}
+        instead = _given_instead(missing, _given_sizes(doc, views_of[path], not_checked)) if missing else {}
         for name, (size, toleranced) in instead.items():
             what = f"the {size.of} in the hole callout {size.name}" if size.of else f"the hole callout {size.name}" if size.holes else size.name
             by_reference.append({"dimension": name, "given_by": what, "view": size.view})
@@ -843,7 +845,7 @@ def drawing_check(
     if elsewhere:
         note += f" Texts on edges of the part are not found in {', '.join(elsewhere)}: SolidWorks does not tell where the edges are drawn there."
     try:
-        more, by_reference, left_out, never = _model_dimensions(drw, wanted)
+        more, by_reference, left_out, never = _model_dimensions(doc, drw, wanted)
         problems += more
         not_checked += left_out
         if never:

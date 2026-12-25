@@ -222,6 +222,28 @@ def test_ref_plane_refuses_what_does_not_fit_the_mode(fake, args, says):
         tf.ref_plane(**args)
 
 
+def test_a_plane_square_to_an_edge_is_compared_with_it_in_time(fake, monkeypatch):
+    """SolidWorks lets go of the edge once the plane is made."""
+    made = []
+
+    def curve():
+        assert not made
+        return SimpleNamespace(GetClosestPointOn=lambda *p: [*p, 0.0], Evaluate2=lambda u, n: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+
+    edge, corner = SimpleNamespace(kind="IEdge", GetCurve=curve), SimpleNamespace(kind="IVertex", GetPoint=lambda: [0.0, 0.0, 0.0])
+    fake(Tree("Box")).try_cast = lambda obj, iface: obj if obj.kind == iface else None
+    monkeypatch.setattr(tf, "_curve_pieces", lambda doc, name: [(edge, [(corner, [0.0, 0.0, 0.0])])])
+    monkeypatch.setattr(tf, "_pick", lambda *a: None)
+    for normal in ([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]):
+        monkeypatch.setattr(tf, "_new_plane", lambda doc, constraints, normal=normal: made.append(1) or {"feature": "Plane1", "plane": {"normal": normal}})
+        if normal[1]:
+            with pytest.raises(SwError, match="45.0 degrees off square"):
+                tf.ref_plane(mode="normal_to_curve", refs=["edge:1"])
+        else:
+            assert tf.ref_plane(mode="normal_to_curve", refs=["edge:1"])["feature"] == "Plane1"
+        made.clear()
+
+
 @pytest.mark.parametrize("args, says", [
     ({"pitch": 2, "revolutions": 10, "height": 50}, "10 turns of 2 mm are 20 mm high, not 50"),
     ({"pitch": 2, "revolutions": 3, "height": 6, "spiral": True}, "no height"),
@@ -372,7 +394,9 @@ def test_hole_refuses_what_it_would_ignore(fake, args, says):
 
 
 class Definition(SimpleNamespace):
-    """What a feature is defined by, opened and given back."""
+    """What a feature is defined by, opened and given back. A radius set in it is read as it was until then, as SolidWorks does it."""
+
+    DefaultRadius = property(lambda self: vars(self)["DefaultRadius"], lambda self, r: None)
 
     def AccessSelections(self, doc, component):
         return True
@@ -855,6 +879,10 @@ class Blend(Definition):
     def __init__(self, edge, order=(0, 1)):
         super().__init__(edge=edge, order=order, picked=[], radii=[0.0, 0.0], control=[])
 
+    def AccessSelections(self, doc, component):
+        self.opened = list(self.radii), list(self.control)  # what it answers until it is given back
+        return True
+
     def make(self, *args):
         self.radii, self.control = [args[7][i] for i in self.order], [[r, 100 * math.dist(p, self.edge.ends[0]) / math.dist(*self.edge.ends)] for p, r in zip(self.picked, args[11] or [])]
         return SimpleNamespace(Name="VarFillet1")
@@ -867,7 +895,7 @@ class Blend(Definition):
         return self.edge
 
     def GetRadius(self, v):
-        return self.radii[self.edge.corners.index(v)]
+        return self.opened[0][self.edge.corners.index(v)]
 
     def SetRadius(self, v, r):
         self.radii[self.edge.corners.index(v)] = r
@@ -876,7 +904,7 @@ class Blend(Definition):
         return len(self.control)
 
     def GetControlPointRadiusAtIndex(self, i):
-        return (*self.control[i], self.edge)
+        return (*self.opened[1][i], self.edge)
 
     def SetControlPointRadiusAtIndex(self, i, percent, r):
         self.control[i] = [r, percent]
@@ -925,6 +953,9 @@ def test_a_variable_fillet_wider_than_its_faces_is_flagged(blend):
     assert "(20.00 mm across)" in tf.fillet(edges=["edge:1"], radii=[3, 3], control_points=[{"position": 50, "radius": 45}])["warning"]
     assert "warning" not in tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "radius": 9}])
     assert "(20.00 mm across)" in tf.edit_feature(feature="VarFillet1", vertex_radii=[{"vertex": [30, 20, 20], "radius": 21}])["warning"]
+    assert "(20.00 mm across)" in tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "position": 40}])["warning"]  # still as wide
+    assert "warning" not in tf.edit_feature(feature="VarFillet1", vertex_radii=[{"vertex": [30, 20, 20], "radius": 4}])
+    assert "(20.00 mm across)" in tf.edit_feature(feature="VarFillet1", control_points=[{"index": 0, "radius": 25}])["warning"]
 
 
 def test_a_variable_fillet_that_solidworks_makes_otherwise_is_refused(blend):

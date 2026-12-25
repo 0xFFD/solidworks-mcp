@@ -114,7 +114,7 @@ def test_holes_of_other_shapes(tmp_path: Path):
             await outline(c, "plane:Front", *({"type": "circle", "center": [0, 0], "radius": r} for r in (20, 15)))
             await c.call("extrude", depth=60)
             s, k = 20 * math.sin(2 * math.pi / 3), 20 * math.cos(2 * math.pi / 3)
-            await c.call("hole", size="Ø8.0", positions=[[0, 20, 15], [s, k, 15], [-s, k, 15]])
+            await c.call("hole", size="Ø8.0", positions=[[0, 20, 15], [s, k, 15], [-s, k, 15]], end="up_to_next")  # through one wall each
             assert (await c.call("recognize_features"))["face_counts"] == {"all": 7, "in_features": 4, "outside": 3, "not_recognised": 0}
             found = (await c.call("recognize_features", kinds=["holes"]))["holes"]
             bore = [h for h in found if h["diameter"] == 30]
@@ -272,9 +272,10 @@ def test_picks_in_a_picture_of_a_part(tmp_path: Path):
     user's selection stays as it is."""
 
     async def body(c: Session):
-        assert "screenshot" in await c.fails("selection", action="pick", points=[[1, 1]])
+        assert "No document is open" in await c.fails("selection", action="pick", points=[[1, 1]])
         await block(c, 100, 60, 20)
         try:
+            assert "screenshot" in await c.fails("selection", action="pick", points=[[1, 1]])
             await c.call("hole", size="Ø8.0", positions=[[20, 20, 0]])
             pick = lambda *points, kind="face": c.call("selection", action="pick", points=[list(p) for p in points], kind=kind)
             meta, images = await c.call("screenshot", view="top")

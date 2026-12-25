@@ -214,13 +214,17 @@ def test_spline_picks_and_tangent_weights(tmp_path):
             assert "nearest one is" in await c.fails("modify_sketch", operations=[{"op": "construction", "items": ["seg@25,15"]}])
             await c.call("modify_sketch", operations=[{"op": "construction", "items": [f"seg@{x},{y}"]}])
             assert [s.get("construction") for s in (await c.call("list_sketch"))["segments"]] == [True]
+            await c.call("modify_sketch", operations=[{"op": "construction", "items": [f"seg@{x},{y}"], "on": False}])
             both = {"op": "spline_tangent", "items": ["seg@50,30"], "at": [50, 30], "angle": 20}
             assert "at the two ends" in await c.fails("modify_sketch", operations=[{**both, "weight": 0.3}])
             # a weight SolidWorks cannot solve would leave a sketch whose spline goes with the next edit
             assert "put back as it was" in await c.fails("modify_sketch", operations=[{**both, "at": [0, 0], "weight": 1.5}])
-            tan = (await c.call("modify_sketch", operations=[both, *({**both, "at": at, "weight": 0.3} for at in ([0, 0], [100, 0]))]))
-            assert [t["tangent_deg"] for t in tan["done"]] == pytest.approx([20] * 3) and [t.get("weight") for t in tan["done"]] == [None, 0.3, 0.3]
-            assert tan["status"] == "under_defined" and tan["segments"] == 1
+            for angle in (20, -20):  # the second time it is a construction spline
+                tan = await c.call("modify_sketch", operations=[{**both, "angle": angle}, *({**both, "at": at, "angle": angle, "weight": 0.3} for at in ([0, 0], [100, 0]))])
+                assert [t["tangent_deg"] for t in tan["done"]] == pytest.approx([angle] * 3) and [t.get("weight") for t in tan["done"]] == [None, 0.3, 0.3]
+                assert tan["status"] == "under_defined" and tan["segments"] == 1
+                assert bool((await c.call("list_sketch"))["segments"][0].get("construction")) is (angle < 0)
+                await c.call("modify_sketch", operations=[{"op": "construction", "items": ["seg@50,30"]}])
         finally:
             await c.call("close_document")
 
@@ -306,7 +310,7 @@ def test_check_finds_what_is_wrong_with_a_sketch(tmp_path):
             assert {tuple(row["start"]), tuple(row["end"])} == {(20, 120), (-20, 120)} and left["check"]["usable_for_extrude"] and "problem" not in left["check"]
             assert (await c.call("finish_sketch"))["closed_regions"] == 1
             whole = (await c.call("mass_properties"))["volume_mm3"]
-            assert (await c.call("extrude", depth=5, merge=False))["volume_mm3"] - whole == pytest.approx(math.pi * 20 * 10 / 2 * 5, rel=1e-5)
+            assert (await c.call("extrude", depth=5, merge=False))["volume_mm3"] - whole == pytest.approx(math.pi * 20 * 10 / 2 * 5, rel=5e-4)  # SolidWorks measures ellipses no better
         finally:
             await c.call("close_document")
 

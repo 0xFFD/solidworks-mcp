@@ -2021,7 +2021,7 @@ def driven_pattern(
     points: Annotated[list[list[float]] | None, Field(description="Table-driven: model points [[x, y, z], ...] in mm for the copies (on one face or plane); a point sketch is made for them.")] = None,
     on: Annotated[str | None, Field(description="Table-driven: face or plane for the point sketch; default is the face under the first point.")] = None,
     sketch: Annotated[str | None, Field(description="Sketch-driven: an existing sketch whose points place the copies.")] = None,
-    curve: Annotated[str | None, Field(description="Curve-driven: an edge or sketch the copies follow ('edge@x,y,z', 'sketch:Sketch3').")] = None,
+    curve: Annotated[str | None, Field(description="Curve-driven: an edge or sketch the copies follow ('edge@x,y,z', 'sketch:Sketch3'), without sharp corners.")] = None,
     count: Annotated[int, Field(ge=2, description="Curve-driven: instances including the seed.")] = 2,
     spacing: Annotated[float | None, Field(description="Curve-driven: spacing along the curve in mm; omit to divide the whole curve evenly (the seed then belongs at the start of an open curve: the last copy is all of it away).")] = None,
     reverse: Annotated[bool, Field(description="Curve-driven: go the other way along the curve.")] = False,
@@ -2054,7 +2054,8 @@ def driven_pattern(
         if curve:
             g.select(doc, _curve_ref(curve), mark=1)
             doc.FeatureCurvePattern(count, mm(spacing), 1, 0.0, reverse, False, False, False, True, False, False, False)
-            out = created_since(doc, before, "curve pattern", "Check that the curve runs past the seed and that every instance stays on the part.")
+            out = created_since(doc, before, "curve pattern", "It follows a curve only as long as that runs on without a corner: round it (a polyline with radius=), or place the "
+                                "copies with points=[...]. Otherwise check that the curve runs past the seed and that every instance stays on the part.")
             out["instances"], out["spacing"] = count, round(spacing, 4)
             if short := _missed(doc, g.feature_by_name(doc, out["feature"]), features, count - 1, "reverse"):
                 out["note"] = short
@@ -2562,12 +2563,15 @@ def _move_control_points(feature: str, data: Any, wanted: list[dict[str, Any]]) 
         data.SetControlPointRadiusAtIndex(i, percent, r)
 
 
-def _overflow_now(data: Any) -> float | None:
-    """_variable_overflow of a variable fillet whose definition is open."""
+def _overflow_now(data: Any, vertex_radii: list[dict[str, Any]], control_points: list[dict[str, Any]]) -> float | None:
+    """_variable_overflow of a variable fillet whose definition is open, with the radii it has just been given: until it is
+    given back, it answers those it had."""
     edges = [SW.cast(data.GetFilletEdgeAtIndex(i), "IEdge") for i in range(data.FilletEdgeCount)]
     points = [data.GetControlPointRadiusAtIndex(i) for i in range(data.GetControlPointsCount())]
-    return _variable_overflow(edges, [(at, to_mm(data.GetRadius(v))) for at, v in _fillet_vertices(data, len(edges))],
-                              [(n, [], to_mm(r)) for r, _, e in points for n, x in enumerate(edges) if SW.app.IsSame(e, x) == 1])
+    new = [([mm(c) for c in vr["vertex"]], float(vr["radius"])) for vr in vertex_radii]
+    moved = {cp["index"]: float(cp["radius"]) for cp in control_points if "radius" in cp}
+    ends = [(at, next((r for pt, r in reversed(new) if math.dist(pt, at) < mm(0.05)), to_mm(data.GetRadius(v)))) for at, v in _fillet_vertices(data, len(edges))]
+    return _variable_overflow(edges, ends, [(n, [], moved.get(i, to_mm(r))) for i, (r, _, e) in enumerate(points) for n, x in enumerate(edges) if SW.app.IsSame(e, x) == 1])
 
 
 def _instances(feat: Any, iface: str) -> int:
@@ -3178,7 +3182,7 @@ def edit_feature(
             if control_points:
                 _move_control_points(feature, data, control_points)
                 changed.append("control_points")
-            too_wide = _overflow_now(data)
+            too_wide = _overflow_now(data, vertex_radii or [], control_points or [])
         elif iface == "IHelixFeatureData":
             measures = {k: float(v) for k, v in (("pitch", pitch), ("revolutions", revolutions), ("height", height)) if v is not None}
             if measures:
@@ -3283,7 +3287,8 @@ def edit_feature(
             data.Edges = _dispatch_array(rounded)
             changed.append("edges")
         if iface == "ISimpleFilletFeatureData2" and (radius is not None or rounded) and data.Type == C.swConstRadiusFillet:
-            too_wide = _fillet_overflow(rounded or SW.cast_all(data.Edges, "IEdge"), max(data.DefaultRadius, data.DefaultDistance if data.AsymmetricFillet else 0.0))
+            now = mm(radius) if radius is not None else data.DefaultRadius  # which answers the old radius until the definition is given back
+            too_wide = _fillet_overflow(rounded or SW.cast_all(data.Edges, "IEdge"), max(now, data.DefaultDistance if data.AsymmetricFillet else 0.0))
         given = {k for k, v in dict(end=end, depth=depth, depth2=depth2, reverse=reverse, flip_side_to_cut=flip_side_to_cut, merge=merge, angle=angle,
                                     radius=radius, distance=distance, thickness=thickness, count=count, spacing=spacing, count2=count2,
                                     spacing2=spacing2, size=size, thread_depth=thread_depth, diameter=diameter, twist=twist, profiles=profiles, path=path,
@@ -3549,8 +3554,11 @@ def _plane_on_curve(doc: Any, refs: list[str], along: float) -> dict:
         doc.ClearSelection2(True)
         _pick(doc, piece, 0)
         _pick(doc, point, 1)
+        runs = _runs_along(piece, point)  # now: an edge may be gone once the plane is made
         out = _new_plane(doc, (C.swRefPlaneReferenceConstraint_Perpendicular, 0, C.swRefPlaneReferenceConstraint_Coincident, 0, 0, 0))
-        if (off := _off_square(piece, point, out["plane"]["normal"])) > 0.1:
+        n = out["plane"]["normal"]
+        off = math.degrees(math.acos(min(1.0, abs(sum(a * b for a, b in zip(runs, n))) / (math.hypot(*runs) * math.hypot(*n))))) if runs else 0.0
+        if off > 0.1:
             raise SwError(f"SolidWorks made the plane {off:.1f} degrees off square to {refs[0]} at that point, so it was removed again. Give the edge or the sketch "
                           "the curve was made from as refs[0] instead.")
         return out
@@ -3569,16 +3577,15 @@ def _plane_on_curve(doc: Any, refs: list[str], along: float) -> dict:
     return out
 
 
-def _off_square(piece: Any, point: Any, normal: list[float]) -> float:
-    """How far a plane is from standing square to an edge at a point (a vertex or a reference point), degrees. 0 for a piece of
-    a sketch: SolidWorks keeps the pieces of a curve feature as edges of their own, and those it can mistake."""
+def _runs_along(piece: Any, point: Any) -> list[float] | None:
+    """The direction of an edge at a point of it (a vertex or a reference point), to compare a plane square to it with. None for
+    a piece of a sketch: SolidWorks keeps the pieces of a curve feature as edges of their own, and those it can mistake."""
     if (edge := SW.try_cast(piece, "IEdge")) is None:
-        return 0.0
+        return None
     vertex = SW.try_cast(point, "IVertex")
     at = vertex.GetPoint() if vertex is not None else SW.cast(SW.cast(SW.cast(point, "IFeature").GetSpecificFeature2(), "IRefPoint").GetRefPoint(), "IMathPoint").ArrayData
     curve = SW.cast(edge.GetCurve(), "ICurve")
-    t = list(curve.Evaluate2(curve.GetClosestPointOn(*list(at)[:3])[3], 1))[3:6]
-    return math.degrees(math.acos(min(1.0, abs(sum(a * b for a, b in zip(t, normal))) / (math.hypot(*t) * math.hypot(*normal)))))
+    return list(curve.Evaluate2(curve.GetClosestPointOn(*list(at)[:3])[3], 1))[3:6]
 
 
 def _is_number(text: str) -> bool:
@@ -4194,17 +4201,29 @@ def _patch(doc: Any, edges: list[Any], tangent: bool = False) -> tuple[dict, Any
     doc.ClearSelection2(True)
     feat = doc.FeatureManager.InsertFillSurface2(1, 0, _dispatch_array(edges), VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_I4, [int(tangent)] * len(edges)), None, None)
     out = result(doc, feat, "fill surface", "The edges must form one closed loop.")
-    new = [b for b in g.surface_bodies(doc) if b.Name not in before]
-    if not new:
-        raise SwError("The fill made no surface; the edges must form one closed loop.")
-    out["patch"] = {"name": new[0].Name, "area_mm2": _area_mm2(new[0])}
+
+    def patch() -> Any:
+        if not (new := [b for b in g.surface_bodies(doc) if b.Name not in before]):
+            raise SwError("The fill made no surface; the edges must form one closed loop.")
+        return new[0]
+
     if tangent:
-        angle = kink(SW.cast_all(new[0].GetFaces(), "IFace2"), ways)
+        def left() -> float | None:
+            return kink(SW.cast_all(patch().GetFaces(), "IFace2"), ways)
+
+        no = "SolidWorks could not make the patch go on smoothly from its neighbours{}. Use continuity='contact', or fill it in smaller steps."
+        if (angle := left()) is not None and angle > 1:  # a dome that folds back into its tube is as tangent to it, and SolidWorks takes that side
+            feat = SW.cast(feat, "IFeature")
+            data = SW.cast(feat.GetDefinition(), "IFillSurfaceFeatureData")
+            data.AccessSelections(doc, None)
+            data.ReverseSurface = not data.ReverseSurface
+            _redefine(doc, feat, data, no.format(""))
+            out, angle = result(doc, feat, "fill surface"), left()
         if angle is None or angle > 1:
-            raise SwError("SolidWorks could not make the patch go on smoothly from its neighbours" +
-                          (f": a kink of {angle:.1f} degrees was left." if angle else ".") + " Use continuity='contact', or fill it in smaller steps.")
-        out["patch"]["edge_angle_deg"] = round(angle, 3)
-    return out, new[0]
+            raise SwError(no.format(f": a kink of {angle:.1f} degrees was left" if angle else ""))
+    body = patch()
+    out["patch"] = {"name": body.Name, "area_mm2": _area_mm2(body)} | ({"edge_angle_deg": round(angle, 3)} if tangent else {})
+    return out, body
 
 
 def _area_mm2(body: Any) -> float:

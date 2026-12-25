@@ -213,11 +213,6 @@ def meets_box(start: Vec, way: Vec, box: list[float], pad: float = 1e-4) -> bool
 def first_hits(doc: Any, rays: list[tuple[Vec, Vec]]) -> list[Hit | None]:
     """What each line of sight (start, direction, m) meets first, None where it meets nothing. The selection, which
     belongs to the user, is not touched, as it would be by picking with SelectByRay."""
-    import pythoncom
-    from win32com.client import VARIANT
-
-    C = SW.C
-    ext = SW.cast(doc.Extension, "IModelDocExtension")
     best: list[Hit | None] = [None] * len(rays)
     for bodies, xf, component in _seen_bodies(doc):
         if not bodies:
@@ -228,17 +223,26 @@ def first_hits(doc: Any, rays: list[tuple[Vec, Vec]]) -> list[Hit | None]:
             sent = [r for r in sent if any(meets_box(r[1], r[2], box) for box in boxes)]
         if not sent:
             continue
-        n = ext.RayIntersections(VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [b._oleobj_ for b in bodies]), _doubles([c for _, p, _ in sent for c in p]),
-                                 _doubles([c for _, _, d in sent for c in d]), C.swRayPtsOptsTOPOLS, 0.0, 0.0, True)
-        found, entities = list(doc.GetRayIntersectionsPoints() or ()) if n else [], list(doc.GetRayIntersectionsTopology() or ()) if n else []
-        width = len(found) // n if n else 0  # body, ray, kind of hit, x, y, z (and a normal when that is asked for)
-        for k in range(n):
-            row = found[k * width:(k + 1) * width]
-            i, at = sent[int(row[1])][0], xf.point(row[3:6]) if xf else list(row[3:6])
+        for ray, at, entity in ray_hits(doc, bodies, [(p, d) for _, p, d in sent]):
+            i, at = sent[ray][0], xf.point(at) if xf else at
             depth = _dot([a - b for a, b in zip(at, rays[i][0])], rays[i][1])
             if best[i] is None or depth < best[i].depth - 1e-9:
-                best[i] = Hit(depth, at, entities[k] if k < len(entities) else None, component)
+                best[i] = Hit(depth, at, entity, component)
     return best
+
+
+def ray_hits(doc: Any, bodies: list[Any], rays: list[tuple[Vec, Vec]]) -> list[tuple[int, list[float], Any]]:
+    """Where rays (start, direction) meet bodies, all in the coordinates of the bodies (m): which ray, the point, and the face."""
+    import pythoncom
+    from win32com.client import VARIANT
+
+    ext = SW.cast(doc.Extension, "IModelDocExtension")
+    n = ext.RayIntersections(VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [b._oleobj_ for b in bodies]), _doubles([c for p, _ in rays for c in p]),
+                             _doubles([c for _, d in rays for c in d]), SW.C.swRayPtsOptsTOPOLS, 0.0, 0.0, True)
+    found, entities = list(doc.GetRayIntersectionsPoints() or ()) if n else [], list(doc.GetRayIntersectionsTopology() or ()) if n else []
+    width = len(found) // n if n else 0  # body, ray, kind of hit, x, y, z (and a normal when that is asked for)
+    rows = [found[k * width:(k + 1) * width] for k in range(n)]
+    return [(int(row[1]), list(row[3:6]), entities[k] if k < len(entities) else None) for k, row in enumerate(rows)]
 
 
 # ---------------------------------------------------------------------------------------------- references

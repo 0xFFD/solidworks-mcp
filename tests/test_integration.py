@@ -352,7 +352,7 @@ def test_sheet_metal(tmp_path: Path):
             hole = await c.call("forming_tool", tool_name="extruded hole", position=[25, 0, 0])
             assert dimple["type"] == hole["type"] == "FormToolInstance"
             before = len((await c.call("list_features"))["features"])
-            assert "could not be placed" in await c.fails("forming_tool", tool_name="dimple", position=[44, 0, 26])  # into the bends
+            assert "could not be placed" in await c.fails("forming_tool", tool_name="dimple", position=[44, 0, 25])  # into the bends
             assert len((await c.call("list_features"))["features"]) == before
             assert "Available:" in await c.fails("forming_tool", tool_name="no such tool", position=[0, 0, 0])
             await c.call("close_document")
@@ -1385,7 +1385,7 @@ def test_motion_study(tmp_path: Path):
             await c.call("add_mate", type="coincident", refs=["face@slider-1/-15,110,0", "face@rail-1/0,110,0"])
             await c.call("add_mate", type="coincident", refs=["face@slider-1/-15,112.5,5", "face@rail-1/0,105,10"], alignment="aligned")
             before = {r["name"]: r["origin_mm"] for r in (await c.call("list_components"))["components"]}
-            slide = await c.call("motion_study", motors=[{"face": "face@slider-1/-10,112.5,0", "kind": "linear", "speed": 10}], duration=2.0, times=[0.73, 1.95])
+            slide = await c.call("motion_study", motors=[{"face": "face@slider-1/-10,112.5,5", "kind": "linear", "speed": 10}], duration=2.0, times=[0.73, 1.95])
             for r in slide["results"]:  # speed x the time actually solved (the solver may round the end time to its step)
                 assert r["components"]["slider-1"]["moved_mm"][0] == pytest.approx(10 * r.get("solved_time_s", r["time_s"]), abs=0.01)
             after = {r["name"]: r["origin_mm"] for r in (await c.call("list_components"))["components"]}

@@ -603,7 +603,7 @@ def _curve(sm: Any, c: shapes.Curve) -> Any:
     _, degree, knots, pts, w = c  # by its own definition, so that it is the curve of the file and not one like it
     data = SW.cast(sm.CreateSplineParamData(), "ISplineParamData")
     data.Dimension, data.Order, data.Periodic, data.ControlPointsCount = 4 if w else 3, degree + 1, 0, len(pts)
-    rows = [(*(v * q for v in xyz(p)), q) for p, q in zip(pts, w)] if w else map(xyz, pts)
+    rows = [(*xyz(p), q) for p, q in zip(pts, w)] if w else map(xyz, pts)  # not multiplied by the weight, whatever the API help says
     data.SetControlPoints(_doubles([v for row in rows for v in row]))
     data.SetKnotPoints(_doubles(knots))
     made = sm.CreateSplinesByEqnParams2(data)
@@ -1936,14 +1936,15 @@ def _shape(seg: Any) -> shapes.Shape | None:
 
 
 def _closed_regions(sk: Any) -> int:
-    """How many closed regions the sketch itself has. On a face SolidWorks counts those between the edges of the face as
-    well, so there only regions that lie wholly between the sketch's own segments count, or its closed contours where the
-    edge of the face cuts through them. Text is in no region at all and only the check of the whole sketch counts it."""
+    """How many closed regions the sketch itself has: the closed contours that the check of the whole sketch counts, text
+    among them. SolidWorks' own regions are more, since construction lines part them, and on a face its edges as well. They
+    count only where the check finds none: there those that lie wholly between the sketch's own segments, on a face."""
     r = sk.CheckFeatureUse(SW.C.swSketchCheckFeature_BOSSEXTRUDE, 0, 0)
-    closed = r[2] if isinstance(r, (tuple, list)) and r[0] == SW.C.swSketchCheckFeatureStatus_OK else 0
+    if closed := r[2] if isinstance(r, (tuple, list)) and r[0] == SW.C.swSketchCheckFeatureStatus_OK else 0:
+        return closed
     ref = sk.GetReferenceEntity(0)
     if (ref[1] if isinstance(ref, (tuple, list)) else None) != SW.C.swSelFACES:
-        return max(sk.GetSketchRegionCount(), closed)
+        return sk.GetSketchRegionCount()
     frame, drawn = SketchFrame(sk), [_seg_geom(s) for s in _segments(sk)]
 
     def own(edge: Any) -> bool:
@@ -1952,8 +1953,7 @@ def _closed_regions(sk: Any) -> int:
         # an ellipse is known by points on it, with chords between them
         return any(_dist(s, (to_mm(p[0]), to_mm(p[1]))) < (1e-3 + 2e-3 * s["radius_x"] if s["type"] == "ellipse" else 1e-3) for s in drawn)
 
-    regions = sum(all(own(edge) for edge in SW.cast_all(x.GetEdges(), "IEdge")) for x in SW.cast_all(sk.GetSketchRegions(), "ISketchRegion"))
-    return max(regions, closed)
+    return sum(all(own(edge) for edge in SW.cast_all(x.GetEdges(), "IEdge")) for x in SW.cast_all(sk.GetSketchRegions(), "ISketchRegion"))
 
 
 def _check(sk: Any, limit: int = 20) -> dict:
@@ -2482,9 +2482,9 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
             inst = sm.InsertSketchBlockInstance(defn, where, scale, ang)
         else:
             stamp = _stamp(path)
-            inst = sm.MakeSketchBlockFromFile(where, str(path), bool(op.get("linked", False)), scale, ang)
+            inst = sm.MakeSketchBlockFromFile(where, str(path), bool(op.get("linked", False)), scale, ang)  # the definition, with one instance placed
             if inst is not None:
-                _BLOCK_FILES[_block_key(doc, SW.cast(SW.cast(inst, "ISketchBlockInstance").Definition, "ISketchBlockDefinition"))] = stamp
+                _BLOCK_FILES[_block_key(doc, SW.cast(inst, "ISketchBlockDefinition"))] = stamp
         if inst is None:
             raise SwError(f"SolidWorks could not insert the block {path.name}.")
         out["block"] = path.name
@@ -2499,13 +2499,15 @@ def _op(doc: Any, sk: Any, op: dict) -> dict:
         seg = SW.cast(_sketch_item(sk, items[0]), "ISketchSegment")
         if seg.GetType() != C.swSketchSPLINE:
             raise SwError(f"{items[0]} is not a spline.")
-        sp = SW.cast(seg, "ISketchSpline")
-        q = [mm(c) for c in at] + [0.0] * (3 - len(at))
-        handles = SW.cast_all(sp.GetSplineHandles(), "ISplineHandle")
-        h = min(handles, key=lambda x: math.dist([x.X, x.Y, x.Z], q)) if handles else None
-        if h is None or math.dist([h.X, h.Y, h.Z], q) > 1e-5:
-            raise SwError(f"{at} is not a fit point of that spline; use list_sketch for its points.")
-        out.update(_tangent(sk, seg, h, q, float(angle), None if op.get("weight") is None else float(op["weight"])))
+        from .tools_doc import _preferences
+
+        with _preferences(toggles={C.swDisplayAllSplineHandles: True}):  # with the user's option for them off, handles take nothing and do not say so
+            q = [mm(c) for c in at] + [0.0] * (3 - len(at))
+            handles = SW.cast_all(SW.cast(seg, "ISketchSpline").GetSplineHandles(), "ISplineHandle")
+            h = min(handles, key=lambda x: math.dist([x.X, x.Y, x.Z], q)) if handles else None
+            if h is None or math.dist([h.X, h.Y, h.Z], q) > 1e-5:
+                raise SwError(f"{at} is not a fit point of that spline; use list_sketch for its points.")
+            out.update(_tangent(sk, seg, h, q, float(angle), None if op.get("weight") is None else float(op["weight"])))
     elif kind == "picture":
         file, at, width = op.get("file"), _where(op, "at", False, [0, 0]), float(op.get("width") or 0)
         if not file or width <= 0:
