@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import math
 from types import SimpleNamespace
 
 import pytest
+import pywintypes
 
-from solidworks_mcp import fits, vtable
+from solidworks_mcp import fits, pmi, vtable
 from solidworks_mcp import tools_drawing as td
 from solidworks_mcp.errors import SwError
 
@@ -123,6 +126,31 @@ def test_a_name_that_reads_otherwise_stops_the_naming(monkeypatch):
         vtable.names([object()], feature("Comments"))
 
 
+def test_properties_through_the_table_of_methods(monkeypatch):
+    """A text and a number written and read at the places the type library gives, on an object that Windows itself has."""
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
+    shell = "-1CF0-11D0-ADB9-00C04FD58A0B}"  # Windows Script Host: its type library, and the interface of a shortcut
+    monkeypatch.setattr(vtable, "SLDWORKS_TLB", "{F935DC20" + shell)
+    monkeypatch.setattr(vtable.SW, "_mod", SimpleNamespace(MajorVersion=1, MinorVersion=0, IWshShortcut=SimpleNamespace(CLSID=pywintypes.IID("{F935DC23" + shell))))
+    link = win32com.client.dynamic.Dispatch("WScript.Shell").CreateShortcut("C:/nowhere/never saved.lnk")
+    vtable._slots.cache_clear()
+    try:
+        face = vtable.Interface(link, "IWshShortcut")
+        assert face.text("Description") == ""
+        face.put("Description", "Prüfung Ø6,6")
+        face.put("WindowStyle", 7)
+        assert face.text("Description") == link.Description == "Prüfung Ø6,6" and face.integer("WindowStyle") == link.WindowStyle == 7
+        with pytest.raises(SwError, match="has no IWshShortcut.FullName"):  # it can only be read
+            face.put("FullName", "x")
+    finally:
+        vtable._slots.cache_clear()
+        face = link = None
+        pythoncom.CoUninitialize()
+
+
 COMPOSITE = ("<GtolFrame><ToleranceSymbol>GTOL-POSI</ToleranceSymbol><ToleranceRangeInfo><PrimaryToleranceValue>0.508</PrimaryToleranceValue>"
              "<PrimaryRangeSymbol>phi</PrimaryRangeSymbol></ToleranceRangeInfo><MaterialCondition><MaximumMaterialCondition>true</MaximumMaterialCondition>"
              "</MaterialCondition><DatumCompartment><DatumDetail><DatumLetter>A</DatumLetter></DatumDetail></DatumCompartment></GtolFrame>")
@@ -166,3 +194,291 @@ def test_values_for_a_scheme():
                                ({"form": None}, "geometric", "form is a number"), ({"form": 0.1}, "plus_minus", "set_tolerance")):
         with pytest.raises(SwError, match=says):
             td._scheme_values(values, kind)
+
+
+class Xpert:
+    """A DimXpert size, location or angle: its values as DimXpert gives them, and the model dimension it shows as."""
+
+    def __init__(self, name, kind, nominal, plus, minus, shown=None, pitch=None, **members):
+        self.Name, self.Type, self.nominal, self.tolerance, self.pitch = name, kind, nominal, (True, plus, minus), pitch
+        self.dims = shown or []
+        self.__dict__.update(members)
+
+    def GetDisplayEntity(self): return self if self.dims else None
+    def GetType(self): return 5
+    def GetName(self): return self.Name
+    def GetSpecificAnnotation(self): return self
+    def GetDimension2(self, i): return self.dims[i] if len(self.dims) > 1 else self.dims[0]
+    def GetNominalValue(self): return self.nominal
+    def GetPlusAndMinusTolerance(self, *_): return self.tolerance
+    def GetUpperAndLowerLimit(self, *_): return getattr(self, "limits", (False, 0.0, 0.0))
+    def GetNominalValueIntraFeature(self): return self.pitch[0]
+    def GetPlusAndMinusToleranceIntraFeature(self, *_): return True, *self.pitch[1:]
+    def GetUpperAndLowerLimitIntraFeature(self, *_): return False, 0.0, 0.0
+
+
+ANGULAR = 3
+
+
+def shown(value, kind=ANGULAR):
+    return SimpleNamespace(GetType=lambda: kind, SystemValue=value)
+
+
+@pytest.fixture
+def xpert(monkeypatch):
+    """A DimXpert scheme on an inch part: xpert(annotation, ...) makes them its annotations and returns what dimxpert uses."""
+    kinds = ("DistanceBetween", "CompositeDistanceBetween", "Diameter", "ChamferDimension", *td._XPERT_ANGLES)
+    consts = {f"swDimXpertDimTol_{k}": 100 + i for i, k in enumerate(kinds)}
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(**consts, swDimXpertChamferDimensionType_Angle=1, swDisplayDimension=5, swGTol=6, swTolSYMMETRIC=4, swTolBILAT=2,
+                                                     swDimensionParamTypeDoubleAngular=ANGULAR, swDimXpertMCM_MMC=2, swDimXpertMCM_LMC=1))
+    monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
+
+    def implements(obj, iface):
+        if iface == "IDimXpertCompositeDistanceBetweenDimTol":
+            return obj if obj.pitch else None
+        return obj if iface in ("IAnnotation", "IDimXpertDimensionTolerance") else None
+
+    monkeypatch.setattr(td.SW, "try_cast", implements)
+    monkeypatch.setattr(td, "_length_unit", lambda doc: (25.4, "in"))
+
+    def scheme(*annotations):
+        for a in annotations:
+            a.Type = consts[f"swDimXpertDimTol_{a.Type}"]
+        return SimpleNamespace(GetAnnotations=lambda: annotations)
+
+    return scheme
+
+
+@pytest.mark.parametrize("degree", [math.radians(1), 1.0], ids=["radians", "degrees"])
+def test_dimxpert_angles_are_degrees(xpert, degree):
+    """An angle is known by the type of its annotation, not by its name, and comes out in degrees whichever way DimXpert gives it."""
+    part = xpert(
+        Xpert("CounterSinkAngle1@CSK Hole1(82)", "CounterSinkAngle", 82 * degree, degree, -degree, [shown(math.radians(82))]),
+        Xpert("AngleBetween1@Plane7(45)", "AngleBetween", 45 * degree, 0.5 * degree, 0, [shown(math.radians(135))]),  # the other angle is shown
+        Xpert("Chamfer1@Chamfer1(45)", "ChamferDimension", 45 * degree, degree, -degree, [shown(0.001, 0), shown(math.radians(45))], ChamferType=1),
+        Xpert("Chamfer2@Chamfer1(1)", "ChamferDimension", 1 / 25.4, 0.01, -0.01, [shown(0.001, 0), shown(math.radians(45))], ChamferType=2),
+        Xpert("CounterSinkDiameter1@CSK Hole1(12.7)", "Diameter", 0.5, 0.01, 0.0, [shown(0.0127, 0)]))
+    rows = pmi.characteristics(td._dimxpert_annotations(None, part), {})
+    assert [(r[1], *r[4:8]) for r in rows] == [
+        ("CSK Hole1", 82.0, 81.0, 83.0, "deg"), ("Plane7", 45.0, 45.0, 45.5, "deg"), ("Chamfer1", 45.0, 44.0, 46.0, "deg"),
+        ("Chamfer1", 1.0, 0.746, 1.254, "mm"), ("CSK Hole1", 12.7, 12.7, 12.954, "mm")]
+
+
+def test_dimxpert_angles_that_nothing_shows_are_taken_for_radians(xpert):
+    def fails():
+        raise pywintypes.com_error(-2147467259, "", None, None)
+
+    a, b, c = (Xpert(f"ConeAngle{v}@Cone1({v})", "ConeAngle", math.radians(v), 0.0, 0.0, dims) for v, dims in ((30, None), (1, [shown(0.0)]), (60, [shown(0.0)])))
+    c.GetDisplayEntity = fails
+    assert [r["nominal"] for r in td._dimxpert_annotations(None, xpert(a, b, c))] == [30, 1, 60]
+
+
+def test_the_spacing_of_a_pattern_and_limits_of_size(xpert, monkeypatch, tmp_path):
+    """Two rows for a pattern in one direction: the distance to it and the spacing in it; limits that DimXpert gives as two
+    sizes only; and what has none is named."""
+    inch = 1 / 25.4
+    part = xpert(
+        Xpert("DistanceBetween7@Hole Pattern2(15)", "CompositeDistanceBetween", 15 * inch, 0.25 * inch, -0.25 * inch, pitch=(50 * inch, 0.05 * inch, -0.05 * inch)),
+        Xpert("DistanceBetween8@Hole Pattern2(15)", "CompositeDistanceBetween", 15 * inch, 0.25 * inch, -0.25 * inch, pitch=(20 * inch, 0, 0)),
+        Xpert("Diameter1@Hole Pattern2(6.6)", "Diameter", 6.6 * inch, 0, 0, limits=(True, 6.7 * inch, 6.55 * inch)),
+        Xpert("Diameter2@Boss1(30)", "Diameter", 30 * inch, 0, 0))
+    listed = td._dimxpert_annotations(None, part)
+    assert listed[0] == {"name": "DistanceBetween7@Hole Pattern2(15)", "kind": "DistanceBetween", "nominal": 15.0, "plus": 0.25, "minus": -0.25, "unit": "mm",
+                         "spacing": {"nominal": 50.0, "plus": 0.05, "minus": -0.05}}
+    monkeypatch.setattr(pmi, "annotations", lambda doc: [])
+    monkeypatch.setattr(pmi, "_frame", lambda a: {"from": "Plane4"} if a.pitch else {})
+    out = pmi.write_list(SimpleNamespace(), part, listed, tmp_path / "c.csv", "")
+    assert [[r.get(k) for k in ("feature", "type", "nominal", "lower", "upper")] for r in out["rows"]] == [
+        ["Plane4 to Hole Pattern2", "Distance between", 15.0, 14.75, 15.25], ["Hole Pattern2", "Distance between, spacing in the direction of No. 1", 50.0, 49.95, 50.05],
+        ["Plane4 to Hole Pattern2", "Distance between", 15.0, 14.75, 15.25], ["Hole Pattern2", "Distance between, spacing in the direction of No. 3", 20.0, None, None],
+        ["Hole Pattern2", "Diameter", 6.6, 6.55, 6.7], ["Boss1", "Diameter", 30.0, None, None]]
+    assert out["without_limits"] == ["DistanceBetween8@Hole Pattern2(15)", "Diameter2@Boss1(30)"]
+
+
+def test_the_origin_of_a_location(monkeypatch):
+    """What a distance or an angle is measured from, also that of a hole pattern, which has an interface of its own."""
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(swDimXpertMCM_MMC=2, swDimXpertMCM_LMC=1))
+    monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(td.SW, "try_cast", lambda obj, iface: obj if iface == f"IDimXpert{obj.has}DimTol" else None)
+    plane = SimpleNamespace(Name="Plane4")
+    for a in (SimpleNamespace(has="DistanceBetween", GetOriginFeature=lambda: (True, plane, 0)), SimpleNamespace(has="CompositeDistanceBetween", GetOriginFeature=lambda: (True, plane, 0)),
+              SimpleNamespace(has="AngleBetween", OriginFeature=plane)):
+        assert pmi._frame(a) == {"from": "Plane4"}
+    assert pmi._frame(SimpleNamespace(has="AngleBetween", OriginFeature=None)) == {} == pmi._frame(SimpleNamespace(has="Diameter"))
+
+
+def test_the_tolerance_of_an_angle_and_of_a_pattern(xpert, monkeypatch):
+    """Set in degrees, or on the distance to a pattern, which leaves the spacing within the pattern as it is and says so."""
+    def carried(a, scale):  # DimXpert takes over what the model dimension has
+        a.dims[0].Tolerance = SimpleNamespace(Type=0, GetMinValue=lambda: 0.0, GetMaxValue=lambda: 0.0, SetValues=lambda low, high: setattr(a, "tolerance", (True, high * scale, low * scale)) or True)
+
+    sink = Xpert("CounterSinkAngle1@CSK Hole1(82)", "CounterSinkAngle", math.radians(82), 0.01, -0.01, [shown(math.radians(82))])
+    row = Xpert("DistanceBetween7@Hole Pattern2(15)", "CompositeDistanceBetween", 15 / 25.4, 0.01, -0.01, [shown(0.015, 0)], pitch=(50 / 25.4, 0.01, -0.01))
+    carried(sink, 1.0)
+    carried(row, 1 / 0.0254)
+    part = xpert(sink, row)
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc: part)
+    doc = SimpleNamespace(ForceRebuild3=lambda top: True)
+    out = td._dimxpert_set_tolerances(doc, {sink.Name: {"plus": 2, "minus": 0}})
+    assert [(a["plus"], a["minus"]) for a in out["annotations"]] == [(2.0, 0.0), (0.254, -0.254)] and "note" not in out
+    out = td._dimxpert_set_tolerances(doc, {row.Name: {"plus": 0.1}})
+    assert (out["annotations"][1]["plus"], out["annotations"][1]["spacing"]["plus"]) == (0.1, 0.254) and "spacing within the pattern keeps its own" in out["note"]
+
+
+def test_a_scheme_is_deleted_only_for_one_that_can_be_made(monkeypatch):
+    """A datum that is no plane or cylinder, or an option value that is refused, leaves the scheme as it was; when none comes
+    out, the error says that the earlier one is gone."""
+    scheme, stored = ["Flatness1"], []
+
+    def face(plane=False, cylinder=False):
+        surface = SimpleNamespace(IsPlane=lambda: plane, IsCylinder=lambda: cylinder)
+        return SimpleNamespace(kind="face", obj=SimpleNamespace(GetSurface=lambda: surface), select=lambda doc, mark: None)
+
+    refs = {"face@plane": face(plane=True), "face@bore": face(cylinder=True), "face@ball": face(), "edge@x": SimpleNamespace(kind="edge", obj=None)}
+    part = SimpleNamespace(GetAnnotations=lambda: tuple(scheme), DeleteAllTolerances=scheme.clear, GetAutoDimSchemeOption=SimpleNamespace, AutoDimensionScheme=lambda opt: False)
+    doc = SimpleNamespace(ClearSelection2=lambda all_: None)
+    monkeypatch.setattr(td.SW, "active", lambda kind: doc)
+    monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(**{f"swDimXpertAutoDimScheme{k}": 1 for k in (
+        "PartType_Prismatic", "ToleranceType_Geometric", "PatternType_Linear")}))
+    monkeypatch.setattr(td.g, "resolve", lambda doc, name: refs[name])
+    monkeypatch.setattr(td, "_dimxpert_part", lambda doc, create=True: part)
+    monkeypatch.setattr(td, "_dimxpert_annotations", lambda doc, part: list(part.GetAnnotations()))
+
+    @contextlib.contextmanager
+    def options(doc, values):
+        if values:
+            raise SwError("did not take form")
+        stored.append(values)
+        yield
+
+    monkeypatch.setattr(td, "_scheme_options", options)
+    for datum in ("face@ball", "edge@x"):
+        with pytest.raises(SwError, match=f"{datum} is not a planar or cylindrical face"):
+            td.dimxpert(datums=["face@plane", "face@bore", datum])
+    with pytest.raises(SwError, match="did not take form"):
+        td.dimxpert(datums=["face@plane"], values={"form": 0.03})
+    assert scheme == ["Flatness1"] and not stored
+    with pytest.raises(SwError, match="The scheme the part had before is gone"):
+        td.dimxpert(datums=["face@plane"])
+    with pytest.raises(SwError, match="no annotations") as e:  # now there was none
+        td.dimxpert(datums=["face@plane"])
+    assert "before" not in str(e.value)
+
+
+class Frame:
+    """A feature control frame with its annotation; `lost` are the parts it does not take, without a word from SolidWorks."""
+
+    def __init__(self, lost=(), bent=False):
+        self.lost, self.style, self.values, self.has, self.deleted = lost, 2 if bent else 1, {}, {}, False
+        if "SetAllOver" not in lost:
+            self.SetAllOver = lambda on: self.put("all_over", on)
+
+    def put(self, name, value):
+        if name not in self.lost:
+            self.has[name] = value
+        return name not in self.lost
+
+    def GetAnnotation(self): return self
+    def GetLeaderStyle(self): return self.style
+    def GetLeaderPerpendicular(self): return False
+    def GetSmartArrowHeadStyle(self): return True
+    def SetLeader3(self, style, *_): self.style = style if "leader" not in self.lost else self.style
+    def SetFrameSymbols2(self, *_): return None
+
+    def SetFrameValues2(self, segment, *texts):
+        self.values[segment] = texts
+        return True
+
+    def SetPTZHeight2(self, frame, tol, shown, height): return self.put("zone", height)
+    def GetPTZHeight2(self, frame, tol): return True, "zone" in self.has, self.has.get("zone", "")
+    def SetAllAroundThisSide(self, on): self.put("all_around", on)
+    def GetAllAroundThisSide(self): return self.has.get("all_around", False)
+    def GetAllOver(self): return self.has.get("all_over", False)
+    def SetBetweenTwoPoints(self, on, *ends): self.put("between", ends)
+    def GetBetweenTwoPoints(self): return "between" in self.has
+    def GetBetweenTwoPointsText(self, i): return self.has["between"][i]
+    def SetCompositeFrame(self, on): self.put("composite", on)
+    def GetCompositeFrame(self): return self.has.get("composite", False)
+
+
+@pytest.fixture
+def new_frame(monkeypatch):
+    """new_frame(frame, **arguments): add_geometric_tolerance on a mm part where SolidWorks makes this frame."""
+    made = []
+    doc = SimpleNamespace(ClearSelection2=lambda all_: None, InsertGtol=lambda: made[-1])
+    monkeypatch.setattr(td.SW, "_C", SimpleNamespace(swBENT=2, swLS_SMART=0))
+    monkeypatch.setattr(td.SW, "cast", lambda obj, iface: obj)
+    monkeypatch.setattr(td, "_annotated_doc", lambda: doc)
+    monkeypatch.setattr(td, "_length_unit", lambda doc: (1.0, "mm"))
+    monkeypatch.setattr(td, "_place", lambda *a: None)
+    monkeypatch.setattr(td, "_delete", lambda doc, frame: setattr(frame, "deleted", True))
+    monkeypatch.setattr(td.g, "resolve", lambda doc, face: SimpleNamespace(kind="face", obj=None, select=lambda doc, append: None))
+    monkeypatch.setattr(td.g, "placement", lambda doc, comp: None)
+
+    def add(frame, characteristic, tolerance=0.2, **more):
+        made.append(frame)
+        return td.add_geometric_tolerance("face:1", characteristic, tolerance, **more)
+
+    return add
+
+
+@pytest.mark.parametrize("characteristic, more, says", [
+    *((c, {}, "measured from a datum") for c in ("angularity", "perpendicularity", "parallelism", "concentricity", "symmetry", "circular_runout", "total_runout")),
+    *((c, {"diameter_zone": True}, "diameter_zone does not go with") for c in ("flatness", "circularity", "cylindricity", "profile_line", "profile_surface")),
+    *((c, {"diameter_zone": True, "datums": ["A"]}, "diameter_zone does not go with") for c in ("symmetry", "circular_runout", "total_runout")),
+    *((c, {"material_condition": "mmc"}, "material_condition does not go with") for c in ("circularity", "cylindricity", "profile_line", "profile_surface")),
+    *((c, {"material_condition": "lmc", "datums": ["A"]}, "material_condition does not go with") for c in ("circular_runout", "total_runout")),
+    ("profile_surface", {"composite": {"tolerance": 0.1, "material_condition": "mmc"}}, "material_condition does not go with"),
+    ("flatness", {"projected_zone": 12}, "projected_zone does not go with flatness; it is for angularity, perpendicularity, parallelism, position"),
+    *(("position", {"projected_zone": v}, "above 0") for v in (0, -1, math.nan, math.inf)), *(("flatness", {"tolerance": v}, "above 0") for v in (math.nan, math.inf)),
+    ("profile_surface", {"unequal": math.nan}, "between 0 and the tolerance")])
+def test_frames_that_no_standard_has(new_frame, characteristic, more, says):
+    frame = Frame()
+    with pytest.raises(SwError, match=says):
+        new_frame(frame, characteristic, **more)
+    assert not frame.values
+
+
+@pytest.mark.parametrize("characteristic, more, text", [
+    ("position", {}, "|position|0.2|"), ("profile_surface", {}, "|profile_surface|0.2|"), ("flatness", {"material_condition": "mmc"}, "|flatness|0.2(M)|"),
+    ("straightness", {"diameter_zone": True, "material_condition": "mmc"}, "|straightness|Ø0.2(M)|"),
+    ("concentricity", {"diameter_zone": True, "material_condition": "mmc", "datums": ["A"]}, "|concentricity|Ø0.2(M)|A"), ("symmetry", {"material_condition": "lmc", "datums": ["A"]}, "|symmetry|0.2(L)|A"),
+    ("perpendicularity", {"diameter_zone": True, "projected_zone": 12, "datums": ["A"]}, "|perpendicularity|Ø0.2|A")])
+def test_frames_that_a_standard_has(new_frame, characteristic, more, text):
+    assert new_frame(Frame(), characteristic, **more)["feature_control_frame"] == text
+
+
+COVERS = [({"applies_to": "all_around"}, "all_around", "all around"), ({"applies_to": "all_over"}, "all_over", "all over"), ({"between": ["x", "y"]}, "between", "between X and Y")]
+
+
+@pytest.mark.parametrize("more, part, text", COVERS)
+def test_what_a_frame_covers_is_read_back(new_frame, more, part, text):
+    """The leader is bent, as only that shows the circle; and a frame that does not take what it is to cover does not stay."""
+    frame = Frame()
+    out = new_frame(frame, "profile_surface", **more)
+    assert frame.has[part] == (("X", "Y") if part == "between" else True) and out.get("applies_to", out.get("between")) in (part, ["X", "Y"])
+    assert frame.style == (1 if part == "between" else 2) and not frame.deleted
+    for lost in (part, "leader")[:1 if part == "between" else 2]:
+        frame = Frame(lost=[lost])
+        with pytest.raises(SwError, match=f"did not take '{text}' into the frame"):
+            new_frame(frame, "profile_surface", **more)
+        assert frame.deleted
+
+
+def test_parts_a_frame_does_not_take(new_frame):
+    for lost, more, says in (("zone", {"projected_zone": 12}, "did not take the projected zone of 12 mm"), ("composite", {"composite": {"tolerance": 0.1}}, "did not join the two segments")):
+        with pytest.raises(SwError, match=says):
+            new_frame(frame := Frame(lost=[lost]), "position", **more)
+        assert frame.deleted
+    with pytest.raises(SwError, match="needs SOLIDWORKS 2026 SP2"):
+        new_frame(frame := Frame(lost=["SetAllOver"]), "profile_surface", applies_to="all_over")
+    assert frame.deleted
+
+
+def test_becoming_data_does_not_cost_the_frame_what_it_covers(new_frame, monkeypatch):
+    """The unequal zone is written into the frame as data; what that takes out of the frame is set again."""
+    frame = Frame()
+    frame.CanConvertFormat = lambda: True
+    monkeypatch.setattr(td, "_set_unequal", lambda gt, text: gt.has.clear() or float(text))
+    assert new_frame(frame, "profile_surface", unequal=0.1, applies_to="all_around")["unequal_mm"] == 0.1 and frame.has == {"all_around": True}

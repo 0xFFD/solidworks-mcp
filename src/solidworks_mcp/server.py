@@ -65,7 +65,7 @@ does what, with the details left out here. Choose missing numbers yourself, stat
 7. Data: set_material, custom_properties (part number, revision, export-control marking), configurations, configuration_table
    (dash numbers, also from .xlsx or .csv), equations, add_datum, add_geometric_tolerance, dimxpert.
 8. Output: save_document (replaces an existing SolidWorks file only with overwrite=true), export, create_drawing and the view,
-   dimension and table tools, release (dry_run=true first) for issued revisions.
+   dimension and table tools, drawing_check before a drawing goes out, release (dry_run=true first) for issued revisions.
 
 A call that fails leaves nothing behind unless it says so; undo and feature_action(action='delete') take back what succeeded.
 A memory_warning means that Windows is nearly out of memory: save at once and tell the user.

@@ -669,8 +669,9 @@ def test_a_release_says_that_the_tolerances_are_missing_unless_something_shows_t
 
 
 BLOCK = [{"name": "Datum11@Plane1(A)", "kind": "Datum", "label": "A"}, {"name": "Flatness1@Plane1", "kind": "Flatness", "tolerance": 0.0508},
-         {"name": "DistanceBetween1@Plane5(12)", "kind": "DistanceBetween", "nominal": 12.0, "plus": 0.127, "minus": -0.127},
-         {"name": "Position1@Hole Pattern1", "kind": "Position", "tolerance": 0.5, "lower": 0.2}, {"name": "Angle1@Cone1(45)", "kind": "Angle", "nominal": 45.0, "plus": 1.0, "minus": 0.0}]
+         {"name": "DistanceBetween1@Plane5(12)", "kind": "DistanceBetween", "nominal": 12.0, "plus": 0.127, "minus": -0.127, "unit": "mm"},
+         {"name": "Position1@Hole Pattern1", "kind": "Position", "tolerance": 0.5, "lower": 0.2},
+         {"name": "CounterSinkAngle1@CSK Hole1(82)", "kind": "CounterSinkAngle", "nominal": 82.0, "plus": 1.0, "minus": 0.0, "unit": "deg"}]
 MORE = {"Position1@Hole Pattern1": {"datums": "A | B(M)", "modifiers": "Ø(M)"}, "DistanceBetween1@Plane5(12)": {"from": "Plane1"}}
 
 
@@ -681,7 +682,7 @@ def test_the_rows_of_an_inspection():
         [3, "Plane1 to Plane5", "Distance between", None, 12.0, 11.873, 12.127, "mm"],
         [4, "Hole Pattern1", "Position Ø(M)", "A | B(M)", None, None, 0.5, "mm"],
         [5, "Hole Pattern1", "Position Ø(M), lower segment", None, None, None, 0.2, "mm"],
-        [6, "Cone1", "Angle", None, 45.0, 45.0, 46.0, "deg"]]
+        [6, "CSK Hole1", "Counter sink angle", None, 82.0, 82.0, 83.0, "deg"]]
 
 
 class Xpert:

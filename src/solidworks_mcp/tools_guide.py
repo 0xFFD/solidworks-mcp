@@ -433,8 +433,8 @@ OUTPUT
 - drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances; ISO fits are checked and
   their limits returned; of= names a size inside a hole callout), drawing_table (bom with balloons: parts, top_level or indented; revision
   block; hole table; weldment cut list; bend table of a flat pattern; in free space unless given a position). drawing_check before the
-  drawing goes out: annotations that lost their feature, texts on each other, missing or doubled dimensions, empty title block fields,
-  each with what mends it.
+  drawing goes out: annotations that lost their feature, texts on each other or on the title block, missing or doubled dimensions, empty
+  title block fields, each with what mends it; ok: null means that something could not be checked (not_checked).
 - release: revision, issue files, checksummed log; no PDM needed. dry_run=true first lists everything in the way; components='check' or
   'pack' for assemblies, 'release' for an assembly with its new and changed parts (ask the user for component_revisions); it issues the
   configuration that the drawing shows, and a dash number under the PartNo of its configuration. One that fails is taken back, so fix the

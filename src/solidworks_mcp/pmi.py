@@ -136,22 +136,25 @@ def _words(kind: str) -> str:
 
 def characteristics(annotated: list[dict], more: dict[str, dict]) -> list[list[Any]]:
     """The rows under HEADER for what dimxpert(action='list') gives, in its order; `more` has the datum references, the
-    modifiers and the second feature by annotation name. The second segment of a composite frame is a row of its own."""
+    modifiers and the second feature by annotation name. The second segment of a composite frame is a row of its own, and so
+    is the spacing within a pattern."""
     rows: list[list[Any]] = []
 
     def add(*cells: Any) -> None:
         rows.append([len(rows) + 1, *cells, None, None])
 
+    def limits(size: dict) -> list[float | None]:
+        return [round(size["nominal"] + size[k], 4) if k in size else None for k in ("minus", "plus")]
+
     for a in annotated:
         extra = more.get(a["name"], {})
-        feature = re.sub(r"\([^()]*\)$", "", a["name"].partition("@")[2]) or a["name"]
-        if extra.get("from"):
-            feature = f"{extra['from']} to {feature}"
+        own = re.sub(r"\([^()]*\)$", "", a["name"].partition("@")[2]) or a["name"]
+        feature = f"{extra['from']} to {own}" if extra.get("from") else own
         kind = " ".join(filter(None, (_words(a["kind"]), extra.get("modifiers"))))
         if "nominal" in a:
-            unit = "deg" if a["kind"].lower().startswith("angle") else "mm"
-            limits = [round(a["nominal"] + a[k], 4) if k in a else None for k in ("minus", "plus")]
-            add(feature, kind, None, a["nominal"], *limits, unit)
+            add(feature, kind, None, a["nominal"], *limits(a), a["unit"])
+            if spacing := a.get("spacing"):
+                add(own, f"{kind}, spacing in the direction of No. {len(rows)}", None, spacing["nominal"], *limits(spacing), a["unit"])
         elif "tolerance" in a:
             add(feature, kind, extra.get("datums"), None, None, a["tolerance"], "mm")
             if "lower" in a:
@@ -182,10 +185,13 @@ def _frame(annotation: Any) -> dict[str, str]:
                                   ("IDimXpertOrientationTolerance", C.swDimXpertOrientationZoneType_Cylindrical)):
             if (p := SW.try_cast(annotation, iface)) is not None:
                 out["modifiers"] = ("Ø" if p.ZoneType == round_zone else "") + sign.get(p.Modifier, "")
-    elif (d := SW.try_cast(annotation, "IDimXpertDistanceBetweenDimTol")) is not None:
-        r = d.GetOriginFeature()
-        if isinstance(r, tuple) and r[0] and r[1] is not None:
-            out["from"] = SW.cast(r[1], "IDimXpertFeature").Name
+        return out
+    for kind in ("DistanceBetween", "CompositeDistanceBetween", "AngleBetween", "AngleBetweenCircular"):  # composite: that of a pattern
+        if (d := SW.try_cast(annotation, f"IDimXpert{kind}DimTol")) is not None:
+            origin = d.OriginFeature if "Angle" in kind else d.GetOriginFeature()[1]
+            if origin is not None:
+                out["from"] = SW.cast(origin, "IDimXpertFeature").Name
+                break
     return out
 
 
@@ -216,6 +222,8 @@ def write_list(doc: Any, part: Any, annotated: list[dict], path: Path, mark: str
         out["datums_not_read"] = unread
     if bare := [a["name"] for a in annotated if not {"nominal", "tolerance", "label"} & a.keys()]:
         out["without_values"] = bare
+    if free := [a["name"] for a in annotated if any("nominal" in size and "plus" not in size for size in (a, a.get("spacing", {})))]:
+        out["without_limits"] = free
     if other := [a.GetName() for a in annotations(doc) if a.GetName() not in drawn]:
         out["not_listed"] = other
     out["note"] = ("These are the DimXpert annotations of the part, in mm and degrees; upper is the zone of a geometric tolerance, and a row for a hole pattern stands for every hole in it. "

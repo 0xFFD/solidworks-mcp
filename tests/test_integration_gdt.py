@@ -34,6 +34,22 @@ def frames(SW) -> list[str]:
     return out
 
 
+def covers(SW) -> list[dict]:
+    """What each feature control frame of the active document is for, as SolidWorks has it, in the order they were made."""
+    out = []
+    a = SW.active().GetFirstAnnotation2()
+    while a is not None:
+        a = SW.cast(a, "IAnnotation")
+        if a.GetType() == SW.C.swGTol:
+            gt = SW.cast(a.GetSpecificAnnotation(), "IGtol")
+            out.append((a.GetName(), {"all around": bool(gt.GetAllAroundThisSide()), "all over": hasattr(gt, "GetAllOver") and bool(gt.GetAllOver()),
+                                      "between": [gt.GetBetweenTwoPointsText(i) for i in (0, 1)] if gt.GetBetweenTwoPoints() else None,
+                                      "bent": a.GetLeaderStyle() == SW.C.swBENT or bool(a.GetLeaderPerpendicular()),
+                                      "composite": bool(gt.GetCompositeFrame()), "zone": tuple(gt.GetPTZHeight2(1, 1))}))
+        a = a.GetNext3()
+    return [row for _, row in sorted(out, key=lambda r: int(re.sub(r"\D", "", r[0]) or 0))]
+
+
 async def plate(c: Session, circles: list[tuple[float, float, float]], w: float = 80, d: float = 50, h: float = 10):
     """A w x d x h block from the origin along +X and -Z, with holes (x, z, diameter) through it."""
     await c.call("new_document", kind="part")
@@ -110,6 +126,7 @@ def test_an_unequal_zone_is_data_of_the_frame(tmp_path: Path):
             def zones(SW):
                 return [(re.findall(r"<PrimaryToleranceValue>([^<]*)", x), re.findall(r"<OutsideDisposition>([^<]*)", x)) for x in frames(SW)]
 
+            assert [f["all around"] for f in solidworks(covers)] == [False, True, False]  # the frame became data after it was put all around
             kept = solidworks(zones)
             assert sorted(kept) == [(["0.4"], ["0.1"]), (["0.4"], ["0.1"]), (["0.4", "0.2"], ["0.1"])]
             listed = [a["text"] for v in (await c.call("annotation_views"))["views"] for a in v["annotations"] if a["kind"] == "feature_control_frame"]
@@ -193,5 +210,199 @@ def test_dimxpert_values_and_single_changes(tmp_path: Path):
             assert "<PrimaryToleranceValue>.005<" in next(x for x in solidworks(frames) if "GTOL-POSI" in x)
         finally:
             await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_dimxpert_angles_are_degrees(tmp_path: Path):
+    """A block with a face at 45 degrees, a countersink of 82 and a chamfer of 45: DimXpert's angles in degrees on a mm and on
+    an inch part, in the table for an inspection too, and tolerances set on them. A cone is no datum, and asking for it
+    leaves the scheme alone."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "polyline", "closed": True, "points": [[0, 0], [120, 0], [120, 30], [25, 30], [0, 5]]}])
+            await c.call("finish_sketch", fully_define=True)
+            await c.call("extrude", depth=60)
+            await c.call("hole", size="M5", kind="countersink", positions=[[80, 30, 30]], diameter=6, head_diameter=12, head_angle=82)
+            await c.call("chamfer", distance=2, edges=["edge@120,15,60"])
+            datums = ["face@60,0,20", "face@120,10,20", "face@60,10,0"]
+            for units in ("mmgs", "ips"):
+                await c.call("document_settings", units=units)
+                out = await c.call("dimxpert", datums=datums, tolerance="plus_minus")
+                angles = {a["name"]: a for a in out["annotations"] if a.get("unit") == "deg"}
+                kinds = {a["kind"]: a["nominal"] for a in out["annotations"] if "nominal" in a}
+                assert any(a["nominal"] == pytest.approx(82, abs=1e-3) for a in angles.values()), kinds
+                assert any(a["nominal"] == pytest.approx(v, abs=1e-3) for a in angles.values() for v in (45, 135)), kinds
+                assert all(min(abs(a["nominal"] - v) for v in (45, 82, 90, 135)) < 1e-3 and 0 < a["plus"] <= 5 for a in angles.values()), angles
+                assert not [n for k, n in kinds.items() if "Angle" in k and k not in {a["kind"] for a in angles.values()}], kinds
+                assert any(a["unit"] == "mm" and a["nominal"] == pytest.approx(12, abs=1e-3) for a in out["annotations"] if "nominal" in a), kinds  # the head
+                new = await c.call("dimxpert", action="set_tolerance", tolerances={n: {"plus": 2, "minus": 0.5} for n in angles})
+                assert all((a["plus"], a["minus"]) == (2, -0.5) for a in new["annotations"] if a["name"] in angles)
+                rows = (await c.call("dimxpert", action="export_list", path="angles.csv", overwrite=True))["rows"]
+                got = {(r["nominal"], r["lower"], r["upper"]) for r in rows if r.get("unit") == "deg"}
+                assert got == {(a["nominal"], round(a["nominal"] - 0.5, 4), round(a["nominal"] + 2, 4)) for a in angles.values()}
+            assert "is not a planar or cylindrical face" in await c.fails("dimxpert", datums=["face@84.5,28.2744,30"])
+            assert (await c.call("dimxpert", action="list"))["annotations"] == new["annotations"]
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_dimxpert_gives_the_spacing_of_a_pattern(tmp_path: Path):
+    """Holes at x 15 and 65, z -15 and -35: the pattern stands 15 from two sides, and its holes are 50 and 20 apart, on a mm
+    and on an inch part. A tolerance set on the distance leaves that of the spacing."""
+
+    async def body(c: Session):
+        await plate(c, HOLES)
+        try:
+            for units in ("mmgs", "ips"):
+                await c.call("document_settings", units=units)
+                made = (await c.call("dimxpert", datums=DATUMS, tolerance="plus_minus"))["annotations"]
+                rows = {a["name"]: a for a in made if "spacing" in a}
+                assert sorted(a["nominal"] for a in rows.values()) == pytest.approx([15, 15], abs=1e-3), made
+                assert sorted(a["spacing"]["nominal"] for a in rows.values()) == pytest.approx([20, 50], abs=1e-3)
+                assert all(a["spacing"]["plus"] > 0 > a["spacing"]["minus"] for a in rows.values())
+                name, was = next(iter(rows.items()))
+                out = await c.call("dimxpert", action="set_tolerance", tolerances={name: {"plus": 0.4, "minus": 0.3}})
+                now = next(a for a in out["annotations"] if a["name"] == name)
+                assert (now["plus"], now["minus"], now["spacing"]) == (0.4, -0.3, was["spacing"]) and "keeps its own" in out["note"]
+                listed = await c.call("dimxpert", action="export_list", path="pattern.csv", overwrite=True)
+                spaced = [r for r in listed["rows"] if ", spacing in the direction of No. " in r["type"]]
+                assert sorted(r["nominal"] for r in spaced) == pytest.approx([20, 50], abs=1e-3) and all(r["lower"] < r["nominal"] < r["upper"] for r in spaced)
+                by_number = {r["No."]: r["feature"] for r in listed["rows"]}
+                sides = {by_number[int(r["type"].rsplit(" ", 1)[1])] for r in spaced}
+                assert len(sides) == 2 and all(re.fullmatch(r"\S.* to Hole Pattern\d+", s) for s in sides), sides  # from two different sides
+                assert "without_limits" not in listed
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_what_a_frame_covers(tmp_path: Path):
+    """All around, all over, between two points, a projected zone and a composite are in SolidWorks' own frame, not only in the answer."""
+
+    async def body(c: Session):
+        await plate(c, HOLES)
+        try:
+            for label, face in zip("ABC", DATUMS):
+                await c.call("add_datum", face=face, label=label)
+            profile = {"face": "face@40,10,-25", "characteristic": "profile_surface", "tolerance": 0.2, "datums": ["A"]}
+            await c.call("add_geometric_tolerance", **profile, applies_to="all_around")
+            await c.call("add_geometric_tolerance", **profile, between=["x", "y"])
+            hole = {"face": "face@18.3,5,-15", "characteristic": "position", "tolerance": 0.2, "datums": ["A", "B", "C"], "diameter_zone": True}
+            await c.call("add_geometric_tolerance", **hole, projected_zone=12)
+            await c.call("add_geometric_tolerance", **hole, material_condition="mmc", composite={"tolerance": 0.05, "datums": ["A"]})
+            around, between, projected, composite = solidworks(covers)
+            assert around["all around"] and around["bent"] and not between["all around"] and between["between"] == ["X", "Y"] and around["between"] is None
+            assert projected["zone"] == (True, True, "12") and not projected["composite"] and composite["composite"]
+            if solidworks(lambda SW: hasattr(SW._mod.IGtol, "SetAllOver")):
+                await c.call("add_geometric_tolerance", **profile, applies_to="all_over")
+                last = solidworks(covers)[-1]
+                assert last["all over"] and last["bent"]
+            else:
+                assert "2026 SP2" in await c.fails("add_geometric_tolerance", **profile, applies_to="all_over")
+                assert len(solidworks(covers)) == 4  # taken off again
+            await c.call("document_settings", units="ips")
+            await c.call("add_geometric_tolerance", **hole, projected_zone=12.7)
+            assert solidworks(covers)[-1]["zone"] == (True, True, ".5")
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_the_sheet_has_the_tolerance_that_was_set(tmp_path: Path):
+    """0.015 is written out on a sheet with two decimals, or the answer says what stands there; in inches the size gets the
+    decimals of its tolerance; block and general tolerances are listed as such."""
+
+    async def body(c: Session):
+        await plate(c, [(40, -25, 20)])
+        await c.call("save_document", path="fine.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A3", isometric=False, scale="1:1")
+            rows = {(r["name"], r["value"]): v["name"] for v in d["views"] for r in (await c.call("view_dimensions", view=v["name"]))["dimensions"]}
+            (bore, _), view = next((k, v) for k, v in rows.items() if k[1] == pytest.approx(20))
+
+            async def ask(**more):
+                out = await c.call("view_dimensions", view=view, **more)
+                return out, next(r for r in out["dimensions"] if r["name"] == bore)
+
+            out, row = await ask(tolerance={bore: {"plus": 0.2}})
+            assert "tolerance_decimals" not in out and "0.20" in row["text"] and "warning" not in row["tolerance"], row
+            out, row = await ask(tolerance={bore: {"plus": 0.015}})
+            assert out["tolerance_decimals"] == {bore: 3} and "0.015" in row["text"] and "20.00" in row["text"] and "warning" not in row["tolerance"], row
+            out, row = await ask(tolerance={bore: {"plus": 0.015}}, decimals={bore: 2})
+            assert "0.015" not in row["text"] and re.search(r"0\.015 reads 0\.0[12] mm: set decimals to 3", row["tolerance"]["warning"]), row
+            out, row = await ask()  # it is said whenever the dimension is listed
+            assert "set decimals to 3" in row["tolerance"]["warning"]
+            out, row = await ask(tolerance={bore: {"type": "fit_with_tolerance", "hole": "H7"}}, decimals={bore: 3})
+            assert "0.021" in row["text"] and "warning" not in row["tolerance"], row
+            out, row = await ask(tolerance={bore: {"type": "limit", "plus": 0.0125, "minus": 0.02}})
+            assert out["tolerance_decimals"] == {bore: 4} and "20.0125" in row["text"] and "19.98" in row["text"], row
+
+            def give(kind):
+                def set_type(SW):
+                    from solidworks_mcp import tools_drawing as td
+                    dim = next(dim for n, _, dim in td._view_dims(td._view(SW.drawing(SW.active()), view)) if n == bore)
+                    SW.cast(dim.Tolerance, "IDimensionTolerance").Type = getattr(SW.C, kind)
+                return set_type
+
+            for kind, name in (("swTolBLOCK", "block"), ("swTolGeneral", "general")):
+                solidworks(give(kind))
+                row = (await ask())[1]
+                assert row["tolerance"]["type"] == name and row["tolerance"].get("plus") != 0.0125, row  # not what the last one left behind
+            await c.call("document_settings", units="ips")
+            out, row = await ask(tolerance={bore: {"plus": 0.127}}, decimals={bore: 2})
+            assert "0.005 reads" in row["tolerance"]["warning"], row
+            out, row = await ask(tolerance={bore: {"plus": 0.0127}})
+            assert out["tolerance_decimals"] == {bore: 4} and row["decimals"] == 4 and ".7874" in row["text"] and ".0005" in row["text"], row
+        finally:
+            await c.call("close_document", save=False)
+            await c.call("close_document", name="fine.SLDPRT", save=False)
+
+    run(tmp_path, body)
+
+
+def test_tolerances_on_the_callout_of_a_hole(tmp_path: Path):
+    """On a counterbore M5 a fine tolerance goes on the depth named and is written out, or the answer says how it reads; one
+    that SolidWorks holds on the callout as a whole does not reach the sheet and is not listed."""
+
+    async def body(c: Session):
+        await plate(c, [(10, -10, 4)], h=20)
+        await c.call("hole", kind="counterbore", size="M5", positions=[[50, 20, -25]])
+        await c.call("save_document", path="bored.sldprt")
+        try:
+            d = await c.call("create_drawing", sheet="A3", isometric=False, scale="1:1")
+            found = [(v["name"], r) for v in d["views"] for r in (await c.call("view_dimensions", view=v["name"]))["dimensions"] if r.get("sizes")]
+            view, first = next((v, r) for v, r in found if any(s["name"].endswith("depth") for s in r["sizes"]))
+            name, depth = first["name"], next(s["name"] for s in first["sizes"] if s["name"].endswith("depth"))
+
+            def on_the_whole(SW):
+                from solidworks_mcp import tools_drawing as td
+                dim = next(dim for n, _, dim in td._view_dims(td._view(SW.drawing(SW.active()), view)) if n == name)
+                tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
+                tol.Type = SW.C.swTolSYMMETRIC
+                tol.SetValues(-0.0003, 0.0003)
+
+            solidworks(on_the_whole)
+
+            async def row(**more):
+                out = await c.call("view_dimensions", view=view, **more)
+                return out, next(r for r in out["dimensions"] if r["name"] == name)
+
+            _, now = await row()
+            assert "±" not in now["text"] and "tolerance" not in now and not any("tolerance" in s for s in now["sizes"]), now
+            out, now = await row(tolerance={name: {"plus": 0.0125, "of": depth}})
+            tol = next(s["tolerance"] for s in now["sizes"] if s["name"] == depth)
+            assert (tol["type"], tol["plus"], tol["minus"]) == ("symmetric", 0.0125, 0.0125)
+            assert "0.0125" in now["text"] and out["tolerance_decimals"] == {name: 4} and "warning" not in tol or "0.0125 reads" in tol["warning"], now
+        finally:
+            await c.call("close_document", save=False)
+            await c.call("close_document", name="bored.SLDPRT", save=False)
 
     run(tmp_path, body)

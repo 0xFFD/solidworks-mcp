@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import functools
 import math
 import re
 from collections.abc import Iterator
@@ -10,6 +12,7 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import pywintypes
 from pydantic import Field
 
 from . import callout, fits, pmi, shapes, vtable
@@ -27,6 +30,12 @@ GCS = {
     "circular_runout": "SRUN", "total_runout": "TRUN",
 }
 MC = {"none": "", "mmc": "<MOD-MMC>", "lmc": "<MOD-LMC>"}
+# what the characteristics can have, by ASME Y14.5 and ISO 1101 (the material condition of flatness, concentricity and symmetry by one of them)
+_ORIENTATION = {"angularity", "perpendicularity", "parallelism"}
+_FROM_DATUMS = _ORIENTATION | {"concentricity", "symmetry", "circular_runout", "total_runout"}
+_ROUND_ZONE = _ORIENTATION | {"straightness", "position", "concentricity"}
+_PROJECTED = _ORIENTATION | {"position"}
+_MODIFIED = _PROJECTED | {"straightness", "flatness", "concentricity", "symmetry"}
 _DATUM_LETTER_RE = re.compile(r"^[A-HJ-NPR-Z]{1,2}$")
 _DATUM_TARGET_RE = re.compile(r"^[A-Z]{1,2}\d{1,2}$", re.I)
 _DATUM_RE = re.compile(r"^\s*([A-Z]{1,2}(?:-[A-Z]{1,2})?)\s*(?:[(|]\s*(M|L|S)\s*\)?)?\s*$", re.I)
@@ -252,10 +261,17 @@ def add_geometric_tolerance(
     if ref.kind != "face":
         raise SwError(f"{face} is not a face.")
     ds = _datums(datums, "A frame")
-    if tolerance < 0 or tolerance == 0 and material_condition == "none":
+    if not math.isfinite(tolerance) or tolerance < 0 or tolerance == 0 and material_condition == "none":
         raise SwError("The tolerance must be above 0 (0 needs material_condition mmc or lmc).")
     if characteristic in ("flatness", "straightness", "circularity", "cylindricity") and any(ds):
         raise SwError(f"{characteristic} is a form tolerance and takes no datum references.")
+    if characteristic in _FROM_DATUMS and not any(ds):
+        raise SwError(f"{characteristic} is measured from a datum and says nothing without one: give datums, e.g. ['A'] (add_datum puts them on the model).")
+    lower_condition = str((composite or {}).get("material_condition") or material_condition).lower()
+    for option, given, can in (("diameter_zone", diameter_zone, _ROUND_ZONE), ("projected_zone", projected_zone is not None, _PROJECTED),
+                               ("material_condition", {material_condition, lower_condition} != {"none"}, _MODIFIED)):
+        if given and characteristic not in can:
+            raise SwError(f"{option} does not go with {characteristic}; it is for {', '.join(c for c in GCS if c in can)}.")
     if composite and characteristic not in ("position", "profile_surface", "profile_line"):
         raise SwError("Composite frames apply to position and profile tolerances.")
     if composite:
@@ -265,20 +281,20 @@ def add_geometric_tolerance(
             lower_tol = float(composite.get("tolerance", 0))
         except (TypeError, ValueError):
             raise SwError(f"composite: the tolerance is a number in mm, not {composite.get('tolerance')!r}.") from None
-        lower_mc = str(composite.get("material_condition") or material_condition).lower()
-        if lower_mc not in MC:
-            raise SwError(f"composite: material_condition is one of {', '.join(MC)}, not '{lower_mc}'.")
-        if not (0 < lower_tol <= tolerance or lower_tol == 0 and lower_mc != "none"):
+        if lower_condition not in MC:
+            raise SwError(f"composite: material_condition is one of {', '.join(MC)}, not '{lower_condition}'.")
+        if not (0 < lower_tol <= tolerance or lower_tol == 0 and lower_condition != "none"):
             raise SwError("The composite lower segment needs a tolerance above 0 and no larger than the upper one.")
         lower_ds = _datums(composite.get("datums"), "The composite lower segment")
     if (applies_to != "face" or between) and characteristic not in ("profile_surface", "profile_line"):
         raise SwError("all_around, all_over and between apply to profile tolerances.")
-    if unequal is not None and (characteristic not in ("profile_surface", "profile_line") or unequal > tolerance):
+    if unequal is not None and (characteristic not in ("profile_surface", "profile_line") or not 0 <= unequal <= tolerance):
         raise SwError("unequal applies to profile tolerances and must be between 0 and the tolerance.")
     if between is not None and len(between) != 2:
         raise SwError("between needs two point labels, e.g. ['X', 'Y'].")
-    if projected_zone is not None and projected_zone < 0:
+    if projected_zone is not None and not (math.isfinite(projected_zone) and projected_zone > 0):
         raise SwError("projected_zone is a height in mm, above 0.")
+    ends = [str(b).upper() for b in between or []]
     unit = _length_unit(doc)
 
     def text(t: float) -> str:
@@ -295,6 +311,20 @@ def add_geometric_tolerance(
             there = ", ".join(sorted(_datum_letters(doc))) or "none"
             raise SwError("SolidWorks does not take the values of this frame; each datum it refers to must be on the model before it "
                           f"(add_datum). Datums on it now: {there}.")
+
+    def bent() -> bool:
+        return ann.GetLeaderStyle() == SW.C.swBENT or bool(ann.GetLeaderPerpendicular())
+
+    def cover() -> bool:
+        """What of the part the frame is for, and whether the frame has it: the calls that set it answer nothing."""
+        if applies_to == "all_around":
+            gt.SetAllAroundThisSide(True)
+        elif applies_to == "all_over":
+            gt.SetAllOver(True)
+        if ends:
+            gt.SetBetweenTwoPoints(True, *ends)
+        around = applies_to == "face" or bent() and (gt.GetAllOver() if applies_to == "all_over" else gt.GetAllAroundThisSide())
+        return bool(around and (not ends or gt.GetBetweenTwoPoints() and [gt.GetBetweenTwoPointsText(i) for i in (0, 1)] == ends))
 
     doc.ClearSelection2(True)
     ref.select(doc, append=False)
@@ -320,26 +350,35 @@ def add_geometric_tolerance(
         if shown is not None and GCS[characteristic] not in str(shown):
             raise SwError(f"SolidWorks did not accept the {characteristic} symbol (frame reads {shown}).")
         if projected_zone:
-            gt.SetPTZHeight2(1, 1, True, text(projected_zone))
+            height = text(projected_zone)
+            taken = gt.SetPTZHeight2(1, 1, True, height)
+            readable, displayed, got = gt.GetPTZHeight2(1, 1)
+            if not taken or readable and not (displayed and got.strip() == height):
+                raise SwError(f"SolidWorks did not take the projected zone of {height} {unit[1]} into the frame.")
             out["projected_zone"] = projected_zone
-        if applies_to == "all_around":
-            gt.SetAllAroundThisSide(True)
+        if applies_to != "face":
+            if applies_to == "all_over" and not hasattr(gt, "SetAllOver"):
+                raise SwError("all_over needs SOLIDWORKS 2026 SP2 or later; with this one give the profile tolerance to each face, or say it in a note.")
+            if not bent():  # the circle stands at the bend; a straight leader has none
+                ann.SetLeader3(SW.C.swBENT, SW.C.swLS_SMART, ann.GetSmartArrowHeadStyle(), False, False, False)
             out["applies_to"] = applies_to
-        elif applies_to == "all_over":
-            gt.SetAllOver(True)
-            out["applies_to"] = applies_to
-        if between:
-            gt.SetBetweenTwoPoints(True, str(between[0]).upper(), str(between[1]).upper())
-            out["between"] = [str(b).upper() for b in between]
+        if ends:
+            out["between"] = ends
+        cover()
         if composite:
-            gt.SetFrameSymbols2(2, f"<IGTOL-{GCS[characteristic]}>", diameter_zone, MC[lower_mc], False, "", "", "", "")
+            gt.SetFrameSymbols2(2, f"<IGTOL-{GCS[characteristic]}>", diameter_zone, MC[lower_condition], False, "", "", "", "")
             fill(2, text(lower_tol), lower_ds)
             gt.SetCompositeFrame(True)
-            out["composite_lower"] = frame(text(lower_tol), lower_mc, lower_ds)
+            if not gt.GetCompositeFrame():
+                raise SwError("SolidWorks did not join the two segments into a composite frame.")
+            out["composite_lower"] = frame(text(lower_tol), lower_condition, lower_ds)
         if as_data:
             out["unequal_mm"] = round(_set_unequal(gt, text(unequal)) * unit[0], 4)
         elif unequal is not None:
             out["note"] = "This SolidWorks keeps the unequally disposed zone as text in the frame, not as data."
+        if not cover():  # once more, as becoming data changes the frame
+            asked = ([applies_to.replace("_", " ")] if applies_to != "face" else []) + ([f"between {' and '.join(ends)}"] if ends else [])
+            raise SwError(f"SolidWorks did not take '{', '.join(asked)}' into the frame, so the frame was taken off the model again.")
     except Exception:
         _delete(doc, ann)  # no half-filled frame stays on the model
         raise
@@ -418,9 +457,59 @@ def _dimxpert_part(doc: Any, create: bool = True) -> Any:
     return SW.cast(part, "IDimXpertPart")
 
 
+_XPERT_ANGLES = ("AngleBetween", "AngleBetweenCircular", "AngleSize", "ConeAngle", "CounterSinkAngle", "PatternAngleBetween")
+
+
+def _is_angle(a: Any) -> bool:
+    """Whether a DimXpert annotation is an angle. A chamfer has an annotation for its angle and others for its lengths."""
+    C, kind = SW.C, a.Type
+    if kind == C.swDimXpertDimTol_ChamferDimension:
+        return SW.cast(a, "IDimXpertChamferDimTol").ChamferType == C.swDimXpertChamferDimensionType_Angle
+    return kind in [getattr(C, f"swDimXpertDimTol_{name}", None) for name in _XPERT_ANGLES]
+
+
+def _shown_as(a: Any, kind: int) -> Any:
+    """The display dimension or frame a DimXpert annotation shows as in the model, None when it has none of this kind."""
+    entity = a.GetDisplayEntity()
+    ann = SW.try_cast(entity, "IAnnotation") if entity is not None else None
+    return ann.GetSpecificAnnotation() if ann is not None and ann.GetType() == kind else None
+
+
+def _xpert_dim(a: Any) -> Any:
+    """The model dimension behind a DimXpert size or location, None when none is shown."""
+    shown, angle = _shown_as(a, SW.C.swDisplayDimension), _is_angle(a)
+    for i in (0, 1) if shown is not None else ():  # that of a chamfer has two, a length and an angle
+        dim = SW.cast(SW.cast(shown, "IDisplayDimension").GetDimension2(i), "IDimension")
+        if dim is not None and (dim.GetType() == SW.C.swDimensionParamTypeDoubleAngular) == angle:
+            return dim
+    return None
+
+
+def _to_degrees(a: Any, nominal: float) -> float:
+    """What turns the angles of a DimXpert annotation into degrees. SolidWorks' examples take them for radians, but no page
+    says so and lengths come in the document's unit, so the angle that is shown decides; it may be the other one between
+    the two sides."""
+    shown = 0.0
+    with contextlib.suppress(pywintypes.com_error):
+        shown = math.degrees(abs(dim.SystemValue)) if (dim := _xpert_dim(a)) is not None else 0.0
+    if not shown:
+        return math.degrees(1)
+    return min((math.degrees(1), 1.0), key=lambda f: min(abs(abs(nominal) * f - s) for s in (shown, abs(180 - shown), 360 - shown)))
+
+
+def _xpert_limits(d: Any, nominal: float, tier: str = "") -> tuple[float, float] | None:
+    """How far a DimXpert dimension may be above and (negative) below its nominal, None when it has no limits. One that is
+    given by its limits has them as upper and lower size. `tier` is IntraFeature for the spacing within a pattern."""
+    ok, *pair = getattr(d, f"GetPlusAndMinusTolerance{tier}")(0.0, 0.0)
+    if not ok or pair[0] <= pair[1]:
+        ok, *sizes = getattr(d, f"GetUpperAndLowerLimit{tier}")(0.0, 0.0)
+        pair = [size - nominal for size in sizes]
+    return (pair[0], pair[1]) if ok and pair[0] > pair[1] else None
+
+
 def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
-    """DimXpert reports sizes and locations in document units and geometric tolerances always in mm; returned here in mm
-    (angles in degrees)."""
+    """DimXpert reports sizes and locations in document units and geometric tolerances always in mm; returned here in mm,
+    angles in degrees. The location of a pattern has the spacing of its holes in that direction with it."""
     k = _length_unit(doc)[0]
     out = []
     for a in part.GetAnnotations() or []:
@@ -429,15 +518,16 @@ def _dimxpert_annotations(doc: Any, part: Any) -> list[dict]:
         row: dict[str, Any] = {"name": name, "kind": re.sub(r"\d*@.*$", "", name)}
         if (label := re.search(r"\(([A-Z]{1,2})\)$", name)) and row["kind"] == "Datum":
             row["label"] = label.group(1)
-        f = 1.0 if row["kind"].lower().startswith("angle") else k
-
-        def conv(v: float, f: float = f) -> float:
-            return v * f
         if (d := SW.try_cast(a, "IDimXpertDimensionTolerance")) is not None:
-            row["nominal"] = round(conv(d.GetNominalValue()), 4)
-            pm = d.GetPlusAndMinusTolerance(0.0, 0.0)
-            if isinstance(pm, tuple) and len(pm) >= 3 and pm[0]:
-                row["plus"], row["minus"] = round(conv(pm[1]), 4), round(conv(pm[2]), 4)
+            nominal, angle = d.GetNominalValue(), _is_angle(a)
+            f = _to_degrees(a, nominal) if angle else k
+
+            def size(v: float, limits: tuple[float, float] | None, f: float = f) -> dict[str, float]:
+                return {"nominal": round(v * f, 4), **({"plus": round(limits[0] * f, 4), "minus": round(limits[1] * f, 4)} if limits else {})}
+            row |= size(nominal, _xpert_limits(d, nominal)) | {"unit": "deg" if angle else "mm"}
+            c = SW.try_cast(a, "IDimXpertCompositeDistanceBetweenDimTol")
+            if c is not None and (pitch := c.GetNominalValueIntraFeature()):
+                row["spacing"] = size(pitch, _xpert_limits(c, pitch, "IntraFeature"))
         elif (t := SW.try_cast(a, "IDimXpertTolerance")) is not None:
             row["tolerance"] = round(t.Tolerance, 4)
             if (lower := _lower_segment(a)) is not None:
@@ -455,21 +545,22 @@ def _with_value(xml: str, text: str) -> str:
 
 
 def _dimxpert_values(name: str, spec: dict[str, Any], kind: str) -> dict[str, float]:
-    """The checked values for a DimXpert annotation in mm: {tolerance, lower} of a frame, or {plus, minus} of a dimension."""
+    """The checked values for a DimXpert annotation: {tolerance, lower} of a frame, or {plus, minus} of a dimension."""
+    unit = "mm (degrees for an angle)" if kind == "dimension" else "mm"
     takes = ("plus", "minus") if kind == "dimension" else ("tolerance", "lower") if kind == "composite" else ("tolerance",)
     if unknown := sorted(set(spec) - set(takes)):
         what = "a size or location dimension" if kind == "dimension" else "a geometric tolerance"
         example = "{'plus': 0.05, 'minus': 0.02}" if kind == "dimension" else "{'tolerance': 0.1, 'lower': 0.05}" if kind == "composite" else "{'tolerance': 0.1}"
-        raise SwError(f"{name} is {what}{' of one segment' if unknown == ['lower'] else ''} and takes {example} in mm, not {', '.join(unknown)}.")
+        raise SwError(f"{name} is {what}{' of one segment' if unknown == ['lower'] else ''} and takes {example} in {unit}, not {', '.join(unknown)}.")
     try:
         values = {k: float(v) for k, v in spec.items()}
     except (TypeError, ValueError):
-        raise SwError(f"{name}: {' and '.join(takes)} are numbers in mm.") from None
+        raise SwError(f"{name}: {' and '.join(takes)} are numbers in {unit}.") from None
     if kind == "dimension":
         plus = values.get("plus", 0.0)
         values = {"plus": plus, "minus": abs(values.get("minus", plus))}
         if not all(map(math.isfinite, values.values())) or plus < 0 or not any(values.values()):
-            raise SwError(f"{name}: give plus (and minus) in mm.")
+            raise SwError(f"{name}: give plus (and minus) in {unit}.")
     elif not values or not all(math.isfinite(v) and v > 0 for v in values.values()):
         raise SwError(f"{name}: give {' or '.join(takes)} in mm, above 0.")
     return values
@@ -491,13 +582,11 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
         size = SW.try_cast(a, "IDimXpertDimensionTolerance") is not None
         if not size and SW.try_cast(a, "IDimXpertTolerance") is None:
             raise SwError(f"{name} is a datum and has no tolerance.")
-        ann = SW.try_cast(a.GetDisplayEntity(), "IAnnotation")  # the annotation it shows as; its specific one is the dimension or frame
-        shown = ann.GetSpecificAnnotation() if ann is not None and ann.GetType() == (C.swDisplayDimension if size else C.swGTol) else None
+        shown = _xpert_dim(a) if size else _shown_as(a, C.swGTol)
         if shown is None:
             raise SwError(f"{name} has no {'dimension' if size else 'frame'} in the model to carry its tolerance.")
         if size:
-            values = _dimxpert_values(name, spec, "dimension")
-            jobs.append((name, values, SW.cast(SW.cast(shown, "IDisplayDimension").GetDimension2(0), "IDimension"), None))
+            jobs.append((name, _dimxpert_values(name, spec, "dimension"), shown, None))
         else:
             values = _dimxpert_values(name, spec, "frame" if _lower_segment(a) is None else "composite")
             frames = [(_segment(SW.cast(shown, "IGtol"), i), _length_text(values[k], unit)) for i, k in ((1, "tolerance"), (2, "lower")) if k in values]
@@ -538,7 +627,11 @@ def _dimxpert_set_tolerances(doc: Any, tolerances: dict[str, dict[str, float]]) 
             put_back()
         doc.ForceRebuild3(False)
         raise
-    return {"changed": sorted(tolerances), "annotations": anns}
+    out: dict[str, Any] = {"changed": sorted(tolerances), "annotations": anns}
+    if spaced := [name for name in out["changed"] if "spacing" in got[name]]:
+        out["note"] = (f"{', '.join(spaced)}: this is the tolerance of the distance to the pattern. The spacing within the pattern keeps its own, "
+                       "which is changed in SolidWorks.")
+    return out
 
 
 def _lower_segment(a: Any) -> Any:
@@ -605,8 +698,8 @@ def dimxpert(
     part_type: Annotated[Literal["prismatic", "turned"], Field(description="Prismatic (machined block) or turned (lathe part).")] = "prismatic",
     pattern: Annotated[Literal["linear", "polar"], Field(description="How hole patterns are located.")] = "linear",
     tolerances: Annotated[dict[str, dict[str, float]] | None, Field(description=(
-        "set_tolerance: {annotation name from list: {plus: mm, minus: mm}} for sizes and locations (minus as a positive number; equal "
-        "values give a symmetric tolerance), {tolerance: mm} for geometric tolerances (and lower: mm for the second segment of a "
+        "set_tolerance: {annotation name from list: {plus: mm, minus: mm}} for sizes and locations (degrees for angles; minus as a positive number; "
+        "equal values give a symmetric tolerance; of a pattern the distance to it, not the spacing in it), {tolerance: mm} for geometric tolerances (and lower: mm for the second segment of a "
         "composite frame), e.g. {'Diameter1@Hole Pattern1(6.6)': {'plus': 0.05, 'minus': 0}, 'Position1@Hole Pattern1': {'tolerance': 0.1}}."))] = None,
     values: Annotated[dict[str, float] | None, Field(description=(
         "auto, geometric: the tolerances of the new scheme in mm, e.g. {'form': 0.03, 'second_plane': 0.05, 'third_plane': 0.07, 'position': 0.1}: "
@@ -643,24 +736,31 @@ def dimxpert(
         raise SwError("An automatic scheme needs 1 to 3 datum faces, primary first.")
     given = _scheme_values(values, tolerance)
     refs = [g.resolve(doc, r) for r in datums]
-    _dimxpert_part(doc).DeleteAllTolerances()
-    part = _dimxpert_part(doc)
-    opt = SW.cast(part.GetAutoDimSchemeOption(), "IDimXpertAutoDimSchemeOption")
-    dc = SW.C  # the scheme enums are registered with the other SolidWorks constants once the library is loaded
-    opt.PartType = dc.swDimXpertAutoDimSchemePartType_Prismatic if part_type == "prismatic" else dc.swDimXpertAutoDimSchemePartType_Turned
-    opt.ToleranceType = dc.swDimXpertAutoDimSchemeToleranceType_Geometric if tolerance == "geometric" else dc.swDimXpertAutoDimSchemeToleranceType_PlusMinus
-    opt.PatternType = dc.swDimXpertAutoDimSchemePatternType_Linear if pattern == "linear" else dc.swDimXpertAutoDimSchemePatternType_Polar
-    opt.ScopeAllFeature = True
-    doc.ClearSelection2(True)
-    for i, r in enumerate(refs):  # the datums are taken from selection marks 1, 2 and 3
-        r.select(doc, mark=i + 1)
-    with _scheme_options(doc, given):
+    for name, r in zip(datums, refs):
+        surface = SW.cast(r.obj.GetSurface(), "ISurface") if r.kind == "face" else None
+        if surface is None or not (surface.IsPlane() or surface.IsCylinder()):
+            raise SwError(f"{name} is not a planar or cylindrical face, which a datum of a scheme has to be. Nothing was changed.")
+    earlier = (part := _dimxpert_part(doc, create=False)) is not None and bool(part.GetAnnotations())
+    with _scheme_options(doc, given):  # before anything is deleted, so that a value SolidWorks refuses costs no scheme
+        _dimxpert_part(doc).DeleteAllTolerances()
+        part = _dimxpert_part(doc)
+        opt = SW.cast(part.GetAutoDimSchemeOption(), "IDimXpertAutoDimSchemeOption")
+        dc = SW.C  # the scheme enums are registered with the other SolidWorks constants once the library is loaded
+        opt.PartType = dc.swDimXpertAutoDimSchemePartType_Prismatic if part_type == "prismatic" else dc.swDimXpertAutoDimSchemePartType_Turned
+        opt.ToleranceType = dc.swDimXpertAutoDimSchemeToleranceType_Geometric if tolerance == "geometric" else dc.swDimXpertAutoDimSchemeToleranceType_PlusMinus
+        opt.PatternType = dc.swDimXpertAutoDimSchemePatternType_Linear if pattern == "linear" else dc.swDimXpertAutoDimSchemePatternType_Polar
+        opt.ScopeAllFeature = True
+        doc.ClearSelection2(True)
+        for i, r in enumerate(refs):  # the datums are taken from selection marks 1, 2 and 3
+            r.select(doc, mark=i + 1)
         part.AutoDimensionScheme(opt)  # returns False even when the scheme is applied; judge by the annotations
         doc.ClearSelection2(True)
         part = _dimxpert_part(doc)
         anns = _dimxpert_annotations(doc, part)
         if not anns:
-            raise SwError("DimXpert applied no annotations. Pick planar or cylindrical datum faces of the part's main features.")
+            raise SwError("DimXpert applied no annotations. Pick planar or cylindrical datum faces of the part's main features." + (
+                " The scheme the part had before is gone, with the tolerances changed in it; to have it back, close the part without "
+                "saving and open the file again, if it was saved with the scheme." if earlier else ""))
     out = {"features": part.GetFeatureCount(), "annotations": anns}
     if tolerance == "geometric":
         ext = SW.cast(doc.Extension, "IModelDocExtension")
@@ -865,10 +965,12 @@ def _pointed_at(doc: Any, drw: Any, view: Any, ref: str) -> Iterator[Any]:
 
 def _stand_beside(drw: Any, view: Any, ann: Any, box: Any) -> str | None:
     """Stand a new text with a leader beside its view at the height of what it points at, or else in the nearest free
-    place; box() measures it. Returns a warning when there is no room."""
+    place; box() measures it. Returns a warning when there is no room, or nothing to measure (box() is None)."""
     others = [b for a in SW.cast_all(view.GetAnnotations() or [], "IAnnotation")
               if a.Visible != SW.C.swAnnotationHidden and SW.app.IsSame(a, ann) != 1 and (b := _annotation_box(a, whole=a.GetType() == SW.C.swDisplayDimension))]
     area, taken, b = _drawing_area(drw), _taken_boxes(drw), box()
+    if b is None:
+        return "SolidWorks gives nothing to measure it by, so it stands where SolidWorks put it; look at the sheet, and give position=[x, y] if it is in the way."
     size = b[2] - b[0], b[3] - b[1]
     point = _pointed_place(ann) or (b[0], b[1])
     spot = shapes.place_labels([("", point, *size)], _outline(view), area, taken + others).get("")
@@ -878,7 +980,7 @@ def _stand_beside(drw: Any, view: Any, ann: Any, box: Any) -> str | None:
             return "There is no free place on the sheet for it; give position=[x, y]."
         spot = free[0], free[1] - size[1]
     for _ in range(2):
-        b = box()
+        b = box() or b
         x, y = list(ann.GetPosition())[:2]
         ann.SetPosition2(x + spot[0] - b[0], y + spot[1] - b[1], 0)
     return None
@@ -943,6 +1045,16 @@ _WELDS = {"fillet": ("FILL", "FILL"), "square": ("BUSQ", "GSQ"), "v": ("BUSV", "
 _CONTOURS = {"none": "swWeldContourNone", "flat": "swWeldContourFlat", "convex": "swWeldContourConvex", "concave": "swWeldContourConcave"}
 
 
+def _weld_standard(doc: Any) -> int:
+    """The standard (swDetailingStandard_e) of a drawing's weld symbols. That section of the drafting standard has a base of its
+    own, which can differ from the overall standard."""
+    C, ext = SW.C, SW.cast(doc.Extension, "IModelDocExtension")
+    own = ext.GetUserPreferenceInteger(C.swDetailingDimensionStandard, C.swDetailingWeldSymbol)
+    known = (C.swDetailingStandardANSI, C.swDetailingStandardISO, C.swDetailingStandardDIN, C.swDetailingStandardJIS, C.swDetailingStandardBS,
+             C.swDetailingStandardGOST, C.swDetailingStandardGB, C.swDetailingStandardUserDefined)
+    return own if own in known else ext.GetUserPreferenceInteger(C.swDetailingDimensionStandard, C.swDetailingNoOptionSpecified)
+
+
 def _weld_side(iso: bool, weld: str, size: str, length: str, where: str = "") -> tuple[str, str, str]:
     """Checked texts of one side of a weld symbol: before the symbol, the symbol, after it."""
     if weld not in _WELDS:
@@ -956,7 +1068,31 @@ def _weld_side(iso: bool, weld: str, size: str, length: str, where: str = "") ->
         raise SwError(f"{where}a fillet weld needs its size, e.g. " + ("'z5' (leg 5 mm) or 'a4' (throat 4 mm)." if iso else "'6' or '1/4' (leg)."))
     if iso and weld == "fillet" and not re.match(r"^s?\d*\.?\d*[az]\s*\d", size, re.I):
         raise SwError(f"{where}an ISO fillet weld says which size it is: 'z{size}' for the leg or 'a{size}' for the throat (ISO 2553); the two differ by a factor of 1.4.")
+    if not iso and weld == "fillet" and (m := re.match(r"^(?:s\s*[\d.]+\s*)?([az])\s*(\d.*)$", size, re.I)):
+        raise SwError(f"{where}'{size}' is the ISO way to give a fillet weld, and the weld symbols of this drawing follow ASME (AWS A2.4): give the leg alone"
+                      + (f", '{m.group(2)}'." if m.group(1).lower() == "z" else f", which is 1.4 times the throat of {m.group(2)}."))
     return size, symbol, length
+
+
+def _other_weld(weld: str, size: str, length: str, other: dict[str, str]) -> tuple[str, str, str]:
+    """Kind, size and length of the weld on the other side. What `other` does not name is as on the arrow side when the weld is of
+    the same kind, for a size alone says nothing about the length; another kind has sizes of its own."""
+    kind = str(other.get("weld", weld))
+    same = kind == weld
+    return kind, str(other.get("size", size if same else "")), str(other.get("length", length if same else ""))
+
+
+def _symbol_box(ann: Any) -> tuple[float, float, float, float] | None:
+    """Sheet box (metres) of a symbol with a leader: by its texts or, for one without any (a groove weld needs no size), by the
+    lines it draws besides its leader; None when it draws none."""
+    if (box := _annotation_box(ann)) is not None:
+        return box
+    from .tools_check import _lines, bounds
+
+    data = SW.cast(ann.GetDisplayData(), "IDisplayData")
+    legs = _leader_lines(ann)
+    points = [p for line in (_lines(data) if data is not None else []) if not any(all(shapes.dist_to_line(p, *leg) < 2e-4 for p in line) for leg in legs) for p in line]
+    return bounds(points) if points else None
 
 
 @tool(WRITES)
@@ -967,21 +1103,22 @@ def add_weld_symbol(
     size: Annotated[str, Field(description="Text before the symbol. ISO fillets: 'z5' for a 5 mm leg or 'a4' for a 4 mm throat; ASME fillets: the leg, '6' or '1/4'; others: depth, e.g. '8'.")] = "",
     length: Annotated[str, Field(description="Text after the symbol for welds that do not run all along the joint. ISO: '3x50(100)', three welds of 50 mm with 100 mm between them; ASME: '50-100', length and pitch.")] = "",
     side: Annotated[Literal["arrow", "other", "both"], Field(description="Side of the joint the weld is on: the one the arrow points at, the other one, or both.")] = "arrow",
-    other: Annotated[dict[str, str] | None, Field(description="side='both' when the other side differs, e.g. {'weld': 'back'} or {'weld': 'fillet', 'size': 'z3'}.")] = None,
+    other: Annotated[dict[str, str] | None, Field(description="side='both' when the other side differs, e.g. {'weld': 'back'} or {'size': 'z3'}. The same kind of weld takes over the size and length not named here ('' for none); another kind takes over neither.")] = None,
     contour: Annotated[Literal["none", "flat", "convex", "concave"], Field(description="Finished surface of the weld.")] = "none",
     all_around: Annotated[bool, Field(description="Weld all round the joint (circle at the bend of the arrow).")] = False,
     field: Annotated[bool, Field(description="Weld made on site (flag).")] = False,
     process: Annotated[str | None, Field(description="Text at the tail, e.g. '141' (TIG, ISO 4063) or 'GTAW'.")] = None,
     position: Annotated[list[float] | None, Field(description="Symbol position [x, y] in sheet mm; default is free space beside the view.")] = None,
 ) -> dict:
-    """Weld symbol with its arrow on an edge in a drawing view, in the symbols of the drawing's standard: ISO 2553, or ASME
-    (AWS A2.4). Example: view='Drawing View1', edge='edge@0,40,0', size='z5', all_around=True, process='141'."""
+    """Weld symbol with its arrow on an edge in a drawing view, in the standard the drawing sets for weld symbols: ISO 2553, or
+    ASME (AWS A2.4). Example: view='Drawing View1', edge='edge@0,40,0', size='z5', all_around=True, process='141'."""
     doc = SW.active("drawing")
     drw = SW.drawing(doc)
     C = SW.C
-    standard = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(C.swDetailingDimensionStandard, 0)
+    standard = _weld_standard(doc)
     if standard not in (C.swDetailingStandardISO, C.swDetailingStandardANSI):  # the others have symbols and sides of their own
-        raise SwError(f"Weld symbols are known here for ISO and ASME, and this drawing follows {const_name('swDetailingStandard', standard)}; document_settings(drafting_standard='iso' or 'asme') changes it.")
+        raise SwError(f"Weld symbols are known here for ISO and ANSI (ASME), and those of this drawing follow {const_name('swDetailingStandard', standard)}. Their standard is set in SolidWorks: "
+                      "Document Properties > Annotations > Weld Symbols > Base weld symbol standard; document_settings(drafting_standard='iso' or 'asme') sets that of the whole drawing.")
     iso = standard == C.swDetailingStandardISO
     if position is not None and len(position) != 2:
         raise SwError("position is [x, y] in sheet mm.")
@@ -990,7 +1127,7 @@ def add_weld_symbol(
     if unknown := sorted(set(other or {}) - {"weld", "size", "length"}):
         raise SwError(f"other takes weld, size and length, not {', '.join(unknown)}.")
     near = _weld_side(iso, weld, size, length)
-    far = _weld_side(iso, *(str(x) for x in (other.get("weld", weld), other.get("size", ""), other.get("length", ""))), where="other: ") if other else near
+    far = _weld_side(iso, *_other_weld(weld, size, length, other), where="other: ") if other else near
     v = _view(drw, view)
     with _pointed_at(doc, drw, v, edge):
         made = doc.InsertWeldSymbol3()
@@ -1004,8 +1141,9 @@ def add_weld_symbol(
         for above, given in texts.items():
             if given and not ws.SetText(above, *given, "", getattr(C, _CONTOURS[contour])):
                 raise SwError(f"SolidWorks did not take the weld {' '.join(t for t in given if t)}.")
+        dashed = C.swWeldSymmetric if side == "both" and near == far else C.swWeldDashedLineOnBottom
         if iso:
-            ws.SetSymmetric(C.swWeldSymmetric if side == "both" and near == far else C.swWeldDashedLineOnBottom)
+            ws.SetSymmetric(dashed)
         ws.SetPeripheral(all_around)
         ws.SetFieldWeld(C.swFieldWeldUp if field else C.swFieldWeldNone)
         if process:
@@ -1015,6 +1153,8 @@ def add_weld_symbol(
         wrong = [f"{shown[above]} for {given}" for above, given in texts.items() if shown[above] != (given or ("", "", ""))]
         if bool(ws.GetPeripheral()) is not all_around or ws.GetFieldWeld() != (C.swFieldWeldUp if field else C.swFieldWeldNone) or process and ws.GetText(C.swWeldProcessText) != process:
             wrong.append("the circle, the flag or the process")
+        if iso and ws.GetSymmetric() != dashed:  # it says which text is the arrow side's
+            wrong.append("the dashed line")
         if wrong:
             raise SwError(f"The weld symbol did not come out as given: {'; '.join(wrong)}.")
         if not ann.GetLeaderCount() or _attached(ann) is None:
@@ -1023,7 +1163,7 @@ def add_weld_symbol(
         if position:
             ann.SetPosition2(mm(position[0]), mm(position[1]), 0)
         else:
-            warning = _stand_beside(drw, v, ann, lambda: _annotation_box(ann))
+            warning = _stand_beside(drw, v, ann, lambda: _symbol_box(ann))
     except Exception:
         _delete(doc, ann)
         raise
@@ -1083,18 +1223,50 @@ def _orientation(view: Any) -> str:
     return _ENGLISH_VIEW.get(name, name)
 
 
-def _views(drw: Any) -> list[dict]:
+def _sheet_views(drw: Any) -> list[Any]:
+    """IView for every view on the active sheet, in SolidWorks' order."""
     out = []
     v = drw.GetFirstView()  # the sheet itself
     v = SW.cast(v, "IView").GetNextView() if v is not None else None
     while v is not None:
-        v = SW.cast(v, "IView")
+        out.append(SW.cast(v, "IView"))
+        v = out[-1].GetNextView()
+    return out
+
+
+def _views(drw: Any) -> list[dict]:
+    out = []
+    for v in _sheet_views(drw):
         o = list(v.GetOutline() or [0, 0, 0, 0])
         row = {"name": v.Name, "orientation": _orientation(v) or None, "scale": round(v.ScaleDecimal, 6),
                "outline_mm": [round(to_mm(c), 2) for c in o[:4]]}
         out.append(row)
-        v = v.GetNextView()
     return out
+
+
+def _picture_of(view: Any, views: list[Any]) -> str:
+    """Name of the view whose picture a view is a part of. An alternate position is a view of its own to SolidWorks, but drawn over
+    the one it was made for: the one of the same model and scale whose origin lies in the same place. Any other view is its own."""
+    alternate = SW.C.swDrawingAlternatePositionView
+    if view.Type != alternate:
+        return view.Name
+    others = [v for v in views if v.Type != alternate]
+
+    def place(v: Any) -> list[float]:
+        return list(SW.cast(v.ModelToViewTransform, "IMathTransform").ArrayData)[9:11]
+
+    for v in others:
+        if v.GetReferencedModelName() == view.GetReferencedModelName() and abs(v.ScaleDecimal - view.ScaleDecimal) < 1e-9 and math.dist(place(v), place(view)) < 1e-4:
+            return v.Name
+    base = SW.cast(view.GetBaseView(), "IView")
+    return base.Name if base is not None and base.Name in [v.Name for v in others] else view.Name
+
+
+def _picture(drw: Any, name: str) -> set[str]:
+    """Names of the views that make one picture with a view: itself and its alternate positions, or the view it is one of."""
+    views = _sheet_views(drw)
+    pictures = {v.Name: _picture_of(v, views) for v in views}
+    return {n for n, p in pictures.items() if p == pictures.get(name)} | {name}
 
 
 _VIEW_TYPES = {"swDrawingSectionView": "section", "swDrawingDetailView": "detail", "swDrawingProjectedView": "projected",
@@ -1483,8 +1655,9 @@ def _auto_scale(doc: Any, drw: Any, sheet: Any, isometric: bool) -> str | None:
 
 
 def _view_things(drw: Any, own: str | None = None) -> list[tuple[str, tuple]]:
-    """The views on the sheet (without `own`) with their sheet boxes (metres)."""
-    return [(v["name"], tuple(mm(c) for c in v["outline_mm"])) for v in _views(drw) if v["name"] != own]
+    """The views on the sheet (without `own` and the alternate positions drawn over it) with their sheet boxes (metres)."""
+    mine = _picture(drw, own) if own else set()
+    return [(v["name"], tuple(mm(c) for c in v["outline_mm"])) for v in _views(drw) if v["name"] not in mine]
 
 
 def _view_boxes(drw: Any, own: str | None = None) -> list[tuple]:
@@ -2194,6 +2367,7 @@ def edit_view(
         alternate_position = _other_position(v, alternate_position, configuration)
     before = {row["name"]: {**row, **_view_facts(_view(drw, row["name"]))} for row in _views(drw)}
     was_configuration, was_exploded, was_tangent = v.ReferencedConfiguration, bool(v.IsExploded()), v.GetDisplayTangentEdges2()
+    other = None
     with _undone(doc) as undo:
         if configuration:
             undo.append(lambda: _show_configuration(v, was_configuration))
@@ -2231,9 +2405,14 @@ def edit_view(
     after = {row["name"]: {**row, **_view_facts(_view(drw, row["name"]))} for row in _views(drw)}
     mine = after.pop(v.Name)  # a detail view has its scale in its name
     out: dict[str, Any] = {"view": mine.pop("name"), **mine}
+    hit = _in_the_way(v, drw)
+    if other is not None:  # a view of its own to SolidWorks, and it can reach further than the one it lies over
+        after.pop(other.Name, None)
+        out["alternate_position"] = {"configuration": alternate_position, "view": other.Name}
+        hit = [n for n in dict.fromkeys(hit + _in_the_way(other, drw)) if n not in (v.Name, other.Name)]
     if also := [n for n, row in after.items() if before.get(n) != row]:
         out["also_changed"] = also
-    if hit := _in_the_way(v, drw):
+    if hit:
         out["overlaps"] = hit
         out["warning"] = f"The view overlaps {', '.join(hit)}; move it with position, or give it a smaller scale."
     notes = []
@@ -2279,6 +2458,21 @@ def _crop_outline(crop: Any) -> list[tuple[float, float]] | tuple[float, float, 
     return points
 
 
+def _crop_meets(outline: list[tuple[float, float]] | tuple[float, float, float], box: tuple[float, float, float, float]) -> bool:
+    """Whether a crop (see _crop_outline) has an area in common with a box of the sheet. Its corners, or the centre of its circle,
+    can all lie outside: a strip across a shaft is drawn taller than the shaft."""
+    from .tools_check import inside, upright
+
+    x0, y0, x1, y1 = box
+    if isinstance(outline, tuple):
+        x, y, radius = outline
+        return math.hypot(x - min(max(x, x0), x1), y - min(max(y, y0), y1)) < radius
+    sides = list(zip(outline, outline[1:] + outline[:1]))
+    x, y = (x0 + x1) / 2, (y0 + y1) / 2  # with no side in the box, all of it lies in the outline or none
+    around = sum((a[1] > y) != (b[1] > y) and x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) for a, b in sides) % 2 == 1
+    return around or any(inside(side, upright(*box), 0) > 0 for side in sides)
+
+
 def _crop(doc: Any, drw: Any, v: Any, outline: list[tuple[float, float]] | tuple[float, float, float] | None) -> None:
     """Show only what lies in an outline of the sheet, or the whole view again (None)."""
     C = SW.C
@@ -2291,10 +2485,10 @@ def _crop(doc: Any, drw: Any, v: Any, outline: list[tuple[float, float]] | tuple
         raise SwError(f"{v.Name} is cropped already; show it whole first with crop=false.")
     if v.Type == C.swDrawingDetailView or v.IsBroken():
         raise SwError(f"SolidWorks cannot crop {'a detail view' if v.Type == C.swDrawingDetailView else 'a broken view'}: {v.Name}.")
-    ox0, oy0, ox1, oy1 = _outline(v)
+    box = _outline(v)
+    if not _crop_meets(outline, box):
+        raise SwError(f"The crop does not touch {v.Name}, which covers {[round(to_mm(c), 1) for c in box]} on the sheet.")
     points = [(outline[0], outline[1])] if isinstance(outline, tuple) else outline
-    if not any(ox0 < x < ox1 and oy0 < y < oy1 for x, y in points):
-        raise SwError(f"The crop does not touch {v.Name}, which covers {[round(to_mm(c), 1) for c in (ox0, oy0, ox1, oy1)]} on the sheet.")
 
     def draw(sm: Any) -> list[Any]:
         at = [_view_sketch_xy(v, x, y) for x, y in points]
@@ -2311,19 +2505,84 @@ def _crop(doc: Any, drw: Any, v: Any, outline: list[tuple[float, float]] | tuple
     SW.rebuild(doc)
 
 
+def _drawn_in(v: Any) -> list[Any]:
+    """The segments of a view's own sketch."""
+    sketch = v.GetSketch()
+    return SW.cast_all((SW.cast(sketch, "ISketch").GetSketchSegments() if sketch is not None else None) or [], "ISketchSegment")
+
+
+def _closed_outlines(v: Any, segments: list[Any]) -> list[tuple[list[Any], tuple[float, float, float, float]]]:
+    """The closed outlines among segments of a view's sketch, each with its box on the sheet (metres)."""
+    from .tools_sketch import _shape
+
+    # the sketch of a view has a place, a scale and perhaps a turn of its own: x and y of the sheet along it, and back
+    o, ex, ey = (_view_sketch_xy(v, *p) for p in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)))
+    a, b, c, d = ex[0] - o[0], ey[0] - o[0], ex[1] - o[1], ey[1] - o[1]
+    nodes: list[tuple[float, float]] = []
+
+    def node(p: tuple[float, float]) -> tuple[float, float]:
+        """One point for all ends that meet in it."""
+        if (known := next((q for q in nodes if math.dist(p, q) < 1e-3), None)) is None:
+            nodes.append(known := p)
+        return known
+
+    drawn, ends = [], []
+    for s in segments:
+        shape = _shape(s)
+        if shape is None:  # a text
+            continue
+        if shape[0] == "arc":
+            (x, y), r, start, end, ccw = shape[1:]
+            path = shapes.ellipse_path((x, y), (x + r, y), (x, y + r), *((start, end, ccw) if start is not None else ()))
+        else:
+            path = list(shape[1:]) if shape[0] == "line" else shape[1]
+        drawn.append((s, path))
+        first, last = (node(tuple(p[:2])) for p in (path[0], path[-1]))
+        ends.append((first, last))
+    out = []
+    for run in shapes.chains(ends):
+        met = [p for i in run for p in ends[i]]
+        if all(met.count(p) % 2 == 0 for p in met):
+            at = [(mm(x) - o[0], mm(y) - o[1]) for i in run for x, y in (p[:2] for p in drawn[i][1])]
+            xs, ys = [(d * x - b * y) / (a * d - b * c) for x, y in at], [(a * y - c * x) / (a * d - b * c) for x, y in at]
+            out.append(([drawn[i][0] for i in run], (min(xs), min(ys), max(xs), max(ys))))
+    return out
+
+
+def _crop_profile(v: Any) -> list[Any]:
+    """The segments a cropped view is cut out with. What a user drew in the view lies in the same sketch, and must stay: centre
+    lines, the boundary of a hatch, the circles of details."""
+    details = [s for d in v.GetDetailCircles() or [] for s in SW.cast_all(SW.cast(d, "IDetailCircle").GetProfileItems() or [], "ISketchSegment")]
+    segments = _drawn_in(v)
+    found = _closed_outlines(v, [s for s in segments if not s.ConstructionGeometry and not any(SW.app.IsSame(s, d) == 1 for d in details)])
+    air = 0.01  # that SolidWorks leaves between what a view shows and its outline
+    shown = _outline(v)
+    if len(found) > 1:  # nothing is shown outside the one that crops
+        found = [(s, b) for s, b in found if all(p <= q + air for p, q in ((b[0], shown[0]), (b[1], shown[1]), (shown[2], b[2]), (shown[3], b[3])))]
+    if len(found) > 1:
+        found = [(s, b) for s, b in found if max(abs(p - q) for p, q in zip(b, shown)) < air]
+    if len(found) != 1:
+        raise SwError(f"The outline that crops {v.Name} cannot be told from what else is drawn in it ({len(segments)} lines and curves), which must stay: "
+                      "remove the crop in SolidWorks (right-click the view, Crop View, Remove Crop).")
+    return found[0][0]
+
+
 def _uncrop(doc: Any, drw: Any, v: Any) -> None:
     """Show a cropped view whole. The API has no call for it; the crop goes with the outline it was made from."""
-    sketch = v.GetSketch()
-    segments = SW.cast_all((SW.cast(sketch, "ISketch").GetSketchSegments() if sketch is not None else None) or [], "ISketchSegment")
+    profile, drawn = _crop_profile(v), len(_drawn_in(v))
     if not drw.ActivateView(v.Name):
         raise SwError(f"Could not activate {v.Name}.")
     try:
-        _delete(doc, *segments)
+        _delete(doc, *profile)
     finally:
         _to_the_sheet(drw)
     SW.rebuild(doc)
     if v.IsCropped():
-        raise SwError(f"SolidWorks kept the crop of {v.Name}: remove it there (right-click the view, Crop View, Remove Crop).")
+        if len(_drawn_in(v)) < drawn:
+            doc.EditUndo2(1)
+        gone = drawn - len(_drawn_in(v))
+        raise SwError(f"SolidWorks kept the crop of {v.Name}: remove it there (right-click the view, Crop View, Remove Crop)."
+                      + (f" {gone} lines or curves drawn in the view were deleted meanwhile; undo brings them back." if gone else ""))
 
 
 def _other_position(v: Any, wanted: str, configuration: str | None) -> str:
@@ -2864,6 +3123,12 @@ def _annotation_box(a: Any, whole: bool = False) -> tuple[float, float, float, f
     return min(xs), min(ys), max(xs), max(ys)
 
 
+def _leader_lines(a: Any) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """The straight pieces of an annotation's leaders on the sheet (metres)."""
+    points = [list(a.GetLeaderPointsAtIndex(i) or []) for i in range(a.GetLeaderCount())]
+    return [((p[k], p[k + 1]), (p[k + 3], p[k + 4])) for p in points for k in range(0, len(p) - 5, 3)]
+
+
 def _attached(a: Any) -> Any:
     """The model entity an annotation points at, or None."""
     return next((e for e in a.GetAttachedEntities3() or [] if e is not None), None)
@@ -2911,50 +3176,97 @@ def _pointed_place(a: Any) -> tuple[float, float] | None:
     return (sum(h[0] for h in heads) / len(heads), sum(h[1] for h in heads) / len(heads)) if heads else None
 
 
-def _crossings(labels: list[tuple[Any, Any, tuple]]) -> list[list[str]]:
-    """Which of the texts with leaders have leaders that cross on the sheet, by name and text."""
-    from .tools_check import _lines, crossing
+@dataclasses.dataclass
+class _Standing:
+    """An annotation as it stands on the sheet."""
 
-    drawn = []
-    names = {v.Name: {SW.cast(dd.GetAnnotation(), "IAnnotation").GetName(): n for n, dd, _ in _view_dims(v)} for v, _, _ in labels}
-    for v, a, _ in labels:
-        data = SW.cast(a.GetDisplayData(), "IDisplayData")
-        drawn.append((names[v.Name].get(a.GetName()) or _shown_text(a).replace("\n", " "), _lines(data) if data is not None else []))
-    return [[p, q] for i, (q, b) in enumerate(drawn) for p, a in drawn[:i] if any(crossing(s, t) for s in a for t in b)]
+    view: Any
+    annotation: Any
+    names: dict[str, str]  # the view's dimensions by the names of their annotations
+    drawn: Any  # its texts and lines, as tools_check measures them
+    points_at: tuple[float, float] | None = None  # for a text whose leader can come from anywhere: where it ends
+
+    def at(self) -> list[float]:
+        return list(self.annotation.GetPosition())[:2]
+
+    def shift(self, dx: float, dy: float) -> bool:
+        """Move it on the sheet, and measure it again: a dimension's text re-flows along its leader."""
+        from .tools_check import _item
+
+        x, y = self.at()
+        if not self.annotation.SetPosition2(x + dx, y + dy, 0):
+            return False
+        now = _item(self.view.Name, self.annotation, self.names)
+        if now is not None and now.boxes:
+            self.drawn = now
+        return True
+
+    def keep_clear(self) -> tuple[float, float, float, float]:
+        """What others leave free: all of a dimension that stays with its rows, and the text of what has a leader."""
+        return self.drawn.reach if self.drawn.thin or not self.drawn.boxes else self.drawn.text()
+
+    def title(self) -> str:
+        return self.names.get(self.annotation.GetName()) or _shown_text(self.annotation).replace("\n", " ")
 
 
-def _label_columns(labels: list[tuple[Any, Any, tuple]], boxes: dict[int, tuple], area: tuple, taken: list[tuple], rows: dict[str, list[tuple]]) -> set[int]:
-    """Stand texts with leaders in columns beside their view, in the order of what they point at: (view, annotation, place it
-    points at), with their boxes by id. `rows` are the dimensions that stay round each view; the columns go outside them.
-    What has no room there stays where it is. Returns the ids of those moved, whose boxes are then the new ones."""
-    moved: set[int] = set()
-    taken = list(taken)
-    for view in {v.Name: v for v, _, _ in labels}.values():
-        mine = {str(i): a for i, (v, a, _) in enumerate(labels) if v.Name == view.Name}
-        items = [(n, labels[int(n)][2], (b := boxes[id(a)])[2] - b[0], b[3] - b[1]) for n, a in mine.items()]
+def _standing(drw: Any) -> list[_Standing]:
+    """The annotations of the views on the sheet that draw something and are not hidden."""
+    from .tools_check import _item
+
+    out = []
+    for v in _sheet_views(drw):
+        names = {SW.cast(dd.GetAnnotation(), "IAnnotation").GetName(): n for n, dd, _ in _view_dims(v)}
+        for a in SW.cast_all(v.GetAnnotations() or [], "IAnnotation"):
+            if a.Visible != SW.C.swAnnotationHidden and (item := _item(v.Name, a, names)) is not None and item.drawn:
+                out.append(_Standing(v, a, names, item))
+    return out
+
+
+def _crossings(labels: list[_Standing], standing: list[_Standing]) -> list[list[str]]:
+    """Which leaders of labels cross another leader or a dimension line on the sheet, by name and text."""
+    from .tools_check import crossing
+
+    mine = {id(s) for s in labels}
+    pairs = [(a, b) for i, b in enumerate(standing) for a in standing[:i] if id(a) in mine or id(b) in mine]
+    return [[a.title(), b.title()] for a, b in pairs if any(crossing(s, t) for s in a.drawn.leaders for t in b.drawn.leaders)]
+
+
+def _label_columns(labels: list[_Standing], standing: list[_Standing], area: tuple, taken: list[tuple]) -> None:
+    """Stand texts with leaders beside their view, in the order of what they point at and where their leaders cross the fewest
+    lines (shapes.place_labels), outside the rows of dimensions there. What has no room stays where it is."""
+    mine = {id(s) for s in labels}
+    rest = [s for s in standing if id(s) not in mine]
+    # a leader crosses a text when it crosses a diagonal of its box
+    lines = [line for s in rest for line in [*s.drawn.leaders, *((b[i], b[i + 2]) for b in s.drawn.boxes for i in (0, 1))]]
+    taken = taken + [s.keep_clear() for s in rest]
+    for view in {s.view.Name: s.view for s in labels}.values():
+        here = {str(i): s for i, s in enumerate(labels) if s.view.Name == view.Name}
+        items = [(n, s.points_at, (b := s.drawn.text())[2] - b[0], b[3] - b[1]) for n, s in here.items()]
         o = _outline(view)
-        beside = [r for r in rows.get(view.Name, []) if r[1] < o[3] and r[3] > o[1]]
-        grown = (min([o[0]] + [r[0] for r in beside]), o[1], max([o[2]] + [r[2] for r in beside]), o[3])
-        for n, (x, y) in shapes.place_labels(items, grown, area, taken).items():
-            a = mine[n]
+        rows = [r for s in rest if s.view.Name == view.Name and s.drawn.kind == "dimension" and s.drawn.thin and (r := s.drawn.reach)[1] < o[3] and r[3] > o[1]]
+        grown = min([o[0], *(r[0] for r in rows)]), o[1], max([o[2], *(r[2] for r in rows)]), o[3]
+        for n, (x, y) in shapes.place_labels(items, grown, area, taken, lines=lines).items():
             for _ in range(2):  # the text's own reference point differs by kind, and it re-flows along its leader
-                b = boxes[id(a)]
-                if math.hypot(x - b[0], y - b[1]) < 2e-4:
+                b = here[n].drawn.text()
+                if math.hypot(x - b[0], y - b[1]) < 2e-4 or not here[n].shift(x - b[0], y - b[1]):
                     break
-                px, py = list(a.GetPosition())[:2]
-                if not a.SetPosition2(px + x - b[0], py + y - b[1], 0):
-                    break
-                moved.add(id(a))
-                boxes[id(a)] = _annotation_box(a) or (x, y, x + b[2] - b[0], y + b[3] - b[1])
-        taken += [boxes[id(a)] for a in mine.values()]
-    return moved
+        taken += [s.drawn.text() for s in here.values()]
+        lines += [line for s in here.values() for line in s.drawn.leaders]
 
 
-def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False) -> dict:
-    """Stand diameter and radius dimensions and feature control frames in columns beside their view (see _label_columns), and
-    move datum symbols and what is left of the others off the views, off each other, off the title block and into the
-    drawing area. With hide_copies (after importing the model's annotations, when SolidWorks puts
-    one in each view that can show it) each is first left in one view only, an orthographic one if there is one."""
+def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False, view: str | None = None, only: set[str] | None = None) -> dict:
+    """Move texts that overlap or cross something: diameter and radius dimensions and feature control frames to columns beside
+    their view (see _label_columns), and what then still lies on a view, on another text, under a line, on the title block or
+    outside the drawing area to the nearest free place, datum symbols and balloons too. A text that stands well stays: somebody
+    may have put it there. Linear dimensions and notes only move when they are outside the drawing area.
+
+    `view` limits it to the annotations of one view, `only` to those of these names, which are not put in columns. With
+    hide_copies (after importing the model's annotations, when SolidWorks puts one in each view that can show it) each is first
+    left in one view only, an orthographic one if there is one, and nobody has placed any yet: a view with one label in trouble
+    gets all of them in columns."""
+    from . import tools_check as tc
+
+    C = SW.C
     found = _gdt_annotations(drw)
     hidden = 0
     if hide_copies:
@@ -2963,80 +3275,71 @@ def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False) -> dict:
         copies = set(_copies([(v.Name, key, _attached(a)) for v, a, key in found], lambda p, q: SW.app.IsSame(p, q) == 1))
         for i in copies:  # imported model annotations cannot be deleted from a view, only hidden there
             a = found[i][1]
-            a.Visible = SW.C.swAnnotationHidden
-            hidden += a.Visible == SW.C.swAnnotationHidden
+            a.Visible = C.swAnnotationHidden
+            hidden += a.Visible == C.swAnnotationHidden
         found = [r for i, r in enumerate(found) if i not in copies]
-    area = _drawing_area(drw)
-    fixed = _fixed_boxes(drw)
-    taken = _view_boxes(drw) + fixed
-    staying = []  # dimensions and notes left where they are
-    boxes = [(a, _annotation_box(a)) for _, a, _ in found]
-    pointing = [(v, a) for v, a, _ in found if a.GetType() == SW.C.swGTol]  # texts whose leader can come from anywhere
-    rows: dict[str, list[tuple]] = {}  # the dimensions that stay, round each view
-    # diameter and radius dimensions and BOM balloons are placed like the frames; other dimensions and notes stay
-    # where they are (arrange stacks the linear ones) unless they fall outside the drawing area
-    C = SW.C
-    v = SW.cast(drw.GetFirstView(), "IView").GetNextView()
-    while v is not None:
-        v = SW.cast(v, "IView")
-        for a in SW.cast_all(v.GetAnnotations() or [], "IAnnotation"):
-            if a.GetType() not in (C.swNote, C.swDisplayDimension) or a.Visible == C.swAnnotationHidden:
-                continue
-            b = _annotation_box(a)
-            if b is None:
-                continue
-            radial = a.GetType() == C.swDisplayDimension and SW.cast(a.GetSpecificAnnotation(), "IDisplayDimension").GetType() in (C.swDiameterDimension, C.swRadialDimension)
-            balloon = a.GetType() == C.swNote and SW.cast(a.GetSpecificAnnotation(), "INote").GetBalloonStyle() != C.swBS_None
-            if radial or balloon or b[0] < area[0] or b[1] < area[1] or b[2] > area[2] or b[3] > area[3]:
-                boxes.append((a, b))
-                if radial:
-                    pointing.append((v, a))
-            else:
-                staying.append(b)
-                taken.append(_annotation_box(a, whole=True) or b)
-                rows.setdefault(v.Name, []).append(taken[-1])
-        v = v.GetNextView()
-    current = {id(a): b for a, b in boxes}
-    labels = [(v, a, p) for v, a in pointing if current[id(a)] is not None and _orientation(v) not in ("*Isometric", "*Trimetric", "*Dimetric") and (p := _pointed_place(a))]
-    columns = {id(a) for _, a, _ in labels}
-    before = {id(a): (a, list(a.GetPosition())[:2]) for _, a, _ in labels}
-    crossed = len(_crossings(labels))
-    moved = _label_columns(labels, current, area, taken + [b for k, b in current.items() if k not in columns and b is not None], rows)
-    if len(_crossings(labels)) > crossed:  # worse than it was: everything back
-        for a, (x, y) in before.values():
-            a.SetPosition2(x, y, 0)
-            current[id(a)] = _annotation_box(a)
-    moved = {k for k in moved if math.dist(list(before[k][0].GetPosition())[:2], before[k][1]) > 1e-4}
+    area, fixed, views = _drawing_area(drw), _fixed_boxes(drw), _sheet_views(drw)
+    outlines = [_outline(v) for v in views]
+    model = functools.cache(lambda i: tc.upright(*tc.drawn_box(views[i])))  # an outline has some air round what is drawn
+
+    def off_sheet(s: _Standing) -> bool:
+        b = s.drawn.text()
+        return b[0] < area[0] - tc.SKIN or b[1] < area[1] - tc.SKIN or b[2] > area[2] + tc.SKIN or b[3] > area[3] + tc.SKIN
+
+    def on_sheet_things(s: _Standing) -> bool:
+        return any(tc.depth(b, tc.upright(*f)) > tc.SKIN for b in s.drawn.boxes for f in fixed)
+
+    def trouble(s: _Standing) -> int:
+        """2 for a text that is covered or outside, 1 for a leader that crosses something, 0 for a text that stands well."""
+        if off_sheet(s) or on_sheet_things(s) or any(_overlap(s.drawn.text(), o) and any(tc.depth(b, model(i)) > tc.SKIN for b in s.drawn.boxes) for i, o in enumerate(outlines)):
+            return 2
+        return tc.burden(s.drawn, [o.drawn for o in standing if o is not s])
+
+    def score() -> tuple[int, int]:
+        how = [trouble(s) for s in moving]
+        return how.count(2), how.count(1)
+
+    standing = _standing(drw)
+    asked = [s for s in standing if s.drawn.boxes and view in (None, s.view.Name) and (only is None or s.annotation.GetName() in only)]
+    moving = []
+    for s in asked:
+        kind = s.annotation.GetType()
+        radial = kind == C.swDisplayDimension and SW.cast(s.annotation.GetSpecificAnnotation(), "IDisplayDimension").GetType() in (C.swDiameterDimension, C.swRadialDimension)
+        if s.drawn.kind == "label" or radial or s.drawn.kind in ("dimension", "note") and off_sheet(s):
+            moving.append(s)
+        if (radial or kind == C.swGTol) and only is None and _orientation(s.view) not in ("*Isometric", "*Trimetric", "*Dimetric"):
+            s.points_at = _pointed_place(s.annotation)
+    start = [(s, s.at()) for s in moving]
+    labels = [s for s in moving if s.points_at]
+    troubled = [s for s in labels if trouble(s)]
+    if hide_copies:
+        in_trouble = {s.view.Name for s in troubled}
+        troubled = [s for s in labels if s.view.Name in in_trouble]
+    if troubled:
+        before = score()
+        _label_columns(troubled, standing, area, outlines + fixed)
+        if score() >= before:  # no better than it was: everything back
+            for s, was in start:
+                if math.dist(now := s.at(), was) > 1e-9:
+                    s.shift(was[0] - now[0], was[1] - now[1])
     for _ in range(3):  # a dimension's text re-flows along its leader when moved, so measure again and retry
         changed = False
-        for a, _b in boxes:
-            b = current[id(a)]
-            if b is None:
+        for s in moving:
+            if trouble(s) < 2:
                 continue
-            others = [o for k, o in current.items() if k != id(a) and o is not None]
-            off_area = b[0] < area[0] or b[1] < area[1] or b[2] > area[2] or b[3] > area[3]
-            if not off_area and not any(_overlap(b, t, 0.002) for t in taken + others):
-                continue
-            bw, bh = b[2] - b[0], b[3] - b[1]
-            spot = _free_box(area, bw, bh, taken + others, (b[0], b[3]), gap=0.003)
-            if spot is None:
-                continue
-            x, y = list(a.GetPosition())[:2]
-            if a.SetPosition2(x + spot[0] - b[0], y + spot[1] - b[3], 0):
-                moved.add(id(a))
+            b = s.drawn.text()
+            others = outlines + fixed + [o.keep_clear() for o in standing if o is not s]
+            spot = _free_box(area, b[2] - b[0], b[3] - b[1], others, (b[0], b[3]), gap=0.003)
+            if spot is not None and s.shift(spot[0] - b[0], spot[1] - b[3]):
                 changed = True
-                current[id(a)] = _annotation_box(a) or (spot[0], spot[1] - bh, spot[0] + bw, spot[1])
         if not changed:
             break
     doc.GraphicsRedraw2()
-    final = [b for a, _ in boxes if (b := _annotation_box(a)) is not None]
-    clear = (all(area[0] - 1e-4 <= b[0] and area[1] - 1e-4 <= b[1] and b[2] <= area[2] + 1e-4 and b[3] <= area[3] + 1e-4 for b in final)
-             and not any(_overlap(b, t) for b in final for t in taken)
-             and not any(_overlap(b, t) for b in staying for t in fixed)  # a dimension across the title block or a table
-             and not any(_overlap(b, c) for i, b in enumerate(final) for c in final[:i]))
-    out: dict[str, Any] = {"gdt_annotations": len(found), "duplicates_removed": hidden, "moved": len(moved), "clear": clear}
+    clear = not any(trouble(s) == 2 for s in moving) and not any(on_sheet_things(s) for s in asked)
+    out: dict[str, Any] = {"gdt_annotations": sum(view in (None, v.Name) for v, _, _ in found), "duplicates_removed": hidden,
+                           "moved": sum(math.dist(s.at(), was) > 1e-4 for s, was in start), "clear": clear}
     if labels:
-        out["crossings"] = _crossings(labels)
+        out["crossings"] = _crossings(labels, standing)
     return out
 
 
@@ -3264,8 +3567,8 @@ def drawing_table(
         if made:
             _delete(doc, *made)
         raise
-    if out.get("balloons"):  # auto-balloons land where SolidWorks likes: move any on a view or a dimension
-        out["annotations"] = _tidy_annotations(doc, drw)
+    if out.get("balloons"):  # auto-balloons land where SolidWorks likes: move any on a view or a dimension, and nothing else
+        out["annotations"] = _tidy_annotations(doc, drw, only={SW.cast(a, "IAnnotation").GetName() for a in made})
     return out
 
 
@@ -4020,6 +4323,7 @@ def _set_texts(texts: list[tuple[str, Any, dict[str, str]]], undo: list[Any]) ->
 _TOLERANCES = {"none": "swTolNONE", "basic": "swTolBASIC", "symmetric": "swTolSYMMETRIC", "bilateral": "swTolBILAT", "limit": "swTolLIMIT",
                "min": "swTolMIN", "max": "swTolMAX", "fit": "swTolFIT", "fit_with_tolerance": "swTolFITWITHTOL",
                "fit_tolerance_only": "swTolFITTOLONLY"}
+_WITH_LIMITS = ("symmetric", "bilateral", "limit", "fit_with_tolerance", "fit_tolerance_only")  # the sheet gives their deviations as numbers
 
 
 def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, float] | None, tuple[str, str] | None]:
@@ -4030,12 +4334,19 @@ def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, 
         plus, minus, upper, lower = (float(spec[k]) if spec.get(k) is not None else None for k in ("plus", "minus", "upper", "lower"))
     except (TypeError, ValueError):
         raise SwError(f"{name}: plus, minus, upper and lower are numbers.") from None
+    if not all(math.isfinite(v) for v in (plus, minus, upper, lower) if v is not None):
+        raise SwError(f"{name}: plus, minus, upper and lower are numbers, not nan or inf.")
     signed = upper is not None or lower is not None
     kind = str(spec.get("type") or ("bilateral" if signed or minus not in (None, plus) else "symmetric")).lower()
     if kind not in _TOLERANCES:
         raise SwError(f"{name}: tolerance type must be one of {', '.join(_TOLERANCES)}.")
+    classes = str(spec.get("hole") or "").strip(), str(spec.get("shaft") or "").strip()
+    if any(classes) and not kind.startswith("fit"):
+        raise SwError(f"{name}: hole and shaft classes go with type fit (H7), fit_with_tolerance (H7 and its limits) or fit_tolerance_only (the limits), not with {kind}.")
+    if (kind.startswith("fit") or kind in ("none", "basic", "min", "max")) and any((plus, minus, upper, lower)):
+        raise SwError(f"{name}: type {kind} takes no plus, minus, upper or lower{', as the class gives the limits' if kind.startswith('fit') else ''}; "
+                      "limits of your own go with symmetric, bilateral or limit.")
     if kind.startswith("fit"):
-        classes = str(spec.get("hole") or "").strip(), str(spec.get("shaft") or "").strip()
         if not any(classes):
             raise SwError(f"{name}: a fit needs hole (e.g. 'H7') and/or shaft (e.g. 'g6') classes.")
         for text, hole in zip(classes, (True, False)):
@@ -4045,7 +4356,7 @@ def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, 
                 except SwError as e:
                     raise SwError(f"{name}: {e}") from None
         return kind, None, classes
-    if kind in ("none", "basic") or kind in ("min", "max") and not (signed or plus or minus):
+    if kind in ("none", "basic", "min", "max"):
         return kind, None, None
     if signed:
         if upper is None or lower is None or plus is not None or minus is not None:
@@ -4070,28 +4381,100 @@ def _toleranced(name: str, dd: Any, dim: Any, of: str | None) -> Any:
     sizes = callout.sizes(dd) if dd.IsHoleCallout() else []
     if sizes:
         return sizes[callout.choose([s.name for s in sizes], of)]
+    if dd.IsHoleCallout() and not dd.ShowDimensionValue:
+        raise SwError(f"{name} is the callout of a Hole Wizard hole whose sizes cannot be read here, and a tolerance on the whole of it does not come onto the "
+                      "sheet. Write it with text: {below: ...}, or dimension the hole with drawing_dimension and put it there.")
     if of:
         raise SwError(f"{name} is not a hole callout with several sizes; leave out 'of'.")
     return dim
 
 
-def _callout_sizes(dd: Any) -> list[dict[str, Any]]:
-    """The sizes inside a hole callout with their tolerances, as view_dimensions lists them."""
+def _written_in(doc: Any, dd: Any, angular: bool) -> tuple[float, str] | None:
+    """The unit a dimension's numbers have on the sheet: its size in mm (or degrees) and its name; None when they are no
+    plain decimals (fractions, feet and inches, degrees with minutes)."""
+    C, ext = SW.C, SW.cast(doc.Extension, "IModelDocExtension")
+    own = not dd.GetUseDocUnits()
+    unit = dd.GetUnits() if own else ext.GetUserPreferenceInteger(C.swUnitsAngular if angular else C.swUnitsLinear, 0)
+    if angular:
+        return (1.0, "deg") if unit == C.swDEGREES else None
+    if (dd.GetFractionBase() if own else ext.GetUserPreferenceInteger(C.swUnitsLinearDecimalDisplay, 0)) == C.swFRACTION or unit == C.swFEETINCHES:
+        return None
+    return _LENGTH_UNITS.get(unit)
+
+
+def _places_for(values: list[float]) -> int | None:
+    """The fewest decimals that write these numbers out, None when six do not (0.1 mm in inches)."""
+    return next((n for n in range(7) if all(abs(round(v, n) - v) < 1e-9 for v in values)), None)
+
+
+_NUMBER = re.compile(r"\d*[.,]?\d+")
+
+
+def _rounded(text: str, size: float, deviations: tuple[float, float], as_sizes: bool, unit: str) -> str | None:
+    """What to say when a text gives a tolerance with too few decimals (0.015 reads 0.02 with two of them), None when it does
+    not or the numbers are not in it. `as_sizes`: it is written as the two limits of size."""
+    wrong = []
+    for d in deviations:
+        value, found = size + d if as_sizes else abs(d), []
+        for number in _NUMBER.findall(text):
+            places = len(re.split("[.,]", number)[1]) if not number.isdigit() else 0
+            if abs(float(number.replace(",", ".")) - value) <= 0.5 / 10**places + 1e-9:
+                found.append((places, number))
+        if found and abs(round(d, max(found)[0]) - d) > 1e-9:
+            wrong.append(f"{_fixed(value, 6)} reads {max(found)[1]}")
+    if not wrong:
+        return None
+    n = _places_for(list(deviations))
+    return (f"On the sheet {' and '.join(dict.fromkeys(wrong))} {unit}: "
+            + (f"set decimals to {n} to write it out." if n is not None else "no number of decimals writes it out; set a tolerance that is a round one in this unit."))
+
+
+def _dimension_tolerance(tol: Any) -> tuple[int, float, float, str, str]:
+    """The tolerance of a model dimension (IDimensionTolerance) in the form of callout.Size.tolerance()."""
     C = SW.C
-    types = {getattr(C, c): k for k, c in _TOLERANCES.items()}
+    kind = tol.Type if tol is not None else C.swTolNONE
+    if kind == C.swTolNONE:
+        return kind, 0.0, 0.0, "", ""
+    if kind in (C.swTolBLOCK, getattr(C, "swTolGeneral", None)):  # GetMaxValue would give what an earlier tolerance left behind
+        return kind, tol.GetMinValue2()[1], tol.GetMaxValue2()[1], "", ""
+    return kind, tol.GetMinValue(), tol.GetMaxValue(), tol.GetHoleFitValue() or "", tol.GetShaftFitValue() or ""
+
+
+def _tolerance_row(doc: Any, dd: Any, held: tuple[int, float, float, str, str], size: float, angular: bool, text: str) -> dict[str, Any] | None:
+    """A tolerance as view_dimensions lists it, None when there is none; `held` and `size` are in metres or radians, and
+    `text` is what the sheet says."""
+    C = SW.C
+    kind, low, high, hole, shaft = held
+    if kind == C.swTolNONE:
+        return None
+    # block and general come from the document's tables: they can be read, not set
+    types = {getattr(C, c): k for k, c in _TOLERANCES.items()} | {C.swTolBLOCK: "block", getattr(C, "swTolGeneral", None): "general"}
+    name = types.get(kind) or const_name("swTol", kind).lower()
+    row: dict[str, Any] = {"type": name}
+    if name.startswith("fit"):
+        row.update(hole=hole or None, shaft=shaft or None)
+        if not angular:
+            row.update(fits.describe(hole, shaft, to_mm(abs(size))))
+    if name in ("basic", "fit", "min", "max") or not (low or high):
+        return row
+    if name == "symmetric":  # only its plus side counts
+        low = -high
+    back = to_deg if angular else to_mm
+    row.update(plus=round(back(high), 4) + 0.0, minus=round(-back(low), 4) + 0.0)
+    if name in _WITH_LIMITS and (unit := _written_in(doc, dd, angular)) is not None:
+        k = math.degrees(1) if angular else 1 / mm(unit[0])
+        if said := _rounded(text, abs(size) * k, (high * k, low * k), name == "limit", unit[1]):
+            row["warning"] = " ".join(filter(None, (row.get("warning"), said)))
+    return row
+
+
+def _callout_sizes(doc: Any, dd: Any, text: str) -> list[dict[str, Any]]:
+    """The sizes inside a hole callout with their tolerances, as view_dimensions lists them."""
     out = []
     for s in callout.sizes(dd):
-        back = to_deg if s.angle else to_mm
-        row: dict[str, Any] = {"name": s.name, "value": round(back(s.value), 4), "unit": "deg" if s.angle else "mm"}
-        kind, low, high, hole, shaft = s.tolerance()
-        if kind in types and kind != C.swTolNONE:
-            row["tolerance"] = {"type": types[kind]}
-            if types[kind].startswith("fit"):
-                row["tolerance"].update(hole=hole or None, shaft=shaft or None)
-                if not s.angle:
-                    row["tolerance"].update(fits.describe(hole, shaft, to_mm(abs(s.value))))
-            elif types[kind] not in ("basic", "min", "max"):
-                row["tolerance"].update(plus=round(back(high), 4) + 0.0, minus=round(-back(low), 4) + 0.0)
+        row: dict[str, Any] = {"name": s.name, "value": round((to_deg if s.angle else to_mm)(s.value), 4), "unit": "deg" if s.angle else "mm"}
+        if tolerance := _tolerance_row(doc, dd, s.tolerance(), s.value, s.angle, text):
+            row["tolerance"] = tolerance
         out.append(row)
     return out
 
@@ -4139,6 +4522,45 @@ def _set_decimals(precision: list[tuple[str, Any, int]], undo: list[Any]) -> Non
             raise SwError(f"SolidWorks did not set {name} to {places} decimals.")
 
 
+def _write_out(doc: Any, tolerances: list[tuple[str, Any, Any, tuple]], given: dict[str, int], undo: list[Any]) -> dict[str, int]:
+    """Give the tolerances that were set, (name, IDisplayDimension, IDimension or callout.Size, spec), the decimals they need
+    on the sheet where the call gives none; with the usual two, 0.015 would read 0.02. Returns the decimals by name. Whether
+    the sheet has them is seen when the dimension is listed; what puts the old ones back goes on the list `undo`."""
+    C, ext = SW.C, SW.cast(doc.Extension, "IModelDocExtension")
+    keep, out = C.swDoNotChangePrecisionSetting, {}
+    for name, dd, dim, (kind, limits, codes) in tolerances:
+        inside = isinstance(dim, callout.Size)
+        angular = dim.angle if inside else dim.GetType() == C.swDimensionParamTypeDoubleAngular
+        unit = _written_in(doc, dd, angular)
+        if kind not in _WITH_LIMITS or unit is None or (angular if inside else name in given):  # an angle in a callout has no such setting
+            continue
+        if limits is None:
+            size = to_mm(abs(dim.value if inside else dim.SystemValue))
+            limits = [v for code, hole in zip(codes, (True, False)) if code for v in fits.limits(code, size, hole) or ()]
+        if (need := given.get(name, _places_for([v / unit[0] for v in limits]))) is None:
+            continue
+        read = dim.places if inside else lambda dd=dd: (dd.GetPrimaryPrecision2(), dd.GetPrimaryTolPrecision2())
+        write = dim.set_places if inside else lambda of_size, of_tolerance, dd=dd: dd.SetPrecision3(of_size, keep, of_tolerance, keep)
+        try:
+            size_was, was = read()
+            of_size = size_was if size_was >= 0 else ext.GetUserPreferenceInteger(C.swUnitsAngularDecimalPlaces if angular else C.swUnitsLinearDecimalPlaces, 0)
+            # below 0 the tolerance follows the size or the document
+            have = was if was >= 0 else max(of_size, ext.GetUserPreferenceInteger(C.swDetailingAngularTolPrecision if angular else C.swDetailingLinearTolPrecision, 0))
+            if need <= have and name not in given:
+                continue
+            undo.append(partial(write, size_was, was))
+            if unit[1] == "in":  # there the size has as many decimals as its tolerance (ASME Y14.5)
+                need = max(need, of_size)
+                write(need, need)
+            else:
+                write(size_was, need)
+            if name not in given and read()[1] == need:
+                out[name] = need
+        except SwError:  # from a callout; the tolerance is on it all the same
+            continue
+    return out
+
+
 def _arrange(doc: Any, drw: Any, v: Any, dims: list[tuple[str, Any, Any]], spacing: float) -> tuple[dict[str, tuple[float, float]], list[str], dict]:
     """Stack the linear ones of a view's dimensions in rows around it. Returns where they went, which of them found no room,
     and what _tidy_annotations did with the rest."""
@@ -4161,7 +4583,7 @@ def _arrange(doc: Any, drw: Any, v: Any, dims: list[tuple[str, Any, Any]], spaci
     for name, dd, _ in dims:
         if name in arranged:
             SW.cast(dd.GetAnnotation(), "IAnnotation").SetPosition2(*arranged[name], 0.0)
-    tidy = _tidy_annotations(doc, drw)  # diameter and radius dimensions, datums and frames off the views
+    tidy = _tidy_annotations(doc, drw, view=v.Name)  # diameter and radius dimensions, datums and frames off the views
     x0, y0, x1, y1 = grown
     off = sorted(n for n, (x, y) in arranged.items()
                  if not (area[0] < x < area[2] and area[1] < y < area[3]) or y - y1 > room["top"] + 1e-6 or y0 - y > room["bottom"] + 1e-6
@@ -4179,14 +4601,17 @@ def view_dimensions(
     tolerance: Annotated[dict[str, dict[str, Any]] | None, Field(description=(
         "Tolerances: {name: {type, plus, minus}} in mm (degrees for angles). Types: none, basic (boxed theoretically exact), "
         "symmetric (± plus), bilateral (+plus / -minus), limit (shown as upper and lower size), min and max (only MIN or MAX "
-        "after the size, no values). For two limits on the same side give {type, upper, lower} as signed deviations, e.g. "
+        "after the size, no values); block and general, from the tables of the document, are listed but not set here. For two limits on the same side give {type, upper, lower} as signed deviations, e.g. "
         "upper: 0.05, lower: 0.02. ISO fits with {type: fit | fit_with_tolerance | fit_tolerance_only, hole: 'H7', shaft: 'g6'}; the "
         "classes are checked against ISO 286, and the answer gives their limits and the clearance (fit_limits_mm). "
         "In a hole callout it goes on the first diameter, or on the size named with of: 'counterbore depth' (its sizes are listed)."))] = None,
-    decimals: Annotated[dict[str, int] | None, Field(description="Decimal places per dimension, {name: 0 to 8}; the tolerance uses the same.")] = None,
+    decimals: Annotated[dict[str, int] | None, Field(description=(
+        "Decimal places per dimension, {name: 0 to 8}; the tolerance uses the same. Without it a tolerance set here that needs more than the "
+        "sheet has gets them (tolerance_decimals in the answer)."))] = None,
     arrange: Annotated[bool, Field(description=(
         "Stack the linear dimensions around the view in rows by size, shortest nearest the part, spacing apart, and move "
-        "diameter and radius dimensions, datums and tolerance frames on the sheet clear of the views (run before move)."))] = False,
+        "those diameter and radius dimensions, datums, tolerance frames and balloons of this view that overlap something or "
+        "whose leaders cross a line; labels that stand clear stay (run before move)."))] = False,
     spacing: Annotated[float, Field(gt=0, description="arrange: distance between rows in sheet mm.")] = 8.0,
 ) -> dict:
     """List the dimensions shown in a drawing view with their values, the full text on the sheet, tolerances and text
@@ -4204,9 +4629,9 @@ def view_dimensions(
     for n, pos in moves.values():
         if len(pos) < 2:
             raise SwError(f"{n}: the position is [x, y] in sheet mm.")
-    tolerances = [(n, _toleranced(n, *by_name[_find_dim(names, n, view)], spec.get("of")), _tolerance_spec(n, {k: x for k, x in spec.items() if k != "of"}))
-                  for n, spec in (tolerance or {}).items()]
-    for n, dim, (_, _, classes) in tolerances:
+    tolerances = [(n := _find_dim(names, given, view), by_name[n][0], _toleranced(given, *by_name[n], spec.get("of")),
+                   _tolerance_spec(given, {k: x for k, x in spec.items() if k != "of"})) for given, spec in (tolerance or {}).items()]
+    for n, _, dim, (_, _, classes) in tolerances:
         if classes and (dim.angle if isinstance(dim, callout.Size) else dim.GetType() == C.swDimensionParamTypeDoubleAngular):
             raise SwError(f"{n} is an angle, and ISO fits are for lengths; use type symmetric or bilateral.")
     texts = [(n, by_name[_find_dim(names, n, view)][0], _text_spec(n, spec)) for n, spec in (text or {}).items()]
@@ -4220,7 +4645,8 @@ def view_dimensions(
     arranged: dict[str, Any] = {}
     with _undone(doc) as undo:
         _set_decimals([(n, by_name[n][0], places) for n, places in precision.items()], undo)
-        _set_tolerances(tolerances, undo)
+        _set_tolerances([(n, dim, spec) for n, _, dim, spec in tolerances], undo)
+        written_out = _write_out(doc, tolerances, precision, undo) if tolerances else {}
         _set_texts(texts, undo)
         if arrange:
             doc.GraphicsRedraw2()  # the room a dimension takes is that of its new text
@@ -4233,7 +4659,6 @@ def view_dimensions(
     if move or text or tolerance or decimals or arranged:
         SW.rebuild(doc)
         doc.GraphicsRedraw2()
-    types = {getattr(C, c): k for k, c in _TOLERANCES.items()}
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     rows = []
     for name, dd, dim in _view_dims(v):
@@ -4244,22 +4669,24 @@ def view_dimensions(
             places = ext.GetUserPreferenceInteger(C.swUnitsAngularDecimalPlaces if angular else C.swUnitsLinearDecimalPlaces, 0)
         ann = SW.cast(dd.GetAnnotation(), "IAnnotation")
         row = {"name": name, "value": round(to_deg(val), 4) if angular else round(to_mm(val), 4), "unit": "deg" if angular else "mm", "decimals": places,
-               "text": _shown_text(ann), "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
-        if dd.IsHoleCallout() and (sizes := _callout_sizes(dd)):
-            row["sizes"] = sizes
-        tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
-        if tol is not None and tol.Type in types and tol.Type != C.swTolNONE:
-            back = to_deg if angular else to_mm
-            row["tolerance"] = {"type": types[tol.Type]}
-            if tol.Type in (C.swTolFIT, C.swTolFITWITHTOL, C.swTolFITTOLONLY):
-                hole, shaft = tol.GetHoleFitValue() or "", tol.GetShaftFitValue() or ""
-                row["tolerance"].update(hole=hole or None, shaft=shaft or None)
-                if not angular:
-                    row["tolerance"].update(fits.describe(hole, shaft, to_mm(abs(val))))
-            if tol.Type not in (C.swTolBASIC, C.swTolFIT, C.swTolMIN, C.swTolMAX):
-                row["tolerance"].update(plus=round(back(tol.GetMaxValue()), 4) + 0.0, minus=round(-back(tol.GetMinValue()), 4) + 0.0)
+               "text": (shown := _shown_text(ann)), "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
+        whole = True  # the tolerance of the dimension is the one on the sheet
+        if dd.IsHoleCallout():  # there the sizes have their own
+            try:
+                sizes = _callout_sizes(doc, dd, shown)
+            except (SwError, pywintypes.com_error):
+                sizes = []
+            whole = not sizes and bool(dd.ShowDimensionValue)
+            if sizes:
+                row["sizes"] = sizes
+            elif not whole:
+                row["warning"] = "The sizes in this callout cannot be read here, nor the tolerances on them; the text has what the sheet says."
+        if whole and (tol := _tolerance_row(doc, dd, _dimension_tolerance(SW.cast(dim.Tolerance, "IDimensionTolerance")), val, angular, shown)):
+            row["tolerance"] = tol
         rows.append(row)
     out: dict[str, Any] = {"view": view, "outline_mm": [round(to_mm(c), 2) for c in _outline(v)], "dimensions": rows}
+    if written_out:
+        out["tolerance_decimals"] = written_out
     if move:
         out["moved"] = sorted(move)
     if arrange:

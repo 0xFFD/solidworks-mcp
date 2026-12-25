@@ -123,7 +123,12 @@ def test_fits():
     ({"type": "bilateral", "plus": 0.05, "minus": -0.02}, "upper: 0.05, lower: 0.02"),  # not +0.05/-0.02
     ({"type": "bilateral", "upper": 0.05}, "both upper and lower"), ({"upper": 0.02, "lower": 0.05}, "not below"),
     ({"type": "symmetric", "plus": 0.1, "minus": 0.02}, "use type bilateral"), ({"plus": "tight"}, "are numbers"),
-    ({"plus": 0.1, "tol": 0.1}, "not tol")])
+    ({"plus": 0.1, "tol": 0.1}, "not tol"), *((s, "not nan or inf") for s in ({"plus": "nan"}, {"plus": float("inf")}, {"upper": "nan", "lower": 0})),
+    # what would be left out of the tolerance
+    *((s, "go with type fit .H7., fit_with_tolerance .* or fit_tolerance_only") for s in (
+        {"hole": "H7"}, {"hole": "H7", "plus": 0.02, "minus": 0.01}, {"type": "symmetric", "plus": 0.1, "shaft": "g6"}, {"type": "basic", "hole": "ZZ99"})),
+    *(({"type": t, "hole": "H7", "plus": 0.5, "minus": 0.5}, "takes no plus.*the class gives the limits") for t in ("fit", "fit_with_tolerance", "fit_tolerance_only")),
+    *(({"type": t, **v}, f"type {t} takes no plus") for t, v in (("basic", {"plus": 0.1}), ("none", {"minus": 0.1}), ("max", {"plus": 0.1}), ("min", {"upper": 0.1, "lower": 0})))])
 def test_tolerances_refused(spec, message):
     with pytest.raises(SwError, match=message):
         td._tolerance_spec("D1", spec)
@@ -135,6 +140,8 @@ class Tolerance:
 
     def GetMinValue(self): return self.limits[0]
     def GetMaxValue(self): return self.limits[1]
+    def GetMinValue2(self): return 0, self.general[0]
+    def GetMaxValue2(self): return 0, self.general[1]
     def GetHoleFitValue(self): return self.fits[0]
     def GetShaftFitValue(self): return self.fits[1]
 
@@ -153,10 +160,11 @@ class Shown:
 
     def __init__(self, takes=lambda text: True, moves=True, kind=6):
         self.texts, self.takes, self.moves, self.kind = {1: "<MOD-DIAM>", 2: ""}, takes, moves, kind
-        self.places, self.most, self.at = (-2, -3), 8, (0.1, 0.2, 0.0)
+        self.places, self.most, self.at, self.callout, self.ShowDimensionValue = (-2, -3), 8, (0.1, 0.2, 0.0), False, True
 
     def GetType(self): return self.kind
-    def IsHoleCallout(self): return False
+    def GetUseDocUnits(self): return True
+    def IsHoleCallout(self): return self.callout
     def GetAnnotation(self): return self
     def GetPosition(self): return self.at
     def GetText(self, which): return self.texts[which]
@@ -168,8 +176,8 @@ class Shown:
             self.texts[which] = text
 
     def SetPrecision3(self, places, _dual, tolerance, _dual_tolerance):
-        if places <= self.most:
-            self.places = places, tolerance
+        if max(places, tolerance) <= self.most:
+            self.places = tuple(was if new == -1 else new for was, new in zip(self.places, (places, tolerance)))
 
     def SetPosition2(self, *at):
         if self.moves:
@@ -180,13 +188,17 @@ class Shown:
 @pytest.fixture
 def two_dimensions(monkeypatch):
     """A view that shows two diameters, D1@S and D2@S, for view_dimensions to change; the document as SolidWorks has it."""
-    consts = SimpleNamespace(**{name: i for i, name in enumerate(td._TOLERANCES.values())}, swDimensionParamTypeDoubleAngular=1,
+    consts = SimpleNamespace(**{name: i for i, name in enumerate(td._TOLERANCES.values())}, swTolBLOCK=10, swTolGeneral=11, swDimensionParamTypeDoubleAngular=1,
+                             swUnitsLinear=47, swUnitsLinearDecimalDisplay=48, swUnitsLinearDecimalPlaces=49, swUnitsAngular=51, swUnitsAngularDecimalPlaces=52,
+                             swDetailingLinearTolPrecision=25, swDetailingAngularTolPrecision=29, swDEGREES=0, swFRACTION=2, swFEETINCHES=5,
                              swDimensionTextPrefix=1, swDimensionTextSuffix=2, swRadialDimension=5, swDiameterDimension=6,
                              swRadialLinearDimension=14, swDiametricLinearDimension=15, swDoNotChangePrecisionSetting=-1)
     monkeypatch.setattr(SW, "_C", consts)
     monkeypatch.setattr(SW, "cast", lambda obj, iface: obj)
-    doc = SimpleNamespace(ForceRebuild3=lambda _: True, GraphicsRedraw2=lambda: None)
-    dims = [(f"D{i}@S", Shown(), SimpleNamespace(FullName=f"D{i}@S@p.Part", GetType=lambda: 2, Tolerance=Tolerance())) for i in (1, 2)]
+    settings = {47: 0, 48: 1, 49: 2, 25: -3}  # millimetres, as decimals, two of them, and a tolerance has as many
+    doc = SimpleNamespace(ForceRebuild3=lambda _: True, GraphicsRedraw2=lambda: None, settings=settings,
+                          Extension=SimpleNamespace(GetUserPreferenceInteger=lambda option, _: settings.get(option, 0)))
+    dims = [(f"D{i}@S", Shown(), SimpleNamespace(FullName=f"D{i}@S@p.Part", GetType=lambda: 2, SystemValue=0.02, Tolerance=Tolerance())) for i in (1, 2)]
     monkeypatch.setattr(SW, "active", lambda kind: doc)
     monkeypatch.setattr(SW, "drawing", lambda doc: None)
     monkeypatch.setattr(td, "_view", lambda drw, name: None)
@@ -219,6 +231,137 @@ def test_what_solidworks_refuses_of_a_dimension_changes_none(two_dimensions):
     td._set_tolerances([("D1@S", dim, td._tolerance_spec("D1@S", {"plus": 0.2, "minus": 0.05}))], undo)
     td._set_texts([("D1@S", one, {"prefix": "4X ", "suffix": " TYP"})], undo)
     assert one.texts == {1: "4X <MOD-DIAM>", 2: " TYP"} and one.places == (3, 3) and dim.Tolerance.limits == pytest.approx((-0.00005, 0.0002))
+
+
+@pytest.fixture
+def sheet(two_dimensions, monkeypatch):
+    """The two diameters of 20 mm without a tolerance, and what the sheet says of them: SolidWorks rounds a tolerance to the
+    decimals it has there (recorded: '10.00 h7 -0.02 0.00' for one of 0.015)."""
+    doc = SW.active("drawing")
+
+    def text(dd):
+        dim = next(dim for _, one, dim in two_dimensions if one is dd)
+        size, tol = (p if p >= 0 else doc.settings[49] for p in dd.places)
+        tol = size if dd.places[1] < 0 else tol
+        per = 0.001 * td._LENGTH_UNITS[doc.settings[47]][0]
+        low, high = (v / per for v in dim.Tolerance.limits)
+        said = {0: "", 2: f" ±{high:.{tol}f}", 3: f" {high:+.{tol}f}\n{low:+.{tol}f}"}.get(dim.Tolerance.Type, "")
+        if dim.Tolerance.Type == 4:
+            return f"{dim.SystemValue / per + high:.{tol}f}\n{dim.SystemValue / per + low:.{tol}f}"
+        return f"Ø{dim.SystemValue / per:.{size}f}{said}"
+
+    for _, _, dim in two_dimensions:
+        dim.Tolerance.Type, dim.Tolerance.limits = 0, (0.0, 0.0)
+    monkeypatch.setattr(td, "_shown_text", text)
+    monkeypatch.setattr(td, "_outline", lambda v: [0, 0, 0, 0])
+    monkeypatch.setattr(SW, "rebuild", lambda doc: True)
+    return doc
+
+
+def test_a_fine_tolerance_gets_the_decimals_it_needs(sheet, two_dimensions):
+    """A tolerance is written out on the sheet, or the answer says what stands there instead."""
+    one = two_dimensions[0][1]
+
+    def ask(spec, **more):
+        one.places = (-2, -3)
+        out = td.view_dimensions("V", tolerance={"D1@S": spec}, **more)
+        row = out["dimensions"][0]
+        return out.get("tolerance_decimals", {}).get("D1@S"), one.places, row["text"], row["tolerance"].get("warning", "")
+
+    assert ask({"plus": 0.2}) == (None, (-2, -3), "Ø20.00 ±0.20", "")
+    assert ask({"plus": 0.015}) == (3, (-2, 3), "Ø20.00 ±0.015", "")
+    assert ask({"plus": 0.0125, "minus": 0}) == (4, (-2, 4), "Ø20.00 +0.0125\n-0.0000", "")
+    assert ask({"type": "limit", "plus": 0.015, "minus": 0.02}) == (3, (-2, 3), "20.015\n19.980", "")
+    assert ask({"type": "fit_with_tolerance", "hole": "H7"})[:2] == (3, (-2, 3))  # +0.021
+    assert ask({"type": "fit", "hole": "H7"})[:2] == (None, (-2, -3))  # the class alone
+    assert ask({"plus": 0.015}, decimals={"D1@S@p.Part": 2}) == (None, (2, 2), "Ø20.00 ±0.01", "On the sheet 0.015 reads 0.01 mm: set decimals to 3 to write it out.")
+    assert "20.015 reads 20.0" in ask({"type": "limit", "plus": 0.015, "minus": 0.02}, decimals={"D1@S": 2})[3]
+    one.most = 2  # SolidWorks does not take the decimals: the tolerance stays, with a warning
+    assert ask({"plus": 0.02, "minus": 0.004})[3] == "On the sheet 0.004 reads 0.00 mm: set decimals to 3 to write it out."
+
+
+def test_a_tolerance_in_inches_has_the_decimals_of_its_size(sheet, two_dimensions):
+    one = two_dimensions[0][1]
+    sheet.settings[47] = 3
+    out = td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.127}})
+    assert out["tolerance_decimals"] == {"D1@S": 3} and one.places == (3, 3) and out["dimensions"][0]["text"].endswith("±0.005")
+    one.places = (-2, -3)
+    out = td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.1}})  # 0.003937...
+    assert one.places == (-2, -3) and "0.003937 reads 0.00 in: no number of decimals writes it out" in out["dimensions"][0]["tolerance"]["warning"]
+    one.places = (4, 2)
+    td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.127}})
+    assert one.places == (4, 4)
+    sheet.settings[48] = 2  # fractions are left alone
+    one.places = (-2, -3)
+    out = td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.127}})
+    assert one.places == (-2, -3) and "warning" not in out["dimensions"][0]["tolerance"]
+
+
+@pytest.mark.parametrize("text, size, deviations, as_sizes, says", [
+    ("Ø 20,00 ±0,13", 20, (0.127, -0.127), False, "0.127 reads 0,13"), (".787 ±.004", 0.7874, (0.0035, -0.0035), False, "0.0035 reads .004"),
+    ("40 ±0", 40, (0.1, -0.1), False, "0.1 reads 0"), ("9.99\n9.96", 10, (-0.015, -0.04), True, "9.985 reads 9.99"),
+    ("20 H7 +0.021\n0", 20, (0.021, 0), False, None), ("20.00 ±.005", 20, (0.005, -0.005), False, None), ("4X Ø5.50 THRU", 5.5, (0.127, -0.127), False, None),
+    ("33.43\n33.23", 100 / 3, (0.1, -0.1), True, None)])  # the size is rounded there, not its tolerance
+def test_numbers_that_a_sheet_rounds(text, size, deviations, as_sizes, says):
+    said = td._rounded(text, size, deviations, as_sizes, "mm")
+    assert said is None if says is None else f"On the sheet {says} mm" in said
+
+
+def test_tolerances_from_the_tables_of_the_document_are_listed(sheet, two_dimensions):
+    """Block and general tolerances can be read, not set; what an earlier tolerance left behind is not theirs."""
+    (_, _, one), (_, _, two) = two_dimensions
+    one.Tolerance.Type, one.Tolerance.limits, one.Tolerance.general = 10, (-0.1, 0.1), (-0.000254, 0.000254)
+    two.Tolerance.Type, two.Tolerance.limits, two.Tolerance.general = 11, (-0.1, 0.1), (0.0, 0.0)
+    assert [r["tolerance"] for r in td.view_dimensions("V")["dimensions"]] == [{"type": "block", "plus": 0.254, "minus": 0.254}, {"type": "general"}]
+    with pytest.raises(SwError, match="must be one of none, basic"):
+        td.view_dimensions("V", tolerance={"D1@S": {"type": "block"}})
+
+
+class Size(td.callout.Size):
+    """A size in a hole callout that holds what it is given."""
+
+    def __init__(self, name, value, angle=False):
+        self.name, self.value, self.angle, self.held, self.decimals = name, value, angle, (0, 0.0, 0.0, "", ""), (2, 2)
+
+    def tolerance(self): return self.held
+    def places(self): return self.decimals
+    def set_places(self, size, tolerance): self.decimals = size, tolerance
+
+    def set_tolerance(self, kind, limits, fits):
+        self.held = kind, *(limits or self.held[1:3]), *(fits or self.held[3:])
+
+
+def test_the_tolerances_of_a_hole_callout(sheet, two_dimensions, monkeypatch):
+    """They are on its sizes: one on the whole of it does not come onto the sheet, so it is neither listed nor set there."""
+    _, dd, dim = two_dimensions[0]
+    dd.callout, dd.ShowDimensionValue, dim.Tolerance.Type, dim.Tolerance.limits = True, False, 2, (-0.0001, 0.0001)
+    bore, depth = sizes = [Size("counterbore diameter", 0.01), Size("counterbore depth", 0.0054)]
+    monkeypatch.setattr(td.callout, "sizes", lambda dd: sizes)
+    texts = ["Ø10.00 ↧ 5.40"]
+    monkeypatch.setattr(td, "_shown_text", lambda ann: texts[-1])
+    row = td.view_dimensions("V")["dimensions"][0]
+    assert "tolerance" not in row and not any("tolerance" in s for s in row["sizes"])
+    texts.append("Ø10.00 ↧ 5.40 ±0.01")
+    out = td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.0125, "of": "depth"}})
+    assert out["tolerance_decimals"] == {"D1@S": 4} and depth.decimals == (2, 4) and bore.held[0] == 0 and dim.Tolerance.limits == (-0.0001, 0.0001)
+    said = out["dimensions"][0]["sizes"][1]["tolerance"]
+    assert (said["type"], said["plus"], said["minus"]) == ("symmetric", 0.0125, 0.0125) and "0.0125 reads 0.01 mm" in said["warning"]  # read on the sheet, not taken from the setting
+    td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.0125, "of": "depth"}}, decimals={"D1@S": 3})
+    assert depth.decimals == (2, 3)
+    monkeypatch.setattr(Size, "places", lambda self: SW.refuse())  # the tolerance is set all the same
+    monkeypatch.setattr(SW, "refuse", lambda: (_ for _ in ()).throw(SwError("not in the way this server knows")), raising=False)
+    assert "tolerance_decimals" not in td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.0375}}) and bore.held[1:3] == pytest.approx((-0.0000375, 0.0000375))
+    for unreadable in (lambda dd: [], lambda dd: SW.refuse()):
+        monkeypatch.setattr(td.callout, "sizes", unreadable)
+        first, other = td.view_dimensions("V")["dimensions"]  # the rest of the view is listed all the same
+        assert "cannot be read here" in first["warning"] and "tolerance" not in first and "warning" not in other
+        with pytest.raises(SwError, match="does not come onto the sheet|in the way this server knows"):
+            td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.05}})
+    assert dim.Tolerance.limits == (-0.0001, 0.0001)
+    monkeypatch.setattr(td.callout, "sizes", lambda dd: [])
+    dd.ShowDimensionValue = True  # the callout of a plain hole shows the dimension itself
+    texts.append("Ø20.00 ±0.05")
+    assert td.view_dimensions("V", tolerance={"D1@S": {"plus": 0.05}})["dimensions"][0]["tolerance"] == {"type": "symmetric", "plus": 0.05, "minus": 0.05}
 
 
 class AnnotationView:

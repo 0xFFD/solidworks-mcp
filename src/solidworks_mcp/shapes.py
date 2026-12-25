@@ -1160,14 +1160,19 @@ def lines_cross(p: tuple, q: tuple, r: tuple, s: tuple) -> bool:
 
 
 def place_labels(items: list[tuple[str, tuple[float, float], float, float]], outline: tuple[float, float, float, float],
-                 area: tuple[float, float, float, float], taken: list[tuple], gap: float = 0.003, off: float = 0.01) -> dict[str, tuple[float, float]]:
+                 area: tuple[float, float, float, float], taken: list[tuple], gap: float = 0.003, off: float = 0.01,
+                 lines: list[tuple[tuple, tuple]] | None = None) -> dict[str, tuple[float, float]]:
     """Lower left corners for texts with leaders, in columns beside a drawing view in the order of their features, so that
     the leaders do not cross.
 
     `items` are (name, (x, y) of the feature the leader points at, width, height); `area` is where texts may stand and `taken`
     what is there already. Each text goes `off` from the outline on the side nearest its feature that has room, the ones on the
     left ending in line. A full side hands the text whose feature is nearest the other side over to that one; what finds no
-    place on either is left out of the result."""
+    place on either is left out of the result.
+
+    With `lines` (dimension lines, leaders and texts that stay) this is one way of several: the texts can also stand all on one
+    side, or one by one in the gaps between `taken`. Of these it is the one that leaves out the fewest texts and whose leaders
+    cross the fewest lines."""
     x0, y0, x1, y1 = outline
     middle = (y0 + y1) / 2
 
@@ -1207,23 +1212,60 @@ def place_labels(items: list[tuple[str, tuple[float, float], float, float]], out
             texts[i], texts[j] = texts[j], texts[i]
         return {t[0]: (x if side == "right" else x - t[2], y) for y, t in zip(ys, texts)}
 
-    sides: dict[str, list[tuple]] = {"right": [], "left": []}
-    other = {"right": "left", "left": "right"}
-    for item in items:
-        fits = [side for side in sides if (r := reach(side, item[2]))[1] - r[0] >= item[3]]
-        if fits:
-            sides[min(fits, key=lambda s: far(s, item))].append(item)
-    placed = {}
-    handed: set[str] = set()
-    for side in ("right", "left", "right"):
-        while (got := column(side, sides[side])) is None:
-            most = max(sides[side], key=lambda t: far(side, t))
-            sides[side].remove(most)
-            if most[0] not in handed:
-                handed.add(most[0])
-                sides[other[side]].append(most)
-        placed[side] = got
-    return placed["left"] | placed["right"]
+    def columns(first: str | None) -> dict[str, tuple[float, float]]:
+        """In a column on both sides, or all on the side given while it has room."""
+        sides: dict[str, list[tuple]] = {"right": [], "left": []}
+        other = {"right": "left", "left": "right"}
+        for item in items:
+            fits = [side for side in sides if (r := reach(side, item[2]))[1] - r[0] >= item[3]]
+            if fits:
+                sides[first if first in fits else min(fits, key=lambda s: far(s, item))].append(item)
+        placed = {}
+        handed: set[str] = set()
+        for side in ("right", "left", "right"):
+            while (got := column(side, sides[side])) is None:
+                most = max(sides[side], key=lambda t: far(side, t))
+                sides[side].remove(most)
+                if most[0] not in handed:
+                    handed.add(most[0])
+                    sides[other[side]].append(most)
+            placed[side] = got
+        return placed["left"] | placed["right"]
+
+    def end(x: float, y: float, w: float, h: float) -> tuple[float, float]:
+        """Where the leader meets a text: at its side towards the view."""
+        return (x if x > x1 else x + w), y + h / 2
+
+    def one_by_one() -> dict[str, tuple[float, float]]:
+        out: dict[str, tuple[float, float]] = {}
+        boxes, drawn = list(taken), list(lines or [])
+        for name, feature, w, h in sorted(items, key=lambda t: t[1][1]):
+            ways = []
+            for x in (x1 + off, x0 - off - w):
+                if x < area[0] - 1e-9 or x + w > area[2] + 1e-9:
+                    continue
+                beside = sorted((t for t in boxes if t[0] < x + w + gap and x < t[2] + gap), key=lambda t: t[1])
+                low = area[1]
+                for top, above in [(t[1] - gap, t[3] + gap) for t in beside] + [(area[3], area[3])]:
+                    if top - low >= h - 1e-12:
+                        y = min(max(feature[1] - h / 2, low), top - h)
+                        to = end(x, y, w, h)
+                        ways.append((sum(lines_cross(feature, to, *s) for s in drawn), math.dist(feature, to), x, y))
+                    low = max(low, above)
+            if ways:
+                _, _, x, y = min(ways)
+                out[name] = x, y
+                boxes.append((x, y, x + w, y + h))
+                drawn.append((feature, end(x, y, w, h)))
+        return out
+
+    def cost(spots: dict[str, tuple[float, float]]) -> tuple[int, int]:
+        """How many texts found no place, and how many lines the leaders of the others cross."""
+        leaders = [(feature, end(*spots[name], w, h)) for name, feature, w, h in items if name in spots]
+        return len(items) - len(spots), sum(lines_cross(*a, *b) for i, a in enumerate(leaders) for b in [*(lines or []), *leaders[:i]])
+
+    nearest = columns(None)
+    return nearest if lines is None else min((nearest, one_by_one(), columns("right"), columns("left")), key=cost)
 
 
 def tolerance_stack(contributors: list[tuple[float, float, float, float]]) -> dict:
