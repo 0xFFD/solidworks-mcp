@@ -1123,6 +1123,109 @@ def arrange_dimensions(dims: list[tuple], outline: tuple[float, float, float, fl
     return out
 
 
+def spread(wanted: list[float], sizes: list[float], low: float, high: float, gap: float) -> list[float] | None:
+    """Lower edges for a column of texts in the given order from the bottom up, `sizes` high and `gap` apart between `low` and
+    `high`, with their centres as near those wanted as that allows; None when they do not fit."""
+    if sum(sizes) + gap * (len(sizes) - 1) > high - low + 1e-12:
+        return None
+    groups: list[list[float]] = []  # texts that touch and move together: how many, their lower edge, their height
+    for centre, size in zip(wanted, sizes):
+        groups.append([1, centre - size / 2, size])
+        while len(groups) > 1 and groups[-2][1] + groups[-2][2] + gap > groups[-1][1]:
+            n, y, height = groups.pop()
+            below = groups[-1]
+            below[1] = (below[1] * below[0] + (y - below[2] - gap) * n) / (below[0] + n)
+            below[0] += n
+            below[2] += gap + height
+    out: list[float] = []
+    for n, y, height in groups:
+        y = min(max(y, low), high - height)
+        for size in sizes[len(out):len(out) + int(n)]:
+            y = max(y, out[-1] + sizes[len(out) - 1] + gap) if out else y  # a group moved up from the lower end pushes the next
+            out.append(y)
+            y += size + gap
+    top = high
+    for i in range(len(out) - 1, -1, -1):  # and one moved down from the upper end the ones below it
+        out[i] = min(out[i], top - sizes[i])
+        top = out[i] - gap
+    return out
+
+
+def lines_cross(p: tuple, q: tuple, r: tuple, s: tuple) -> bool:
+    """Whether the line p-q crosses r-s; meeting at an end is no crossing."""
+    def side(a: tuple, b: tuple, c: tuple) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    return side(p, q, r) * side(p, q, s) < 0 and side(r, s, p) * side(r, s, q) < 0
+
+
+def place_labels(items: list[tuple[str, tuple[float, float], float, float]], outline: tuple[float, float, float, float],
+                 area: tuple[float, float, float, float], taken: list[tuple], gap: float = 0.003, off: float = 0.01) -> dict[str, tuple[float, float]]:
+    """Lower left corners for texts with leaders, in columns beside a drawing view in the order of their features, so that
+    the leaders do not cross.
+
+    `items` are (name, (x, y) of the feature the leader points at, width, height); `area` is where texts may stand and `taken`
+    what is there already. Each text goes `off` from the outline on the side nearest its feature that has room, the ones on the
+    left ending in line. A full side hands the text whose feature is nearest the other side over to that one; what finds no
+    place on either is left out of the result."""
+    x0, y0, x1, y1 = outline
+    middle = (y0 + y1) / 2
+
+    def reach(side: str, width: float) -> tuple[float, float]:
+        """From where to where a column of that width can stand on a side; nothing when low is above high."""
+        a, b = (x1 + off, x1 + off + width) if side == "right" else (x0 - off - width, x0 - off)
+        low, high = area[1], area[3]
+        if a < area[0] - 1e-9 or b > area[2] + 1e-9:
+            return high, low
+        for t in taken:
+            if t[0] < b + gap and a < t[2] + gap:
+                if t[1] < middle:
+                    low = max(low, t[3] + gap)
+                if t[3] > middle:
+                    high = min(high, t[1] - gap)
+        return low, high
+
+    def far(side: str, item: tuple) -> float:
+        return x1 - item[1][0] if side == "right" else item[1][0] - x0
+
+    def column(side: str, texts: list[tuple]) -> dict[str, tuple[float, float]] | None:
+        if not texts:
+            return {}
+        width = max(t[2] for t in texts)
+        low, high = reach(side, width)
+        x = x1 + off if side == "right" else x0 - off
+        texts = sorted(texts, key=lambda t: t[1][1])
+        for _ in range(200):
+            ys = spread([t[1][1] for t in texts], [t[3] for t in texts], low, high, gap)
+            if ys is None:
+                return None
+            ends = [(x, y + t[3] / 2) for y, t in zip(ys, texts)]
+            pair = next(((i, j) for i in range(len(texts)) for j in range(i) if lines_cross(texts[i][1], ends[i], texts[j][1], ends[j])), None)
+            if pair is None:
+                break
+            i, j = pair
+            texts[i], texts[j] = texts[j], texts[i]
+        return {t[0]: (x if side == "right" else x - t[2], y) for y, t in zip(ys, texts)}
+
+    sides: dict[str, list[tuple]] = {"right": [], "left": []}
+    other = {"right": "left", "left": "right"}
+    for item in items:
+        fits = [side for side in sides if (r := reach(side, item[2]))[1] - r[0] >= item[3]]
+        if fits:
+            sides[min(fits, key=lambda s: far(s, item))].append(item)
+    placed = {}
+    handed: set[str] = set()
+    for side in ("right", "left", "right"):
+        while (got := column(side, sides[side])) is None:
+            most = max(sides[side], key=lambda t: far(side, t))
+            sides[side].remove(most)
+            if most[0] not in handed:
+                handed.add(most[0])
+                sides[other[side]].append(most)
+        placed[side] = got
+    return placed["left"] | placed["right"]
+
+
 def tolerance_stack(contributors: list[tuple[float, float, float, float]]) -> dict:
     """Linearised tolerance stack of (nominal, plus, minus, sensitivity) contributors (minus as a positive
     magnitude). The sensitivity is +1 or -1 for a one-dimensional chain, and the partial derivative of the result

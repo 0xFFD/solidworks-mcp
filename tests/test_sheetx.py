@@ -244,7 +244,7 @@ class _Sketch:
         pieces = []
         for a, b, *c in segments:
             at = m(c[0]) if c else None
-            seg = Obj(GetType=lambda c=c: int(bool(c)), GetCenterPoint2=lambda at=at: Obj(X=at[0], Y=at[1], Z=0.0))
+            seg = Obj(GetType=lambda c=c: int(bool(c)), GetCenterPoint2=lambda at=at: Obj(X=at[0], Y=at[1], Z=0.0), GetRotationDir=lambda: 1)
             pieces.append((seg, [] if a is None else [(None, m(a)), (None, m(b))]))
         monkeypatch.setattr(sm, "_curve_pieces", lambda doc, name, whole=False: pieces)
 
@@ -252,7 +252,11 @@ class _Sketch:
 def test_profiles_that_sheet_can_be_bent_along(monkeypatch):
     # an L with a rounded corner of 10, its pieces in any order
     _Sketch(monkeypatch, ((40, 10), (40, 50)), ((0, 0), (30, 0)), ((30, 0), (40, 10), (30, 10)))
-    assert sm._loft_profile(None, "Sketch1") == ([0, 0, 0], [0, 0, 1])
+    at, n, line = sm._loft_profile(None, "Sketch1")
+    assert (at, n) == ([0, 0, 0], [0, 0, 1]) and sorted([line.points[0], line.points[-1]]) == [[0, 0, 0], [0.04, 0.05, 0]] and len(line.points) == 3 + 91 + 3
+    # its outside is under the first line and right of the last; half way round the corner it looks down to the right
+    assert [line.outer[i][1] for i in (-1, 48, 1)] == [pytest.approx(x, abs=1e-9) for x in ([0, -1, 0], [0.5**0.5, -(0.5**0.5), 0], [1, 0, 0])]
+    assert line.points[48] == pytest.approx([0.03 + 0.01 * 0.5**0.5, 0.01 - 0.01 * 0.5**0.5, 0])
     for pieces, kind, says in (
         ([((0, 0), (30, 0)), ((30, 0), (30, 40))], "ProfileFeature", r"sharp corner at \[30.0, 0.0, 0.0\]"),
         ([((0, 0), (30, 0)), ((30, 0), (40, 10), (40, 0))], "ProfileFeature", "sharp corner"),  # an arc that starts across the line
@@ -443,7 +447,8 @@ def test_slanted_end_of_a_brace():
 
 
 def test_template_of_a_cope():
-    strip = tw._cope_template(0.015, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], MAIN)
+    strip, start = tw._cope_template(0.015, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], MAIN)
+    assert start == pytest.approx([0.015, 0.020, 0.0])
     assert strip[-1][0] == pytest.approx(94.248, abs=1e-3) and len(strip) == 73
     back = [y for _, y in strip]
     assert max(back) == back[0] == back[36] == pytest.approx(6.7712, abs=1e-3) and min(back) == back[18] == 0  # 20 less sqrt(20^2 - 15^2)
@@ -451,9 +456,9 @@ def test_template_of_a_cope():
     lean = [math.cos(math.radians(60)), -math.sin(math.radians(60)), 0.0]
     z = [(math.sqrt(400 - (15 * math.sin(a)) ** 2) + 7.5 * math.cos(a)) / math.sin(math.radians(60)) for a in (2 * math.pi * k / 72 for k in range(73))]
     for n in (lean, [-lean[0], lean[1], 0.0]):
-        assert [y for _, y in tw._cope_template(0.015, n, [0.0, 0.0, 0.0], MAIN)] == pytest.approx([x - min(z) for x in z], abs=1e-3)
+        assert [y for _, y in tw._cope_template(0.015, n, [0.0, 0.0, 0.0], MAIN)[0]] == pytest.approx([x - min(z) for x in z], abs=1e-3)
     # a wall at 45 degrees: a sine of 15 mm either way, the sharp side cut back by all of it
-    flat = tw._cope_template(0.015, sm._unit([-1.0, -1.0, 0.0]), [0.0, 0.0, 0.0], tw._Wall([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0))
+    flat = tw._cope_template(0.015, sm._unit([-1.0, -1.0, 0.0]), [0.0, 0.0, 0.0], tw._Wall([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.0))[0]
     assert [flat[k][1] for k in (0, 18, 36)] == pytest.approx([30, 15, 0], abs=1e-3)
     with pytest.raises(SwError, match="wider than the member"):
         tw._cope_template(0.025, [0.0, -1.0, 0.0], [0.0, 0.0, 0.0], MAIN)

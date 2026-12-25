@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
-from . import fits, pmi, shapes, vtable
+from . import callout, fits, pmi, shapes, vtable
 from . import geometry as g
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
@@ -812,11 +812,23 @@ def _which_view(names: list[str], view: str | int) -> int:
 
 @tool(WRITES)
 def add_note(
-    text: Annotated[str, Field(description="Note text. Use for general notes, e.g. 'UNLESS OTHERWISE SPECIFIED: BREAK SHARP EDGES 0.2-0.5'.")],
-    position: Annotated[list[float] | None, Field(description="Drawing: [x, y] in mm from the sheet's lower-left corner. Part: [x, y, z] model mm.")] = None,
+    text: Annotated[str, Field(description="Note text. Use for general notes, e.g. 'UNLESS OTHERWISE SPECIFIED: BREAK SHARP EDGES 0.2-0.5'. Leave out for a flag.")] = "",
+    position: Annotated[list[float] | None, Field(description="Drawing: [x, y] in mm from the sheet's lower-left corner; a note with a leader finds a free place by itself. Part: [x, y, z] model mm.")] = None,
+    view: Annotated[str | None, Field(description="With attach: the drawing view that shows it (e.g. 'Drawing View1').")] = None,
+    attach: Annotated[str | None, Field(description="Drawing: edge or face seen in view that a leader from the note points at ('edge@x,y,z', 'face@x,y,z' in model mm).")] = None,
+    flag: Annotated[int | None, Field(ge=1, description="Drawing: a flag note, this number in a triangle, which says that the general note of that number applies here.")] = None,
 ) -> dict:
-    """Free text note on the active drawing sheet or model."""
+    """Note on the active drawing sheet or model: free text (general notes), or on a drawing one with a leader to an edge or
+    face, e.g. text='MASK DURING ANODIZE', view='Drawing View1', attach='edge@0,25,10', or a flag that points at it."""
+    if bool(text.strip()) == (flag is not None):
+        raise SwError("Give text, or flag with the number of a general note; a flag shows its number alone.")
+    if bool(view) != bool(attach):
+        raise SwError("view and attach go together: the drawing view, and the edge or face seen in it that the leader points at.")
     doc = SW.active()
+    if attach or flag is not None:
+        if doc_kind(doc) != "drawing":
+            raise SwError("Leaders and flags are for notes on a drawing; make its document the active one.")
+        return _pointing_note(doc, SW.drawing(doc), text, position, view, attach, flag)
     if doc_kind(doc) == "drawing":
         _to_the_sheet(SW.drawing(doc))  # with a view active the note would belong to it, and move and go with it
     doc.ClearSelection2(True)
@@ -829,6 +841,203 @@ def add_note(
         p = [mm(c) for c in position] + [0.0] * (3 - len(position))
         ann.SetPosition2(p[0], p[1], p[2])
     return {"note": text[:80]}
+
+
+@contextlib.contextmanager
+def _pointed_at(doc: Any, drw: Any, view: Any, ref: str) -> Iterator[Any]:
+    """An edge or face selected in a view, which is active meanwhile: an annotation inserted then gets its leader to it and
+    belongs to the view, so that it moves and is deleted with it."""
+    with _as_shown(view) as model:
+        ent = g.resolve(model, ref)
+        if ent.kind not in ("edge", "face"):
+            raise SwError(f"{ref} is not an edge or a face.")
+        if not drw.ActivateView(view.Name):
+            raise SwError(f"Could not activate {view.Name}.")
+        try:
+            doc.ClearSelection2(True)
+            if not view.SelectEntity(ent.obj, False):
+                raise SwError(f"{ref} is not visible in {view.Name}.")
+            yield ent
+        finally:
+            doc.ClearSelection2(True)
+            _to_the_sheet(drw)
+
+
+def _stand_beside(drw: Any, view: Any, ann: Any, box: Any) -> str | None:
+    """Stand a new text with a leader beside its view at the height of what it points at, or else in the nearest free
+    place; box() measures it. Returns a warning when there is no room."""
+    others = [b for a in SW.cast_all(view.GetAnnotations() or [], "IAnnotation")
+              if a.Visible != SW.C.swAnnotationHidden and SW.app.IsSame(a, ann) != 1 and (b := _annotation_box(a, whole=a.GetType() == SW.C.swDisplayDimension))]
+    area, taken, b = _drawing_area(drw), _taken_boxes(drw), box()
+    size = b[2] - b[0], b[3] - b[1]
+    point = _pointed_place(ann) or (b[0], b[1])
+    spot = shapes.place_labels([("", point, *size)], _outline(view), area, taken + others).get("")
+    if spot is None:
+        free = _free_box(area, *size, taken + others, (b[0], b[3]))
+        if free is None:
+            return "There is no free place on the sheet for it; give position=[x, y]."
+        spot = free[0], free[1] - size[1]
+    for _ in range(2):
+        b = box()
+        x, y = list(ann.GetPosition())[:2]
+        ann.SetPosition2(x + spot[0] - b[0], y + spot[1] - b[1], 0)
+    return None
+
+
+def _pointing_note(doc: Any, drw: Any, text: str, position: list[float] | None, view: str | None, attach: str | None, flag: int | None) -> dict:
+    """A note with a leader to an edge or a face of a view, or a flag (with or without one)."""
+    C = SW.C
+    if position is not None and len(position) != 2:
+        raise SwError("position is [x, y] in sheet mm.")
+    if attach is None and position is None:
+        raise SwError("Give the flag a position, or view and attach for what it points at.")
+    numbers = {m.group(1) for t in _general_notes(drw) for m in re.finditer(r"(?m)^\s*(\d+)\s*[.):]?\s", t)} if flag is not None else set()
+    v = _view(drw, view) if view else None
+    if v is None:
+        _to_the_sheet(drw)
+        doc.ClearSelection2(True)
+        note = doc.InsertNote(str(flag))
+    else:
+        with _pointed_at(doc, drw, v, attach) as ent:
+            note = doc.InsertNote(text or str(flag))
+    if note is None:
+        raise SwError("SolidWorks could not insert the note.")
+    note = SW.cast(note, "INote")
+    ann = SW.cast(note.GetAnnotation(), "IAnnotation")
+
+    def extent() -> tuple[float, float, float, float]:
+        e = list(note.GetExtent())
+        return min(e[0], e[3]), min(e[1], e[4]), max(e[0], e[3]), max(e[1], e[4])
+
+    out: dict[str, Any] = {"note": text[:80]} if flag is None else {"flag": flag}
+    try:
+        if flag is not None:
+            note.SetBalloon(C.swBS_FlagTriangle, C.swBF_Tightest)
+            if note.GetBalloonStyle() != C.swBS_FlagTriangle:
+                raise SwError("SolidWorks did not put the triangle round the number.")
+        if v is not None:
+            if not ann.GetLeaderCount():
+                ann.SetLeader3(C.swBENT, C.swLS_SMART, True, False, False, False)
+            if not ann.GetLeaderCount() or _attached(ann) is None:
+                raise SwError(f"SolidWorks did not give the note a leader to {attach}.")
+            if ent.kind == "face":  # a leader that ends within an outline ends in a dot (ISO 128, ASME Y14.2)
+                ann.SetArrowHeadStyleAtIndex(0, C.swDOT_ARROWHEAD)
+            out.update(attached_to=attach, view=v.Name, leader=True)
+        if position:
+            ann.SetPosition2(mm(position[0]), mm(position[1]), 0)
+        elif warning := _stand_beside(drw, v, ann, extent):
+            out["warning"] = warning
+    except Exception:
+        _delete(doc, ann)
+        raise
+    if flag is not None and str(flag) not in numbers:
+        out["warning"] = (out.get("warning", "") + f" The sheet has no general note {flag} for this flag to refer to; add one that starts with '{flag}.' (add_note).").strip()
+    out["box_mm"] = [round(to_mm(c), 1) for c in extent()]
+    return out
+
+
+# weld: SolidWorks' symbol in its ISO library, and in its ANSI (AWS A2.4) one
+_WELDS = {"fillet": ("FILL", "FILL"), "square": ("BUSQ", "GSQ"), "v": ("BUSV", "GV"), "bevel": ("BUSB", "GBVL"), "v_root": ("BUSVBR", None),
+          "bevel_root": ("BUSBR", None), "u": ("BUSU", "GU"), "j": ("BUSJ", "GJ"), "flare_v": (None, "GFLV"), "flare_bevel": (None, "GFLB"),
+          "back": ("BACK", "NBACK"), "plug": ("PLUG", "PLUG"), "spot": ("SPOT", "SPOT"), "seam": ("SEAM", "SEAM")}
+_CONTOURS = {"none": "swWeldContourNone", "flat": "swWeldContourFlat", "convex": "swWeldContourConvex", "concave": "swWeldContourConcave"}
+
+
+def _weld_side(iso: bool, weld: str, size: str, length: str, where: str = "") -> tuple[str, str, str]:
+    """Checked texts of one side of a weld symbol: before the symbol, the symbol, after it."""
+    if weld not in _WELDS:
+        raise SwError(f"{where}weld must be one of {', '.join(_WELDS)}, not '{weld}'.")
+    symbol = _WELDS[weld][0 if iso else 1]
+    if symbol is None:
+        raise SwError(f"{where}there is no {weld} weld in the {'ISO' if iso else 'ASME (AWS)'} symbols; use one of "
+                      f"{', '.join(k for k, v in _WELDS.items() if v[0 if iso else 1])}.")
+    size, length = size.strip(), length.strip()
+    if weld == "fillet" and not size:
+        raise SwError(f"{where}a fillet weld needs its size, e.g. " + ("'z5' (leg 5 mm) or 'a4' (throat 4 mm)." if iso else "'6' or '1/4' (leg)."))
+    if iso and weld == "fillet" and not re.match(r"^s?\d*\.?\d*[az]\s*\d", size, re.I):
+        raise SwError(f"{where}an ISO fillet weld says which size it is: 'z{size}' for the leg or 'a{size}' for the throat (ISO 2553); the two differ by a factor of 1.4.")
+    return size, symbol, length
+
+
+@tool(WRITES)
+def add_weld_symbol(
+    view: Annotated[str, Field(description="Drawing view that shows the joint (e.g. 'Drawing View1').")],
+    edge: Annotated[str, Field(description="Edge (or face) at the joint, seen in view, that the arrow points at ('edge@x,y,z' in model mm).")],
+    weld: Annotated[Literal["fillet", "square", "v", "bevel", "v_root", "bevel_root", "u", "j", "flare_v", "flare_bevel", "back", "plug", "spot", "seam"], Field(description="Kind of weld; v_root and bevel_root (with a broad root face) are ISO only, the flare grooves ASME only.")] = "fillet",
+    size: Annotated[str, Field(description="Text before the symbol. ISO fillets: 'z5' for a 5 mm leg or 'a4' for a 4 mm throat; ASME fillets: the leg, '6' or '1/4'; others: depth, e.g. '8'.")] = "",
+    length: Annotated[str, Field(description="Text after the symbol for welds that do not run all along the joint. ISO: '3x50(100)', three welds of 50 mm with 100 mm between them; ASME: '50-100', length and pitch.")] = "",
+    side: Annotated[Literal["arrow", "other", "both"], Field(description="Side of the joint the weld is on: the one the arrow points at, the other one, or both.")] = "arrow",
+    other: Annotated[dict[str, str] | None, Field(description="side='both' when the other side differs, e.g. {'weld': 'back'} or {'weld': 'fillet', 'size': 'z3'}.")] = None,
+    contour: Annotated[Literal["none", "flat", "convex", "concave"], Field(description="Finished surface of the weld.")] = "none",
+    all_around: Annotated[bool, Field(description="Weld all round the joint (circle at the bend of the arrow).")] = False,
+    field: Annotated[bool, Field(description="Weld made on site (flag).")] = False,
+    process: Annotated[str | None, Field(description="Text at the tail, e.g. '141' (TIG, ISO 4063) or 'GTAW'.")] = None,
+    position: Annotated[list[float] | None, Field(description="Symbol position [x, y] in sheet mm; default is free space beside the view.")] = None,
+) -> dict:
+    """Weld symbol with its arrow on an edge in a drawing view, in the symbols of the drawing's standard: ISO 2553, or ASME
+    (AWS A2.4). Example: view='Drawing View1', edge='edge@0,40,0', size='z5', all_around=True, process='141'."""
+    doc = SW.active("drawing")
+    drw = SW.drawing(doc)
+    C = SW.C
+    standard = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(C.swDetailingDimensionStandard, 0)
+    if standard not in (C.swDetailingStandardISO, C.swDetailingStandardANSI):  # the others have symbols and sides of their own
+        raise SwError(f"Weld symbols are known here for ISO and ASME, and this drawing follows {const_name('swDetailingStandard', standard)}; document_settings(drafting_standard='iso' or 'asme') changes it.")
+    iso = standard == C.swDetailingStandardISO
+    if position is not None and len(position) != 2:
+        raise SwError("position is [x, y] in sheet mm.")
+    if other and side != "both":
+        raise SwError("other describes the weld on the other side; give side='both' with it.")
+    if unknown := sorted(set(other or {}) - {"weld", "size", "length"}):
+        raise SwError(f"other takes weld, size and length, not {', '.join(unknown)}.")
+    near = _weld_side(iso, weld, size, length)
+    far = _weld_side(iso, *(str(x) for x in (other.get("weld", weld), other.get("size", ""), other.get("length", ""))), where="other: ") if other else near
+    v = _view(drw, view)
+    with _pointed_at(doc, drw, v, edge):
+        made = doc.InsertWeldSymbol3()
+    if made is None:
+        raise SwError(f"SolidWorks could not put a weld symbol on {edge} in {view}.")
+    ws = SW.cast(made, "IWeldSymbol")
+    ann = SW.cast(ws.GetAnnotation(), "IAnnotation")
+    # the arrow side stands above the line in ISO, where a dashed line below it carries the other side, and below it in ASME
+    texts = {iso: near if side != "other" else None, not iso: far if side != "arrow" else None}
+    try:
+        for above, given in texts.items():
+            if given and not ws.SetText(above, *given, "", getattr(C, _CONTOURS[contour])):
+                raise SwError(f"SolidWorks did not take the weld {' '.join(t for t in given if t)}.")
+        if iso:
+            ws.SetSymmetric(C.swWeldSymmetric if side == "both" and near == far else C.swWeldDashedLineOnBottom)
+        ws.SetPeripheral(all_around)
+        ws.SetFieldWeld(C.swFieldWeldUp if field else C.swFieldWeldNone)
+        if process:
+            ws.SetProcess(True, process, False)
+        shown = {above: tuple((ws.GetText(getattr(C, n + ("Above" if above else "Below"))) or "") for n in ("swWeldLeftText", "swWeldSymbolText", "swWeldRightText"))
+                 for above in (True, False)}
+        wrong = [f"{shown[above]} for {given}" for above, given in texts.items() if shown[above] != (given or ("", "", ""))]
+        if bool(ws.GetPeripheral()) is not all_around or ws.GetFieldWeld() != (C.swFieldWeldUp if field else C.swFieldWeldNone) or process and ws.GetText(C.swWeldProcessText) != process:
+            wrong.append("the circle, the flag or the process")
+        if wrong:
+            raise SwError(f"The weld symbol did not come out as given: {'; '.join(wrong)}.")
+        if not ann.GetLeaderCount() or _attached(ann) is None:
+            raise SwError(f"SolidWorks did not lead the arrow to {edge}.")
+        warning = None
+        if position:
+            ann.SetPosition2(mm(position[0]), mm(position[1]), 0)
+        else:
+            warning = _stand_beside(drw, v, ann, lambda: _annotation_box(ann))
+    except Exception:
+        _delete(doc, ann)
+        raise
+    out: dict[str, Any] = {"weld_symbol": ann.GetName(), "view": v.Name, "standard": "ISO" if iso else "ASME",
+                           **{k: " ".join(t for t in (given[0], weld_name, given[2]) if t) for k, given, weld_name in
+                              (("arrow_side", texts[iso], weld), ("other_side", texts[not iso], (other or {}).get("weld", weld))) if given},
+                           "position_mm": [round(to_mm(c), 1) for c in list(ann.GetPosition())[:2]]}
+    return {**out, "warning": warning} if warning else out
+
+
+def _general_notes(drw: Any) -> list[str]:
+    """Texts of the notes of the sheet itself, without those of its format."""
+    notes = SW.cast_all(SW.cast(drw.GetFirstView(), "IView").GetNotes() or [], "INote")
+    return [n.GetText() or "" for n in notes if SW.cast(n.GetAnnotation(), "IAnnotation").OwnerType != SW.C.swAnnotationOwner_DrawingTemplate]
 
 
 # ------------------------------------------------------------------------------------------ drawings
@@ -1948,23 +2157,28 @@ def edit_view(
     aligned: Annotated[bool | None, Field(description="false: free the view from its parent so that it can go anywhere; true: put it back in line.")] = None,
     center_marks: Annotated[list[Literal["holes", "slots", "fillets"]] | None, Field(description="Add centre marks to what is seen end-on: ['holes', 'slots']. What has one already gets no second one.")] = None,
     centerlines: Annotated[list[str] | None, Field(description="Add centrelines to holes and cylinders seen from the side: ['all'] for the visible ones, or their faces ('face@x,y,z' in model mm), also hidden ones; the other holes of the same feature get theirs too.")] = None,
+    alternate_position: Annotated[str | None, Field(description="Assembly: draw a second position over the view in phantom lines (a gear retracted, a door open), as another configuration of the model has it: the name of that configuration.")] = None,
+    crop: Annotated[list[float] | list[list[float]] | bool | None, Field(description="Show only a part of the view, in sheet mm where the view stands now: a circle [x, y, radius] or a closed outline [[x, y], [x, y], [x, y], ...]. false shows the whole view again.")] = None,
     delete: Annotated[bool, Field(description="Delete the view, with the sections and details made from it.")] = False,
 ) -> dict:
     """Change a view that is on the drawing: move, rescale, other configuration, display style, tangent edges, exploded,
-    alignment, centre marks and centrelines, or delete it. Returns the view as it is now, what it overlaps, and which
+    alignment, centre marks and centrelines, alternate position, crop, or delete it. Returns the view as it is now, what it overlaps, and which
     other views changed with it."""
     doc = SW.active("drawing")
     drw = SW.drawing(doc)
     v = _view(drw, view)
     changes = {"position": position, "scale": scale, "configuration": configuration, "display": display, "tangent_edges": tangent_edges, "exploded": exploded, "aligned": aligned,
-               "center_marks": center_marks or None, "centerlines": centerlines or None}
+               "center_marks": center_marks or None, "centerlines": centerlines or None, "alternate_position": alternate_position, "crop": crop}
     given = [k for k, x in changes.items() if x is not None]
     if delete:
         if given:
             raise SwError(f"delete=true removes the view; leave out {', '.join(given)}.")
         return _delete_view(doc, drw, v)
     if not given:
-        raise SwError("Nothing to change: give position, scale, configuration, display, tangent_edges, exploded, aligned, center_marks, centerlines or delete.")
+        raise SwError("Nothing to change: give position, scale, configuration, display, tangent_edges, exploded, aligned, center_marks, centerlines, alternate_position, crop or delete.")
+    outline = _crop_outline(crop) if crop is not None else None
+    if crop is not None and len(given) > 1:
+        raise SwError("Crop in a call of its own: its places are those of the view as it stands now.")
     if position is not None and len(position) != 2:
         raise SwError("position is the centre of the view, [x, y] in sheet mm.")
     parent = _parent(v)
@@ -1976,6 +2190,8 @@ def edit_view(
         raise SwError(f"{view} was not made from another view on this sheet, so it has no parent to {'take the scale of' if follow == 'parent' else 'align with'}.")
     if configuration:
         configuration = _configuration(_view_model(v), configuration)
+    if alternate_position:
+        alternate_position = _other_position(v, alternate_position, configuration)
     before = {row["name"]: {**row, **_view_facts(_view(drw, row["name"]))} for row in _views(drw)}
     was_configuration, was_exploded, was_tangent = v.ReferencedConfiguration, bool(v.IsExploded()), v.GetDisplayTangentEdges2()
     with _undone(doc) as undo:
@@ -2004,6 +2220,11 @@ def edit_view(
             undo.append(lambda was=list(v.Position)[:2]: _set_position(v, *was))
             _move_centre(v, mm(position[0]), mm(position[1]), parent)
             doc.ForceRebuild3(True)
+        if crop is not None:
+            _crop(doc, drw, v, outline)
+        if alternate_position:
+            other = _show_position(doc, v, alternate_position)
+            undo.append(lambda: _delete(doc, other))
         marks = _add_center_marks(doc, v, center_marks) if center_marks else []
         undo.append(lambda: _delete(doc, *marks) if marks else None)
         lines, without = _add_centerlines(doc, drw, v, centerlines) if centerlines else ([], [])
@@ -2032,6 +2253,107 @@ def edit_view(
     if notes:
         out["note"] = " ".join(notes)
     return out
+
+
+def _crop_outline(crop: Any) -> list[tuple[float, float]] | tuple[float, float, float] | None:
+    """A checked crop in metres: the corners of an outline, or the centre and radius of a circle; None to show the view whole."""
+    if crop is False:
+        return None
+    wanted = "crop is a circle [x, y, radius] or a closed outline [[x, y], [x, y], [x, y], ...] in sheet mm, or false."
+    if not isinstance(crop, (list, tuple)):
+        raise SwError(wanted)
+    if len(crop) == 3 and all(isinstance(c, (int, float)) for c in crop):
+        if crop[2] <= 0:
+            raise SwError("The radius of the crop must be above 0.")
+        return mm(crop[0]), mm(crop[1]), mm(crop[2])
+    if not all(isinstance(p, (list, tuple)) and len(p) == 2 for p in crop):
+        raise SwError(wanted)
+    points = [(mm(p[0]), mm(p[1])) for p in crop]
+    if len(points) > 3 and math.dist(points[0], points[-1]) < 1e-6:
+        points.pop()  # closed by the caller
+    if len(points) < 3 or any(math.dist(p, q) < 1e-6 for p, q in zip(points, points[1:] + points[:1])):
+        raise SwError(wanted)
+    sides = list(zip(points, points[1:] + points[:1]))
+    if any(shapes.lines_cross(*a, *b) for i, a in enumerate(sides) for b in sides[:i]):
+        raise SwError("The outline of the crop crosses itself.")
+    return points
+
+
+def _crop(doc: Any, drw: Any, v: Any, outline: list[tuple[float, float]] | tuple[float, float, float] | None) -> None:
+    """Show only what lies in an outline of the sheet, or the whole view again (None)."""
+    C = SW.C
+    if outline is None:
+        if not v.IsCropped():
+            raise SwError(f"{v.Name} is not cropped; it shows the whole view already.")
+        _uncrop(doc, drw, v)
+        return
+    if v.IsCropped():
+        raise SwError(f"{v.Name} is cropped already; show it whole first with crop=false.")
+    if v.Type == C.swDrawingDetailView or v.IsBroken():
+        raise SwError(f"SolidWorks cannot crop {'a detail view' if v.Type == C.swDrawingDetailView else 'a broken view'}: {v.Name}.")
+    ox0, oy0, ox1, oy1 = _outline(v)
+    points = [(outline[0], outline[1])] if isinstance(outline, tuple) else outline
+    if not any(ox0 < x < ox1 and oy0 < y < oy1 for x, y in points):
+        raise SwError(f"The crop does not touch {v.Name}, which covers {[round(to_mm(c), 1) for c in (ox0, oy0, ox1, oy1)]} on the sheet.")
+
+    def draw(sm: Any) -> list[Any]:
+        at = [_view_sketch_xy(v, x, y) for x, y in points]
+        if isinstance(outline, tuple):
+            return [sm.CreateCircleByRadius(*at[0], 0, outline[2] / v.ScaleDecimal)]
+        return [sm.CreateLine(*p, 0, *q, 0) for p, q in zip(at, at[1:] + at[:1])]
+
+    with _sketching(doc, drw, v) as made:
+        _sketched(doc, made, draw, "outline of the crop")
+        code = v.Crop2(False, False, 3)
+        doc.ClearSelection2(True)
+        if code != C.swCropViewErrors_NoError or not v.IsCropped():
+            raise SwError(f"SolidWorks did not crop {v.Name} ({const_name('swCropViewErrors_', code)}).")
+    SW.rebuild(doc)
+
+
+def _uncrop(doc: Any, drw: Any, v: Any) -> None:
+    """Show a cropped view whole. The API has no call for it; the crop goes with the outline it was made from."""
+    sketch = v.GetSketch()
+    segments = SW.cast_all((SW.cast(sketch, "ISketch").GetSketchSegments() if sketch is not None else None) or [], "ISketchSegment")
+    if not drw.ActivateView(v.Name):
+        raise SwError(f"Could not activate {v.Name}.")
+    try:
+        _delete(doc, *segments)
+    finally:
+        _to_the_sheet(drw)
+    SW.rebuild(doc)
+    if v.IsCropped():
+        raise SwError(f"SolidWorks kept the crop of {v.Name}: remove it there (right-click the view, Crop View, Remove Crop).")
+
+
+def _other_position(v: Any, wanted: str, configuration: str | None) -> str:
+    """The configuration for an alternate position, by its own name. SolidWorks would make a new one for a name it does not
+    know, and change the model by that."""
+    model = _view_model(v)
+    if doc_kind(model) != "assembly":
+        raise SwError(f"{v.Name} does not show an assembly; an alternate position is another configuration of one.")
+    wanted = _configuration(model, wanted)
+    if wanted == (configuration or v.ReferencedConfiguration):
+        raise SwError(f"{v.Name} shows configuration '{wanted}' already; name the one with the other position.")
+    return wanted
+
+
+def _show_position(doc: Any, v: Any, configuration: str) -> Any:
+    """Draw another configuration over a view in phantom lines; returns the view SolidWorks makes for it."""
+    model = _view_model(v)
+    before = len(model.GetConfigurationNames() or [])
+    doc.ClearSelection2(True)
+    if not doc.Extension.SelectByID2(v.Name, "DRAWINGVIEW", 0, 0, 0, False, 0, None, 0):
+        raise SwError(f"Could not select {v.Name}.")
+    made = v.InsertAlternateView(configuration)
+    doc.ClearSelection2(True)
+    if made is None:
+        raise SwError(f"SolidWorks did not draw {v.Name} in the position of configuration '{configuration}'.")
+    made = SW.cast(made, "IView")
+    if made.ReferencedConfiguration != configuration or len(model.GetConfigurationNames() or []) != before:
+        _delete(doc, made)
+        raise SwError(f"SolidWorks did not show configuration '{configuration}' as the other position.")
+    return made
 
 
 _MARKS = {"holes": "swAutoInsertCenterMarkType_Hole", "slots": "swAutoInsertCenterMarkType_Slots", "fillets": "swAutoInsertCenterMarkType_Fillets"}
@@ -2581,9 +2903,57 @@ def _gdt_annotations(drw: Any) -> list[tuple[Any, Any, str]]:
     return out
 
 
+def _pointed_place(a: Any) -> tuple[float, float] | None:
+    """What an annotation's leader points at, on the sheet (metres): the place of its arrow head, or the middle between the
+    two of a diameter."""
+    data = SW.cast(a.GetDisplayData(), "IDisplayData")
+    heads = [list(data.GetArrowHeadAtIndex2(i))[:2] for i in range(data.GetArrowHeadCount())] if data is not None else []
+    return (sum(h[0] for h in heads) / len(heads), sum(h[1] for h in heads) / len(heads)) if heads else None
+
+
+def _crossings(labels: list[tuple[Any, Any, tuple]]) -> list[list[str]]:
+    """Which of the texts with leaders have leaders that cross on the sheet, by name and text."""
+    from .tools_check import _lines, crossing
+
+    drawn = []
+    names = {v.Name: {SW.cast(dd.GetAnnotation(), "IAnnotation").GetName(): n for n, dd, _ in _view_dims(v)} for v, _, _ in labels}
+    for v, a, _ in labels:
+        data = SW.cast(a.GetDisplayData(), "IDisplayData")
+        drawn.append((names[v.Name].get(a.GetName()) or _shown_text(a).replace("\n", " "), _lines(data) if data is not None else []))
+    return [[p, q] for i, (q, b) in enumerate(drawn) for p, a in drawn[:i] if any(crossing(s, t) for s in a for t in b)]
+
+
+def _label_columns(labels: list[tuple[Any, Any, tuple]], boxes: dict[int, tuple], area: tuple, taken: list[tuple], rows: dict[str, list[tuple]]) -> set[int]:
+    """Stand texts with leaders in columns beside their view, in the order of what they point at: (view, annotation, place it
+    points at), with their boxes by id. `rows` are the dimensions that stay round each view; the columns go outside them.
+    What has no room there stays where it is. Returns the ids of those moved, whose boxes are then the new ones."""
+    moved: set[int] = set()
+    taken = list(taken)
+    for view in {v.Name: v for v, _, _ in labels}.values():
+        mine = {str(i): a for i, (v, a, _) in enumerate(labels) if v.Name == view.Name}
+        items = [(n, labels[int(n)][2], (b := boxes[id(a)])[2] - b[0], b[3] - b[1]) for n, a in mine.items()]
+        o = _outline(view)
+        beside = [r for r in rows.get(view.Name, []) if r[1] < o[3] and r[3] > o[1]]
+        grown = (min([o[0]] + [r[0] for r in beside]), o[1], max([o[2]] + [r[2] for r in beside]), o[3])
+        for n, (x, y) in shapes.place_labels(items, grown, area, taken).items():
+            a = mine[n]
+            for _ in range(2):  # the text's own reference point differs by kind, and it re-flows along its leader
+                b = boxes[id(a)]
+                if math.hypot(x - b[0], y - b[1]) < 2e-4:
+                    break
+                px, py = list(a.GetPosition())[:2]
+                if not a.SetPosition2(px + x - b[0], py + y - b[1], 0):
+                    break
+                moved.add(id(a))
+                boxes[id(a)] = _annotation_box(a) or (x, y, x + b[2] - b[0], y + b[3] - b[1])
+        taken += [boxes[id(a)] for a in mine.values()]
+    return moved
+
+
 def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False) -> dict:
-    """Move datum symbols and feature control frames that sit on a view, on each other, on the title block or off the
-    drawing area into free space nearby. With hide_copies (after importing the model's annotations, when SolidWorks puts
+    """Stand diameter and radius dimensions and feature control frames in columns beside their view (see _label_columns), and
+    move datum symbols and what is left of the others off the views, off each other, off the title block and into the
+    drawing area. With hide_copies (after importing the model's annotations, when SolidWorks puts
     one in each view that can show it) each is first left in one view only, an orthographic one if there is one."""
     found = _gdt_annotations(drw)
     hidden = 0
@@ -2601,6 +2971,8 @@ def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False) -> dict:
     taken = _view_boxes(drw) + fixed
     staying = []  # dimensions and notes left where they are
     boxes = [(a, _annotation_box(a)) for _, a, _ in found]
+    pointing = [(v, a) for v, a, _ in found if a.GetType() == SW.C.swGTol]  # texts whose leader can come from anywhere
+    rows: dict[str, list[tuple]] = {}  # the dimensions that stay, round each view
     # diameter and radius dimensions and BOM balloons are placed like the frames; other dimensions and notes stay
     # where they are (arrange stacks the linear ones) unless they fall outside the drawing area
     C = SW.C
@@ -2617,12 +2989,24 @@ def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False) -> dict:
             balloon = a.GetType() == C.swNote and SW.cast(a.GetSpecificAnnotation(), "INote").GetBalloonStyle() != C.swBS_None
             if radial or balloon or b[0] < area[0] or b[1] < area[1] or b[2] > area[2] or b[3] > area[3]:
                 boxes.append((a, b))
+                if radial:
+                    pointing.append((v, a))
             else:
                 staying.append(b)
                 taken.append(_annotation_box(a, whole=True) or b)
+                rows.setdefault(v.Name, []).append(taken[-1])
         v = v.GetNextView()
-    moved = set()
     current = {id(a): b for a, b in boxes}
+    labels = [(v, a, p) for v, a in pointing if current[id(a)] is not None and _orientation(v) not in ("*Isometric", "*Trimetric", "*Dimetric") and (p := _pointed_place(a))]
+    columns = {id(a) for _, a, _ in labels}
+    before = {id(a): (a, list(a.GetPosition())[:2]) for _, a, _ in labels}
+    crossed = len(_crossings(labels))
+    moved = _label_columns(labels, current, area, taken + [b for k, b in current.items() if k not in columns and b is not None], rows)
+    if len(_crossings(labels)) > crossed:  # worse than it was: everything back
+        for a, (x, y) in before.values():
+            a.SetPosition2(x, y, 0)
+            current[id(a)] = _annotation_box(a)
+    moved = {k for k in moved if math.dist(list(before[k][0].GetPosition())[:2], before[k][1]) > 1e-4}
     for _ in range(3):  # a dimension's text re-flows along its leader when moved, so measure again and retry
         changed = False
         for a, _b in boxes:
@@ -2650,7 +3034,10 @@ def _tidy_annotations(doc: Any, drw: Any, hide_copies: bool = False) -> dict:
              and not any(_overlap(b, t) for b in final for t in taken)
              and not any(_overlap(b, t) for b in staying for t in fixed)  # a dimension across the title block or a table
              and not any(_overlap(b, c) for i, b in enumerate(final) for c in final[:i]))
-    return {"gdt_annotations": len(found), "duplicates_removed": hidden, "moved": len(moved), "clear": clear}
+    out: dict[str, Any] = {"gdt_annotations": len(found), "duplicates_removed": hidden, "moved": len(moved), "clear": clear}
+    if labels:
+        out["crossings"] = _crossings(labels)
+    return out
 
 
 def _table_place_result(drw: Any, ta: Any, kind: str, position: list[float] | None) -> dict:
@@ -2803,12 +3190,13 @@ _ANCHORS = {"top_left": "swBOMConfigurationAnchor_TopLeft", "top_right": "swBOMC
 
 @tool(WRITES)
 def drawing_table(
-    kind: Annotated[Literal["bom", "revision", "hole", "general", "cut_list"], Field(description=(
+    kind: Annotated[Literal["bom", "revision", "hole", "general", "cut_list", "bend"], Field(description=(
         "bom: parts list of an assembly view (with balloons); revision: revision block; hole: hole table of a face seen in a view; "
         "cut_list: weldment cut list (item, quantity, description, length) of a weldment part's view; "
+        "bend: bend table (tag, direction, angle, radius) of a flat pattern view; "
         "general: a table of given cells, or a tabulated (dash-number) table of the model's configurations."))],
     view: Annotated[str | None, Field(description=(
-        "bom, hole and cut_list: the view the table belongs to. general with dimensions: a view of the model to tabulate; default is the "
+        "bom, hole, cut_list and bend: the view the table belongs to. general with dimensions: a view of the model to tabulate; default is the "
         "model of the first view on the sheet."))] = None,
     position: Annotated[list[float] | None, Field(description="Table corner [x, y] in sheet mm (the corner given by anchor); default is free space clear of views, other tables and the title block.")] = None,
     anchor: Annotated[Literal["top_left", "top_right", "bottom_left", "bottom_right"], Field(description="Which table corner position refers to.")] = "top_right",
@@ -2840,7 +3228,7 @@ def drawing_table(
     use_anchor = False
     x, y = (mm(position[0]), mm(position[1])) if position else (0.012, h - 0.012)
     anc = getattr(C, _ANCHORS[anchor if position else "top_left"])
-    if kind in ("bom", "hole", "cut_list") and not view:
+    if kind in ("bom", "hole", "cut_list", "bend") and not view:
         raise SwError(f"A {kind} table needs view=.")
     at = (use_anchor, x, y, anc)
     rows = _revision_rows(revisions)
@@ -2855,6 +3243,8 @@ def drawing_table(
             ta = _bom_table(doc, drw, at, _view(drw, view), template, bom_type, balloons, out, made)
         elif kind == "cut_list":
             ta = _cut_list_table(at, _view(drw, view), template, made)
+        elif kind == "bend":
+            ta = _bend_table(at, _view(drw, view), template, out, made)
         elif kind == "revision":
             ta = _revision_table(doc, drw, at, template, rows, out, made)
         else:
@@ -2945,6 +3335,21 @@ def _cut_list_table(at: tuple, v: Any, template: str | None, made: list) -> Any:
         raise SwError("SolidWorks could not insert the cut list table.")
     ta = SW.cast(t, "ITableAnnotation")
     made.append(ta.GetAnnotation())
+    return ta
+
+
+def _bend_table(at: tuple, v: Any, template: str | None, out: dict, made: list) -> Any:
+    if not v.IsFlatPatternView():
+        raise SwError(f"{v.Name} does not show a flat pattern, whose bends the table lists; add such a view with add_view(orientation='flat_pattern').")
+    tpl = app().path(template, must_exist=True) if template else _table_template("bendtable-standard.sldbndtbt")
+    t = v.InsertBendTable(*at, "A", str(tpl))
+    if t is None:
+        raise SwError(f"SolidWorks could not insert a bend table for {v.Name}; it takes one for each flat pattern.")
+    ta = SW.cast(t, "ITableAnnotation")
+    made.append(ta.GetAnnotation())
+    out["bends"] = bends = v.GetBendLineCount()
+    if bends != ta.RowCount - 1:
+        out["warning"] = f"The table has {ta.RowCount - 1} rows for the {bends} bend lines of the view."
     return ta
 
 
@@ -3660,8 +4065,39 @@ def _tolerance_spec(name: str, spec: dict[str, Any]) -> tuple[str, tuple[float, 
     return kind, (lower, upper), None
 
 
+def _toleranced(name: str, dd: Any, dim: Any, of: str | None) -> Any:
+    """What a tolerance goes on: the dimension, or the size meant in a hole callout, which SolidWorks keeps apart."""
+    sizes = callout.sizes(dd) if dd.IsHoleCallout() else []
+    if sizes:
+        return sizes[callout.choose([s.name for s in sizes], of)]
+    if of:
+        raise SwError(f"{name} is not a hole callout with several sizes; leave out 'of'.")
+    return dim
+
+
+def _callout_sizes(dd: Any) -> list[dict[str, Any]]:
+    """The sizes inside a hole callout with their tolerances, as view_dimensions lists them."""
+    C = SW.C
+    types = {getattr(C, c): k for k, c in _TOLERANCES.items()}
+    out = []
+    for s in callout.sizes(dd):
+        back = to_deg if s.angle else to_mm
+        row: dict[str, Any] = {"name": s.name, "value": round(back(s.value), 4), "unit": "deg" if s.angle else "mm"}
+        kind, low, high, hole, shaft = s.tolerance()
+        if kind in types and kind != C.swTolNONE:
+            row["tolerance"] = {"type": types[kind]}
+            if types[kind].startswith("fit"):
+                row["tolerance"].update(hole=hole or None, shaft=shaft or None)
+                if not s.angle:
+                    row["tolerance"].update(fits.describe(hole, shaft, to_mm(abs(s.value))))
+            elif types[kind] not in ("basic", "min", "max"):
+                row["tolerance"].update(plus=round(back(high), 4) + 0.0, minus=round(-back(low), 4) + 0.0)
+        out.append(row)
+    return out
+
+
 def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -> None:
-    """Put checked tolerances on (name, IDimension, spec); what puts the old ones back goes on the list `undo`."""
+    """Put checked tolerances on (name, IDimension or callout.Size, spec); what puts the old ones back goes on the list `undo`."""
     C = SW.C
 
     def back(tol: Any, kind: int, limits: tuple[float, float], fits: tuple[str, str]) -> None:
@@ -3672,6 +4108,16 @@ def _set_tolerances(tolerances: list[tuple[str, Any, tuple]], undo: list[Any]) -
             tol.SetValues(*limits)
 
     for name, dim, (kind, limits, codes) in tolerances:
+        if isinstance(dim, callout.Size):
+            was, low, high, *old = dim.tolerance()
+            undo.append(partial(dim.set_tolerance, was, *((None, None) if was == C.swTolNONE else ((low, high), tuple(old)))))
+            conv = math.radians if dim.angle else mm
+            wanted = (conv(limits[0]), conv(limits[1])) if limits else None
+            dim.set_tolerance(getattr(C, _TOLERANCES[kind]), wanted, codes)
+            now = dim.tolerance()
+            if now[0] != getattr(C, _TOLERANCES[kind]) or codes and now[3:] != codes or wanted and max(abs(a - b) for a, b in zip(now[1:3], wanted)) > 1e-9:
+                raise SwError(f"SolidWorks did not take the tolerance on the {dim.name} of {name}.")
+            continue
         tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
         undo.append(partial(back, tol, tol.Type, (tol.GetMinValue(), tol.GetMaxValue()), (tol.GetHoleFitValue(), tol.GetShaftFitValue())))
         tol.Type = getattr(C, _TOLERANCES[kind])
@@ -3735,7 +4181,8 @@ def view_dimensions(
         "symmetric (± plus), bilateral (+plus / -minus), limit (shown as upper and lower size), min and max (only MIN or MAX "
         "after the size, no values). For two limits on the same side give {type, upper, lower} as signed deviations, e.g. "
         "upper: 0.05, lower: 0.02. ISO fits with {type: fit | fit_with_tolerance | fit_tolerance_only, hole: 'H7', shaft: 'g6'}; the "
-        "classes are checked against ISO 286, and the answer gives their limits and the clearance (fit_limits_mm)."))] = None,
+        "classes are checked against ISO 286, and the answer gives their limits and the clearance (fit_limits_mm). "
+        "In a hole callout it goes on the first diameter, or on the size named with of: 'counterbore depth' (its sizes are listed)."))] = None,
     decimals: Annotated[dict[str, int] | None, Field(description="Decimal places per dimension, {name: 0 to 8}; the tolerance uses the same.")] = None,
     arrange: Annotated[bool, Field(description=(
         "Stack the linear dimensions around the view in rows by size, shortest nearest the part, spacing apart, and move "
@@ -3757,9 +4204,10 @@ def view_dimensions(
     for n, pos in moves.values():
         if len(pos) < 2:
             raise SwError(f"{n}: the position is [x, y] in sheet mm.")
-    tolerances = [(n, by_name[_find_dim(names, n, view)][1], _tolerance_spec(n, spec)) for n, spec in (tolerance or {}).items()]
+    tolerances = [(n, _toleranced(n, *by_name[_find_dim(names, n, view)], spec.get("of")), _tolerance_spec(n, {k: x for k, x in spec.items() if k != "of"}))
+                  for n, spec in (tolerance or {}).items()]
     for n, dim, (_, _, classes) in tolerances:
-        if classes and dim.GetType() == C.swDimensionParamTypeDoubleAngular:
+        if classes and (dim.angle if isinstance(dim, callout.Size) else dim.GetType() == C.swDimensionParamTypeDoubleAngular):
             raise SwError(f"{n} is an angle, and ISO fits are for lengths; use type symmetric or bilateral.")
     texts = [(n, by_name[_find_dim(names, n, view)][0], _text_spec(n, spec)) for n, spec in (text or {}).items()]
     for n, dd, parts in texts:
@@ -3797,6 +4245,8 @@ def view_dimensions(
         ann = SW.cast(dd.GetAnnotation(), "IAnnotation")
         row = {"name": name, "value": round(to_deg(val), 4) if angular else round(to_mm(val), 4), "unit": "deg" if angular else "mm", "decimals": places,
                "text": _shown_text(ann), "position_mm": [round(to_mm(c), 2) for c in list(ann.GetPosition())[:2]]}
+        if dd.IsHoleCallout() and (sizes := _callout_sizes(dd)):
+            row["sizes"] = sizes
         tol = SW.cast(dim.Tolerance, "IDimensionTolerance")
         if tol is not None and tol.Type in types and tol.Type != C.swTolNONE:
             back = to_deg if angular else to_mm

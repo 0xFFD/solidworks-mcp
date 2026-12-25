@@ -17,6 +17,7 @@ from . import (  # noqa: F401
     __version__,
     tools_analysis,
     tools_assembly,
+    tools_check,
     tools_convert,
     tools_dfm,
     tools_doc,

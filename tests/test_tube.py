@@ -892,7 +892,7 @@ def checked(monkeypatch):
     def check(process, *bodies, material=None, t=1.6, blanks=None, k=None, **kw):
         there = [b if isinstance(b, _Printed) else SimpleNamespace(Name=f"Body{n + 1}", faces=b) for n, b in enumerate(bodies)]
         for name, new in {"SW": SimpleNamespace(cast=lambda o, _: o, cast_all=lambda o, _: list(o), active=lambda _: None), "_chosen": lambda *_: there, "_material": lambda _: material,
-                          "_read": lambda b: b.faces, "_sheet_metal_feature": lambda _: None, "_flat_patterns": lambda _: [], "_face_area": lambda f: 2 * math.pi * f.radius * 20,
+                          "_read": lambda b: b.faces, "_sheet_metal_feature": lambda _: None, "_flat_patterns": lambda _: [], "unfolded_note": lambda _: None, "_face_area": lambda f: 2 * math.pi * f.radius * 20,
                           "_sheet_bodies": lambda _: [(b.Name, SimpleNamespace(GetDefinition=lambda: SimpleNamespace(Thickness=t / 1000)), None) for b in there if b.faces is not None],
                           "flat_pattern": lambda action, body: blank(action, body, blanks or {}, t, k)}.items():
             monkeypatch.setattr(dfm, name, new)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import zipfile
-from math import pi, radians, tan
+from math import cos, pi, radians, sin, sqrt, tan
 from pathlib import Path
 
 import pytest
@@ -664,6 +664,131 @@ def test_loose_inputs_are_put_right_or_refused(tmp_path: Path):
             assert (tmp_path / "punch.sldftp").read_text() == "the shop's own"
             await c.call("create_forming_tool", overwrite=True, **tool)
             assert (tmp_path / "punch.sldftp").stat().st_size > 1000
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_lofted_bend_side_does_not_follow_the_drawing_direction(tmp_path: Path):
+    """A straight duct along a rounded rectangle of 80 x 60: 1.5 mm sheet makes it 83 x 63 outside the outline and leaves it 80 x 60 inside it,
+    rolled or bent, whichever way each of the two outlines was drawn."""
+
+    async def duct(c: Session, height: float, *outlines: dict) -> list[str]:
+        await c.call("new_document", kind="part")
+        await _sketch(c, "plane:Top", outlines[0])
+        plane = await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=height)
+        await _sketch(c, f"plane:{plane['feature']}", outlines[1])
+        return [s["name"] for s in (await c.call("list_features"))["features"] if s["type"] == "ProfileFeature"]
+
+    def rectangle(ccw: bool) -> dict:  # open by 1 mm in the middle of one side
+        corners = [[0.5, -30], [40, -30], [40, 30], [-40, 30], [-40, -30], [-0.5, -30]]
+        return {"type": "polyline", "points": corners if ccw else corners[::-1], "radius": 10}
+
+    def ring(r: float, ccw: bool) -> dict:
+        ends = [[0.5, -sqrt(r * r - 0.25)], [-0.5, -sqrt(r * r - 0.25)]]
+        return {"type": "arc", "center": [0, 0], "start": ends[0 if ccw else 1], "end": ends[1 if ccw else 0], "direction": "ccw" if ccw else "cw"}
+
+    async def body(c: Session):
+        found = []
+        for how in ({"method": "formed"}, {"method": "bent", "bend_radius": 2}):
+            for ways in ((True, True), (False, False), (True, False)):
+                for outside in (True, False):
+                    two = await duct(c, 50, *(rectangle(w) for w in ways))
+                    try:
+                        made = await c.call("lofted_bend", profiles=two, thickness=1.5, outside=outside, **how)
+                        size = (await c.call("bounding_box"))["size"]
+                        found.append((how["method"], ways, outside, made.get("thickness_side"), [round(size[0], 2), round(size[2], 2)]))
+                    finally:
+                        await c.call("close_document")
+        wanted = [(*f[:3], "outside" if f[2] else "inside", [83.0, 63.0] if f[2] else [80.0, 60.0]) for f in found]
+        assert found == wanted
+
+        # a bent cone has no straight line to measure at: its wall outside the rings is longer, by 2 pi x thickness round the middle
+        for ccw in (True, False):
+            solid = {}
+            for outside in (True, False):
+                two = await duct(c, 80, ring(50, ccw), ring(30, ccw))
+                try:
+                    made = await c.call("lofted_bend", profiles=two, thickness=1.5, method="bent", bend_radius=2, outside=outside)
+                    assert made["thickness_side"] == ("outside" if outside else "inside")
+                    solid[outside] = made["volume_mm3"]
+                finally:
+                    await c.call("close_document")
+            assert solid[True] - solid[False] == pytest.approx(2 * pi * 1.5 * 80 * 1.5, rel=0.25), f"ccw={ccw}"
+
+    run(tmp_path, body)
+
+
+def test_fold_and_unfold_one_of_two_sheets(tmp_path: Path):
+    """Two sheets with a flange each. A call for one leaves the other alone, though unfolding and folding rename the bodies; an unfolded sheet is not measured."""
+
+    async def body(c: Session):
+        await _part(c, "plane:Top", _rect([-50, -30], [50, 30]))
+        try:
+            await c.call("sheet_metal_base", thickness=2, bend_radius=2, k_factor=0.5)
+            await c.call("edge_flange", edges=["edge@0,0,30"], length=25)
+            await _sketch(c, "plane:Top", _rect([100, -20], [180, 20]))
+            await c.call("sheet_metal_base", thickness=1, bend_radius=1, k_factor=0.5)
+            await c.call("edge_flange", edges=["edge@140,0,20"], length=15)
+            await c.call("save_document", path="two.sldprt")
+            solid = await _volume(c)
+
+            async def sheets() -> dict:
+                return {b["thickness"]: b for b in (await c.call("flat_pattern"))["bodies"]}
+
+            was, tree = await sheets(), await _names(c)
+            assert "is not a visible sheet metal body" in await c.fails("flat_pattern", action="unfold", body="body:Nope")
+            assert f"not of body:{was[1]['body']}" in await c.fails("flat_pattern", action="unfold", body=f"body:{was[1]['body']}", fixed="face@-20,0,0")
+            assert await _names(c) == tree
+            for t in (2, 1):
+                made = await c.call("flat_pattern", action="unfold", body=f"body:{was[t]['body']}")
+                assert len(made["unfolded"]) == 1 and made["body"] == (await sheets())[t]["body"]
+            assert "still unfolded" in await c.fails("dfm_check", process="sheet_metal")
+
+            now, tree = await sheets(), await _names(c)
+            assert "is not a sheet metal body of this part" in await c.fails("flat_pattern", action="fold", body="body:Nope", export="one.dxf")
+            assert await _names(c) == tree and not (tmp_path / "one.dxf").exists()
+            back = await c.call("flat_pattern", action="fold", body=f"body:{now[1]['body']}", export="one.dxf")
+            assert len(back["folded"]) == len(back["unfolded"]) == 1 and back["folded"] != back["unfolded"] and (tmp_path / "one.dxf").exists()
+            assert back["flat_size_mm"] == pytest.approx(was[1]["flat_size_mm"], abs=0.01)
+            rest = await c.call("flat_pattern", action="fold")
+            assert rest["folded"] == back["unfolded"] and "unfolded" not in rest
+            assert await _volume(c) == pytest.approx(solid, abs=0.5)
+            assert "still unfolded" not in str(await c.call("dfm_check", process="sheet_metal"))
+
+            one = f"body:{(await sheets())[2]['body']}"  # a file that cannot be written leaves the part formed
+            with open(tmp_path / "one.dxf"):
+                assert "could not be replaced" in await c.fails("flat_pattern", action="flatten", body=one, export="one.dxf")
+            assert (await c.call("flat_pattern"))["state"] == "formed"
+            assert (await c.call("flat_pattern", action="flatten", body=one, export="one.dxf"))["state"] == "flat"
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_cope_of_two_tubes_of_one_size(tmp_path: Path):
+    """40 x 2 on 40 x 2: over its section the post loses what lies in the main tube, and at its sides nothing; the template begins on the main tube's axis."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            ends = {}
+            for name, a, b in (("main", [-150, 0, 0], [150, 0, 0]), ("post", [0, 0, 0], [0, 200, 0])):
+                await _sketch(c, "3d", _line(a, b))
+                ends[name] = (await c.call("structural_member", shape="round_tube", size=[40, 2]))["profile_axes"][0]["members"][0]
+            made = await c.call("trim_members", members=[ends["post"]], to=[ends["main"]], corner="end", template="cope.csv")
+            rings, steps = [18 + 0.25 * (k + 0.5) for k in range(8)], [2 * pi * (i + 0.5) / 400 for i in range(400)]
+            inside = sum(sqrt(400 - (r * sin(p)) ** 2) * r for r in rings for p in steps) * 0.25 * 2 * pi / 400
+            assert made["members"][0]["volume_mm3"] == pytest.approx(200 * pi * (20**2 - 18**2) - inside, abs=5)
+            told = made["template"]
+            tube = told["tubes"][0]
+            assert (tube["circumference_mm"], tube["depth_mm"]) == (pytest.approx(40 * pi, abs=1e-3), pytest.approx(20, abs=0.1))
+            assert tube["start_mm"] == pytest.approx([20, 20, 0], abs=0.01) and "counterclockwise" in told["wrap"]
+            with open(tmp_path / "cope.csv", newline="", encoding="utf-8-sig") as file:
+                rows = [[float(x) for x in r[2:4]] for r in list(csv.reader(file))[1:]]
+            assert [r[1] for r in rows] == pytest.approx([20 * abs(cos(x / 20)) for x, _ in rows], abs=0.1)
         finally:
             await c.call("close_document")
 

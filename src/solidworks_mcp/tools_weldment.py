@@ -949,7 +949,8 @@ class _Wall(NamedTuple):
         p, d = ([a - _dot(v, self.along) * u for a, u in zip(v, self.along)] for v in (off, n))
         a, b, c = _dot(d, d), _dot(p, d), _dot(p, p) - self.radius**2
         root = b * b - a * c
-        return None if a < 1e-12 or root < 0 else (-b - math.sqrt(root)) / a
+        # a line that only touches it, as at the sides of a tube of the same diameter, misses it by rounding: up to 1e-6 m counts as met
+        return None if a < 1e-12 or root < -2e-6 * a * self.radius else (-b - math.sqrt(max(root, 0.0))) / a
 
     def grown(self, gap: float) -> _Wall:
         return self._replace(radius=self.radius + gap) if self.radius else self._replace(at=[a + gap * m for a, m in zip(self.at, self.along)])
@@ -1157,24 +1158,33 @@ def _shape_end(doc: Any, end: _End, boundary: str, gap: float) -> dict:
     return out
 
 
-def _cope_template(radius: float, n: list[float], c: list[float], wall: _Wall, steps: int = 72) -> list[tuple[float, float]]:
-    """The cut around a round tube (outside radius in m) as (way round the tube, how far it is cut back from its longest point), mm: a
-    paper strip with this edge, wrapped round the tube. It begins in the middle of the side that makes the sharp angle with the other member."""
+def _strip_start(n: list[float], wall: _Wall) -> list[float]:
+    """The side of a tube, as a direction from its axis, on which the strip of its template begins: the middle of the sharp angle between
+    the tube, whose cut end looks along n, and the other member. A square end has none: there it is the way along the other member that
+    is positive in its largest coordinate, for the sign of an axis and the rounding of n would turn it round by half."""
     d = wall.along if wall.radius else [-a for a in wall.along]
-    v = [a - _dot(d, n) * b for a, b in zip(d, n)]
+    lean = _dot(d, n)
+    v = [a - lean * b for a, b in zip(d, n)]
     v = _unit(v) if math.hypot(*v) > 1e-9 else _in_plane(n)[0]
-    if wall.radius and _dot(n, wall.along) > 0:
-        v = [-a for a in v]
+    if wall.radius:
+        back = lean > 0 if abs(lean) > 1e-5 else v[max(range(3), key=lambda i: round(abs(v[i]), 6))] < 0
+        v = [-a for a in v] if back else v
+    return v
+
+
+def _cope_template(radius: float, n: list[float], c: list[float], wall: _Wall, steps: int = 72) -> tuple[list[tuple[float, float]], list[float]]:
+    """The cut around a round tube (outside radius in m; its cut end looks along n, and c is on its axis) as (way round the tube, how far it
+    is cut back from its longest point), mm: a paper strip with this edge, wrapped round the tube. It begins at _strip_start and goes round
+    counterclockwise for one who looks at the cut end. Also the point of the cut (m) where it begins."""
+    v = _strip_start(n, wall)
     w = _cross(n, v)
-    cut = []
-    for k in range(steps + 1):
-        a = 2 * math.pi * k / steps
-        s = wall.met([p + radius * (math.cos(a) * x + math.sin(a) * y) for p, x, y in zip(c, v, w)], n)
-        if s is None:
-            raise SwError("The tube is wider than the member it is cut to, so there is no template.")
-        cut.append((radius * a, s))
-    longest = max(s for _, s in cut)
-    return [(round(to_mm(x), 3), round(to_mm(longest - s), 3) + 0.0) for x, s in cut]
+    at = lambda a: [p + radius * (math.cos(a) * x + math.sin(a) * y) for p, x, y in zip(c, v, w)]
+    turns = [2 * math.pi * k / steps for k in range(steps + 1)]
+    cut = [wall.met(at(a), n) for a in turns]
+    if None in cut:
+        raise SwError("The tube is wider than the member it is cut to, so there is no template.")
+    longest = max(cut)
+    return [(round(to_mm(radius * a), 3), round(to_mm(longest - s), 3) + 0.0) for a, s in zip(turns, cut)], [p + cut[0] * x for p, x in zip(at(0.0), n)]
 
 
 def _end_trim(doc: Any, members: list[str], to: list[str], gap: float = 0.0, template: Path | None = None) -> dict:
@@ -1204,7 +1214,10 @@ def _end_trim(doc: Any, members: list[str], to: list[str], gap: float = 0.0, tem
                 raise SwError(f"{name} does not end at {to[0]}: an end trim needs a member with a square end whose axis meets a flat face of the other one, square or at an angle, or a round tube or bar.")
             plan.append(shaped)
             if template and (tube := _round_member(body, axis)) is not None:
-                strips.append((name, shaped.angle, _cope_template(tube.radius, shaped.n, shaped.c, shaped.wall.grown(gap))))
+                # round the tube's own axis: the middle of the end face comes from a box that SolidWorks only gives approximately
+                n = tube.along if _dot(tube.along, shaped.n) > 0 else [-a for a in tube.along]
+                far = _dot([p - q for p, q in zip(shaped.c, tube.at)], n)
+                strips.append((name, shaped.angle, *_cope_template(tube.radius, n, [a + far * b for a, b in zip(tube.at, n)], shaped.wall.grown(gap))))
         elif abs(hit[1] - gap) > 1e-7:
             plan.append((name, hit[0][1], hit[0][2], hit[1] - gap))
     if template and not strips:
@@ -1224,12 +1237,16 @@ def _end_trim(doc: Any, members: list[str], to: list[str], gap: float = 0.0, tem
         if any(isinstance(p, _End) for p in plan) and (now := _body_faults(doc)) > faults:
             raise SwError(f"The body check finds {now - faults} faults after the cut. No member was changed.")
         if template:  # a file that cannot be written (open in Excel) leaves the members as they were
-            _write_csv(template, ["member", "angle_deg", "around_mm", "back_mm"], [[name, round(angle, 3), x, y] for name, angle, strip in strips for x, y in strip])
+            _write_csv(template, ["member", "angle_deg", "around_mm", "back_mm"], [[name, round(angle, 3), x, y] for name, angle, strip, _ in strips for x, y in strip])
     out: dict[str, Any] = {"members": moved, "cut_list": _cut_list(doc)}
     if not moved:
         out["note"] = "The members already end on the boundary."
     if template:
-        out["template"] = {"file": str(template), "tubes": [{"member": name, "circumference_mm": strip[-1][0], "depth_mm": max(y for _, y in strip)} for name, _, strip in strips]}
+        out["template"] = {"file": str(template), "wrap": (
+            "around_mm 0 goes on the line through start_mm and counts counterclockwise when you look at the cut end: with the cut edge up and the print "
+            "outside, left to right, back_mm downwards."), "tubes": [
+            {"member": name, "circumference_mm": strip[-1][0], "depth_mm": max(y for _, y in strip), "start_mm": [round(to_mm(x), 3) + 0.0 for x in start]}
+            for name, _, strip, start in strips]}
     if long := [m for m in moved if "overhang_mm" in m]:
         out["note"] = f"{', '.join(m['member'] for m in long)}: the section is wider than the flat of {to[0]}, and overhangs it by overhang_mm (over its rounded corner or its end)."
     return out
@@ -1244,7 +1261,7 @@ def trim_members(
         "butt_other: the reverse; end: a T-joint, `members` are trimmed or extended to the face of `to`, which is left as it is: "
         "cut square, slanted (diagonal braces) or coped round it when `to` is a round tube (fish-mouth)."))] = "butt",
     gap: Annotated[float, Field(ge=0, le=20, description="corner='end': stop this far short of the other member, mm (a weld gap).")] = 0.0,
-    template: Annotated[str | None, Field(description="corner='end', round tubes: also write the outline to cut to this .csv file (one of that name is replaced), one row every 5 degrees: around_mm along the tube's outside, back_mm behind its longest point (a paper strip to wrap round the tube).")] = None,
+    template: Annotated[str | None, Field(description="corner='end', round tubes: also write the outline to cut to this .csv file (one of that name is replaced), one row every 5 degrees: around_mm along the tube's outside, back_mm behind its longest point (a paper strip to wrap round the tube). around_mm begins at the point start_mm of the result, the middle of the side with the sharp angle, and counts counterclockwise when you look at the cut end from outside: on a strip with the cut edge up and the print outside, left to right with back_mm downwards. The other way round the cut is mirrored.")] = None,
 ) -> dict:
     """Trim or extend weldment members to meet at a corner or a T-joint (members drawn short or overshooting, or
     from separate sketches). Reports the cut list afterwards."""

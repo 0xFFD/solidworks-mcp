@@ -8,7 +8,7 @@ import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import Field
 
@@ -16,7 +16,7 @@ from . import gauge as gauge_mod
 from . import geometry as g
 from .com import SW, doc_kind, mm, rad, to_deg, to_mm
 from .errors import SwError
-from .registry import READ_ONLY, WRITES, app, tool
+from .registry import READ_ONLY, WRITES, _explain, app, tool
 from .tools_doc import _active_configuration, _parent_configuration, checked_marking
 from .tools_features import (
     _along,
@@ -91,6 +91,16 @@ def _set_flat(doc: Any, fp: Any, flat: bool) -> None:
     C = SW.C
     fp.SetSuppression2(C.swUnSuppressFeature if flat else C.swSuppressFeature, C.swThisConfiguration, None)
     doc.ForceRebuild3(False)
+
+
+def _show_flat(doc: Any, fps: list[Any], flat: list[Any]) -> None:
+    """Show these of the part's flat patterns flat, and the other bodies formed."""
+    for fp in fps:
+        if _is_flat(fp) and fp.Name not in [f.Name for f in flat]:
+            _set_flat(doc, fp, False)
+    for fp in flat:
+        if not _is_flat(fp):
+            _set_flat(doc, fp, True)
 
 
 def _unit(v: list[float]) -> list[float]:
@@ -788,6 +798,14 @@ def _sheet_bodies(doc: Any) -> list[tuple[str, Any, Any]]:
     return out
 
 
+def _named_sheet(doc: Any, body: str) -> tuple[str, Any, Any]:
+    """The one of _sheet_bodies that is called `body`."""
+    every = _sheet_bodies(doc)
+    if (found := next((c for c in every if c[0] == body.removeprefix("body:")), None)) is None:
+        raise SwError(f"'{body}' is not a sheet metal body of this part. Those are: {', '.join(n for n, _, _ in every)}.")
+    return found
+
+
 def _blank_size(body: Any) -> list[float]:
     """Length and width in mm of a flat body: the smallest rectangle around it with a side along one of its straight
     edges (a blank without any is turned through a quarter in steps of a degree)."""
@@ -872,7 +890,7 @@ def flat_pattern(
         "info: sheet metal data and flat blank size (the model is left as it was); flatten / fold: show the part flat or formed. "
         "unfold: open bends so that a hole, slot or notch across them can be sketched and cut in the flat sheet; fold then closes them again."))] = "info",
     export: Annotated[str | None, Field(description="Also write the flat blank to this .dxf or .dwg file, with bend lines and forming tool outlines (the part must be saved first). An older file is replaced once the new one is complete.")] = None,
-    body: Annotated[str | None, Field(description="In a part with several sheet metal bodies: the one to report, flatten and export ('body:Name'). Default is all: a row for each, and a file for each blank, named after its body.")] = None,
+    body: Annotated[str | None, Field(description="In a part with several sheet metal bodies: the one to report, flatten, unfold, fold and export ('body:Name'; a body takes the name of its last feature, so unfold and fold rename it). Default is all: a row for each, and a file for each blank, named after its body.")] = None,
     bend_schedule: Annotated[bool, Field(description="Also list every bend for the press brake: order, angle (how far it bends from flat), direction, inside radius, K-factor, bend allowance (or deduction) and its lines on the flat blank.")] = False,
     bends: Annotated[list[str] | None, Field(min_length=1, description="unfold: the bends to open, by their names in bend_schedule (['EdgeBend1']); default is all.")] = None,
     fixed: Annotated[str | None, Field(description="unfold: the flat face of the sheet that stays in place ('face@x,y,z'); default is the largest of the wall the part was begun with.")] = None,
@@ -895,33 +913,35 @@ def flat_pattern(
             raise SwError("Save the part with save_document before exporting its flat pattern.")
         mark = checked_marking(doc)
     was_flat = [fp for fp in fps if _is_flat(fp)]  # one at most: SolidWorks flattens one body at a time
-    refolded = {}
     if action == "unfold" or (action == "fold" and _unfolded(doc)):
         for fp in was_flat:  # nothing can be added after a flat pattern that is shown
             _set_flat(doc, fp, False)
         try:
             if action == "unfold":
                 return _unfold(doc, bends, fixed, body)
-            refolded = _fold_back(doc)
+            wanted = _named_sheet(doc, body) if body else None
+            left = _opened_on(doc, wanted[0]) if wanted else _unfolded(doc)
+            folded = _fold_back(doc, left) if left else {}
         except Exception:
             for name in [fp.Name for fp in was_flat]:
                 _set_flat(doc, g.feature_by_name(doc, name), True)
             raise
-        sm, fps, was_flat = _sheet_metal_feature(doc), _flat_patterns(doc), []
+        if folded:  # the rest as for a part that was formed already; the fold gave the body another name
+            try:
+                now = next((f"body:{n}" for n, _, fp in _sheet_bodies(doc) if fp.Name == wanted[2].Name), body) if wanted else None
+                return folded | flat_pattern("fold", export, now, bend_schedule)
+            except Exception as e:
+                raise SwError(f"{_explain('flat_pattern', e)} The part was folded before that and stays so ({', '.join(folded.get('features', [folded['feature']]))}): "
+                              "call flat_pattern again for the rest, or delete the fold with feature_action to go back.") from e
     chosen = [("", sm, fps[0])]
     several = len(fps) > 1
     try:
         if several or body:
             for fp in was_flat:  # a flattened body hides the others
                 _set_flat(doc, fp, False)
-            chosen = _sheet_bodies(doc)
-            names = ", ".join(n for n, _, _ in chosen)
-            if body:
-                chosen = [c for c in chosen if c[0] == body.removeprefix("body:")]
-                if not chosen:
-                    raise SwError(f"'{body}' is not a sheet metal body of this part. Those are: {names}.")
-            elif action == "flatten":
-                raise SwError(f"SolidWorks flattens one body at a time; say which with body=. Sheet metal bodies: {names}.")
+            chosen = [_named_sheet(doc, body)] if body else _sheet_bodies(doc)
+            if action == "flatten" and not body:
+                raise SwError(f"SolidWorks flattens one body at a time; say which with body=. Sheet metal bodies: {', '.join(n for n, _, _ in chosen)}.")
             elif not chosen:
                 raise SwError("SolidWorks does not say which bodies the part's flat patterns belong to.")
         rows = []
@@ -933,23 +953,20 @@ def flat_pattern(
         action = "info"  # leave the part as it was
         raise
     finally:
-        flat = {"info": was_flat[:1], "flatten": [chosen[0][2]] if chosen else [], "fold": []}[action]
-        for fp in fps:
-            if _is_flat(fp) and fp.Name not in [f.Name for f in flat]:
-                _set_flat(doc, fp, False)
-        for fp in flat:
-            if not _is_flat(fp):
-                _set_flat(doc, fp, True)
+        _show_flat(doc, fps, {"info": was_flat[:1], "flatten": [chosen[0][2]] if chosen else [], "fold": []}[action])
     if len(rows) == 1:
         out = rows[0] if body else {k: v for k, v in rows[0].items() if k != "body"}
     else:
         out = {"bodies": rows}
-    out |= refolded
     out["state"] = "flat" if any(_is_flat(fp) for fp in fps) else "formed"
     if left := _unfolded(doc):
         out |= {"unfolded": list(left), "warning": f"{_left_open(left)} {_FOLD}"} | ({"state": "unfolded"} if out["state"] == "formed" else {})
     if export:
-        files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], select=several)
+        try:
+            files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], select=several)
+        except Exception:
+            _show_flat(doc, fps, was_flat[:1])
+            raise
         out["exported"] = files[0] if len(files) == 1 else {"files": [{"body": c[0]} | f for c, f in zip(chosen, files)]}
         if mark:
             out["marking"] = mark
@@ -996,6 +1013,18 @@ _FOLD = "Fold it with flat_pattern(action='fold')."
 def _left_open(left: dict[str, str]) -> str:
     opened = ", ".join(b for b, u in left.items() if b != u) or "bends"
     return f"The part is still unfolded: {', '.join(dict.fromkeys(left.values()))} opened {opened}, and no Fold follows, so this is not its finished shape."
+
+
+def _makers(body: Any) -> set[str]:
+    """The names of the features that a sheet metal body is made of."""
+    return {f.Name for f in SW.cast_all(body.GetFeatures() or [], "IFeature")}
+
+
+def _opened_on(doc: Any, name: str) -> dict[str, str]:
+    """Those of _unfolded that are on the body of this name; an Unfold feature opens bends of one body only."""
+    own = _makers(next(b for b in g.bodies(doc, hidden=True) if b.Name == name))
+    bends = {b.Name for o, b in _bends(doc) if o in own}
+    return {b: u for b, u in _unfolded(doc).items() if b in bends or u in own}
 
 
 def unfolded_note(doc: Any) -> str | None:
@@ -1058,8 +1087,8 @@ def _box_mm(body: Any) -> list[list[float]]:
     return [[round(to_mm(s[e]), 3) + 0.0 for s in spans] for e in (0, 1)]
 
 
-def _turn_bends(doc: Any, what: Literal["Unfold", "Fold"], face: Any, names: list[str]) -> tuple[Any, list[list[float]]]:
-    """Insert an Unfold or a Fold feature for these bends; `face` stays where it is. Returns the feature and the body's box."""
+def _turn_bends(doc: Any, what: Literal["Unfold", "Fold"], face: Any, names: list[str]) -> tuple[Any, list[list[float]], str]:
+    """Insert an Unfold or a Fold feature for these bends; `face` stays where it is. Returns the feature, the body's box and its name, which is another now."""
     n, p = _unit(list(face.Normal)), _face_point(face)
     was, before = _box_mm(SW.cast(face.GetBody(), "IBody2")), _last_feature(doc).Name
     doc.ClearSelection2(True)
@@ -1074,10 +1103,11 @@ def _turn_bends(doc: Any, what: Literal["Unfold", "Fold"], face: Any, names: lis
         raise SwError(f"SolidWorks did not {what.lower()} {', '.join(names)}. Give fixed= a flat face of the sheet, not of its edge, that a bend starts from.")
     if err := feature_error(f):
         raise SwError(f"SolidWorks could not {what.lower()} {', '.join(names)} ({err}).")
-    now = _box_mm(SW.cast(_plane_through(doc, n, p).GetBody(), "IBody2"))
+    body = SW.cast(_plane_through(doc, n, p).GetBody(), "IBody2")
+    now = _box_mm(body)
     if all(math.dist(a, b) < 1e-3 for a, b in zip(was, now)):
         raise SwError(f"SolidWorks made {f.Name}, but {', '.join(names)} did not move.")
-    return f, now
+    return f, now, body.Name
 
 
 def _plane_through(doc: Any, n: list[float], p: list[float]) -> Any:
@@ -1108,19 +1138,22 @@ def _unfold(doc: Any, bends: list[str] | None, fixed: str | None, body: str | No
             raise SwError(f"{fixed} is not a flat face; fixed is the face of the sheet that stays in place.")
         face = ref.obj
     sheets = [b for b in g.bodies(doc) if b.IsSheetMetal()]
-    makers = lambda b: {f.Name for f in SW.cast_all(b.GetFeatures() or [], "IFeature")}
+    if not sheets:
+        raise SwError("The part has no visible sheet metal body.")
+    if body and body.removeprefix("body:") not in [b.Name for b in sheets]:
+        raise SwError(f"'{body}' is not a visible sheet metal body of this part. Those are: {', '.join(b.Name for b in sheets)}.")
     if len(sheets) > 1:
         owners = {o for o, b in every if b.Name in names}
         found = [b for b in sheets if (b.Name == SW.cast(face.GetBody(), "IBody2").Name if face is not None else b.Name == body.removeprefix("body:") if body
-                                       else owners and owners <= makers(b))]
+                                       else owners and owners <= _makers(b))]
         if len(found) != 1:
             raise SwError(f"The part has several sheet metal bodies ({', '.join(b.Name for b in sheets)}); say which with body= or by a face in fixed=, one at a time.")
-        own = makers(found[0])
+        if body and found[0].Name != body.removeprefix("body:"):
+            raise SwError(f"{fixed} is a face of {found[0].Name}, not of {body}; give the one that is meant.")
+        own = _makers(found[0])
         every = [(o, b) for o, b in every if o in own]
         if other := [n for n in names if n not in [b.Name for _, b in every]]:
             raise SwError(f"{', '.join(other)} is not a bend of {found[0].Name}.")
-    elif not sheets:
-        raise SwError("The part has no visible sheet metal body.")
     else:
         found = sheets
     names = names or [b.Name for _, b in every if b.Name not in had]
@@ -1131,16 +1164,15 @@ def _unfold(doc: Any, bends: list[str] | None, fixed: str | None, body: str | No
     with _all_or_nothing(doc):
         face = face if face is not None else _fixed_face(found[0])
         at = "face@{},{},{}".format(*[round(to_mm(c), 4) + 0.0 for c in _face_point(face)])
-        f, box = _turn_bends(doc, "Unfold", face, names)
-        out = result(doc, f, "unfold feature")
+        f, box, now = _turn_bends(doc, "Unfold", face, names)
+        out = result(doc, f, "unfold feature") | ({"body": now} if len(sheets) > 1 else {})
     return out | {"unfolded": names, "fixed": at, "box_mm": box, "state": "unfolded",
                   "next_step": f"The bends lie in the plane of {at}: sketch on that face and cut with extrude(cut=true, end='through_all'), "
                                "then close them with flat_pattern(action='fold')."}
 
 
-def _fold_back(doc: Any) -> dict:
-    """Close what the last Unfold features opened, with the face that they kept in place."""
-    left = _unfolded(doc)
+def _fold_back(doc: Any, left: dict[str, str]) -> dict:
+    """Close these of the bends that _unfolded tells of, with the face that their Unfold features kept in place."""
     if doc.SketchManager.ActiveSketch is not None:
         doc.SketchManager.InsertSketch(True)
     made = {}
@@ -1158,12 +1190,12 @@ def _fold_back(doc: Any) -> dict:
                 data.ReleaseSelectionAccess()
             if kept is None or not names:
                 raise SwError(f"SolidWorks does not say which face and bends {unfold} was made of. Fold it in SolidWorks (Insert > Sheet Metal > Fold).")
-            f, box = _turn_bends(doc, "Fold", _plane_through(doc, *kept), names)
+            f, box, _ = _turn_bends(doc, "Fold", _plane_through(doc, *kept), names)
             made[f.Name] = names
         out = result(doc, g.feature_by_name(doc, list(made)[-1]), "fold feature")
         if faults := _body_faults(doc):
             raise SwError(f"The part does not fold up again: the body check finds {faults} faults, probably where a cut meets a bend or a flange.")
-        if still := _unfolded(doc):
+        if still := [b for b in _unfolded(doc) if b in left]:
             raise SwError(f"{', '.join(still)} did not fold.")
     if len(made) > 1:
         out["features"] = list(made)
@@ -1819,8 +1851,70 @@ def _in_a_row(ends: list[Any]) -> list[tuple[int, bool]]:
     return row
 
 
-def _loft_profile(doc: Any, name: str) -> tuple[list[float], list[float]]:
-    """(a point, the normal) of the plane of a sketch for lofted_bend, once it is sure that sheet can be bent along it."""
+class _Outline(NamedTuple):
+    """An open profile (model, m): points on it from one end to the other, and for each the direction to its outside, away from what it
+    encloses with the straight line between its ends, and whether a straight line of it is there. No directions when it encloses nothing."""
+
+    points: list[list[float]]
+    outer: list[tuple[list[float], list[float], bool]]
+
+
+def _outline_of(pieces: list[Any], row: list[tuple[int, bool]], frame: Any, n: list[float]) -> _Outline:
+    """The outline of the sketch pieces that `row` puts in order (see _in_a_row); `n` is the normal of their plane."""
+    walk: list[tuple[list[float], list[float], bool]] = []  # each point with the way the line goes there
+    for i, back in row:
+        seg, ends = pieces[i]
+        kind, (a, b) = seg.GetType(), [p for _, p in ends]
+        if kind == SW.C.swSketchLINE:
+            along = [(p, _unit([y - x for x, y in zip(a, b)]), True) for p in (a, [(x + y) / 2 for x, y in zip(a, b)], b)]
+        elif kind == SW.C.swSketchARC:
+            arc = SW.cast(seg, "ISketchArc")
+            c = SW.cast(arc.GetCenterPoint2(), "ISketchPoint")
+            c, way = frame.to_model([c.X, c.Y, c.Z]), -1.0 if arc.GetRotationDir() == -1 else 1.0
+            u = [x - y for x, y in zip(a, c)]
+            v = [way * x for x in _cross(n, u)]
+            off = [x - y for x, y in zip(b, c)]
+            sweep = math.atan2(_dot(off, v), _dot(off, u)) % (2 * math.pi)
+            steps = math.ceil(math.degrees(sweep))
+            along = [([p + math.cos(t) * x + math.sin(t) * y for p, x, y in zip(c, u, v)], _unit([math.cos(t) * y - math.sin(t) * x for x, y in zip(u, v)]), False)
+                     for t in (sweep * k / steps for k in range(steps + 1))]
+        else:
+            curve = SW.cast(seg.GetCurve(), "ICurve")
+            _, t0, t1, _, _ = curve.GetEndParams()
+            along = []
+            for q in (list(curve.Evaluate2(t0 + (t1 - t0) * k / 200, 1)) for k in range(201)):
+                p, on = frame.to_model(q[:3]), frame.to_model([x + d for x, d in zip(q[:3], q[3:6])])
+                along.append((p, _unit([y - x for x, y in zip(p, on)]), False))
+        walk += [(p, [-x for x in d], straight) for p, d, straight in reversed(along)] if back else along
+    points = [p for p, _, _ in walk]
+    rays = [[x - y for x, y in zip(p, points[0])] for p in points]
+    area = sum(_dot(n, _cross(a, b)) for a, b in zip(rays, rays[1:])) / 2
+    if abs(area) < 1e-3 * max(math.hypot(*r) for r in rays) ** 2:
+        return _Outline(points, [])
+    return _Outline(points, [(p, [math.copysign(1.0, area) * x for x in _cross(d, n)], straight) for p, d, straight in walk])
+
+
+def _rims(one: _Outline, two: _Outline, apart: float) -> list[tuple[list[float], float, float, bool]]:
+    """Where two profiles, whose planes lie `apart` (m), reach furthest out together: the direction (to the outside there), how far they reach in it (m),
+    how much further a wall outside them does for each metre of its thickness, since it leans, and whether a straight line is there."""
+    found = []
+    for mine, other in ((one, two), (two, one)):
+        for p, d, straight in mine.outer:
+            reach = _dot(p, d)
+            step = reach - max(_dot(q, d) for q in other.points)
+            if step > -1e-9 and max(_dot(q, d) for q in mine.points) < reach + 1e-9:
+                found.append((d, reach, apart / math.hypot(apart, step), straight))
+    # each direction once; where a line and an arc have the same, the line counts
+    return list({tuple(round(x, 6) + 0.0 for x in r[0]): r for r in sorted(found, key=lambda r: r[3])}.values())
+
+
+def _past(body: Any, rims: list[tuple[list[float], float, float, bool]], thickness: float) -> list[float]:
+    """How much of the wall's thickness (m) lies outside the profiles, seen in each of these directions: about 1, or 0 when the wall is inside them."""
+    return [(_span(body, d)[1] - reach) / (thickness * share) for d, reach, share, _ in rims]
+
+
+def _loft_profile(doc: Any, name: str) -> tuple[list[float], list[float], _Outline]:
+    """(a point, the normal) of the plane of a sketch for lofted_bend, once it is sure that sheet can be bent along it, and its outline."""
     f = g.feature_by_name(doc, name)
     if f is None or f.GetTypeName2() != "ProfileFeature":
         raise SwError(f"{name} is not a sketch on a plane or face; profiles are the names of two sketches (['Sketch1', 'Sketch2']).")
@@ -1853,7 +1947,7 @@ def _loft_profile(doc: Any, name: str) -> tuple[list[float], list[float]]:
         a, b = runs(i, p), runs(j, p)
         if a and b and math.hypot(*_cross(a, b)) > 0.01:
             raise SwError(f"{name} has a sharp corner at {[round(to_mm(c), 3) + 0.0 for c in p]}; round it (a polyline with radius=, or modify_sketch): sheet has a bend there.")
-    return at, _unit(n)
+    return at, _unit(n), _outline_of(pieces, row, frame, _unit(n))
 
 
 @tool(WRITES)
@@ -1863,12 +1957,12 @@ def lofted_bend(
     method: Annotated[Literal["formed", "bent"], Field(description="formed: rolled to a smooth shape, no bend lines; bent: flat facets with bends for the press brake.")] = "formed",
     bend_radius: Annotated[float | None, Field(gt=0, description="bent (needed there): inside bend radius in mm.")] = None,
     bends_per_corner: Annotated[int | None, Field(ge=1, le=30, description="bent: into how many bends each rounded corner is broken up; default 3.")] = None,
-    outside: Annotated[bool, Field(description="Put the thickness on the outside of the profiles; false: inside them.")] = True,
+    outside: Annotated[bool, Field(description="Put the thickness on the outside of the profiles, away from what each encloses with the straight line between its ends, whichever way they were drawn; false: inside them.")] = True,
     k_factor: Annotated[float | None, Field(gt=0, lt=1, description="bent: K-factor for its bends (0.3-0.5); default SolidWorks' 0.5, or the part's.")] = None,
 ) -> dict:
     """Sheet metal transition between two open profiles (round to square, duct reducers, cones, hoppers, fairing cuffs) that
     flattens to a blank, which a loft does not. Example: lofted_bend(profiles=['Sketch1', 'Sketch2'], thickness=1.5,
-    method='bent', bend_radius=2). Returns the blank size and the number of bends."""
+    method='bent', bend_radius=2). Returns the blank size, the number of bends and the side of the profiles that the thickness was found on."""
     if method == "formed" and (bend_radius or bends_per_corner or k_factor):
         raise SwError("bend_radius, bends_per_corner and k_factor are for method='bent'; a formed transition is rolled, without bend lines.")
     if method == "bent" and not bend_radius:
@@ -1880,23 +1974,54 @@ def lofted_bend(
     C = SW.C
     if doc.SketchManager.ActiveSketch is not None:
         doc.SketchManager.InsertSketch(True)
-    (p, n), (q, m) = (_loft_profile(doc, name) for name in names)
+    (p, n, one), (q, m, two) = (_loft_profile(doc, name) for name in names)
     if abs(_dot(n, m)) < 0.99999:
         raise SwError(f"{names[0]} and {names[1]} are not on parallel planes, which a lofted bend needs (ref_plane mode='offset' makes one).")
-    if abs(_dot([b - a for a, b in zip(p, q)], n)) < 1e-6:
+    if (apart := abs(_dot([b - a for a, b in zip(p, q)], n))) < 1e-6:
         raise SwError(f"{names[0]} and {names[1]} are on the same plane.")
     earlier = {f.Name for f in g.iter_features(doc) if f.GetTypeName2() == "SheetMetal"}
     others = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True)}
-    with _all_or_nothing(doc):
+    before = {f.Name for f in g.iter_features(doc)}
+    rims = _rims(one, two, apart)
+    # facets lie on the straight lines of a profile, but off its arcs, by more than the thickness when they are few: then only the comparison of both sides tells
+    sure = [r for r in rims if r[3] or method == "formed"]
+    seen = sure[::max(1, len(sure) // 24)] or rims
+
+    def make(way: int) -> tuple[dict, list[float]]:
         doc.ClearSelection2(True)
         for name in names:
             g.select(doc, f"sketch:{name}", mark=1)
-        f = doc.FeatureManager.InsertSheetMetalLoftedBend2(0 if outside else 1, mm(thickness), method == "formed", mm(bend_radius or 0), True, C.swBendsPerTransitionSegment,
+        f = doc.FeatureManager.InsertSheetMetalLoftedBend2(way, mm(thickness), method == "formed", mm(bend_radius or 0), True, C.swBendsPerTransitionSegment,
                                                             0.0, bends_per_corner or 3, 0.0, 0.0)
         out = result(doc, f, "lofted bend", "The gaps of the two profiles must lie on the same side, and the walls between them must not cross.")
         f = g.feature_by_name(doc, out["feature"])
         if out["type"] != "LoftedBend" or "rebuild" in out:
             raise SwError(f"SolidWorks could not build the lofted bend properly ({out.get('rebuild', out['type'])}).")
+        return out, _past(SW.cast(SW.cast_all(f.GetFaces() or [], "IFace2")[0].GetBody(), "IBody2"), seen, mm(thickness))
+
+    def turn() -> None:
+        if left := _take_back(doc, before):
+            raise SwError(f"Could not remove {', '.join(left)} to put the thickness on the other side.")
+
+    way, side = (0, "outside") if outside else (1, "inside")
+    with _all_or_nothing(doc):
+        out, past = make(way)
+        if sure and min(past) < 0.25 and max(past) > 0.5:  # one profile bulges to where the other is hollow
+            seen = []
+        # what SolidWorks calls outside can be the inside of an open line, as with thin walls: it goes by the way the line was drawn
+        if seen and not (sure and (max(past) > 0.5) == outside):
+            turn()
+            try:
+                out, other = make(1 - way)
+            except SwError as e:
+                raise SwError(f"{e} That was with the thickness on the other side, which SolidWorks takes here to put it {side} the profiles, or to tell that it is.") from e
+            if abs(max(other) - max(past)) < 0.5:
+                raise SwError(f"SolidWorks puts the thickness on the same side of these profiles whichever it is told, and not {side} them. Draw both {thickness:g} mm "
+                              f"{'larger' if outside else 'smaller'} all round and pass outside={str(not outside).lower()}.")
+            if (max(other) > max(past)) != outside:
+                turn()
+                out, _ = make(way)
+        f = g.feature_by_name(doc, out["feature"])
         now = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True)}
         if changed := [b for b, v in others.items() if abs(now.get(b, 0.0) - v) > 1e-6 * v]:
             raise SwError(f"It would change {', '.join(changed)}, which is in the part already: make the transition in a part of its own.")
@@ -1916,8 +2041,16 @@ def lofted_bend(
         if (v := _volume(doc)) is not None:
             out["volume_mm3"] = v
     out.update(thickness=thickness, method=method)
+    notes = []
+    if seen:
+        out["thickness_side"] = side
+    else:
+        notes.append("The profiles have no outside in common (straight or S-shaped lines, or bulges to different sides), so it was not checked on which side of them the "
+                     "thickness lies: look at it, and pass outside the other way round if it is wrong.")
     if method == "formed":
-        out["note"] = "The blank is how SolidWorks unrolls the shape; where the shape curves both ways that is an approximation, so check it on a first piece."
+        notes.append("The blank is how SolidWorks unrolls the shape; where the shape curves both ways that is an approximation, so check it on a first piece.")
+    if notes:
+        out["note"] = " ".join(notes)
     return out
 
 

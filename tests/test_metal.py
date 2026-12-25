@@ -10,8 +10,10 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from test_sheetx import AREA, MAIN, _tree
+from test_sheetx import _ring as _annulus
 
-from solidworks_mcp import com, gauge, registry, shapes, tools_features, tools_inspect
+from solidworks_mcp import com, gauge, registry, shapes, tools_dfm, tools_features, tools_inspect
 from solidworks_mcp import geometry as g
 from solidworks_mcp import tools_sheetmetal as sm
 from solidworks_mcp import tools_weldment as tw
@@ -394,6 +396,7 @@ def test_circle_is_a_chain_of_its_own():
 def plain_objects(monkeypatch):
     """Let the stand-ins below pass where the code casts COM objects."""
     monkeypatch.setattr(com.SolidWorks, "cast", lambda self, obj, iface: obj)
+    monkeypatch.setattr(com.SolidWorks, "cast_all", lambda self, objs, iface: list(objs or []))
 
 
 class Obj:
@@ -1061,3 +1064,238 @@ def test_generated_profiles_leave_the_users_own_alone(monkeypatch, tmp_path: Pat
     with pytest.raises(SwError, match="unit test tried to connect"):  # it goes on to make the profile
         tw._profile_file("angle", [50, 50, 5])
     assert all(f.exists() for f in own) and not old.exists()  # a generated one without the current stamp is made again
+
+
+# ------------------------------------------------------------------------------------------ folding and unfolding one of several sheets
+
+
+@pytest.fixture
+def open_pair(monkeypatch, plain_objects):
+    """A part with two unfolded sheets, of two bends and of one. A body has the name of its last feature, as in SolidWorks."""
+    tree = [("Sheet-Metal1", "SheetMetal"), ("Edge-Flange1", "EdgeFlange", ["EdgeBend1", "EdgeBend2"]), ("Sheet-Metal2", "SheetMetal"), ("Edge-Flange2", "EdgeFlange", ["EdgeBend3"]),
+            ("Unfold1", "UnFold", ["EdgeBend1", "EdgeBend2"]), ("Unfold2", "UnFold", ["EdgeBend3"]), ("Cut-Extrude1", "ICE"), ("Flat-Pattern1", "FlatPattern"), ("Flat-Pattern2", "FlatPattern")]
+    of = [["Sheet-Metal1", "Edge-Flange1", "Unfold1", "Cut-Extrude1", "Flat-Pattern1"], ["Sheet-Metal2", "Edge-Flange2", "Unfold2", "Flat-Pattern2"]]
+    shown = set()
+    monkeypatch.setattr(SW, "_C", Obj(swThisConfiguration=1))
+
+    def sheet(own):
+        return Obj(Name=[n for n in own if not n.startswith("Flat")][-1], IsSheetMetal=lambda: True, GetFeatures=lambda: [Obj(Name=n, GetTypeName2=lambda k=k: k) for n, k, *_ in tree if n in own])
+
+    def turn(doc, what, face, names):
+        kind = {"Unfold": "UnFold", "Fold": "Fold"}[what]
+        name = f"{what}{1 + sum(f[1] == kind for f in tree)}"
+        tree.insert(-2, (name, kind, names))
+        own = next(o for o in of if any(set(names) <= set(rest[0]) for n, _, *rest in tree if n in o and rest))
+        own.insert(-1, name)
+        return Obj(Name=name), [[0, 0, 0], [1, 1, 1]], name
+
+    data = Obj(AccessSelections=lambda *_: True, ReleaseSelectionAccess=lambda: None, FixedFace=Obj(Normal=[0, 1, 0]), Bends=[])
+    part = Obj(FirstFeature=lambda: _tree(*tree).FirstFeature(), GetType=lambda: 1, SketchManager=Obj(ActiveSketch=None), GetPathName=lambda: "two.sldprt", tree=tree, shown=shown)
+    monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
+    monkeypatch.setattr(sm.g, "bodies", lambda doc, hidden=False: [sheet(o) for o in of])
+    monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: Obj(Name=name, GetDefinition=lambda: data))
+    monkeypatch.setattr(sm.g, "resolve", lambda doc, ref: Obj(kind="face", obj=Obj(GetBody=lambda: sheet(of[int(ref[-1])]))))
+    for name, new in {"_turn_bends": turn, "_plane_through": lambda *_: None, "_face_point": lambda face: [0, 0, 0], "_fixed_face": lambda body: None, "_is_plane": lambda face: True,
+                      "result": lambda doc, f, what: {"feature": f.Name}, "_body_faults": lambda doc: 0, "_blank": lambda *_: {"flat_size_mm": [100, 60]}, "checked_marking": lambda doc: "",
+                      "_is_flat": lambda f, *_: f.GetTypeName2() != "FlatPattern" or f.Name in shown, "app": lambda: Obj(path=lambda p, suffixes: Path(p)),
+                      "_set_flat": lambda doc, f, flat: (shown.add if flat else shown.discard)(f.Name)}.items():
+        monkeypatch.setattr(sm, name, new)
+    return part
+
+
+def test_a_fold_closes_the_body_that_was_asked_for(open_pair, monkeypatch):
+    was = list(open_pair.tree)
+    with pytest.raises(SwError, match="'body:Tary' is not a sheet metal body of this part. Those are: Cut-Extrude1, Unfold2"):
+        sm.flat_pattern(action="fold", body="body:Tary")
+    assert open_pair.tree == was  # looked at before anything is folded
+    made = sm.flat_pattern(action="fold", body="body:Cut-Extrude1")  # the fold gives it another name
+    assert made["feature"] == made["body"] == "Fold1" and made["folded"] == ["EdgeBend1", "EdgeBend2"] and made["flat_size_mm"] == [100, 60]
+    assert made["unfolded"] == ["EdgeBend3"] and "Unfold2 opened EdgeBend3" in made["warning"]  # the other sheet is as it was
+    again = sm.flat_pattern(action="fold", body="Fold1")
+    assert "folded" not in again and again["body"] == "Fold1" and len(open_pair.tree) == len(was) + 1
+    rest = sm.flat_pattern(action="fold")
+    assert rest["feature"] == "Fold2" and rest["folded"] == ["EdgeBend3"] and [b["body"] for b in rest["bodies"]] == ["Fold1", "Fold2"] and "unfolded" not in rest
+
+
+def test_what_a_failed_call_leaves_flat_or_folded(open_pair, monkeypatch):
+    def locked(*_, **__):
+        raise SwError("two.dxf could not be replaced.")
+
+    monkeypatch.setattr(sm, "_write_blanks", locked)
+    with pytest.raises(SwError, match=r"two.dxf could not be replaced. The part was folded before that and stays so \(Fold1, Fold2\): call flat_pattern again for the rest"):
+        sm.flat_pattern(action="fold", export="two.dxf")
+    assert sm._unfolded(open_pair) == {} and not open_pair.shown
+    with pytest.raises(SwError, match="could not be replaced.$"):
+        sm.flat_pattern(action="flatten", body="body:Fold1", export="two.dxf")
+    assert not open_pair.shown  # formed, as before the call
+    monkeypatch.setattr(sm, "_write_blanks", lambda *_, **__: [{"file": "two.dxf"}])
+    assert sm.flat_pattern(action="flatten", body="body:Fold1", export="two.dxf")["state"] == "flat" and open_pair.shown == {"Flat-Pattern2"}  # the last unfold is closed first
+
+
+def test_unfold_goes_by_the_body_that_is_named(open_pair, monkeypatch):
+    sm.flat_pattern(action="fold")
+    was = list(open_pair.tree)
+    for given, says in (({"body": "body:Nope"}, "'body:Nope' is not a visible sheet metal body of this part. Those are: Fold2, Fold1"),
+                        ({"body": "body:Fold1", "fixed": "face:0"}, "face:0 is a face of Fold2, not of body:Fold1")):
+        with pytest.raises(SwError, match=says):
+            sm.flat_pattern(action="unfold", **given)
+    assert open_pair.tree == was
+    made = sm.flat_pattern(action="unfold", body="body:Fold1", fixed="face:1")
+    assert made["unfolded"] == ["EdgeBend3"] and made["body"] == made["feature"] == "Unfold3"
+    one = sm.g.bodies(None)[:1]  # with a single sheet the name was not looked at
+    monkeypatch.setattr(sm.g, "bodies", lambda doc, hidden=False: one)
+    with pytest.raises(SwError, match="'body:Nope' is not a visible sheet metal body"):
+        sm.flat_pattern(action="unfold", body="body:Nope")
+
+
+def test_an_unfolded_sheet_is_not_measured(open_pair, monkeypatch):
+    monkeypatch.setattr(tools_dfm, "_is_flat", lambda f: False)
+    with pytest.raises(SwError, match="Unfold1, Unfold2 opened EdgeBend1, EdgeBend2, EdgeBend3.*cannot be measured"):
+        tools_dfm._check_sheet(open_pair, sm.g.bodies(None), {}, None, None, None)
+
+
+# ------------------------------------------------------------------------------------------ the side of a lofted bend
+
+
+def _ring(r: float, ccw: bool = True, start: float = -89.0, sweep: float = 358.0) -> list[tuple]:
+    """An open circle as a piece of a sketch: (from, to, centre, rotation), mm."""
+    a, b = ([r * math.cos(math.radians(x)), r * math.sin(math.radians(x))] for x in (start, start + sweep))
+    return [(a, b, (0, 0), 1) if ccw else (b, a, (0, 0), -1)]
+
+
+@pytest.fixture
+def loft(monkeypatch, plain_objects):
+    """lofted_bend between two outlines 80 mm apart, whose wall SolidWorks puts on the side that `outer` says (first direction type, then the other),
+    past(outside, direction) mm outside the profiles there. Returns the result and on which side the wall was in each attempt."""
+
+    def make(one, two, outer, past, reach, **given):
+        side: list[bool] = []
+        height = {"Sketch1": 0.0, "Sketch2": 0.08}
+
+        def pieces(doc, name, whole=False):
+            z = height[name.removeprefix("sketch:")]
+            m = lambda p: [p[0] / 1000, p[1] / 1000, z]  # noqa: E731
+            out = []
+            for a, b, *c in one if z == 0 else two:
+                arc = {"GetCenterPoint2": lambda c=c: Obj(X=c[0][0] / 1000, Y=c[0][1] / 1000, Z=0.0), "GetRotationDir": lambda c=c: c[1]} if c else {}
+                out.append((Obj(GetType=lambda c=c: int(bool(c)), **arc), [(None, m(a)), (None, m(b))]))
+            return out
+
+        def extreme(*d):
+            far = (reach(d) + past(side[-1], d)) / 1000
+            return (True, *[far * x for x in d])
+
+        body = Obj(GetExtremePoint=extreme)
+        made = Obj(GetFaces=lambda: [Obj(GetBody=lambda: body)], GetTypeName2=lambda: "ProfileFeature")
+        part = Obj(SketchManager=Obj(ActiveSketch=None), ClearSelection2=lambda all_: None,
+                   FeatureManager=Obj(InsertSheetMetalLoftedBend2=lambda way, *_: side.append(outer[way]) or made))
+        monkeypatch.setattr(SW, "_C", Obj(swSketchLINE=0, swSketchARC=1, swBendsPerTransitionSegment=1))
+        monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
+        monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: Obj(GetTypeName2=lambda: "ProfileFeature", GetSpecificFeature2=lambda: name) if name in height else made)
+        for name, new in {"iter_features": lambda doc: [], "bodies": lambda doc, hidden=False: [], "select": lambda *_, **__: []}.items():
+            monkeypatch.setattr(sm.g, name, new)
+        for name, new in {"SketchFrame": lambda name: Obj(to_model=lambda p: [p[0], p[1], p[2] + height[name]]), "_curve_pieces": pieces, "_take_back": lambda doc, before: [],
+                          "result": lambda *_: {"feature": "Lofted Bend1", "type": "LoftedBend"}, "_sheet_under": lambda doc, face: None, "_sheet_size": lambda sheet: (1.5, 2.0),
+                          "_body_faults": lambda doc: 0, "_flat_of": lambda f: {"flat_size_mm": [200, 100], "bends": 3}, "_volume": lambda doc: 1.0}.items():
+            monkeypatch.setattr(sm, name, new)
+        return sm.lofted_bend(profiles=["Sketch1", "Sketch2"], thickness=1.5, **given), side
+
+    return make
+
+
+LEAN = 80 / math.hypot(80, 20)  # a wall from radius 50 to 30, 80 high: how much of its thickness lies outward
+
+
+@pytest.mark.parametrize("ccw", [True, False])
+@pytest.mark.parametrize("outside", [True, False])
+def test_thickness_on_the_side_that_was_asked_for(loft, ccw, outside):
+    """SolidWorks' outside follows the way the outline was drawn; what counts is where the wall is."""
+    cone, solidworks = (_ring(50, ccw), _ring(30, ccw)), (ccw, not ccw)
+    made, sides = loft(*cone, solidworks, lambda out, d: 1.5 * LEAN if out else 0.0, lambda d: 50.0, outside=outside)
+    assert sides[-1] is outside and made["thickness_side"] == ("outside" if outside else "inside") and len(sides) == (1 if ccw else 2)
+    # three bends round a cone of inside radius 2 cut its corners by 2 (outside) or 3.5 mm (inside), more than the sheet is thick: both sides are made and compared
+    made, sides = loft(*cone, solidworks, lambda out, d: (1.5 - 2 if out else -3.5) * LEAN, lambda d: 50.0, outside=outside, method="bent", bend_radius=2)
+    assert sides[-1] is outside and made["thickness_side"] == ("outside" if outside else "inside") and len(sides) == (3 if ccw else 2)
+    # with a straight line in the outline one look is enough: an L with a rounded corner, its facet on the line
+    ell = [((0, 0), (30, 0)), ((30, 0), (40, 10), (30, 10), 1), ((40, 10), (40, 50))]
+    ell = ell if ccw else [(b, a, *([c[0], -1] if c else [])) for a, b, *c in ell]
+    made, sides = loft(ell, ell, solidworks, lambda out, d: 1.5 if out else 0.0, lambda d: max(40 * d[0], 0) + max(50 * d[1], 0), outside=outside, method="bent", bend_radius=2)
+    assert sides[-1] is outside and len(sides) == (1 if ccw else 2)
+
+
+def test_thickness_that_stays_on_one_side_or_has_no_outside(loft):
+    cone = _ring(50), _ring(30)
+    past = lambda out, d: 1.5 * LEAN if out else 0.0  # noqa: E731
+    assert loft(*cone, (False, False), past, lambda d: 50.0, outside=False)[1] == [False]
+    with pytest.raises(SwError, match="same side of these profiles.*Draw both 1.5 mm larger all round and pass outside=false"):
+        loft(*cone, (False, False), past, lambda d: 50.0)
+    # a straight wall, and an arch over a trough: nothing to go by, and the result says so
+    flat = [((0, 0), (40, 0))]
+    arch, trough = _ring(50, start=30, sweep=120), _ring(50, start=210, sweep=120)
+    for one, two in ((flat, flat), (arch, trough)):
+        made, sides = loft(one, two, (True, False), lambda out, d: 1.5 if (d[1] > 0) == out else 0.0, lambda d: 50.0)
+        assert len(sides) == 1 and "thickness_side" not in made and "no outside in common" in made["note"] and "first piece" in made["note"]
+
+
+# ------------------------------------------------------------------------------------------ cope templates
+
+
+@pytest.mark.parametrize("off", [0.0, 1e-12, 1e-9, 5e-8, 1e-7])
+def test_template_of_tubes_of_one_diameter(off):
+    """40 on 40: the lines at the sides only touch the other tube, and rounding decides whether they meet it."""
+    down = [0.0, -1.0, 0.0]
+    assert tw._shaped_end("Post", down, [0, 0, off], AREA, _annulus((0, 0, off * 1000), down, 20, 18), MAIN, 0.0).move is None
+    back = [y for _, y in tw._cope_template(0.020, down, [0.0, 0.0, off], MAIN)[0]]
+    assert [back[k] for k in (0, 18, 36, 54)] == pytest.approx([20, 0, 20, 0], abs=0.1)  # half its width, to the axis of the other
+    for r, z in ((0.020, 1e-5), (0.0201, 0.0)):
+        with pytest.raises(SwError, match="wider than the member"):
+            tw._cope_template(r, down, [0.0, 0.0, z], MAIN)
+
+
+@pytest.mark.parametrize("lean", [90.0, 60.0])
+def test_a_template_wraps_one_way_round(lean):
+    """The strip of a 30 mm tube, 3 mm off the axis of the 40 mm one, put back round the tube from its start: counterclockwise its edge lies on the big tube, clockwise it does not."""
+    n = [-math.cos(math.radians(lean)), -math.sin(math.radians(lean)), 0.0]
+    strip, start = tw._cope_template(0.015, n, [0.0, 0.0, 0.003], MAIN)
+    out = sm._unit([a - sm._dot(start, n) * b - c for a, b, c in zip(start, n, [0, 0, 0.003])])
+
+    def off(way: float) -> float:
+        side, worst = [way * x for x in sm._cross(n, out)], 0.0
+        for x, back in strip:
+            a = x / 15
+            p = [s + 0.015 * ((math.cos(a) - 1) * u + math.sin(a) * v) - (back - strip[0][1]) / 1000 * m for s, u, v, m in zip(start, out, side, n)]
+            worst = max(worst, abs(math.hypot(p[1], p[2]) * 1000 - 20))
+        return worst
+
+    assert off(1.0) < 2e-3 and off(-1.0) > 3
+    if lean < 90:  # it begins where the angle between the two is sharp: towards the way in which the big tube and this one run together
+        assert sm._dot(out, [math.sin(math.radians(lean)), -math.cos(math.radians(lean)), 0.0]) == pytest.approx(1)
+
+
+def test_a_square_template_begins_at_one_place():
+    """Which way SolidWorks gives an axis, and how a direction is rounded, turned the start round by half."""
+    at = lambda axis, n: tw._cope_template(0.015, n, [0.0, 0.0, 0.003], tw._Wall([0.0, 0.0, 0.0], axis, 0.020))  # noqa: E731
+    wanted, start = at([1.0, 0.0, 0.0], [0.0, -1.0, 0.0])
+    assert start == pytest.approx([0.015, math.sqrt(0.020**2 - 0.003**2), 0.003])
+    for axis in ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]):
+        for e in (0.0, 1e-12, -1e-12, 1e-9, -1e-9):
+            strip, there = at(axis, [e, -1.0, 0.0])
+            assert there == pytest.approx(start, abs=1e-7) and [y for _, y in strip] == pytest.approx([y for _, y in wanted], abs=2e-3)
+    slanted = [tw._strip_start([0.0, 0.0, 1.0], tw._Wall([0.0] * 3, sm._unit([s, -s * (1 + e), 0.0]), 0.020)) for s in (1, -1) for e in (0.0, 1e-12, -1e-12)]
+    assert all(v == pytest.approx([0.5**0.5, -(0.5**0.5), 0.0]) for v in slanted)
+
+
+def test_template_goes_round_the_tubes_own_axis(monkeypatch, tmp_path):
+    """The middle of the end face comes from a box that SolidWorks calls approximate: 0.02 mm off, a tube as wide as the other one was refused."""
+    post, written = tw._Wall([0.0, 0.5, 0.0], [0.0, 1.0, 0.0], 0.020), []
+    end = tw._End("Post", [0.0, -1.0, 0.0], [0.0, 0.01, 2e-5], MAIN, None, 90.0, 1e-6, 0.0)
+    monkeypatch.setattr(tw.g, "resolve", lambda doc, ref: Obj(obj=Obj(Name=ref.removeprefix("body:"), GetBodyBox=lambda: [0.0] * 6)))
+    monkeypatch.setattr(tw.g, "iter_features", lambda doc: [])
+    for name, new in {"_member_lengths": lambda doc: {}, "_member_axis": lambda *_: [0.0, 1.0, 0.0], "_flat_ends": lambda *_: [], "_plan_shape": lambda *_: end, "_round_member": lambda *_: post,
+                      "_shape_end": lambda *_: {"member": "Post"}, "_body_faults": lambda doc: 0, "_cut_list": lambda doc: [], "_write_csv": lambda *a: written.append(a)}.items():
+        monkeypatch.setattr(tw, name, new)
+    told = tw._end_trim(None, ["Post"], ["Main"], 0.0, tmp_path / "cope.csv")["template"]
+    assert told["tubes"] == [{"member": "Post", "circumference_mm": 125.664, "depth_mm": 20.0, "start_mm": [20.0, 20.0, 0.0]}]
+    assert "counterclockwise when you look at the cut end" in told["wrap"] and "left to right, back_mm downwards" in told["wrap"]
+    _, head, rows = written[0]
+    assert head == ["member", "angle_deg", "around_mm", "back_mm"] and len(rows) == 73 and rows[0] == ["Post", 90.0, 0.0, 20.0] and rows[18][3] == 0.0

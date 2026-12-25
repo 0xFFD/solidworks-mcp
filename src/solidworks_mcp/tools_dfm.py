@@ -33,6 +33,7 @@ from .tools_sheetmetal import (
     _span,
     _unit,
     flat_pattern,
+    unfolded_note,
 )
 from .tools_sketch import _doubles
 from .tools_surface import _FLAT, _LIFT, _MINOR, Spot, _blocked, _box, _hits, _onto_cylinder, _spots, draft_check
@@ -1325,6 +1326,8 @@ def _check_sheet(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, 
     _sheet_metal_feature(doc)
     if flat := [fp.Name for fp in _flat_patterns(doc) if _is_flat(fp)]:
         raise SwError(f"The part is shown flat ({', '.join(flat)}), where its bends cannot be measured: fold it with flat_pattern(action='fold') first.")
+    if left := unfolded_note(doc):
+        raise SwError(f"{left} Bends that lie open cannot be measured.")
     names = {b.Name for b in bodies}
     sheets = [(n, SW.cast(sm.GetDefinition(), "ISheetMetalFeatureData").Thickness * 1000) for n, sm, _ in _sheet_bodies(doc) if n in names]
     if not sheets:
