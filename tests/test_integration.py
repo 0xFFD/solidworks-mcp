@@ -119,7 +119,8 @@ def test_airframe_features(tmp_path: Path):
 
             imported = await c.call("import_file", path="plate.step", save_as="plate_imported.sldprt")
             assert imported["solid_bodies"] == 2  # plate and the separate airfoil block
-            await c.call("close_document")
+            assert (await c.call("close_document"))["closed"] == "plate_imported.SLDPRT"  # not the part it was made from
+            await c.call("close_document", name="plate.SLDPRT")
 
             await c.call("new_document", kind="part")  # ellipse loft uses the fallback call
             await c.call("ref_plane", mode="offset", refs=["plane:Front"], distance=40)

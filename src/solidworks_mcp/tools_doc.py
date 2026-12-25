@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import os
+import re
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field
 
 from . import __version__
-from .com import SW, const_name, const_names, doc_kind
+from .com import SW, const_name, doc_kind, to_deg, to_mm
 from .errors import SwError
 from .registry import DESTRUCTIVE, READ_ONLY, WRITES, app, tool
 
@@ -32,6 +36,7 @@ STANDARDS = {"ansi": "swDetailingStandardANSI", "asme": "swDetailingStandardANSI
              "din": "swDetailingStandardDIN", "bsi": "swDetailingStandardBS", "jis": "swDetailingStandardJIS", "gb": "swDetailingStandardGB",
              "gost": "swDetailingStandardGOST"}
 TEMPLATE_PREFS = {"part": "swDefaultTemplatePart", "assembly": "swDefaultTemplateAssembly", "drawing": "swDefaultTemplateDrawing"}
+TEMPLATE_SUFFIX = {"part": ".prtdot", "assembly": ".asmdot", "drawing": ".drwdot"}
 
 
 def doc_summary(doc) -> dict:
@@ -51,12 +56,25 @@ def all_docs() -> list:
 
 
 def find_doc(name: str):
-    """Find an open document by title, full path, file name, or (when unambiguous) file stem."""
+    """Find an open document by title, path, file name, or (when unambiguous) file name without its extension. A name
+    given with its folder or its extension means that file: another one that only shares the rest of it is not taken."""
     docs = all_docs()
-    key = name.strip().lower()
+    text = name.strip().strip('"').strip()
+    key = text.lower()
+    given = Path(text)
+    in_folder = given.parent != Path(".")
+    kind = NATIVE.get(given.suffix.lower())
+    if in_folder:
+        a = app()
+        paths = {os.path.normcase(os.path.abspath(root / given)) for root in (a.settings.workspace, a.settings.workspace.resolve())}
+    else:
+        paths = set()
     for test in (
-        lambda d: key in (d.GetTitle().lower(), (d.GetPathName() or "").lower()),
+        lambda d: key in (d.GetTitle().lower(), (d.GetPathName() or "").lower()) or os.path.normcase(d.GetPathName() or "") in paths,
         lambda d: bool(d.GetPathName()) and Path(d.GetPathName()).name.lower() == key,
+        # not saved yet: a new document, or an import that is known by the file it came from (its title has an extension)
+        lambda d: not d.GetPathName() and not in_folder and d.GetTitle().lower() in [given.stem.lower() + s for s in ("", ".sldprt", ".sldasm")]
+        and (d.GetType() == kind or given.suffix.lower() in IMPORTS),
     ):
         hits = [d for d in docs if test(d)]
         if len({(d.GetPathName() or d.GetTitle()).lower() for d in hits}) > 1:
@@ -64,11 +82,17 @@ def find_doc(name: str):
                           "give the full path.")
         if hits:
             return hits[0]
-    hits = [d for d in docs if Path(d.GetPathName() or d.GetTitle()).stem.lower() == Path(key).stem]
-    if len(hits) == 1:
-        return hits[0]
-    if len(hits) > 1:
-        raise SwError(f"'{name}' matches several documents ({[Path(d.GetPathName() or d.GetTitle()).name for d in hits]}); use the file name with its extension.")
+    if not in_folder and not kind:
+        hits = [d for d in docs if Path(d.GetPathName() or d.GetTitle()).stem.lower() == key]
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise SwError(f"'{name}' matches several documents ({[Path(d.GetPathName() or d.GetTitle()).name for d in hits]}); use the file name with its extension.")
+    for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2"):
+        path = d.GetPathName() or ""
+        if path and not d.Visible and (key in (path.lower(), Path(path).name.lower()) or os.path.normcase(path) in paths):
+            raise SwError(f"{path} has no window of its own: it is only loaded for a drawing or assembly that is open. "
+                          "open_document shows it.")
     raise SwError(f"No open document named '{name}'. Open documents: {[d.GetTitle() for d in docs]}")
 
 
@@ -78,15 +102,25 @@ def unit_system(doc) -> str:
     return {getattr(C, n): k for k, n in UNIT_SYSTEMS.items()}.get(v, "custom")
 
 
-def marking(doc) -> str:
-    """Export-control marking of a document ('' when absent)."""
-    name = app().settings.marking_property
-    cpm = SW.cast(doc.Extension.CustomPropertyManager(""), "ICustomPropertyManager")
-    try:
-        r = cpm.Get6(name, False)
-        return (r[2] or r[1] or "").strip()
-    except Exception:
+def marking(doc, configuration: str | None = None) -> str:
+    """Export-control marking of a document ('' when absent): that of a configuration (default the active one of a part
+    or assembly) where it has its own, otherwise the file's."""
+    if configuration is None and doc_kind(doc) != "drawing":
+        configuration = doc.ConfigurationManager.ActiveConfiguration.Name
+    return next((m for m in _marking_levels(doc, configuration) if m), "")
+
+
+def _marking_levels(doc, configuration: str | None) -> list[str]:
+    """The marking of a configuration and of the file."""
+    return [_marking_in(doc.Extension.CustomPropertyManager(c)) for c in ([configuration] if configuration else []) + [""]]
+
+
+def _marking_in(properties: Any) -> str:
+    if properties is None:
         return ""
+    # cached: SolidWorks would otherwise go through the configurations to work the value out, and may leave another one active
+    r = SW.cast(properties, "ICustomPropertyManager").Get6(app().settings.marking_property, True)
+    return (r[2] or r[1] or "").strip()
 
 
 def load_failure(path: Path) -> str:
@@ -99,27 +133,129 @@ def load_failure(path: Path) -> str:
     return f"Could not load {path}."
 
 
+def _drawing_views(doc) -> list:
+    """Every view of a model on a drawing, on all sheets."""
+    # the first of each sheet is the sheet itself
+    return [v for sheet_views in SW.drawing(doc).GetViews() or [] for v in SW.cast_all(list(sheet_views)[1:], "IView")]
+
+
 def _drawing_models(doc) -> list:
     """The models shown in a drawing's views, once each."""
     seen, out = set(), []
-    for sheet_views in SW.drawing(doc).GetViews() or []:
-        for v in SW.cast_all(list(sheet_views)[1:], "IView"):  # the first of each sheet is the sheet itself
-            m = v.ReferencedDocument
-            if m is not None:
-                m = SW.cast(m, "IModelDoc2")
-                key = m.GetPathName() or m.GetTitle()
-                if key not in seen:
-                    seen.add(key)
-                    out.append(m)
+    for v in _drawing_views(doc):
+        m = v.ReferencedDocument
+        if m is not None:
+            m = SW.cast(m, "IModelDoc2")
+            key = m.GetPathName() or m.GetTitle()
+            if key not in seen:
+                seen.add(key)
+                out.append(m)
     return out
+
+
+def _view_markings(doc) -> tuple[dict[str, str], list, list[str]]:
+    """The marking of each model a drawing shows ('' when unmarked), the assemblies among them, and the models that are
+    not loaded and could not be looked at."""
+    shown: dict[str, str] = {}
+    assemblies: list = []
+    unread: list[str] = []
+    for v in _drawing_views(doc):
+        m, cfg = v.ReferencedDocument, v.ReferencedConfiguration or ""
+        if m is None:
+            if name := v.GetReferencedModelName():
+                unread.append(Path(name).name)
+            continue
+        m = SW.cast(m, "IModelDoc2")
+        label = _label(m.GetPathName() or m.GetTitle(), m, cfg)
+        if label not in shown:
+            shown[label] = marking(m, cfg)
+            if doc_kind(m) == "assembly":
+                assemblies.append(m)
+    return shown, assemblies, list(dict.fromkeys(unread))
+
+
+def _component_markings(doc) -> tuple[dict[str, str], list[str]]:
+    """Marking of each part and sub-assembly in an assembly ('' when unmarked), and the components whose file is not
+    there to be read. Suppressed components are left out: they do not go into an export either."""
+    out: dict[str, str] = {}
+    unread: list[str] = []
+    resolve_components(doc)
+    for c in SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2"):
+        if c.GetSuppression2() == SW.C.swComponentSuppressed:  # IsSuppressed says yes to a lightweight one as well
+            continue
+        m = c.GetModelDoc2()
+        if m is None:
+            unread.append(c.Name2)
+            continue
+        m, cfg = SW.cast(m, "IModelDoc2"), c.ReferencedConfiguration or ""
+        label = _label(c.GetPathName(), m, cfg)
+        if label not in out:
+            out[label] = marking(m, cfg)
+    return out, unread
+
+
+def _label(path: str, doc: Any, configuration: str) -> str:
+    """A file by its name, with the configuration where that has a marking of its own."""
+    own = _marking_levels(doc, configuration)[0] if configuration else ""
+    return f"{Path(path).name} ({configuration})" if own else Path(path).name
+
+
+def resolve_components(doc) -> None:
+    """Load the parts of an assembly fully: SolidWorks can hold them lightweight, which leaves their properties, their
+    marking among them, out of reach without a word."""
+    asm = SW.assembly(doc)
+    if not asm.GetLightWeightComponentCount():
+        return
+    hidden = not doc.Visible
+    if hidden:  # loaded for a drawing only: SolidWorks resolves nothing in an assembly without a window
+        doc.Visible = True
+    try:
+        asm.ResolveAllLightWeightComponents(False)  # False: no question to the user
+    finally:
+        if hidden:
+            doc.Visible = False
+
+
+def _marks(doc, shown: dict[str, str]) -> list[str]:
+    """The markings a document goes out under: its own, or for a drawing without one those of the models it shows."""
+    own = marking(doc)
+    return [own] if own else list(dict.fromkeys(m for m in shown.values() if m))
 
 
 def effective_marking(doc) -> str:
     """The document's marking; a drawing without its own takes the marking of the model it shows."""
-    mark = marking(doc)
-    if not mark and doc_kind(doc) == "drawing":
-        mark = next((m for m in (marking(d) for d in _drawing_models(doc)) if m), "")
-    return mark
+    return ", ".join(_marks(doc, _view_markings(doc)[0] if doc_kind(doc) == "drawing" else {}))
+
+
+def checked_marking(doc) -> str:
+    """The document's export-control marking; raises when the server requires one and it is missing."""
+    shown = _view_markings(doc)[0] if doc_kind(doc) == "drawing" else {}
+    return ", ".join(_checked(_marks(doc, shown), shown))
+
+
+def _checked(marks: list[str], shown: dict[str, str]) -> list[str]:
+    name = app().settings.marking_property
+    if app().settings.require_marking:
+        if not marks:
+            raise SwError(
+                f"Export blocked: the document has no '{name}' custom property, and the server requires an "
+                "export-control marking before data leaves SolidWorks. Set it with custom_properties."
+            )
+        if len(marks) > 1:
+            raise SwError(f"Export blocked: the drawing has no '{name}' custom property of its own and its models are marked differently "
+                          f"({_listed(shown)}). Set the marking that covers them all on the drawing with custom_properties.")
+    return marks
+
+
+def _listed(markings: dict[str, str]) -> str:
+    return ", ".join(f"{n}: {m or 'unmarked'}" for n, m in sorted(markings.items()))
+
+
+def shows_marking(text: str, mark: str) -> bool:
+    """Whether a note shows a marking: as whole words (ITAR is not in MILITARY, nor EAR in LINEAR), however it is
+    broken into lines."""
+    words = [re.escape(w) for w in mark.split()]
+    return bool(words) and re.search(r"(?<!\w)" + r"\s+".join(words) + r"(?!\w)", text, re.IGNORECASE) is not None
 
 
 def _sheets_without(doc, mark: str) -> list[str]:
@@ -128,39 +264,59 @@ def _sheets_without(doc, mark: str) -> list[str]:
     names = list(drw.GetSheetNames() or [])
     missing = []
     for i, sheet_views in enumerate(drw.GetViews() or []):
-        shown = False
-        for v in SW.cast_all(list(sheet_views), "IView"):
-            n = v.GetFirstNote()
-            while n is not None and not shown:
-                n = SW.cast(n, "INote")
-                shown = mark.lower() in (n.GetText() or "").lower()
-                n = n.GetNext()
-            if shown:
-                break
-        if not shown:
+        # by annotations: GetFirstNote gives the notes of the active sheet, whichever sheet it is asked of
+        found = (a for v in SW.cast_all(list(sheet_views), "IView") for a in SW.cast_all(v.GetAnnotations() or [], "IAnnotation"))
+        if not any(a.GetType() == SW.C.swNote and shows_marking(SW.cast(a.GetSpecificAnnotation(), "INote").GetText() or "", mark) for a in found):
             missing.append(names[i] if i < len(names) else f"sheet {i + 1}")
     return missing
 
 
-def _component_markings(doc) -> dict[str, str]:
-    """Marking of each part and sub-assembly file in an assembly ('' when unmarked; skipped when not loaded)."""
-    out: dict[str, str] = {}
-    for c in SW.cast_all(SW.assembly(doc).GetComponents(False) or [], "IComponent2"):
-        m = c.GetModelDoc2()
-        if m is not None and c.GetPathName() not in out:
-            out[c.GetPathName()] = marking(SW.cast(m, "IModelDoc2"))
-    return out
+IMAGES = (".png", ".jpg", ".tif")
 
 
-def checked_marking(doc) -> str:
-    """The document's export-control marking; raises when the server requires one and it is missing."""
-    mark = effective_marking(doc)
-    if app().settings.require_marking and not mark:
-        raise SwError(
-            f"Export blocked: the document has no '{app().settings.marking_property}' custom property, and the server requires an "
-            "export-control marking before data leaves SolidWorks. Set it with custom_properties."
-        )
-    return mark
+def export_marking(doc, suffix: str, all_sheets: bool = True) -> tuple[str, list[str]]:
+    """The marking an export of a document carries, and what is to be said about it. Raises when the server requires a
+    marking and the export would go out without it. Pictures of a model are free, they carry no dimensions; a picture
+    of a drawing is a drawing."""
+    kind, required = doc_kind(doc), app().settings.require_marking
+    free = suffix in IMAGES and kind != "drawing"
+    warnings: list[str] = []
+    others: dict[str, str] = {}  # the files that go out with the document, and their markings
+    unread: list[str] = []
+    if kind == "drawing":
+        others, assemblies, unread = _view_markings(doc)
+        marks = _checked(_marks(doc, others), others)
+        active = SW.cast(SW.drawing(doc).GetCurrentSheet(), "ISheet").GetName()
+        for m in marks:
+            if bare := [s for s in _sheets_without(doc, m) if all_sheets or s == active]:
+                # a drawing's $PRP reads its own properties; $PRPSHEET reads the model's, where an inherited marking lives
+                link = "$PRP" if marking(doc) else "$PRPSHEET"
+                msg = (f"The marking '{m}' is not shown on {', '.join(bare)}; put it on the sheet (add_note, or a title block "
+                       f"field linked to {link}:\"{app().settings.marking_property}\") so the drawing carries it.")
+                if required:
+                    raise SwError(f"Export blocked: {msg}")
+                warnings.append(msg)
+        what = "Models shown that are marked differently from the drawing"
+    else:
+        marks = _marks(doc, {}) if free else _checked(_marks(doc, {}), {})
+        assemblies = [doc] if kind == "assembly" else []
+        what = "Components marked differently from the assembly"
+        own, file = _marking_levels(doc, doc.ConfigurationManager.ActiveConfiguration.Name)
+        if own and file and own != file:
+            warnings.append(f"The active configuration is marked {own} and the file {file}; the export goes by the configuration.")
+    for asm in assemblies:
+        parts, missed = _component_markings(asm)
+        others.update(parts)
+        unread += missed
+    mark = ", ".join(marks)
+    if unread:
+        msg = f"The marking of {', '.join(unread)} could not be read, because the file is not loaded."
+        if required and not free:
+            raise SwError(f"Export blocked: {msg} Make the file available, or suppress the component if it does not belong in the export.")
+        warnings.append(msg)
+    if other := {n: m for n, m in others.items() if m != mark}:
+        warnings.append(f"{what}{f' ({mark})' if mark else ''}: {_listed(other)}; the export holds all of them, so check the marking covers each.")
+    return mark, warnings
 
 
 @tool(READ_ONLY)
@@ -183,22 +339,20 @@ def sw_info() -> dict:
     }
     if active is not None:
         info["active"]["units"] = unit_system(active)
-        info["active"]["marking"] = marking(active) or None
+        info["active"]["marking"] = effective_marking(active) or None
     return info
 
 
 @tool(WRITES)
 def new_document(
     kind: Annotated[Literal["part", "assembly", "drawing"], Field(description="Document type.")] = "part",
-    units: Annotated[Literal["mmgs", "ips", "cgs", "mks"] | None, Field(description="Unit system shown in SolidWorks: mmgs (mm, g, s) or ips (inch, lb, s). Tool inputs stay in mm either way.")] = "mmgs",
-    template: Annotated[str | None, Field(description="Template file; default is the SolidWorks default template for this kind.")] = None,
+    units: Annotated[Literal["mmgs", "ips", "cgs", "mks"] | None, Field(description="Unit system shown in SolidWorks: mmgs (mm, g, s) or ips (inch, lb, s); default mmgs for a part or assembly, the template's for a drawing. Tool inputs stay in mm either way.")] = None,
+    template: Annotated[str | None, Field(description="Template file (.prtdot, .asmdot or .drwdot) in the workspace or another allowed folder; default is the SolidWorks default template for this kind.")] = None,
     sheet: Annotated[str, Field(description="Drawings only: paper size A4, A4V, A3, A2, A1, A0, A, AV, B, C, D or E.")] = "A3",
 ) -> dict:
     """Create a new part, assembly or drawing and make it active."""
     sw, C = SW.app, SW.C
-    tpl = template or sw.GetUserPreferenceStringValue(getattr(C, TEMPLATE_PREFS[kind]))
-    if not tpl or not Path(tpl).exists():
-        raise SwError(f"No default {kind} template is configured in SolidWorks (Tools > Options > Default Templates). Pass template=<path to .{'prtdot' if kind == 'part' else 'asmdot' if kind == 'assembly' else 'drwdot'}>.")
+    tpl = template_file(kind, template)
     if kind == "drawing":
         doc = new_drawing(tpl, sheet)
     else:
@@ -206,11 +360,25 @@ def new_document(
     if doc is None:
         raise SwError(f"SolidWorks could not create a {kind} from {tpl}.")
     doc = SW.cast(doc, "IModelDoc2")
-    if units and kind != "drawing":
+    if units is None and kind != "drawing":
+        units = "mmgs"
+    if units:
         SW.cast(doc.Extension, "IModelDocExtension").SetUserPreferenceInteger(C.swUnitSystem, 0, getattr(C, UNIT_SYSTEMS[units]))
     out = doc_summary(doc)
     out["template"] = tpl
     return out
+
+
+def template_file(kind: str, template: str | None) -> str:
+    """The template for a new document: the one given, which has to be in an allowed folder like every other file, or
+    the default that SolidWorks is set up with, wherever that is."""
+    default = SW.app.GetUserPreferenceStringValue(getattr(SW.C, TEMPLATE_PREFS[kind])) or ""
+    if template and os.path.normcase(template.strip().strip('"').strip()) != os.path.normcase(default):
+        return str(app().path(template, must_exist=True, suffixes=(TEMPLATE_SUFFIX[kind],)))
+    if not default or not Path(default).exists():
+        raise SwError(f"No default {kind} template is configured in SolidWorks (Tools > Options > Default Templates). "
+                      f"Pass template=<path to a {TEMPLATE_SUFFIX[kind]} file in an allowed folder>.")
+    return default
 
 
 def new_drawing(tpl: str, sheet: str) -> Any:
@@ -239,16 +407,18 @@ def paper_size(sheet: str) -> int:
     return getattr(C, names[key])
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: not a["read_only"])
 def open_document(
     path: Annotated[str, Field(description="Path to a .sldprt, .sldasm or .slddrw file (relative paths are inside the workspace).")],
-    read_only: Annotated[bool, Field(description="Open without write access.")] = False,
+    read_only: Annotated[bool, Field(description="Open without write access (a server in read-only mode opens documents only this way).")] = False,
 ) -> dict:
     """Open a SolidWorks document and make it active."""
     a = app()
     p = a.path(path, must_exist=True, suffixes=tuple(NATIVE))
     C = SW.C
-    opts = C.swOpenDocOptions_Silent | (C.swOpenDocOptions_ReadOnly if read_only else 0)
+    # an assembly's parts are loaded fully, also where the user's option is to load them lightweight: most of what the
+    # tools read of a part is not there then, and it looks suppressed
+    opts = C.swOpenDocOptions_Silent | C.swOpenDocOptions_OverrideDefaultLoadLightweight | (C.swOpenDocOptions_ReadOnly if read_only else 0)
     open_docs = SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2")
     same = next((d for d in open_docs if d.GetPathName() and Path(d.GetPathName()).resolve() == p.resolve()), None)
     if same is not None:  # already open (perhaps hidden, as a drawing's or assembly's reference): show it
@@ -266,56 +436,80 @@ def open_document(
     doc = SW.cast(doc, "IModelDoc2")
     SW.activate(doc)
     out = doc_summary(doc)
+    out["read_only"] = bool(doc.IsOpenedReadOnly())
+    if read_only and not out["read_only"]:
+        out["warning"] = ("It was already open with write access and keeps it, so changes to it can be saved. "
+                          "Close it and open it again to have it read-only.")
+    elif out["read_only"] and not read_only:
+        out["warning"] = "It is open read-only: changes can only be saved under another name (save_document path=...)."
     if warn:
         out["warnings_code"] = warn
     return out
 
 
+# mesh formats that do not say what unit their numbers are in, and the option SolidWorks takes it from
+_MESH_UNIT_PREFS = {".stl": "swExportStlUnits", ".wrl": "swExportVrmlUnits"}
+_MESH_UNITS = {"mm": "swMM", "cm": "swCM", "m": "swMETER", "in": "swINCHES", "ft": "swFEET"}
 IMPORTS = (".step", ".stp", ".igs", ".iges", ".x_t", ".x_b", ".sat", ".stl", ".3mf")
 
 
 @tool(WRITES)
 def import_file(
     path: Annotated[str, Field(description="STEP, IGES, Parasolid (.x_t/.x_b), ACIS (.sat), STL or 3MF file, e.g. a supplier's motor, connector or fastener model.")],
-    save_as: Annotated[str | None, Field(description="Save the imported model as this .sldprt/.sldasm (needed before inserting it into an assembly).")] = None,
+    save_as: Annotated[str | None, Field(description="Save the imported model under this name (needed before inserting it into an assembly); the extension, .sldprt or .sldasm, is added when it is missing.")] = None,
     mesh_as: Annotated[Literal["solid", "surface", "graphics"], Field(description=(
         "STL and 3MF: make the mesh a solid body (mass, measurement and mates work), a surface body, or a graphics-only body."))] = "solid",
+    mesh_units: Annotated[Literal["mm", "cm", "m", "in", "ft"], Field(description="STL: the unit its numbers are in, which the file does not say.")] = "mm",
+    overwrite: Annotated[bool, Field(description="save_as: replace a file that already has this name.")] = False,
 ) -> dict:
     """Import a neutral CAD file as a new SolidWorks part or assembly (bought-in parts, customer data).
     Run check_geometry on the result before using it."""
     a = app()
     p = a.path(path, must_exist=True, suffixes=IMPORTS)
     C = SW.C
-    mesh = p.suffix.lower() in (".stl", ".3mf")
-    if mesh:  # SolidWorks imports meshes as graphics bodies unless told otherwise
-        was = SW.app.GetUserPreferenceIntegerValue(C.swImportStlVrmlModelType)
-        SW.app.SetUserPreferenceIntegerValue(C.swImportStlVrmlModelType, getattr(C, f"swImportStlVrmlModelType_{mesh_as.capitalize()}"))
-    try:
+    suffix = None
+    if save_as:  # looked at before the import: a name that cannot be used would leave the imported model behind
+        suffix = a.path(save_as).suffix.lower()
+        if suffix not in ("", ".sldprt", ".sldasm"):
+            raise SwError(f"save_as={save_as}: an imported model is saved as .sldprt (part) or .sldasm (assembly).")
+        a.path(save_as if suffix else save_as.strip().strip('"').strip() + ".sldprt", overwrite=overwrite or not suffix)
+    options = {}
+    if p.suffix.lower() in (".stl", ".3mf"):  # SolidWorks imports meshes as graphics bodies unless told otherwise
+        options = {C.swImportStlVrmlModelType: getattr(C, f"swImportStlVrmlModelType_{mesh_as.capitalize()}"),
+                   C.swImportStlVrmlUnits: getattr(C, _MESH_UNITS[mesh_units])}
+    with _preferences(ints=options):
         res = SW.app.LoadFile4(str(p), "r", None, 0)
-    finally:
-        if mesh:
-            SW.app.SetUserPreferenceIntegerValue(C.swImportStlVrmlModelType, was)
     doc, err = (res if isinstance(res, tuple) else (res, 0))
     if doc is None:
         raise SwError(f"SolidWorks could not import {p.name} (error code {err}).")
     doc = SW.cast(doc, "IModelDoc2")
     if not doc.Visible:  # Parasolid imports open without a window, so later tools would find no active document
         doc.Visible = True
+    titles = [d.GetTitle().lower() for d in SW.cast_all(SW.app.GetDocuments() or [], "IModelDoc2")]
+    if titles.count(doc.GetTitle().lower()) > 1:
+        # It was named like a file that is open. Until it is saved SolidWorks goes by its title, and would activate or
+        # close that file in its place.
+        doc.SetTitle2(next(t for i in itertools.count() if (t := f"{p.stem}-import{i or ''}").lower() not in titles))
     SW.activate(doc)
     out = doc_summary(doc)
     if doc_kind(doc) == "part":
         out["solid_bodies"] = len(SW.part(doc).GetBodies2(0, True) or [])
         out["surface_bodies"] = len(SW.part(doc).GetBodies2(1, True) or [])
     if save_as:
-        target = a.path(save_as, suffixes=(".sldprt", ".sldasm"))
-        ok, err, _ = doc.Extension.SaveAs3(str(target), 0, SW.C.swSaveAsOptions_Silent, None, None, 0, 0)
-        if not ok:
-            raise SwError(f"Imported, but saving to {target} failed: {_save_errors(err)}")
+        try:
+            if suffix and NATIVE[suffix] != doc.GetType():
+                raise SwError(f"{p.name} came in as {'an assembly' if doc_kind(doc) == 'assembly' else 'a part'}, which cannot be saved as {suffix}.")
+            target = save_target(doc, save_as, overwrite)
+            ok, err, _ = doc.Extension.SaveAs3(str(target), 0, SW.C.swSaveAsOptions_Silent, None, None, 0, 0)
+            if not ok or not target.exists():
+                raise SwError(f"Saving to {target} failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
+        except SwError as e:
+            raise SwError(f"{e} The import itself worked and is open as '{doc.GetTitle()}': save it with save_document(path=...) instead of importing it again.") from None
         out["saved"] = doc.GetPathName()
     return out
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: False)
 def activate_document(name: Annotated[str, Field(description="Title or path of an open document.")]) -> dict:
     """Make an open document the active one."""
     d = find_doc(name)
@@ -323,74 +517,103 @@ def activate_document(name: Annotated[str, Field(description="Title or path of a
     return doc_summary(d)
 
 
+# swFileSaveError_e by name, with what to do about the common ones. Their prefixes do not tell them apart: the names
+# of save types, warnings and 3DEXPERIENCE errors start in the same way and share their values.
+_SAVE_ERRORS = {
+    "swGenericSaveError": "", "swReadOnlySaveError": "the document or its file is read-only; save it under another name",
+    "swFileNameEmpty": "", "swFileNameContainsAtSign": "the name may not contain @",
+    "swFileLockError": "another program has the file open", "swFileSaveFormatNotAvailable": "", "swFileSaveWithRebuildError": "",
+    "swFileSaveAsDoNotOverwrite": "", "swFileSaveAsInvalidFileExtension": "", "swFileSaveAsNoSelection": "",
+    "swFileSaveAsBadEDrawingsVersion": "", "swFileSaveAsNameExceedsMaxPathLength": "", "swFileSaveAsNotSupported": "",
+    "swFileSaveRequiresSavingReferences": "save the documents it uses first", "swFileSaveAsDetachedDrawingsNotSupported": "",
+    "swFileSaveDoNotUpgradeError": "", "swFileSaveIncompatibleItemsError": "",
+}
+
+
 def _save_errors(code: int) -> str:
-    hits = [n for prefix in ("swFileSave", "swGenericSaveError", "swReadOnlySaveError", "swFileLockError", "swFileName")
-            for n in const_names(prefix, code, bitmask=True)]
-    return ", ".join(sorted(set(hits))) or str(code)
+    """What a save reported (bits of swFileSaveError_e), '' when it gave no reason."""
+    known = {n: getattr(SW.C, n) for n in _SAVE_ERRORS}
+    hits = [f"{n} ({_SAVE_ERRORS[n]})" if _SAVE_ERRORS[n] else n for n, bit in known.items() if code & bit]
+    rest = code & ~sum(known.values())
+    return ", ".join(hits + ([f"code {rest}"] if rest else []))
+
+
+def save_in_place(doc: Any) -> tuple[int, str | None]:
+    """Save a document over its own file. Returns SolidWorks' warnings code, and a note when the file is outside the
+    allowed folders: a document that somebody has open there may be saved, but not without a word."""
+    path = doc.GetPathName()
+    if app().settings.releases.resolve() in Path(path).parents:
+        raise SwError(f"{path} is an issued file in the releases folder, which stays as it was issued. Save it under another name with save_document(path=...).")
+    ok, err, warn = doc.Save3(SW.C.swSaveAsOptions_Silent, 0, 0)
+    if not ok:
+        raise SwError(f"Could not save {path}: {_save_errors(err) or 'SolidWorks gave no reason'}.")
+    return warn, outside_note(path)
+
+
+def outside_note(path: str) -> str | None:
+    try:
+        app().path(path, must_exist=True)
+    except SwError:
+        return f"{path} is outside the server's allowed folders; it was saved there because the document was open from there."
+    return None
+
+
+def save_target(doc: Any, path: str, overwrite: bool) -> Path:
+    """The file to save a document under: with the extension of its kind, and not in place of another file unless asked."""
+    a, kind = app(), doc_kind(doc)
+    want = next(s for s, k in NATIVE.items() if k == doc.GetType())
+    p = a.path(path)
+    if p.suffix.lower() != want:
+        if p.suffix and p.suffix.lower() not in NATIVE:
+            raise SwError(f"A {kind} must be saved as {want}. Use export for other formats.")
+        p = p.with_suffix(want)
+    own = doc.GetPathName()
+    return a.path(str(p), overwrite=overwrite or bool(own and Path(own).resolve() == p))
 
 
 @tool(WRITES)
 def save_document(
     path: Annotated[str | None, Field(description="Save under this name (.sldprt/.sldasm/.slddrw). Omit to save in place; a new document needs a path.")] = None,
+    overwrite: Annotated[bool, Field(description="Replace another file that already has this name.")] = False,
 ) -> dict:
     """Save the active document in SolidWorks format. Use export for STEP, PDF and other formats."""
-    a = app()
     doc = SW.active()
-    ext = SW.cast(doc.Extension, "IModelDocExtension")
-    C = SW.C
+    note = None
     if path:
-        p = a.path(path)
-        want = {"part": ".sldprt", "assembly": ".sldasm", "drawing": ".slddrw"}[doc_kind(doc)]
-        if p.suffix.lower() != want:
-            p = p.with_suffix(want) if p.suffix.lower() in NATIVE or not p.suffix else p
-            if p.suffix.lower() != want:
-                raise SwError(f"A {doc_kind(doc)} must be saved as {want}. Use export for other formats.")
-        ok, err, warn = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent, None, None, 0, 0)
+        p = save_target(doc, path, overwrite)
+        ext = SW.cast(doc.Extension, "IModelDocExtension")
+        ok, err, warn = ext.SaveAs3(str(p), 0, SW.C.swSaveAsOptions_Silent, None, None, 0, 0)
+        if not ok or not p.exists():
+            raise SwError(f"Save failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
     else:
         if not doc.GetPathName():
             raise SwError("This document has never been saved; pass path='name.sldprt'.")
-        ok, err, warn = doc.Save3(C.swSaveAsOptions_Silent, 0, 0)
-    if not ok:
-        raise SwError(f"Save failed: {_save_errors(err)}")
-    return {"saved": doc.GetPathName(), "warnings_code": warn or None}
+        warn, note = save_in_place(doc)
+    out = {"saved": doc.GetPathName(), "warnings_code": warn or None}
+    if note:
+        out["note"] = note
+    return out
 
 
 @tool(WRITES)
 def export(
     path: Annotated[str, Field(description="Output file; the extension picks the format: .step/.stp, .igs, .x_t, .x_b, .sat, .stl, .3mf, .pdf, .dxf, .dwg, .png, .jpg, .eprt/.easm/.edrw.")],
     step_ap: Annotated[Literal["auto", "203", "214", "242"], Field(description="STEP application protocol. AP242 (needs a SOLIDWORKS MBD licence) carries PMI and custom properties and is the usual aerospace exchange format; 'auto' uses AP242 when available, otherwise AP214.")] = "auto",
-    all_sheets: Annotated[bool, Field(description="Drawings to PDF: export every sheet instead of the active one.")] = True,
+    all_sheets: Annotated[bool, Field(description="Drawings to PDF, DXF and DWG: export every sheet instead of the active one. A picture (.png, .jpg, .tif) shows the active sheet.")] = True,
 ) -> dict:
-    """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged)."""
-    a = app()
+    """Export the active document to a neutral or viewing format (a copy; the document itself is unchanged). An
+    existing file of that name is replaced. Mesh files (.stl) are in mm."""
     doc = SW.active()
     kind = doc_kind(doc)
-    p = a.path(path)
+    p = app().path(path)
     sfx = p.suffix.lower()
     if sfx not in EXPORTS:
         raise SwError(f"Unsupported export format '{sfx}'. Supported: {', '.join(sorted(EXPORTS))}.")
     if kind not in EXPORTS[sfx]:
         raise SwError(f"A {kind} cannot be exported to {sfx}.")
-    mark = effective_marking(doc) if sfx in (".png", ".jpg", ".tif") else checked_marking(doc)
-    warnings = []
-    if mark and kind == "drawing" and sfx in (".pdf", ".dxf", ".dwg"):
-        bare = _sheets_without(doc, mark)
-        if not all_sheets and sfx == ".pdf":
-            bare = [b for b in bare if b == SW.cast(SW.drawing(doc).GetCurrentSheet(), "ISheet").GetName()]
-        if bare:
-            # a drawing's $PRP reads its own properties; $PRPSHEET reads the model's, where an inherited marking lives
-            link = "$PRP" if marking(doc) else "$PRPSHEET"
-            msg = (f"The marking '{mark}' is not shown on {', '.join(bare)}; put it on the sheet (add_note, or a title block "
-                   f"field linked to {link}:\"{app().settings.marking_property}\") so the drawing carries it.")
-            if app().settings.require_marking:
-                raise SwError(f"Export blocked: {msg}")
-            warnings.append(msg)
-    if kind == "assembly":
-        other = {Path(f).name: m for f, m in _component_markings(doc).items() if m != mark}
-        if other:
-            warnings.append("Components marked differently from the assembly"
-                            f"{f' ({mark})' if mark else ''}: " + ", ".join(f"{n}: {m or 'unmarked'}" for n, m in sorted(other.items()))
-                            + "; the export holds all of them, so check the marking covers each.")
+    if kind == "drawing":  # a picture shows the active sheet, an eDrawing holds them all
+        all_sheets = sfx == ".edrw" or (all_sheets and sfx not in IMAGES)
+    mark, warnings = export_marking(doc, sfx, all_sheets)
     sw, C = SW.app, SW.C
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
@@ -398,21 +621,27 @@ def export(
     if sfx in (".step", ".stp"):
         out.update(_export_step(doc, ext, p, step_ap))
     else:
-        data = None
-        if sfx == ".pdf" and kind == "drawing":
-            data = SW.cast(sw.GetExportFileData(C.swExportPdfData), "IExportPdfData")
-            data.SetSheets(C.swExportData_ExportAllSheets if all_sheets else C.swExportData_ExportCurrentSheet, None)
-        one_file = sfx in (".stl", ".3mf") and kind == "assembly"
-        if one_file:  # an assembly would otherwise go out as one file per component, none of them at this path
-            was = sw.GetUserPreferenceToggle(C.swSTLComponentsIntoOneFile)
-            sw.SetUserPreferenceToggle(C.swSTLComponentsIntoOneFile, True)
-        try:
-            ok, err, warn = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, data, None, 0, 0)
-        finally:
-            if one_file:
-                sw.SetUserPreferenceToggle(C.swSTLComponentsIntoOneFile, was)
+        data, ints, toggles = None, {}, {}
+        if kind == "drawing":
+            if sfx == ".pdf":
+                data = SW.cast(sw.GetExportFileData(C.swExportPdfData), "IExportPdfData")
+                data.SetSheets(C.swExportData_ExportAllSheets if all_sheets else C.swExportData_ExportCurrentSheet, None)
+            elif sfx in (".dxf", ".dwg"):
+                ints[C.swDxfMultiSheetOption] = C.swDxfMultiSheet if all_sheets else C.swDxfActiveSheetOnly
+        elif sfx in _MESH_UNIT_PREFS:
+            ints[getattr(C, _MESH_UNIT_PREFS[sfx])] = C.swMM
+        if sfx in (".stl", ".3mf") and kind == "assembly":
+            # an assembly would otherwise go out as one file per component, none of them at this path
+            toggles[C.swSTLComponentsIntoOneFile] = True
+        with _preferences(ints, toggles):
+            ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, data, None, 0, 0)
         if not ok or not p.exists():
             raise SwError(f"Export to {p.name} failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
+        if sfx in _MESH_UNIT_PREFS:
+            from .tools_inspect import bounding_box
+
+            out["units"] = "mm"
+            out["size_mm"] = bounding_box()["size"]
     out = {"file": str(p), "bytes": p.stat().st_size, **out}
     if mark:
         out["marking"] = mark
@@ -427,8 +656,6 @@ _STEP_SCHEMAS = {"CONFIG_CONTROL_DESIGN": "AP203", "AUTOMOTIVE_DESIGN": "AP214",
 
 def verify_step(p: Path) -> dict:
     """Read back a STEP file: protocol from FILE_SCHEMA, and whether it holds solid geometry."""
-    import re
-
     text = p.read_text(encoding="latin-1", errors="replace")
     m = re.search(r"FILE_SCHEMA\s*\(\s*\(\s*'([^']+)'", text)
     schema = m.group(1).split(" ")[0].upper() if m else "UNKNOWN"
@@ -436,8 +663,27 @@ def verify_step(p: Path) -> dict:
     return {"step_protocol": ap, "solids": text.count("MANIFOLD_SOLID_BREP") + text.count("BREP_WITH_VOIDS"), "faces": text.count("ADVANCED_FACE")}
 
 
+@contextlib.contextmanager
+def _preferences(ints: dict[int, int] | None = None, toggles: dict[int, bool] | None = None) -> Iterator[None]:
+    """Set SolidWorks options for one export or import. They are the user's own and apply to everything done in the
+    SolidWorks window as well, so they are put back."""
+    sw = SW.app
+    was = {k: sw.GetUserPreferenceIntegerValue(k) for k in ints or {}}, {k: sw.GetUserPreferenceToggle(k) for k in toggles or {}}
+    try:
+        for k, v in (ints or {}).items():
+            sw.SetUserPreferenceIntegerValue(k, v)
+        for k, v in (toggles or {}).items():
+            sw.SetUserPreferenceToggle(k, v)
+        yield
+    finally:
+        for k, v in was[0].items():
+            sw.SetUserPreferenceIntegerValue(k, v)
+        for k, v in was[1].items():
+            sw.SetUserPreferenceToggle(k, v)
+
+
 def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
-    sw, C = SW.app, SW.C
+    C = SW.C
     note = None
     if step_ap in ("auto", "242"):
         data = SW.cast(ext.GetMBDSTEP242Data(), "IMBDSTEP242Data")
@@ -457,11 +703,10 @@ def _export_step(doc, ext, p: Path, step_ap: str) -> dict:
         if step_ap == "242":
             raise SwError(f"STEP AP242 publishing failed ({why}). AP242 needs the SOLIDWORKS MBD licence; use step_ap='214' otherwise.")
         note = f"AP242 not available ({why}); exported AP214"
-    ap = 203 if step_ap == "203" else 214
-    sw.SetUserPreferenceIntegerValue(C.swStepAP, ap)
-    ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, None, None, 0, 0)
+    with _preferences(ints={C.swStepAP: 203 if step_ap == "203" else 214}):
+        ok, err, _ = ext.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent | C.swSaveAsOptions_Copy, None, None, 0, 0)
     if not ok or not p.exists():
-        raise SwError(f"STEP export failed: {_save_errors(err)}")
+        raise SwError(f"STEP export failed: {_save_errors(err) or 'SolidWorks wrote no file'}.")
     info = verify_step(p)
     if note:
         info["note"] = note
@@ -483,17 +728,19 @@ def close_document(
     doc = find_doc(name) if name else SW.active()
     title = doc.GetTitle()
     discarded = bool(doc.GetSaveFlag()) and not save
+    note = None
     if save:
         if not doc.GetPathName():
             raise SwError("This document has never been saved; call save_document(path=...) first.")
-        ok, err, _ = doc.Save3(SW.C.swSaveAsOptions_Silent, 0, 0)
-        if not ok:
-            raise SwError(f"Save failed: {_save_errors(err)}")
+        note = save_in_place(doc)[1]
     SW.app.CloseDoc(doc.GetPathName() or title)  # by path: two open files can share a title
-    return {"closed": title, "discarded_changes": discarded}
+    out = {"closed": title, "discarded_changes": discarded}
+    if note:
+        out["note"] = note
+    return out
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: bool(a["units"] or a["drafting_standard"]) or a["decimals"] is not None)
 def document_settings(
     units: Annotated[Literal["mmgs", "ips", "cgs", "mks"] | None, Field(description="Unit system displayed in SolidWorks.")] = None,
     drafting_standard: Annotated[Literal["asme", "ansi", "iso", "din", "bsi", "jis", "gb", "gost"] | None, Field(description="Overall drafting standard. 'asme'/'ansi' is ASME Y14.5 (US aerospace and defence); 'iso' is ISO GPS.")] = None,
@@ -518,29 +765,59 @@ def document_settings(
     }
 
 
-@tool(WRITES)
+def write_property(cpm: Any, name: str, value: str) -> None:
+    """Set a custom property and see that it took. One of another type (a Date or Number from a company template) keeps
+    its type when the value suits it and becomes text otherwise."""
+    C = SW.C
+    stored = next((n for n in cpm.GetNames() or () if n.lower() == name.lower()), None)
+    kind = cpm.GetType2(stored) if stored else C.swCustomInfoText
+
+    def took(code: int) -> bool:
+        if code != C.swCustomInfoAddResult_AddedOrChanged:
+            return False
+        back = cpm.Get6(name, False)[1:3]
+        return any(back) if kind == C.swCustomInfoDate else value in back  # a date comes back in the format of the computer
+
+    # In the property's own type: text put in place of a date or a number is accepted, and leaves an empty property or a "No".
+    code = cpm.Add3(name, kind, value, C.swCustomPropertyReplaceValue)
+    if not took(code) and kind != C.swCustomInfoText:
+        kind = C.swCustomInfoText
+        code = cpm.Add3(name, kind, value, C.swCustomPropertyDeleteAndAdd)
+    if not took(code):
+        raise SwError(f"SolidWorks did not take '{value}' for the property {name} ({const_name('swCustomInfoAddResult_', code)}).")
+
+
+@tool(WRITES, changes=lambda a: bool(a["set"]))
 def custom_properties(
     set: Annotated[dict[str, str] | None, Field(description="Properties to add or replace, e.g. {'PartNo': 'BRK-1001', 'Revision': 'A', 'Description': 'Bracket', 'ExportControl': 'EAR99'}. An empty string deletes the property.")] = None,
     configuration: Annotated[str, Field(description="Configuration name; '' for file-level properties (what drawings and BOMs use by default).")] = "",
 ) -> dict:
     """Read and edit custom properties: part number, revision, description, drawn-by and export-control
-    marking. Drawing title blocks pick these up through $PRP links."""
+    marking. Drawing title blocks pick these up through $PRP links. A configuration's own property goes before the
+    file's; 'marking' is the export-control marking an export carries."""
     doc = SW.active()
+    if configuration and configuration not in (known := list(doc.GetConfigurationNames() or [])):
+        raise SwError(f"No configuration named '{configuration}'. Configurations: {known}")
     cpm = SW.cast(doc.Extension.CustomPropertyManager(configuration), "ICustomPropertyManager")
-    C = SW.C
+    done: list[str] = []
     for k, v in (set or {}).items():
-        if v == "":
-            cpm.Delete2(k)
-        else:
-            cpm.Add3(k, C.swCustomInfoText, str(v), C.swCustomPropertyReplaceValue)
+        try:
+            if v == "":
+                cpm.Delete2(k)
+            else:
+                write_property(cpm, k, str(v))
+        except SwError as e:
+            raise SwError(f"{e}" + (f" Already set: {', '.join(done)}." if done else "")) from None
+        done.append(k)
     props = {}
     for name in cpm.GetNames() or ():
         r = cpm.Get6(name, False)
         props[name] = r[2] if r[2] != r[1] else r[1]
         if r[1] != r[2]:
             props[name] = {"value": r[1], "resolved": r[2]}
-    mp = app().settings.marking_property
-    return {"configuration": configuration or "(file)", "properties": props, "marking_property": mp, "marked": bool(props.get(mp))}
+    mark = marking(doc, configuration) if configuration else effective_marking(doc)  # what an export goes by
+    return {"configuration": configuration or "(file)", "properties": props, "marking_property": app().settings.marking_property,
+            "marked": bool(mark), "marking": mark or None}
 
 
 BUNDLED_DB = Path(__file__).parent / "data" / "aerospace materials.sldmat"
@@ -689,7 +966,34 @@ def set_material(
     return out
 
 
-@tool(WRITES)
+def unresolved_equations(equations: list[tuple[str, bool]], properties: Iterable[str] = ()) -> list[str]:
+    """The equations, given as (text, is a global variable), that use a name which is no global variable, dimension,
+    custom property, SolidWorks property ("SW-Mass") or suppression state: it counts as 0 without complaint."""
+    names = {text.partition("=")[0].strip().strip('"').lower() for text, is_global in equations if is_global}
+    known = names | {p.lower() for p in properties} | {"suppressed", "unsuppressed"}
+    out = []
+    for text, _ in equations:
+        used = [m[1].lower() for m in re.finditer(r'"([^"]*)"|\'.*', text.partition("=")[2]) if m[1]]  # an apostrophe starts a comment
+        if any("@" not in n and not n.startswith("sw-") and n not in known for n in used):
+            out.append(text)
+    return out
+
+
+def _driven_dimension(doc: Any, name: str) -> dict:
+    """The value of the dimension an equation drives in the units of the other tools, {} when it drives none."""
+    d = doc.Parameter(name) if "@" in name else None
+    if d is None:
+        return {}
+    d, C = SW.cast(d, "IDimension"), SW.C
+    v = d.GetSystemValue3(C.swThisConfiguration, None)
+    v = v[0] if isinstance(v, (tuple, list)) else v
+    kind = d.GetType()
+    if kind == C.swDimensionParamTypeDoubleAngular:
+        return {"dimension_deg": round(to_deg(v), 6)}
+    return {"dimension_mm": round(to_mm(v), 6)} if kind == C.swDimensionParamTypeDoubleLinear else {}
+
+
+@tool(WRITES, changes=lambda a: bool(a["add"] or a["delete"] or a["set"]))
 def equations(
     add: Annotated[list[str] | None, Field(description="Equations or global variables to add, in SolidWorks syntax, e.g. '\"WallThk\" = 2.5mm' or '\"D1@Boss-Extrude1\" = \"WallThk\" * 4'.")] = None,
     delete: Annotated[list[int] | None, Field(description="Indices (from the listing) of equations to delete.")] = None,
@@ -701,7 +1005,9 @@ def equations(
     """List, add, change or delete equations and global variables, then rebuild."""
     doc = SW.active()
     mgr = SW.cast(doc.GetEquationMgr(), "IEquationMgr")
-    for i in sorted(delete or [], reverse=True):
+    if bad := [i for i in delete or [] if not 0 <= i < mgr.GetCount()]:
+        raise SwError(f"There is no equation {', '.join(map(str, bad))}; the indices run from 0 to {mgr.GetCount() - 1}.")
+    for i in sorted({*(delete or [])}, reverse=True):
         mgr.Delete(i)
     errors = []
 
@@ -727,18 +1033,21 @@ def equations(
         # Add2 appends for all configurations; Add3 rejects a null configuration list through COM.
         if mgr.Add2(-1, eq, True) < 0:
             errors.append(eq)
-    SW.rebuild(doc)
+    if add or delete or set:
+        SW.rebuild(doc)
     rows = []
+    units = unit_system(doc)
     for i in range(mgr.GetCount()):
         rows.append({"i": i, "equation": mgr.Equation(i), "value": round(mgr.Value(i), 6), "global": bool(mgr.GlobalVariable(i))})
-    out = {"equations": rows}
-    # an equation that names a variable which no longer exists evaluates to 0 without complaint
-    import re
-
-    known = {r["equation"].split("=", 1)[0].strip().strip('"').lower() for r in rows if r["global"]}
-    dangling = [r["equation"] for r in rows
-                if any("@" not in n and n.lower() not in known for n in re.findall(r'"([^"]+)"', r["equation"].split("=", 1)[1]))]
-    if dangling:
+        if units != "mmgs":
+            rows[i].update(_driven_dimension(doc, lhs(i)))
+    out = {"equations": rows, "value_units": units}
+    if units != "mmgs":
+        out["note"] = ("Values here are in the document's own units, and so is a number without a unit in an expression: write 10mm, not 10. "
+                       "dimension_mm and dimension_deg are the dimension an equation drives.")
+    props = {n for c in ["", *(doc.GetConfigurationNames() or [])]
+             for n in SW.cast(doc.Extension.CustomPropertyManager(c), "ICustomPropertyManager").GetNames() or ()}
+    if dangling := unresolved_equations([(r["equation"], r["global"]) for r in rows], props):
         out["unresolved"] = dangling
         out["warning"] = "These equations name a global variable that does not exist (they evaluate to 0); set the variable or fix them."
     if errors:

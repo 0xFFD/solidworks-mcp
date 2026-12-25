@@ -291,6 +291,9 @@ class SolidWorks:
         rebuilt; the answer is whether SolidWorks says it needs to be."""
         doc = self.cast(doc, "IModelDoc2")
         name = doc.GetPathName() or doc.GetTitle()
+        now = self.cast(self.app.ActiveDoc, "IModelDoc2")
+        if now is not None and (now.GetPathName(), now.GetTitle()) == (doc.GetPathName(), doc.GetTitle()):
+            return False  # asking for it by a title that an open file has as well (an import of that part) would switch to the file
         res = self.app.ActivateDoc3(name, False, self.C.swDontRebuildActiveDoc, 0)  # swUserDecision could put up a question
         err = res[1] if isinstance(res, tuple) else 0
         now = self.cast(self.app.ActiveDoc, "IModelDoc2")

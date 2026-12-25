@@ -189,14 +189,14 @@ def test_tools_registered_with_annotations():
     assert len(tools) >= 50
     for name in ("sw_info", "list_faces", "mass_properties", "screenshot", "check_geometry", "list_materials", "list_sketch", "list_bodies"):
         assert tools[name].annotations.read_only_hint is True, name
-    for name in ("close_document", "feature_action", "undo", "delete_body"):
+    for name in ("close_document", "feature_action", "undo", "delete_body", "configurations"):
         assert tools[name].annotations.destructive_hint is True, name
     for name in ("extrude", "hole", "export", "create_drawing", "add_geometric_tolerance", "modify_sketch", "edit_feature", "helix",
                  "configurations", "combine", "move_body", "sheet_metal_base", "edge_flange", "flat_pattern",
-                 "detail_view", "projected_view", "auxiliary_view", "add_view", "sheets", "drawing_dimension", "drawing_table", "exploded_view", "add_datum_target", "hem", "sketched_bend", "split_body", "surface", "broken_view", "breakout_section", "driven_pattern", "convert_to_sheet_metal", "view_dimensions", "structural_member", "closed_corner"):
+                 "detail_view", "projected_view", "auxiliary_view", "add_view", "sheets", "drawing_dimension", "drawing_table", "exploded_view", "add_datum_target", "hem", "sketched_bend", "split_body", "surface", "broken_view", "breakout_section", "driven_pattern", "convert_to_sheet_metal", "view_dimensions", "structural_member", "closed_corner",
+                 "cut_list"):  # it rebuilds the model and regroups the list
         assert tools[name].annotations.read_only_hint is False, name
-    for name in ("cut_list", "member_check"):
-        assert tools[name].annotations.read_only_hint is True, name
+    assert tools["member_check"].annotations.read_only_hint is True
     assert "millimetres" in server.INSTRUCTIONS
     readme = (Path(__file__).parents[1] / "README.md").read_text(encoding="utf-8")
     assert f"{len(tools)} tools and one prompt" in readme

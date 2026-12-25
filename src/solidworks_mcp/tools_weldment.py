@@ -336,7 +336,7 @@ def _cut_list(doc: Any) -> list[dict]:
     return items
 
 
-@tool(READ_ONLY)
+@tool(WRITES)  # it rebuilds the model and regroups the cut list
 def cut_list() -> dict:
     """Weldment cut list of the active part: one row per group of identical members with quantity, cut
     length and end-cut angles, for the fabrication BOM and saw schedule."""

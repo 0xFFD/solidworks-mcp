@@ -14,7 +14,7 @@ from . import shapes
 from .com import SW, const_name, doc_kind, mm, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import TEMPLATE_PREFS, find_doc, load_failure, new_drawing, paper_size
+from .tools_doc import find_doc, load_failure, new_drawing, paper_size, save_in_place, template_file
 
 # Symbol codes from the SolidWorks symbol library (gtol.sym); IGtol takes them as text.
 GCS = {
@@ -389,7 +389,7 @@ def _annotation_row(a: Any) -> dict:
     return row
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: a["action"] != "list")
 def annotation_views(
     action: Annotated[Literal["list", "create"], Field(description="list the model's annotation views and what each holds; create one and move annotations into it.")] = "list",
     direction: Annotated[Literal["front", "back", "left", "right", "top", "bottom"] | None, Field(description="create: the direction the view looks from.")] = None,
@@ -970,7 +970,8 @@ def create_drawing(
     """Create a drawing with the three standard views (and isometric) of a part or assembly, with the
     model's dimensions and GD&T inserted. Review and arrange dimensions before release."""
     a = app()
-    sw, C = SW.app, SW.C
+    C = SW.C
+    note = None
     if model:
         mpath = _model_path(model)
         _load_model(mpath)
@@ -981,11 +982,12 @@ def create_drawing(
         if not src.GetPathName():
             raise SwError("Save the model first (save_document) so the drawing can reference it.")
         if src.GetSaveFlag():
-            src.Save3(C.swSaveAsOptions_Silent, 0, 0)
+            try:
+                note = save_in_place(src)[1]
+            except SwError as e:  # a model that is open read-only can be drawn all the same
+                note = f"The drawing may show changes that the model's file does not hold: {e}"
         mpath = Path(src.GetPathName())
-    tpl = template or sw.GetUserPreferenceStringValue(getattr(C, TEMPLATE_PREFS["drawing"]))
-    if not tpl or not Path(tpl).exists():
-        raise SwError("No default drawing template is configured; pass template=<.drwdot>.")
+    tpl = template_file("drawing", template)
     fmt = _format_file(sheet_format, sheet) if sheet_format else None
     doc = new_drawing(tpl, sheet)
     if doc is None:
@@ -1054,6 +1056,8 @@ def create_drawing(
         out["warning"] = fit_note
     if no_iso:
         out["warning"] = (out.get("warning", "") + " " + no_iso).strip()
+    if note:
+        out["note"] = note
     if save_as:
         p = a.path(save_as, suffixes=(".slddrw",))
         ok, err, _ = doc.Extension.SaveAs3(str(p), 0, C.swSaveAsOptions_Silent, None, None, 0, 0)
@@ -1420,7 +1424,7 @@ def _slide_clear(drw: Any, v: Any, parent: Any, w: float, h: float, gap: float =
     return {"aligned": False, "note": "No room along the projection line, so the view was placed unaligned (its view arrow and label identify it)."}
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: a["action"] != "list")
 def sheets(
     action: Annotated[Literal["list", "add", "activate"], Field(description="list the sheets, add one (it becomes active), or activate one.")] = "list",
     name: Annotated[str | None, Field(description="Sheet name (add, activate).")] = None,
@@ -2077,7 +2081,7 @@ def _view_dims(v: Any) -> list[tuple[str, Any, Any]]:
     return out
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: bool(a["move"] or a["tolerance"] or a["decimals"] or a["arrange"]))
 def view_dimensions(
     view: Annotated[str, Field(description="View name.")],
     move: Annotated[dict[str, list[float]] | None, Field(description="Dimensions to move: {name: [x, y]} with the new text position in sheet mm (names as listed, e.g. 'D1@Sketch1').")] = None,

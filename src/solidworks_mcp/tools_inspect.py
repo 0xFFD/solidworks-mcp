@@ -295,7 +295,7 @@ def _config_scope(doc: Any, configurations: list[str] | None, all_value: int, sp
     return specific_value, VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, list(configurations))
 
 
-@tool(WRITES)
+@tool(DESTRUCTIVE, changes=lambda a: a["action"] != "list")
 def configurations(
     action: Annotated[Literal["list", "add", "activate", "delete"], Field(description="list them, add a new one (it becomes active), activate one, or delete one.")] = "list",
     name: Annotated[str | None, Field(description="Configuration name (add, activate, delete).")] = None,
@@ -496,7 +496,7 @@ def fit_crop(im: Any, width: int, height: int, margin: float = 0.06) -> Any:
     return im.crop((round(ax), round(ay), round(ax + cw), round(ay + ch))).resize((width, height), PILImage.LANCZOS)
 
 
-@tool(READ_ONLY)
+@tool(READ_ONLY, changes=lambda a: a["save_as"] is not None)
 def screenshot(
     view: Annotated[Literal["current", "isometric", "trimetric", "dimetric", "front", "back", "top", "bottom", "left", "right"], Field(description="Standard view orientation.")] = "isometric",
     width: Annotated[int, Field(ge=200, le=2400)] = 1000,
@@ -510,6 +510,13 @@ def screenshot(
 
     a = app()
     doc = SW.active()
+    save_to, said = None, []
+    if save_as:
+        save_to = a.path(save_as, suffixes=(".png",))
+        if doc_kind(doc) == "drawing":  # a picture of a sheet that leaves as a file is an export of the drawing
+            from .tools_doc import export_marking
+
+            said = export_marking(doc, ".png", all_sheets=False)[1]
     if view != "current" and doc_kind(doc) != "drawing":
         doc.ShowNamedView2("", _VIEWS[view])
     ext = SW.cast(doc.Extension, "IModelDocExtension")
@@ -548,10 +555,11 @@ def screenshot(
     finally:
         bmp.unlink(missing_ok=True)
     meta: dict[str, Any] = {"document": doc.GetTitle(), "view": view, "size": [im.width, im.height]}
-    if save_as:
-        p = a.path(save_as, suffixes=(".png",))
-        p.write_bytes(buf.getvalue())
-        meta["saved"] = str(p)
+    if save_to:
+        save_to.write_bytes(buf.getvalue())
+        meta["saved"] = str(save_to)
+        if said:
+            meta["warning"] = " ".join(said)
     return [meta, Image(data=buf.getvalue(), format="png")]
 
 
@@ -673,7 +681,7 @@ def tolerance_stack(
     return out
 
 
-@tool(WRITES)
+@tool(WRITES, changes=lambda a: bool(a["rows"]) or a["export_csv"] is not None)
 def configuration_table(
     rows: Annotated[list[dict[str, Any]] | None, Field(description=(
         "One row per configuration: {config: '-001', description, dimensions: {'D1@Sketch1': 50}, suppress: ['Cut-Extrude2'], "
