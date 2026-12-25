@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,6 +70,29 @@ def is_missing(comp: Any) -> bool:
         return False
     path = comp.GetPathName()
     return bool(path) and not os.path.exists(path)
+
+
+def some(names: list[str], most: int = 10) -> str:
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
+def note_missing(comps: list[Any], out: dict[str, Any], what: str) -> list[str]:
+    """Names the components whose file is missing in a result, and gives the warning about them, if there is one."""
+    if not (missing := [c.Name2 for c in comps if is_missing(c)]):
+        return []
+    out["file_missing"] = missing
+    return [f"The file of {some(missing)} is missing, so SolidWorks left it out: {what}"]
+
+
+def belongs(name: str, owners: Iterable[str]) -> bool:
+    """Whether a component is one of these or inside one of them."""
+    return any(name == o or name.startswith(o + "/") for o in owners)
+
+
+def envelopes(comps: list[Any]) -> list[str]:
+    """Names of the envelopes among components: reference shapes (a room, a keep-out volume) and no part of the product. What
+    an envelope sub-assembly holds is told by its name (see `belongs`)."""
+    return [c.Name2 for c in comps if not is_suppressed(c) and c.IsEnvelope()]
 
 
 def find_component(doc: Any, name: str) -> Any:

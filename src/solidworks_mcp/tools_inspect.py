@@ -541,9 +541,38 @@ def _frame(doc: Any, name: str) -> tuple[list[float], Tensor]:
     arr = list(SW.cast(SW.cast(ref.obj.GetDefinition(), "ICoordinateSystemFeatureData").Transform, "IMathTransform").ArrayData)
     axes, origin = [arr[0:3], arr[3:6], arr[6:9]], arr[9:12]
     if ref.component:
-        xf = g.placement(doc, ref.component)
+        xf = g.Placement(g.find_component(doc, ref.component), assembled=True)  # masses are those of the assembled state as well
         axes, origin = [xf.direction(v) for v in axes], xf.point(origin)
     return origin, axes
+
+
+def _assigned_material(model: Any, configuration: str = "") -> str | None:
+    m = SW.part(model).GetMaterialPropertyName2(configuration)
+    return (m[0] if isinstance(m, tuple) else m) or None
+
+
+def _doubts(doc: Any, items: list[Any] | None, out: dict[str, Any]) -> list[str]:
+    """Why the mass of an assembly, or of some of its components, may not be that of the product."""
+    comps = g.components(doc)
+    envelopes = g.envelopes(comps)
+    comps = [c for c in comps if (g.belongs(c.Name2, [i.Name2 for i in items]) if items else not g.belongs(c.Name2, envelopes))]
+    warnings = g.note_missing(comps, out, "it is not in these numbers.")
+    seen: dict[tuple[str, str], str | None] = {}
+    silent: dict[str, tuple[str, str]] = {}
+    for c in comps:
+        path = c.GetPathName()
+        if g.is_suppressed(c) or not path.lower().endswith(".sldprt"):
+            continue
+        if (key := (path, c.ReferencedConfiguration)) not in seen:
+            if (model := SW.cast(c.GetModelDoc2(), "IModelDoc2")) is None:  # a lightweight one
+                silent[c.Name2] = key
+            else:
+                seen[key] = _assigned_material(model, key[1])
+    if bare := sorted({path.rpartition("\\")[2] for (path, _), material in seen.items() if not material}):
+        warnings.append(f"No material on {g.some(bare)}: SolidWorks used a default density, unless a mass was set by hand. Open the part and use set_material.")
+    if unread := [n for n, key in silent.items() if key not in seen]:
+        warnings.append(f"Lightweight components do not tell whether they have a material: {g.some(unread)}. edit_component(action='resolve') loads them.")
+    return warnings
 
 
 @tool(READ_ONLY)
@@ -559,7 +588,8 @@ def mass_properties(
     """Mass, volume, surface area, centre of mass and inertia (about the centre of mass, aligned with
     the model axes) of the whole part or assembly, or of some components or bodies, hidden ones included, using the assigned
     material. Units: kg, mm, kg*mm^2. Ixy, Ixz and Iyz are the elements of the inertia tensor: Ixy = -sum(x*y*dm).
-    principal_axes are the directions of the three principal moments, in their order."""
+    principal_axes are the directions of the three principal moments, in their order. An exploded assembly is weighed as
+    assembled. warning names what makes the numbers doubtful: parts without a material, missing files (file_missing)."""
     doc = SW.active()
     if doc_kind(doc) == "drawing":
         raise SwError("Open the part or assembly, not the drawing.")
@@ -611,28 +641,38 @@ def mass_properties(
             rows.append({"component": c.Name2, "mass_kg": round(one.Mass, 6), "center_of_mass_mm": [round(to_mm(v), 4) + 0.0 for v in one.CenterOfMass]})
         out["by_component"] = sorted(rows, key=lambda r: -r["mass_kg"])
     if doc_kind(doc) == "part":
-        m = SW.part(doc).GetMaterialPropertyName2("")
-        name = m[0] if isinstance(m, tuple) else m
-        out["material"] = name or None
-        if not name:
+        out["material"] = _assigned_material(doc)
+        if not out["material"]:
             out["warning"] = "No material assigned; SolidWorks used a default density. Use set_material."
+        return out
+    warnings = _doubts(doc, items, out)
+    if about is not None and doc.IsExploded():
+        warnings.append("The assembly is shown exploded and weighed as assembled, so about is a point of the assembled state too: the points that "
+                        "list_faces and list_edges give now are those of the exploded one. exploded_view(show=False) collapses it.")
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
 
 
 @tool(READ_ONLY)
 def bounding_box() -> dict:
     """Exact axis-aligned bounding box of the visible bodies of the part or assembly (stock size), mm. An exploded
-    assembly is measured as assembled."""
+    assembly is measured as assembled, and without its envelopes (reference shapes, named in envelopes_left_out)."""
     doc = SW.active()
     kind = doc_kind(doc)
     hidden: list[str] = []
+    envelopes: list[str] = []
+    out: dict[str, Any] = {}
+    warnings: list[str] = []
     if kind == "part":
         found = [(b, None) for b in g.bodies(doc) + g.surface_bodies(doc)]
         hidden = [b.Name for b in g.bodies(doc, hidden=True) if not b.Visible]
     elif kind == "assembly":
-        found = []
-        for c in sorted(g.components(doc), key=lambda c: c.Name2.count("/")):  # parents first: their parts are hidden with them
-            if g.is_suppressed(c):
+        found, comps = [], g.components(doc)
+        envelopes = g.envelopes(comps)
+        warnings = g.note_missing([c for c in comps if not g.belongs(c.Name2, envelopes)], out, "it is not in this box.")
+        for c in sorted(comps, key=lambda c: c.Name2.count("/")):  # parents first: their parts are hidden with them
+            if g.is_suppressed(c) or g.belongs(c.Name2, envelopes):
                 continue
             if c.IsHidden(False) or any(c.Name2.startswith(h + "/") for h in hidden):
                 hidden.append(c.Name2)
@@ -645,11 +685,16 @@ def bounding_box() -> dict:
         raise SwError("Bounding box needs a part or assembly.")
     box = _extent(found)
     if box is None:
-        raise SwError(f"{doc.GetTitle()} has no visible bodies to measure.")
+        raise SwError(f"{doc.GetTitle()} has no visible bodies to measure" + (f" besides its envelopes ({g.some(envelopes)})." if envelopes else ".")
+                      + "".join(f" {w}" for w in warnings))
     lo, hi = [[round(to_mm(c), 4) + 0.0 for c in side] for side in box]
-    out: dict[str, Any] = {"min": lo, "max": hi, "size": [round(b - a, 4) for a, b in zip(lo, hi)]}
+    out = {"min": lo, "max": hi, "size": [round(b - a, 4) for a, b in zip(lo, hi)], **out}
     if hidden:
         out["hidden_left_out"] = hidden
+    if envelopes:
+        out["envelopes_left_out"] = envelopes
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
 
 
@@ -828,7 +873,8 @@ def _stack_model(doc_holder: list) -> Any:
 
 
 # what each kind of contributor may say, besides what all of them may
-_STACK_KEYS = {"gdt": {"gdt", "tolerance", "bonus"}, "dimension": {"dimension", "plus", "minus"}, "nominal": {"nominal", "plus", "minus"}}
+_STACK_LIMITS = {"plus", "minus", "lower", "upper"}
+_STACK_KEYS = {"gdt": {"gdt", "tolerance", "bonus"}, "dimension": {"dimension"} | _STACK_LIMITS, "nominal": {"nominal"} | _STACK_LIMITS}
 _STACK_COMMON = {"name", "direction", "angle", "sensitivity", "distribution", "unit"}
 
 
@@ -851,8 +897,27 @@ def _check_stack(contributors: list[dict[str, Any]], requirement: dict[str, floa
     return limits
 
 
-def _given_limits(ct: dict[str, Any]) -> tuple[float, float]:
-    return float(ct.get("plus", 0)), abs(float(ct.get("minus", ct.get("plus", 0))))
+def _given_limits(ct: dict[str, Any], where: str) -> tuple[float, float]:
+    """Plus and minus of a contributor that gives its limits. Minus is how far the lower limit lies below nominal, so it is
+    negative where both limits lie above (an F7 hole); lower and upper are the same limits as deviations with their sign."""
+    signed = "Give lower and upper instead, the deviations from nominal with their sign"
+    if "lower" in ct or "upper" in ct:
+        if not ("lower" in ct and "upper" in ct):
+            raise SwError(f"{where}: lower and upper go together; give both, as deviations from nominal.")
+        plus, minus = float(ct["upper"]), 0.0 - float(ct["lower"])
+        if any(k in ct and abs(float(ct[k]) - v) > 1e-9 for k, v in (("plus", plus), ("minus", minus))):
+            raise SwError(f"{where}: plus and minus say something else than lower and upper; give the one pair or the other.")
+        return plus, minus
+    plus = float(ct.get("plus", 0))
+    if "minus" not in ct:
+        if plus < 0:
+            raise SwError(f"{where}: plus {plus:g} puts the upper limit below nominal and does not say where the lower one is. {signed}, e.g. lower {2 * plus:g}, upper {plus:g}.")
+        return plus, plus
+    minus = float(ct["minus"])
+    if minus < 0 and -minus < plus:  # both limits above nominal, or a lower deviation written with its sign?
+        raise SwError(f"{where}: minus {minus:g} is not clear. For a lower limit {-minus:g} below nominal give minus {-minus:g}; for one above nominal "
+                      f"give lower {-minus:g} and upper {plus:g} (deviations from nominal with their sign).")
+    return plus, abs(minus)
 
 
 def _toleranced(dim: Any, where: str, read_tolerance: bool = True) -> tuple[float, float, float, str]:
@@ -886,7 +951,8 @@ def _toleranced(dim: Any, where: str, read_tolerance: bool = True) -> tuple[floa
 def tolerance_stack(
     contributors: Annotated[list[dict[str, Any]], Field(min_length=1, description=(
         "The chain, each {dimension: 'D1@Sketch1', direction: 1 | -1} (nominal and tolerance read from the model, fits such as "
-        "H7 included; set tolerances with view_dimensions, or give plus and minus here), {nominal, plus, minus, direction} in mm (minus as a positive number), or a "
+        "H7 included; set tolerances with view_dimensions, or give plus and minus here), {nominal, plus, minus, direction} in mm (minus as a positive number; "
+        "limits that lie both above or both below nominal: lower and upper, the deviations with their sign, instead), or a "
         "geometric tolerance {gdt: 'position' | 'profile' | 'runout' | 'concentricity' | 'symmetry' | 'flatness' | ..., "
         "tolerance: zone mm, bonus: extra zone at MMC mm, direction} (counted as +/- half the zone about nominal). "
         "direction is +1 where the contributor adds to the result and -1 where it takes away. For 2D and 3D stacks give "
@@ -936,12 +1002,12 @@ def tolerance_stack(
             if dim is None:
                 raise SwError(f"contributors[{i}]: no dimension '{ct['dimension']}' in {doc.GetTitle()} (names as in the dimensions tool).")
             label = str(ct["dimension"])
-            given = "plus" in ct or "minus" in ct
+            given = bool(_STACK_LIMITS & set(ct))
             nominal, plus, minus, unit = _toleranced(SW.cast(dim, "IDimension"), label, not given)
             if given:
-                plus, minus = _given_limits(ct)
+                plus, minus = _given_limits(ct, f"contributors[{i}]")
         else:
-            nominal, (plus, minus), unit = float(ct["nominal"]), _given_limits(ct), str(ct.get("unit", "mm"))
+            nominal, (plus, minus), unit = float(ct["nominal"]), _given_limits(ct, f"contributors[{i}]"), str(ct.get("unit", "mm"))
             label = ct.get("name") or f"#{i + 1}"
         if plus < -minus:
             raise SwError(f"contributors[{i}]: the upper limit (plus {plus:g}) is below the lower one (minus {minus:g}).")
@@ -950,6 +1016,8 @@ def tolerance_stack(
                           f"(mm of result per {unit}), or an expression that uses it.")
         chain.append((nominal, plus, minus, sens))
         row = {"name": label, "direction": d, "nominal": round(nominal, 4), "plus": round(plus, 4), "minus": round(minus, 4)}
+        if plus < 0 or minus < 0:  # both on one side of nominal
+            row["lower"], row["upper"] = -row["minus"], row["plus"]
         if unit != "mm":
             row["unit"] = unit
         if sens != d:
@@ -960,7 +1028,7 @@ def tolerance_stack(
         return [round(x, 4) + 0.0 for x in v]
 
     warnings = []
-    if untoleranced := [str(ct.get("name") or r["name"]) for ct, r in zip(contributors, rows) if r["plus"] == 0 and r["minus"] == 0]:
+    if untoleranced := [str(ct.get("name") or r["name"]) for ct, r in zip(contributors, rows) if r["plus"] == -r["minus"]]:
         warnings.append(f"No tolerance on {', '.join(untoleranced)}; they count as exact.")
     if expression:
         names = [str(ct.get("name") or "") for ct in contributors]

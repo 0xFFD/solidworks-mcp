@@ -114,6 +114,13 @@ def test_mates_that_do_not_work_are_taken_out(tmp_path: Path):
             assert before[0] == pytest.approx([0, 0, 15], abs=0.001)
             assert "taken out again" in await c.fails("add_mate", type="concentric", refs=["face@cover-1/51,15,20", "face@base-1/50,15,5"])
             assert await state() == before and (await c.call("list_features"))["rebuild_errors"] == 0
+            await c.call("exploded_view", steps=[{"components": ["cover-1"], "direction": "z", "distance": 40}])  # shown elsewhere, held in the same place
+            shown = await placed(c, "cover-1")
+            assert shown["assembled_mm"] == before[0] and shown["origin_mm"][2] == pytest.approx(55, abs=0.001)
+            assert "taken out again" in await c.fails("add_mate", type="concentric", refs=["face@cover-1/51,15,60", "face@base-1/50,15,5"])
+            assert await placed(c, "cover-1") == shown
+            await c.call("exploded_view", show=False)
+            assert await state() == before and (await c.call("list_features"))["rebuild_errors"] == 0
             await c.call("start_sketch", on="plane:Front")  # two lines the cover cannot reach
             await c.call("sketch", entities=[{"type": "polyline", "points": [[0, 200], [50, 200], [80, 230]]}])
             track = (await c.call("finish_sketch"))["sketch"]
@@ -389,6 +396,9 @@ def test_clearances_and_masses_of_a_selection(tmp_path: Path):
             kit = (await c.call("subassembly", action="form", components=["block-3", "pin-1"], name="Kit"))["subassembly"]
             gap = (await c.call("interference_check", minimum_clearance=1, components=["block-2", kit]))["clearances"][0]
             assert gap["distance_mm"] == pytest.approx(3) and gap["ok"] is True and gap["between"][1].startswith(f"{kit}/block-")
+            wide = await c.call("interference_check", minimum_clearance=60, components=[kit])  # its block lies on block-1, and its pin stands 55 mm from that
+            assert [sorted(t) for t in wide["touching"]] == [sorted(["block-1", kit])] and wide["clearance_ok"] is False
+            assert sorted((next(n for n in r["components"] if n != kit), r["distance_mm"]) for r in wide["clearances"]) == [("block-1", 55), ("block-2", 3)]
             shares = {r["component"]: r["mass_kg"] for r in (await c.call("mass_properties", by_component=True))["by_component"]}
             assert shares == {"block-1": 0.008, "block-2": 0.008, kit: pytest.approx(0.008 + mass, abs=1e-5)}
         finally:
@@ -415,6 +425,9 @@ def test_component_whose_file_is_gone(tmp_path: Path):
             assert row["file_missing"] is True and "suppressed" not in row and "file_missing" not in await placed(c, "block-1")
             bill = await c.call("bom")
             assert bill["file_missing"] == ["gone-1"] and bill["parts"] == 1
+            for tool, args in (("interference_check", {"minimum_clearance": 5}), ("mass_properties", {}), ("bounding_box", {})):
+                out = await c.call(tool, **args)
+                assert out["file_missing"] == ["gone-1"] and "gone-1 is missing" in out["warning"] and out.get("clearance_ok") in (None, False)
             assert "file is missing" in await c.fails("edit_component", components=["gone-1"], action="hide")
             there = (await c.call("edit_component", components=["gone-1"], action="replace", path="block.sldprt"))["components"][0]
             assert there["origin_mm"] == [80, 0, 0] and "suppressed" not in there and (await c.call("bom"))["parts"] == 2
@@ -454,6 +467,77 @@ def test_motion_study_counts_turns(tmp_path: Path):
             assert turned["turned_deg"] == pytest.approx(360, abs=2) and turned["axis"] == [-a + 0.0 for a in slow[0]["axis"]]
             assert "120 rpm" in back["motor_note"]
             await c.call("add_mate", type="lock", refs=["comp:rotor-1", "comp:shaft-1"])  # on the model, not on a study's tab
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_mates_take_alignment_and_place_in_the_slot(tmp_path: Path):
+    """A hinge and a screw either way up; a pin at a quarter of a slot from one end or the other."""
+
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        await c.call("start_sketch", on="plane:Top")
+        await c.call("sketch", entities=[rectangle((-40, -20), (40, 20)), {"type": "slot", "start": [-20, 0], "end": [20, 0], "width": 8}, circle(6, (30, 0))])
+        await c.call("finish_sketch")
+        await c.call("extrude", depth=5)
+        await c.call("save_document", path="plate.sldprt")
+        await c.call("close_document")
+        await part(c, "pin.sldprt", [circle(8)], 20, plane="plane:Top")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("insert_component", path="plate.sldprt", position=[0, 20, 0])
+            await c.call("insert_component", path="pin.sldprt", position=[10, -5, 7])
+
+            async def mated(name: str, **args) -> tuple[list[float], list[float]]:
+                """Where a component goes with a mate, and how it is turned; the mate is taken out again and the component put back."""
+                start = await placed(c, name)
+                out = await c.call("add_mate", **args)
+                assert "warning" not in out
+                row = await placed(c, name)
+                await c.call("feature_action", features=[out["mate"]], action="delete")
+                await c.call("edit_component", components=[name], action="move", position=start["origin_mm"], rotation=start.get("rotation_deg", [0, 0, 0]))
+                return row["origin_mm"], row.get("rotation_deg", [0, 0, 0])
+
+            hinge = {"type": "hinge", "refs": ["face@plate-1/33,2.5,0", "face@plate-2/33,22.5,0"], "faces": ["face@plate-1/0,5,15", "face@plate-2/0,20,15"]}
+            for alignment, upright in (("closest", True), ("anti_aligned", True), ("aligned", False)):  # the faces look at each other, or the same way
+                _, turned = await mated("plate-2", alignment=alignment, **hinge)
+                up = math.cos(math.radians(turned[0])) * math.cos(math.radians(turned[2]))
+                assert up == pytest.approx(1 if upright else -1, abs=1e-6), (alignment, turned)
+            slot = {"type": "slot", "refs": ["face@plate-1/24,2.5,0", "face@pin-1/14,5,7"]}
+            ends = [(await mated("pin-1", slot_position="percent", percent=25, flip=flip, **slot))[0][0] for flip in (False, True)]
+            assert sorted(ends) == pytest.approx([-10, 10], abs=0.001)
+            assert "slot_position='distance' needs distance" in await c.fails("add_mate", slot_position="distance", **slot)
+            assert (await c.call("list_mates"))["count"] == 0
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_limit_of_a_flap_in_a_sub_assembly(tmp_path: Path):
+    """The limit ties a part inside the sub-assembly that the motor turns: 30 deg pass its stop at 10 deg, if that is the side it turns to."""
+
+    async def body(c: Session):
+        await part(c, "spar.sldprt", [rectangle((-40, -10), (8, 10)), circle(6)], 20)
+        await part(c, "flap.sldprt", [rectangle((-8, -5), (60, 5)), circle(6)], 20)
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="spar.sldprt", fix=True)
+            await c.call("insert_component", path="flap.sldprt", position=[0, 0, 25])
+            kit = (await c.call("subassembly", action="form", components=["flap-1"], name="Kit"))["subassembly"]
+            flap = f"{kit}/flap-1"
+            await c.call("add_mate", type="concentric", refs=["face@spar-1/3,0,10", f"face@{flap}/3,0,35"])
+            await c.call("add_mate", type="coincident", refs=["face@spar-1/-20,0,20", f"face@{flap}/30,0,25"])
+            await c.call("add_mate", type="limit_angle", refs=[f"face@{flap}/30,5,35", "face@spar-1/-20,10,10"], minimum=-10, maximum=40)
+            motor = {"face": f"face@{flap}/3,0,35", "kind": "rotary", "rpm": 10}
+            out = await c.call("motion_study", motors=[motor], duration=0.5)
+            lim = out["limit_mates_off"][0]
+            assert lim["components"] == [flap, "spar-1"] and max(map(abs, lim["turned_deg"])) == pytest.approx(30, abs=0.1) and [abs(v) for v in lim["axis"]] == [0, 0, 1]
+            assert 1 / 6 < lim["possibly_exceeded_at_s"] <= 0.2 and "exceeded_at_s" not in lim and "motor_note" not in out
+            assert out["results"][0]["components"][kit]["turned_deg"] == pytest.approx(30, abs=0.1)
         finally:
             await c.call("close_document")
 

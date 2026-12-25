@@ -111,7 +111,12 @@ def _discard_after(doc: Any, mark: tuple[str, int]) -> str | None:
 
 
 def _volume(doc: Any) -> float | None:
+    """Volume of the part, mm3. Mass properties cover only the selected bodies when there are any, so those are deselected first;
+    picked faces and edges, which the calling tool may still need, stay."""
     try:
+        sel = SW.cast(doc.SelectionManager, "ISelectionMgr")
+        if any(sel.GetSelectedObjectType3(i + 1, -1) == SW.C.swSelSOLIDBODIES for i in range(sel.GetSelectedObjectCount2(-1))):
+            doc.ClearSelection2(True)
         mp = SW.cast(doc.Extension.CreateMassProperty2(), "IMassProperty2")
         return round(mp.Volume * 1e9, 3)
     except Exception:

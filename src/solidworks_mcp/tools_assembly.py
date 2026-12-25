@@ -125,7 +125,7 @@ def _mate_row(f: Any) -> tuple[dict, set[str]]:
 
 def _ties(tied: set[str], name: str) -> bool:
     """Whether a mate holds a component, by itself or by something inside it."""
-    return any(n == name or n.startswith(name + "/") for n in tied)
+    return any(g.belongs(n, [name]) for n in tied)
 
 
 @tool(READ_ONLY)
@@ -275,6 +275,29 @@ def insert_component(
 ADVANCED = ("limit_distance", "limit_angle", "width", "symmetric", "gear", "slot", "hinge", "rack_pinion", "screw", "universal_joint")
 
 
+# the options each type of mate takes; the other types take an alignment only
+_MATE_OPTIONS = {
+    "distance": {"distance", "alignment", "flip"}, "angle": {"angle", "alignment", "flip"}, "lock": set(), "path": {"path_orientation"},
+    "limit_distance": {"distance", "minimum", "maximum", "alignment", "flip"}, "limit_angle": {"angle", "minimum", "maximum", "alignment", "flip"},
+    "width": {"tab"}, "symmetric": {"plane", "alignment"}, "gear": {"ratio", "flip"}, "slot": {"slot_position", "alignment"}, "hinge": {"faces", "alignment"},
+    "rack_pinion": {"distance", "flip"}, "screw": {"distance", "alignment", "flip"}, "universal_joint": set()}
+
+
+def _check_mate_options(type: str, slot_position: str, given: dict[str, Any]) -> str | None:
+    """Refuse a mate that lacks the value it is made for (SolidWorks would take 0), and say which options have no effect on it."""
+    kind = f"slot_position='{slot_position}'" if type == "slot" else f"type='{type}'"
+    value = type if type in ("distance", "angle") else slot_position if type == "slot" and slot_position == "distance" else None
+    if value and given[value] is None:
+        raise SwError(f"{kind} needs {value}= ({'degrees' if value == 'angle' else 'mm'}), also when it is 0.")
+    if given["percent"] is not None and not 0 <= given["percent"] <= 100:
+        raise SwError(f"percent goes from 0 to 100, not {given['percent']:g}.")
+    takes = _MATE_OPTIONS.get(type, {"alignment"}) | ({slot_position, "flip"} if type == "slot" and slot_position in ("distance", "percent") else set())
+    if unused := [k for k, v in given.items() if v not in (None, False, 0, "closest", "free") and k not in takes]:
+        return (f"{', '.join(unused)} had no effect: {kind} does not take {'it' if len(unused) == 1 else 'them'}."
+                + (" A limit_angle mate besides the hinge holds its stops." if type == "hinge" and {"minimum", "maximum", "angle"} & set(unused) else ""))
+    return None
+
+
 def _entities(doc, refs: list[str]):
     return _dispatch_array([g.resolve(doc, r).obj for r in refs])
 
@@ -328,6 +351,8 @@ def _advanced_mate(doc, asm, type: str, refs: list[str], distance: float | None,
             data.Distance = mm(distance)
         elif slot_position == "percent":
             data.Percent = float(percent if percent is not None else 50.0) / 100.0
+        if slot_position in ("distance", "percent"):
+            data.FlipDirection = flip
     elif type == "rack_pinion":
         if not distance or distance <= 0:
             raise SwError("A rack and pinion mate needs distance= (the pinion pitch diameter in mm).")
@@ -361,6 +386,8 @@ def _advanced_mate(doc, asm, type: str, refs: list[str], distance: float | None,
         data.EntitiesToMate = _entities(doc, refs)
         data.GearRatioNumerator, data.GearRatioDenominator = float(ratio[0]), float(ratio[1])
         data.Reverse = flip
+    if type in ("slot", "hinge", "screw") and alignment != "closest":  # left alone, SolidWorks takes the nearer side
+        data.MateAlignment = getattr(C, ALIGN[alignment])
     doc.ClearSelection2(True)
     if asm.CreateMate(data) is None:
         raise SwError(f"SolidWorks could not add the {type} mate. Check that the entities suit this mate type.")
@@ -424,7 +451,7 @@ def _square_faces(comp: Any) -> list[tuple[Any, str]]:
     """Two planar faces of a component that are square to different assembly axes, each with the plane it faces."""
     planes = {0: "plane:Right", 1: "plane:Top", 2: "plane:Front"}
     out: dict[int, Any] = {}
-    place = g.Placement(comp)
+    place = g.Placement(comp, assembled=True)  # as the mates see it
     for b in SW.cast_all(comp.GetBodies2(0), "IBody2"):
         for f in SW.cast_all(b.GetFaces(), "IFace2"):
             if not SW.cast(f.GetSurface(), "ISurface").IsPlane():
@@ -504,7 +531,7 @@ def _path_mate(doc, asm, refs: list[str], orientation: str, made: list[str]) -> 
         out.setdefault("orientation_mates", []).append(made[-1])
     if locks:
         SW.rebuild(doc)
-    at = g.Placement(comp).point(vtx.GetPoint())  # the component has moved onto the path
+    at = g.Placement(comp, assembled=True).point(vtx.GetPoint())  # the component has moved onto the path
     out["vertex_at_mm"] = [round(to_mm(c), 4) for c in at]
     return out
 
@@ -528,8 +555,11 @@ def _undone_on_failure(doc: Any) -> Iterator[list[str]]:
     """A mate that turns out not to work is no use in the assembly, and a retry would add to it: when the body fails, the
     features it named in the yielded list are deleted and the components go back to where they were."""
     made: list[str] = []
-    collapsed = not doc.IsExploded()  # a component cannot be put back by its exploded position
-    poses = [(c, list(SW.cast(c.Transform2, "IMathTransform").ArrayData)) for c in g.components(doc) if collapsed and "/" not in c.Name2]
+
+    def place(c: Any) -> list[float]:  # where its mates hold it, also while the assembly is shown exploded
+        return list(SW.cast(c.GetSpecificTransform(True), "IMathTransform").ArrayData)[:12]
+
+    poses = [(c, place(c)) for c in g.components(doc) if "/" not in c.Name2]
     try:
         yield made
     except Exception:
@@ -539,9 +569,10 @@ def _undone_on_failure(doc: Any) -> Iterator[list[str]]:
                 f.Select2(False, 0)
                 doc.Extension.DeleteSelection2(SW.C.swDelete_Absorbed)
         doc.ClearSelection2(True)
-        for c, was in poses:
-            if max(abs(a - b) for a, b in zip(was, SW.cast(c.Transform2, "IMathTransform").ArrayData)) > 1e-9:
-                c.Transform2 = _transform(was)
+        if moved := [(c, was) for c, was in poses if max(abs(a - b) for a, b in zip(was, place(c))) > 1e-9]:
+            with _collapsed(doc):  # what is set is the place where a component is shown
+                for c, was in moved:
+                    c.Transform2 = _transform([*was, 1, 0, 0, 0])
         SW.rebuild(doc)
         raise
 
@@ -580,10 +611,11 @@ def add_mate(
         "Two references on different components: 'face:Comp-1/N', 'edge:Comp-1/N', 'face@Comp-1/x,y,z'; a plane, axis, point or "
         "the origin of a component ('plane:Comp-1/Top', 'axis:Comp-1/Axis1', 'point:Comp-1/Origin') or of the assembly "
         "('plane:Front', 'point:Origin'); 'comp:Name' for lock. Width: the two width faces. Symmetric: faces, as SolidWorks takes no planes there."))],
-    distance: Annotated[float | None, Field(description="Distance in mm (distance mates; for limit_distance where it starts, default 0 or the limit nearest to it).")] = None,
-    angle: Annotated[float | None, Field(description="Angle in degrees (angle mates; for limit_angle where it starts, default 0 or the limit nearest to it).")] = None,
-    alignment: Annotated[Literal["aligned", "anti_aligned", "closest"], Field(description="Normal alignment.")] = "closest",
-    flip: Annotated[bool, Field(description="Flip the dimension side (distance/angle mates) or reverse a gear.")] = False,
+    distance: Annotated[float | None, Field(description="Distance in mm (needed by distance mates; for limit_distance where it starts, default 0 or the limit nearest to it).")] = None,
+    angle: Annotated[float | None, Field(description="Angle in degrees (needed by angle mates; for limit_angle where it starts, default 0 or the limit nearest to it).")] = None,
+    alignment: Annotated[Literal["aligned", "anti_aligned", "closest"], Field(description=(
+        "Whether the normals or axes point the same way or against each other; closest takes what is nearer. Width, gear, rack_pinion, universal_joint, lock and path mates have none."))] = "closest",
+    flip: Annotated[bool, Field(description="Flip the dimension side (distance/angle mates; a slot at distance or percent counts from its other end) or reverse a gear, rack or screw.")] = False,
     minimum: Annotated[float | None, Field(description="limit_distance (mm) / limit_angle (deg): lower limit.")] = None,
     maximum: Annotated[float | None, Field(description="limit_distance (mm) / limit_angle (deg): upper limit.")] = None,
     plane: Annotated[str | None, Field(description="symmetric: the symmetry plane, e.g. 'plane:Right' or 'plane:Comp-1/Right'.")] = None,
@@ -591,7 +623,7 @@ def add_mate(
     ratio: Annotated[list[float] | None, Field(description="gear: [first, second] teeth counts or pitch diameters.")] = None,
     faces: Annotated[list[str] | None, Field(description="hinge: the two planar faces that stay in contact.")] = None,
     slot_position: Annotated[Literal["free", "center", "distance", "percent"], Field(description="slot: free along the slot, centred, at distance (mm from the slot end) or at percent.")] = "free",
-    percent: Annotated[float | None, Field(description="slot: position along the slot in percent (slot_position='percent').")] = None,
+    percent: Annotated[float | None, Field(description="slot: position along the slot in percent (slot_position='percent'; default 50).")] = None,
     path_orientation: Annotated[Literal["free", "fixed"], Field(description=(
         "path: free lets the component turn as it moves; fixed keeps its orientation (pitch, yaw and roll locked) with "
         "parallel mates to the assembly planes, as for a carriage that translates along a track."))] = "free",
@@ -600,6 +632,9 @@ def add_mate(
     over-defines the assembly or cannot be solved is refused, and the assembly stays as it was."""
     if len(refs) != 2:
         raise SwError("A mate needs exactly two references.")
+    unused = _check_mate_options(type, slot_position, {
+        "distance": distance, "angle": angle, "alignment": alignment, "flip": flip, "minimum": minimum, "maximum": maximum, "plane": plane, "tab": tab,
+        "ratio": ratio, "faces": faces, "slot_position": slot_position, "percent": percent, "path_orientation": path_orientation})
     doc = SW.active("assembly")
     asm = SW.assembly(doc)
     before = _broken_mates(doc)
@@ -613,8 +648,8 @@ def add_mate(
             _plain_mate(doc, asm, type, refs, distance, angle, alignment, flip, made)
             out = {"mate": made[-1], "type": type}
         SW.rebuild(doc)
-        if warning := _check_mates(doc, made, before, type):
-            out["warning"] = warning
+        if warnings := [w for w in (_check_mates(doc, made, before, type), unused) if w]:
+            out["warning"] = " ".join(warnings)
     return out
 
 
@@ -781,20 +816,28 @@ def edit_component(
     top = [c for c in g.components(doc) if "/" not in c.Name2 and c.GetID() not in ids]  # the ids of a sub-assembly's components start again at 1
     if moved := [c.Name2 for c in top if (was := start.get(c.GetID())) and not _is_at(c, *was)]:
         out["also_moved"] = sorted(moved)
+    warnings = []
     if errors := {n: e for n, e in _broken_mates(doc).items() if n not in broken}:
         out["mate_errors"] = errors
-        out["warning"] = "These mates no longer find what they held, or contradict others: delete them with feature_action and add them again."
+        warnings.append("The mates in mate_errors no longer find what they held, or contradict others: delete them with feature_action and add them again.")
+    if action == "replace" and (asleep := [c.Name2 for c in comps if g.is_suppressed(c)]):
+        warnings.append(f"{', '.join(asleep)} has its new file but is still suppressed; try feature_action(action='unsuppress').")
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
 
 
 _AXES = {"x": 0, "y": 1, "z": 2}
 _ROT_AXES = {"x": 1, "y": 2, "z": 0}  # rotation ring index of the explode triad for each assembly axis (measured)
+_STEP_KEYS = {"components", "direction", "distance", "rotate", "axis", "radial"}
 
 
 def _explode_plan(doc: Any, steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The steps with their defaults, every one of them checked before the first is added to the model."""
     plan = []
     for i, st in enumerate(steps):
+        if extra := sorted(set(st) - _STEP_KEYS):
+            raise SwError(f"steps[{i}] has no {', '.join(extra)}; it takes {', '.join(sorted(_STEP_KEYS))}.")
         comps = [str(c).strip().removeprefix("comp:").strip() for c in st.get("components") or []]
         dist, angle = float(st.get("distance") or 0), float(st.get("rotate") or 0)
         if not comps or not (dist or angle):
@@ -1029,17 +1072,19 @@ def _box_gap(a: Any, b: Any) -> float:
 _MOST_PAIRS = 1000  # pairs of parts measured in one call: each takes about 0.1 s
 
 
-def _clearances(doc: Any, minimum: float, names: list[str] | None, whole: bool, clashes: list[list[str]]) -> dict:
+def _clearances(doc: Any, minimum: float, names: list[str] | None, whole: bool, clashes: list[list[str]], missing: list[str]) -> dict:
     """The distances (mm) between components: of every pair of the named ones, or of what comes closer than `minimum`
-    where one or none is named."""
-    parts = [(c.Name2, c, list(c.GetBox(False, False) or [])) for c in g.components(doc)
-             if c.GetPathName().lower().endswith(".sldprt") and not g.is_suppressed(c) and not c.IsEnvelope()]
+    where one or none is named. `missing` are the components that cannot be measured for want of their files."""
+    comps = g.components(doc)
+    envelopes = g.envelopes(comps)
+    parts = [(c.Name2, c, list(c.GetBox(False, False) or [])) for c in comps
+             if c.GetPathName().lower().endswith(".sldprt") and not g.is_suppressed(c) and not g.belongs(c.Name2, envelopes)]
     parts = [(n, c, box) for n, c, box in parts if len(box) == 6]
 
     def inside(name: str) -> list[tuple[str, Any, list[float]]]:
         found = [p for p in parts if _ties({p[0]}, name)]
         if not found:
-            raise SwError(f"{name} has no part to measure to (suppressed, an envelope, or empty).")
+            raise SwError(f"{name} has no part to measure to ({'its file is missing' if g.belongs(name, missing) else 'suppressed, an envelope, or empty'}).")
         return found
 
     named = [g.find_component(doc, n.removeprefix("comp:").strip()).Name2 for n in names or []]
@@ -1059,24 +1104,30 @@ def _clearances(doc: Any, minimum: float, names: list[str] | None, whole: bool, 
     if (n := sum(1 if len(named) > 1 else sum(gap < mm(minimum) for gap, *_ in near) for *_, near in todo)) > _MOST_PAIRS:
         raise SwError(f"{n} pairs of parts lie so close together that they have to be measured one by one, more than the {_MOST_PAIRS} of one call. "
                       "Name the components that matter, or give a smaller minimum_clearance.")
+
+    def clash(p: str, q: str) -> bool:
+        return any(any(g.belongs(p, [x]) for x in c) and any(g.belongs(q, [x]) for x in c) for c in clashes)
+
     rows, touching, unread = [], [], []
     for a, b, near in todo:
-        best: tuple[float, Any, Any, str, str] | None = None
-        for gap, p, q in near:
+        best: tuple[float, Any, Any, str, str, bool] | None = None
+        contact = False
+        for gap, p, q in sorted(near, key=lambda t: (t[0], not clash(t[1][0], t[2][0]))):  # nothing is closer than parts that clash
             if best is not None and gap >= best[0] or len(named) < 2 and gap >= mm(minimum):
                 break
             d, at, to = doc.ClosestDistance(p[1], q[1])
+            overlap = 0 <= d < 1e-8 and clash(p[0], q[0])
             if d < 0:
                 unread.append([p[0], q[0]])
+            elif len(named) < 2 and d < 1e-8 and not overlap:
+                contact = True  # a motor on its mount; the propeller on that motor can still come too close
             elif best is None or d < best[0]:
-                best = (d, at, to, p[0], q[0])
+                best = (d, at, to, p[0], q[0], overlap)
+        if contact:
+            touching.append([a, b])
         if best is None or (len(named) < 2 and best[0] >= mm(minimum)):
             continue
-        d, at, to, p, q = best
-        overlap = d == 0 and any(any(_ties({x}, a) for x in c) and any(_ties({x}, b) for x in c) for c in clashes)
-        if len(named) < 2 and d < 1e-8 and not overlap:
-            touching.append([a, b])
-            continue
+        d, at, to, p, q, overlap = best
         row = {"components": [a, b], "distance_mm": round(to_mm(d), 4), "ok": to_mm(d) >= minimum - 1e-6,
                "nearest_points_mm": [[round(to_mm(v), 3) + 0.0 for v in x] for x in (at, to)]}
         if [p, q] != [a, b]:
@@ -1084,7 +1135,8 @@ def _clearances(doc: Any, minimum: float, names: list[str] | None, whole: bool, 
         if overlap:
             row["interferes"] = True
         rows.append(row)
-    out: dict[str, Any] = {"minimum_clearance_mm": minimum, "clearance_ok": all(r["ok"] for r in rows) and not unread, "pairs": len(pairs),
+    unknown = [n for n in missing if len(named) < 2 or g.belongs(n, named)]
+    out: dict[str, Any] = {"minimum_clearance_mm": minimum, "clearance_ok": all(r["ok"] for r in rows) and not unread and not unknown, "pairs": len(pairs),
                            "clearances": sorted(rows, key=lambda r: r["distance_mm"])}
     if touching:
         out["touching"] = touching
@@ -1107,9 +1159,10 @@ def interference_check(
         "one name, from it to everything else; default all parts."))] = None,
 ) -> dict:
     """Find interfering components in the active assembly, those inside sub-assemblies included, with the interference
-    volume. With minimum_clearance also how close components come to each other (clearances, with the nearest points in
-    assembly mm). Parts that touch, as mated ones do, are listed in touching and not counted as too close unless both are named. An
-    exploded assembly is checked as assembled."""
+    volume; those that somebody marked as ignored in SolidWorks are listed in ignored and not counted. With minimum_clearance
+    also how close components come to each other (clearances, with the nearest points in assembly mm). Parts that touch, as
+    mated ones do, are listed in touching and not counted as too close unless both are named. clearance_ok is also false when
+    something could not be measured (not_measured, file_missing). An exploded assembly is checked as assembled."""
     if components is not None and minimum_clearance is None:
         raise SwError("components is for the clearance check: give minimum_clearance (mm) with it.")
     doc = SW.active("assembly")
@@ -1118,19 +1171,29 @@ def interference_check(
     mgr.TreatCoincidenceAsInterference = coincident_as_interference
     mgr.TreatSubAssembliesAsComponents = treat_subassemblies_as_components
     mgr.IncludeMultibodyPartInterferences = bodies_within_parts
+    mgr.ShowIgnoredInterferences = True  # otherwise it leaves them out without a word
+    rows, ignored = [], []
     try:
-        items = mgr.GetInterferences() or []
-        rows = []
-        for it in items:
-            it = SW.cast(it, "IInterference")
+        for it in SW.cast_all(mgr.GetInterferences() or [], "IInterference"):
             comps = [SW.cast(c, "IComponent2").Name2 for c in (it.Components or [])]
-            rows.append({"components": comps, "volume_mm3": round(it.Volume * 1e9, 4)})
+            (ignored if it.Ignore else rows).append({"components": comps, "volume_mm3": round(it.Volume * 1e9, 4)})
     finally:
         mgr.Done()
     out: dict[str, Any] = {"interferences": len(rows), "items": rows}
+    warnings = []
+    if ignored:
+        out["ignored"] = ignored
+        warnings.append(f"{len(ignored)} more marked as ignored in SolidWorks (listed in ignored) are not counted: see that they are meant, as a press fit is.")
+    warnings += g.note_missing(g.components(doc), out, "it was not checked against anything.")
     if minimum_clearance is not None:
+        # an overlap that somebody accepted is a contact, unless the two are asked about by name
+        clashes = [r["components"] for r in rows + (ignored if len(components or []) > 1 else []) if r["volume_mm3"] > 0]
         with _collapsed(doc):  # distances are measured as shown
-            out.update(_clearances(doc, minimum_clearance, components, treat_subassemblies_as_components, [r["components"] for r in rows if r["volume_mm3"] > 0]))
+            found = _clearances(doc, minimum_clearance, components, treat_subassemblies_as_components, clashes, out.get("file_missing", []))
+        warnings += [found.pop("warning")] if "warning" in found else []
+        out.update(found)
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
 
 
@@ -1261,26 +1324,60 @@ def _relative_rotation(r0: list[list[float]], r1: list[list[float]]) -> tuple[fl
     return math.degrees(ang), ([round(x / n, 4) + 0.0 for x in v] if n > 1e-9 else [0.0, 0.0, 0.0])
 
 
-def _turned(path: list[list[list[float]]]) -> tuple[float, list[float], float]:
-    """How far a part has turned along a series of orientations, whole turns included: the angle (deg), its axis, and the
-    largest step between two of them (half a turn or more in one step cannot be told from a turn the other way). A part
-    that turns about more than one axis has no such count: for that the turn from the first orientation to the last."""
-    net, axis = _relative_rotation(path[0], path[-1])
-    total, about, largest, last = 0.0, None, 0.0, path[0]
-    for r in path[1:]:
+def _swing(path: list[list[list[float]]]) -> tuple[list[float], list[float] | None, float]:
+    """How far a part has turned (deg) at each of a series of orientations, whole turns included and with a sign about the
+    axis, which comes second; third the largest step between two of them (half a turn or more in one step cannot be told
+    from a turn the other way). A part that turns about more than one axis has no such count: for that the plain turns from
+    the first orientation, and no axis."""
+    seen, total, about, largest, last, steady = [], 0.0, None, 0.0, path[0], True
+    for r in path:
         step, ax = _relative_rotation(last, r)
-        if step < 1:  # too little for a reliable axis: it counts with the next ones
-            continue
-        about, largest, last = about or ax, max(largest, step), r
-        along = sum(a * b for a, b in zip(ax, about))
-        if abs(along) < 0.999:
-            return net, axis, 0.0
-        total += math.copysign(step, along)
-    if about is None:
-        return net, axis, 0.0
-    net = math.copysign(net, sum(a * b for a, b in zip(axis, about)))
-    turned = net + 360 * round((total - net) / 360)
-    return abs(turned), ([-a + 0.0 for a in about] if turned < 0 else about), largest
+        if step >= 1:  # less is too little for a reliable axis: it counts with the next ones
+            about, largest, last = about or ax, max(largest, step), r
+            along = sum(a * b for a, b in zip(ax, about))
+            steady = steady and abs(along) >= 0.999
+            total += math.copysign(step, along)
+        seen.append((total, *_relative_rotation(path[0], r)))
+    if not steady:
+        return [net for _, net, _ in seen], None, 0.0
+    about = about or max(seen, key=lambda s: s[1])[2]
+    turns = []
+    for total, net, axis in seen:
+        net = math.copysign(net, sum(a * b for a, b in zip(axis, about)))
+        turns.append(net + 360 * round((total - net) / 360))
+    return turns, about, largest
+
+
+def _turned(path: list[list[list[float]]]) -> tuple[float, list[float], float]:
+    """How far a part has turned at the end of a series of orientations: the angle (deg), its axis, and the largest step."""
+    turns, about, largest = _swing(path)
+    if not largest or about is None:
+        return *_relative_rotation(path[0], path[-1]), 0.0
+    return abs(turns[-1]), ([-a + 0.0 for a in about] if turns[-1] < 0 else about), largest
+
+
+def _check_angle_limit(lim: dict[str, Any], start: dict, frames: list[tuple[float, dict]]) -> None:
+    """How far the first component of a limit angle mate turned against the second in a study, and when it passed a limit.
+    Nothing tells which way the mate counts up, so what one of the two ways allows is passed only possibly."""
+    first, second = lim["components"][:2]
+    still = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+
+    def turn(at: dict, name: str) -> list[list[float]]:
+        return at.get(name) or (start[name][0] if name in start else still)  # one that is fixed, or the assembly itself
+
+    def seen(at: dict) -> list[list[float]]:  # the axes of the first in the coordinates of the second
+        return [[sum(a * b for a, b in zip(u, v)) for v in turn(at, second)] for u in turn(at, first)]
+
+    turns, axis, _ = _swing([seen({}), *(seen(at) for _, at in frames)])
+    lim["turned_deg"] = [round(min(turns), 3) + 0.0, round(max(turns), 3) + 0.0]
+    slack = 0.05  # deg; Basic Motion is no more exact
+    if axis and max(map(abs, turns)) > slack:
+        lim["axis"] = [round(sum(axis[j] * v[i] for j, v in enumerate(turn({}, second))), 4) + 0.0 for i in range(3)]
+    passed = [next((t for (t, _), v in zip(frames, turns[1:]) if not lim["minimum"] - slack <= lim["start"] + way * v <= lim["maximum"] + slack), None) for way in (1, -1)]
+    if axis and None not in passed:
+        lim["exceeded_at_s"] = round(max(passed), 4)
+    elif known := [t for t in passed if t is not None]:
+        lim["possibly_exceeded_at_s"] = round(min(known), 4)
 
 
 @tool(WRITES)
@@ -1306,6 +1403,8 @@ def motion_study(
     start = {c.Name2: _pose(c) for c in comps}
     mgr = SW.cast(doc.Extension.GetMotionStudyManager(), "IMotionStudyManager")
     for i, m in enumerate(motors):
+        if extra := sorted(set(m) - {"face", "kind", "rpm", "speed", "reverse"}):
+            raise SwError(f"motors[{i}] has no {', '.join(extra)}; it takes face, kind, rpm or speed, and reverse.")
         kind = str(m.get("kind", "rotary")).lower()
         if kind not in ("rotary", "linear") or not m.get("face"):
             raise SwError(f"motors[{i}] needs face and kind 'rotary' or 'linear'.")
@@ -1359,16 +1458,18 @@ def motion_study(
     limits = [f for f in g.mates(doc) if "Limit" in f.GetTypeName2() and not f.IsSuppressed()]
     limit_info = []
     for f in limits:
-        row, tied = _mate_row(f)
-        at = row.get("value", 0.0)
-        limit_info.append({"mate": f.Name, "unit": row.get("unit"), "minimum": row.get("minimum"), "maximum": row.get("maximum"),
-                           "_reach": max(abs(row.get(k, at) - at) for k in ("minimum", "maximum")), "_components": [n for n in tied if "/" not in n]})
+        row, _ = _mate_row(f)
+        limit_info.append({"mate": f.Name, "components": row.get("components"), "unit": row.get("unit"), "start": row.get("value"), "minimum": row.get("minimum"), "maximum": row.get("maximum")})
+    driven = {i: g.find_component(doc, n).Name2 for i, m in enumerate(motors) if (n := g.component_of(m["face"]))}
+    watched = {n for lim in limit_info for n in lim["components"] or []} | set(driven.values())
+    inner = [c for c in g.components(doc) if "/" in c.Name2 and c.Name2 in watched]  # in a flexible sub-assembly they move by themselves
+    start.update({c.Name2: _pose(c) for c in inner})
     try:
         for f in limits:
             f.SetSuppression2(C.swSuppressFeature, C.swThisConfiguration, None)
         if limits:
             SW.rebuild(doc)
-        return _run_study(doc, mgr, build, solve, comps, start, duration, times, limit_info, motors)
+        return _run_study(doc, mgr, build, solve, comps + inner, start, duration, times, limit_info, motors, driven)
     finally:  # on the Model tab again: on a study's tab this would change the study
         for f in limits:
             f.SetSuppression2(C.swUnSuppressFeature, C.swThisConfiguration, None)
@@ -1416,7 +1517,7 @@ def _drop_study(mgr: Any, st: Any) -> str:
 
 
 def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], start: dict, duration: float,
-               times: list[float] | None, limit_info: list[dict], motors: list[dict[str, Any]]) -> dict:
+               times: list[float] | None, limit_info: list[dict], motors: list[dict[str, Any]], driven: dict[int, str]) -> dict:
     st = SW.cast(mgr.CreateMotionStudy(), "IMotionStudy")
     if st is None:
         raise SwError("SolidWorks could not create a motion study.")
@@ -1432,12 +1533,11 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
         if abs(st.GetTime() - duration) > 1e-6:
             solve(st, duration)  # leave the whole study calculated for playback and video
         # an end state does not tell 90 degrees from 450: the stored frames, coarse as they are, show the turns up to it
-        paths: dict[str, list] = {c.Name2: [] for c in comps if not c.IsFixed()}
+        loose = [c for c in comps if "/" in c.Name2 or not c.IsFixed()]  # fixed in its sub-assembly is not fixed here
+        frames: list[tuple[float, dict]] = []
         for t in _frames(motors, duration):
             st.SetTime(t)
-            for c in comps:
-                if c.Name2 in paths:
-                    paths[c.Name2].append((t, _pose(c)[0]))
+            frames.append((t, {c.Name2: _pose(c)[0] for c in loose}))
     except Exception as e:
         left = _drop_study(mgr, st)
         if left and isinstance(e, SwError):
@@ -1448,33 +1548,36 @@ def _run_study(doc: Any, mgr: Any, build: Any, solve: Any, comps: list[Any], sta
         at: dict[str, Any] = {}
         for name, (r1, p1) in poses.items():
             r0, p0 = start[name]
-            ang, axis, step = _turned([r0, *(r for s, r in paths.get(name, []) if s <= t), r1])
+            ang, axis, step = _turned([r0, *(f[name] for s, f in frames if s <= t and name in f), r1])
+            for i, m in enumerate(motors):
+                asked = abs(float(m.get("rpm") or 0)) * 6 * solved
+                if driven.get(i) == name and ang < 0.95 * asked - 1 and (step or ang < 1):
+                    slow[i] = f"motors[{i}] turned {name} by {ang:.1f} deg in {t:g} s, not by the {asked:.1f} deg its rpm asks for"
+            if "/" in name:  # moves with its sub-assembly, or is reported with the limit that holds it
+                continue
             move = [round(to_mm(p1[k] - p0[k]), 4) + 0.0 for k in range(3)]
             if ang > 1e-3 or any(abs(v) > 1e-4 for v in move):
                 at[name] = {"moved_mm": move, "turned_deg": round(ang, 3), "axis": axis}
             if step > 120:
                 unsure.add(name)
-            for i, m in enumerate(motors):
-                asked = abs(float(m.get("rpm") or 0)) * 6 * solved
-                if g.component_of(m["face"]) == name and ang < 0.95 * asked - 1 and (step or ang < 1):
-                    slow[i] = f"motors[{i}] turned {name} by {ang:.1f} deg in {t:g} s, not by the {asked:.1f} deg its rpm asks for"
         rows.append({"time_s": t, **({"solved_time_s": round(solved, 6)} if abs(solved - t) > 1e-6 else {}), "components": at})
     st.SetTime(0.0)  # put the components back where they started, so the model reads as before
     # back to the Model tab: left on the study, later mates and edits would go into the study, not the model
     on_model = _to_model_tab(mgr, st)
     doc.GraphicsRedraw2()
-    back = [c.Name2 for c in comps if max(abs(a - b) for a, b in zip(_pose(c)[1], start[c.Name2][1])) > 1e-7]
+    back = [c.Name2 for c in comps if "/" not in c.Name2 and max(abs(a - b) for a, b in zip(_pose(c)[1], start[c.Name2][1])) > 1e-7]
     out = {"study": st.Name, "duration_s": duration, "results": rows}
     if limit_info:
-        for lim in limit_info:  # an angle limit is passed when a component it ties turns further than the range allows
-            names, reach = lim.pop("_components"), lim.pop("_reach")
+        whole = sorted(frames + [(t, {n: r for n, (r, _) in poses.items()}) for t, _, poses in ends], key=lambda f: f[0])
+        for lim in limit_info:
             if lim["unit"] == "deg":
-                over = [r["time_s"] for r in rows for n in names if r["components"].get(n, {}).get("turned_deg", 0) > reach + 1e-6]
-                if over:
-                    lim["exceeded_at_s"] = min(over)
+                _check_angle_limit(lim, start, whole)
         out["limit_mates_off"] = limit_info
-        out["note"] = ("Basic Motion cannot solve with limit mates, so they were off during the study (and are back on now). "
-                       "exceeded_at_s marks an angle limit passed, counting from the start position as the mate's nominal angle.")
+        out["note"] = ("Basic Motion cannot solve with limit mates, so they were off during the study (and are back on now). turned_deg is how far the first component "
+                       "of an angle limit turned against the second at any time of the study, lowest and highest, from start about axis; exceeded_at_s says when a limit was passed.")
+        if any("possibly_exceeded_at_s" in lim for lim in limit_info):
+            out["note"] += (" possibly_exceeded_at_s: the turn is more than the nearer limit allows and less than the farther one. It passed the limit if it went towards "
+                            "the nearer one, which the study cannot tell: compare axis with the way the mate opens.")
     if slow:
         out["motor_note"] = ("; ".join(slow.values()) + ". Basic Motion turns no motor faster than 120 rpm: a lower rpm over a longer duration "
                              "shows the same turns and ratios. At a lower rpm, look for a mate that holds the part back.")

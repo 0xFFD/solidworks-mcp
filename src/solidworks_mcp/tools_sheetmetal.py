@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -29,6 +30,29 @@ def _sheet_metal_feature(doc: Any) -> Any:
         if f.GetTypeName2() == "SheetMetal":
             return f
     raise SwError("The part has no sheet metal. Start it with sheet_metal_base.")
+
+
+def _sheet_of(doc: Any, body: Any) -> Any:
+    """The sheet metal feature of a body: each body of a part has its own, with its thickness and default radius."""
+    every = [f for f in g.iter_features(doc) if f.GetTypeName2() == "SheetMetal"]
+    if len(every) < 2:
+        return _sheet_metal_feature(doc)
+    own = next((f for f in SW.cast_all(body.GetFeatures() or [], "IFeature") if f.GetTypeName2() == "SheetMetal"), None)
+    if own is None and len({_sheet_size(f) for f in every}) > 1:
+        raise SwError(f"SolidWorks names no sheet metal feature for {body.Name}, and those of this part differ in thickness or bend radius; "
+                      "pick an edge or a face of a sheet metal body.")
+    return every[0] if own is None else own
+
+
+def _sheet_under(doc: Any, item: Any) -> Any:
+    """The sheet metal feature of the body that a face or an edge belongs to."""
+    return _sheet_of(doc, SW.cast(item.GetBody(), "IBody2"))
+
+
+def _sheet_size(sheet: Any) -> tuple[float, float]:
+    """(thickness, default inside bend radius) in mm of a sheet metal feature."""
+    data = SW.cast(sheet.GetDefinition(), "ISheetMetalFeatureData")
+    return round(to_mm(data.Thickness), 6), round(to_mm(data.BendRadius), 6)
 
 
 def _flat_patterns(doc: Any) -> list[Any]:
@@ -136,14 +160,14 @@ def sheet_metal_base(
     reverse_thickness: Annotated[bool, Field(description="Add the thickness to the other side of the sketch.")] = False,
     gauge: Annotated[str | None, Field(description="Take thickness (and the bend radius if not given) from this gauge of gauge_table, e.g. 'Gauge 14' or '14'.")] = None,
     gauge_table: Annotated[str | None, Field(description="Gauge table: an .xlsx file, or words naming a SolidWorks sample table ('aluminum metric', 'steel').")] = None,
-    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for the part's bends (0.3-0.5; aluminium alloys often 0.4-0.45); default the gauge table's, else SolidWorks' 0.5.")] = None,
-    bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction, mm. It holds for one bend angle and radius, so give edge_flange its own for other angles.")] = None,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for the sheet's bends (0.3-0.5; aluminium alloys often 0.4-0.45); default the gauge table's, else for a first sheet SolidWorks' 0.5 and for another one the part's.")] = None,
+    bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction, mm. It holds for one bend angle and radius, so give bends of another angle their own value.")] = None,
     bend_allowance: Annotated[float | None, Field(gt=0, description="Instead of k_factor: bend allowance, the length of flat sheet in one bend, mm.")] = None,
 ) -> dict:
     """Start a sheet metal part with a base flange from a sketch: a closed outline gives a flat blank, an
     open profile gives a formed section with the bends. Add edge_flange to fold up edges and flat_pattern
-    to flatten it and export the blank. k_factor, bend_deduction or bend_allowance sets the part's default (used by
-    every bend that does not set its own); edge_flange can still set its own."""
+    to flatten it and export the blank. k_factor, bend_deduction or bend_allowance sets the default for every bend
+    that does not set its own: the part's with its first sheet, only the new body's with another one."""
     doc = SW.active("part")
     C = SW.C
     value = _one_bend_value(k_factor, bend_deduction, bend_allowance)
@@ -174,7 +198,8 @@ def sheet_metal_base(
             raise SwError(f"{name} is an open profile: give depth, how far its section runs in mm. For a flat sheet, close the outline.")
     fm = doc.FeatureManager
     data = SW.cast(fm.CreateDefinition(C.swFmBaseFlange), "IBaseFlangeFeatureData")
-    if any(f.GetTypeName2() == "SheetMetal" for f in g.iter_features(doc)):  # else it changes the thickness of the bodies already there
+    earlier = {f.Name for f in g.iter_features(doc) if f.GetTypeName2() == "SheetMetal"}
+    if earlier:  # else it changes the thickness of the bodies already there
         data.OverrideDefaultSheetMetalParameters = True
     data.Thickness = mm(thickness)
     data.BendRadius = mm(bend_radius)
@@ -189,22 +214,33 @@ def sheet_metal_base(
         out = result(doc, f, "base flange", f"{name} needs one closed outline, or an open profile with depth=.")
         if value is None and gauge_row and table.get("k_factor") is not None:
             value = "k_factor", table["k_factor"]
+        # the part's default holds for all its bodies, so a further one gets a default of its own
+        own = _sheet_under(doc, SW.cast_all(SW.cast(f, "IFeature").GetFaces(), "IFace2")[0]) if earlier else None
+        if value is not None and own is not None and own.Name in earlier and value != (now := _default_bends(doc, own)):
+            raise SwError(f"The sketch joins a sheet that is there, whose bends take {_NAMES[now[0]]} {now[1]:g}, not {_NAMES[value[0]]} {value[1]:g}. "
+                          "Leave the value out, and give single bends theirs with edge_flange.")
+        by_table = value is None and gauge_row is not None and table.get("kind")
         if value is not None:
             for _, bend in _section_bends(doc, f):  # an open section has its bends already: the value must be one they can have
                 _checked_bend(*value, to_deg(bend.BendAngle), to_mm(bend.BendRadius), thickness)
-            _set_part_bends(doc, *value)
-        kind, now = _part_bends(doc)
+            if value != _default_bends(doc, own):
+                _set_default_bends(doc, *value, own)
+        kind, now = _default_bends(doc, own)
+        if value is None and not by_table and kind != "k_factor":  # the part's deduction, given with an earlier sheet
+            for _, bend in _section_bends(doc, f):
+                told = _checked_default(kind, now, to_deg(bend.BendAngle), to_mm(bend.BendRadius), (thickness, bend_radius))
+                out |= {k: v for k, v in told.items() if k == "warning"}
         out.update(thickness=thickness, bend_radius=bend_radius, k_factor=None)
         out[kind] = round(now, 4)
         if value is not None and (kind != value[0] or abs(now - value[1]) > 1e-9):
             raise SwError(f"SolidWorks kept {_NAMES[kind]} {out[kind]} instead of {_NAMES[value[0]]} {value[1]}.")
-        if value is None and gauge_row and table.get("kind"):
+        if by_table:
             out["bends"] = _bends_from_table(doc, f, table, gauge_row)
     if gauge_row:
         out["gauge"] = gauge_row["gauge"]
         if value is None and (of := table.get("kind")):  # what holds for one angle and radius is not a default for all bends
             out["note"] = (f"This table gives a {_NAMES[of]} for each bend angle and radius" + (": this section's bends have theirs. " if out["bends"] else ". ")
-                           + f"Give edge_flange the same gauge_table for its bends; others are flattened with {_NAMES[kind]} {out[kind]}.")
+                           + f"Give edge_flange the same gauge_table for its bends; others are flattened with the default {_NAMES[kind]} {out[kind]}.")
             if not out["bends"]:
                 del out["bends"]
     return out
@@ -233,6 +269,47 @@ def _checked_bend(kind: str, value: float, angle: float, radius: float, thicknes
     return k
 
 
+def _checked_default(kind: str, value: float, angle: float, radius: float, sheet: tuple[float, float]) -> dict:
+    """What a bend without a value of its own comes to when the default is a bend deduction or allowance: SolidWorks takes
+    that for every angle and radius, though it holds for one. Refused when no real bend can have it."""
+    if kind == "k_factor":
+        return {}
+    usual = gauge_mod.as_k_factor(kind, value, 90, sheet[1], sheet[0])
+    advice = "Give this bend its own k_factor, bend_deduction or bend_allowance" + (
+        f" (for 90 degrees and radius {sheet[1]:g} the default is K-factor {usual:.3f})." if 0 < usual < 1 else ".")
+    try:
+        k = _checked_bend(kind, value, angle, radius, sheet[0])
+    except SwError as e:
+        raise SwError(f"{e} It is the default for bends that get no value. {advice}") from None
+    out = {"k_factor": round(k, 4), kind: value}
+    if not 0.2 <= k <= 0.6:
+        out["warning"] = (f"The default {_NAMES[kind]} of {value:g} mm comes to a K-factor of {k:.3f} in this bend of {angle:g} degrees, where 0.3 to 0.5 is usual, "
+                          f"so it is probably for another angle or radius and the blank wrong. {advice}")
+    return out
+
+
+def _new_bend(doc: Any, sheet: Any, given: tuple[str, float] | None, angle: float, radius: float | None) -> dict:
+    """Check the value a new bend gets on this sheet, `given` or the default, and tell what it comes to; `radius` in mm, None
+    for the sheet's."""
+    size = _sheet_size(sheet)
+    if given is None:
+        return _checked_default(*_default_bends(doc, sheet), angle, radius or size[1], size)
+    k = _checked_bend(*given, angle, radius or size[1], size[0])
+    return {"k_factor": given[1] if given[0] == "k_factor" else round(k, 4), given[0]: given[1]}
+
+
+def _report(out: dict, bend: dict) -> dict:
+    """Add what _new_bend tells to a tool's result, next to a warning that is there already."""
+    warning = " ".join(w for w in (out.get("warning"), bend.get("warning")) if w)
+    out.update(bend)
+    return out | {"warning": warning} if warning else out
+
+
+def _own_bend(doc: Any, given: tuple[str, float] | None) -> Any:
+    """The ICustomBendAllowance of a bend with its own value, None for the default."""
+    return _give_bend_value(doc.FeatureManager.CreateCustomBendAllowance(), *given) if given else None
+
+
 def _section_bends(doc: Any, base: Any) -> Iterator[tuple[Any, Any]]:
     """(feature, bend data) of the bends of a base flange, each looked up afresh, since changing one makes the others stale."""
     name = SW.cast(base, "IFeature").Name
@@ -255,7 +332,7 @@ def _bends_from_table(doc: Any, base: Any, table: dict, gauge_row: dict) -> list
         if not f.ModifyDefinition(data, doc, None):
             data.ReleaseSelectionAccess()
             raise SwError(f"SolidWorks did not take the {_NAMES[kind]} {value:g} for {name}.")
-        out.append({"bend": name, "angle": round(angle, 4), kind: value})
+        out.append({"bend": name, "angle": round(angle, 4), kind: value} | ({} if gauge_mod.in_table(gauge_row, angle, radius) else {"interpolated": True}))
     if out:
         SW.rebuild(doc)
     return out
@@ -273,14 +350,14 @@ def _body_faults(doc: Any) -> int:
 
 def _warn_faults(doc: Any, out: dict, what: str) -> dict:
     if faults := _body_faults(doc):
-        out["warning"] = (f"The body check finds {faults} faults after the {what} (it probably runs into a neighbouring flange); "
-                          "shorten it, or undo and build it differently.")
+        out["warning"] = " ".join(filter(None, (out.get("warning"), f"The body check finds {faults} faults after the {what} (it probably runs into a "
+                                                                   "neighbouring flange); shorten it, or undo and build it differently.")))
     return out
 
 
 def _template_sheet_metal(doc: Any) -> Any:
-    """The part's template sheet metal feature: its definition holds the defaults every bend falls back on
-    (the per-body Sheet-Metal feature ignores K-factor changes)."""
+    """The part's template sheet metal feature: its definition holds the defaults every bend falls back on, but for the bends
+    of a body whose own sheet metal feature overrides them."""
     folder = doc.FeatureManager.GetSheetMetalFolder()
     if folder is None:
         raise SwError("The part has no sheet metal folder.")
@@ -309,18 +386,30 @@ def _bend_value(custom: Any) -> tuple[str, float] | None:
     return None
 
 
-def _part_bends(doc: Any) -> tuple[str, float]:
-    """The part's default for its bends: ('k_factor' | 'bend_deduction' | 'bend_allowance', value)."""
-    data = SW.cast(_template_sheet_metal(doc).GetDefinition(), "ISheetMetalFeatureData")
+def _overrides_bends(data: Any) -> bool:
+    """Whether a body's sheet metal feature data hold a bend value of its own instead of following the part."""
+    got = data.GetOverrideDefaultParameter2(SW.C.swSheetMetalOverrideDefaultParameters_BendAllowance)  # (error, switch)
+    return got[0] == 0 and bool(got[1])
+
+
+def _default_bends(doc: Any, sheet: Any | None) -> tuple[str, float]:
+    """The default for bends on the body of this sheet metal feature, or the part's when that is None: ('k_factor' |
+    'bend_deduction' | 'bend_allowance', value)."""
+    data = SW.cast(sheet.GetDefinition(), "ISheetMetalFeatureData") if sheet is not None else None
+    if data is None or not _overrides_bends(data):
+        data = SW.cast(_template_sheet_metal(doc).GetDefinition(), "ISheetMetalFeatureData")
     return _bend_value(data.GetCustomBendAllowance()) or ("k_factor", data.KFactor)
 
 
-def _set_part_bends(doc: Any, kind: str, value: float) -> None:
-    f = _template_sheet_metal(doc)
+def _set_default_bends(doc: Any, kind: str, value: float, sheet: Any | None) -> None:
+    """Set the default for the bends of one body by its sheet metal feature, or with None the part's."""
+    f = _template_sheet_metal(doc) if sheet is None else sheet
     data = SW.cast(f.GetDefinition(), "ISheetMetalFeatureData")
     data.AccessSelections(doc, None)  # rolls the part back; ModifyDefinition or ReleaseSelectionAccess rolls it forward
     done = False
     try:
+        if sheet is not None:  # without the switch a body's feature ignores the value
+            data.SetOverrideDefaultParameter2(SW.C.swSheetMetalOverrideDefaultParameters_BendAllowance, True)
         data.SetCustomBendAllowance(_give_bend_value(data.GetCustomBendAllowance(), kind, value))
         if kind == "k_factor":
             data.KFactor = value
@@ -353,7 +442,8 @@ def gauge_table(
 ) -> dict:
     """Gauges of a sheet metal gauge table with thickness and allowed bend radii in mm, read without Excel;
     use a gauge with sheet_metal_base(gauge=...). A table with K-factors, bend allowances or bend deductions (kind) by
-    bend angle has them as values {angle: [one per bend radius]}; edge_flange(gauge_table=...) looks them up."""
+    bend angle has them as values {angle: [one per bend radius]}; edge_flange(gauge_table=...) looks them up. unread
+    lists gauges whose numbers cannot be read."""
     return _gauge(table)
 
 
@@ -407,17 +497,17 @@ _RELIEFS = {"rectangular": "swSheetMetalReliefRectangular", "obround": "swSheetM
 
 
 def _edge_flange_feature(doc: Any, edges: list[str], spans: list[Any], length: float, angle: float, position: str, bend_radius: float | None,
-                         bend: tuple[str, float] | None, relief: str, trim_side_bends: bool) -> Any:
+                         bend: tuple[str, float] | None, relief: str) -> Any:
     """One edge flange feature on edges that share no corner; None when SolidWorks refuses it. The profile sketches of a
     flange that fails are for the caller to take back."""
     C = SW.C
     sketches = [_flange_profile(doc, e, length, angle, span) for e, span in zip(edges, spans)]
     # re-resolve: building the sketches can invalidate the edge objects
     objs = [g.resolve(doc, e).obj for e in edges]
-    opts = (0 if bend_radius else C.swInsertEdgeFlangeUseDefaultRadius) | (C.swInsertEdgeFlangeTrimSideBend if trim_side_bends else 0)
+    opts = 0 if bend_radius else C.swInsertEdgeFlangeUseDefaultRadius
     # a tear without the clip option also cuts away the edge beside the flange (measured)
     opts |= {"default": C.swInsertEdgeFlangeUseDefaultRelief, "tear": C.swInsertEdgeFlangeTearClip}.get(relief, C.swInsertEdgeFlangeUseReliefRatio)
-    custom = _give_bend_value(doc.FeatureManager.CreateCustomBendAllowance(), *bend) if bend else None
+    custom = _own_bend(doc, bend)
     doc.ClearSelection2(True)
     return doc.FeatureManager.InsertSheetMetalEdgeFlange2(
         _dispatch_array(objs), _dispatch_array(sketches), opts, rad(angle), mm(bend_radius or 0), getattr(C, _POSITION[position]),
@@ -463,33 +553,41 @@ def edge_flange(
     length: Annotated[float, Field(gt=0, description="Flange length in mm, measured from the face the edge lies on (inner virtual sharp).")],
     angle: Annotated[float, Field(gt=0, lt=180, description="Bend angle in degrees (90 for a right-angle flange).")] = 90.0,
     position: Annotated[Literal["material_inside", "material_outside", "bend_outside"], Field(description="Where the flange sits relative to the edge: material_inside keeps the outer size of the blank.")] = "material_inside",
-    bend_radius: Annotated[float | None, Field(gt=0, description="Inside bend radius in mm; default is the part's sheet metal radius.")] = None,
-    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for these bends (0.3-0.5; aluminium alloys often 0.4-0.45); default is the part's.")] = None,
+    bend_radius: Annotated[float | None, Field(gt=0, description="Inside bend radius in mm; default is the sheet's.")] = None,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for these bends (0.3-0.5; aluminium alloys often 0.4-0.45); default is the sheet's.")] = None,
     width: Annotated[float | None, Field(gt=0, description="Width of a tab in mm, centred on each edge; default the whole edge.")] = None,
     between: Annotated[list[list[float]] | None, Field(min_length=2, max_length=2, description="Or run the flange only between these two points of one edge, [[x, y, z], [x, y, z]] model mm (to stop short of a corner or cut-out).")] = None,
     relief: Annotated[Literal["default", "rectangular", "obround", "tear"], Field(description="Relief beside a flange that stops short of the edge's end: a cut half the thickness wide, or tear (a rip without a cut). Default is the part's.")] = "default",
-    trim_side_bends: Annotated[bool, Field(description="Cut back the bends of neighbouring flanges that touch this one.")] = False,
     bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction for this angle and radius, mm.")] = None,
     bend_allowance: Annotated[float | None, Field(gt=0, description="Instead of k_factor: bend allowance, the length of flat sheet in the bend, mm.")] = None,
-    gauge_table: Annotated[str | None, Field(description="Instead of k_factor: look the bend's value up in this gauge table (see the gauge_table tool) by sheet thickness, angle and bend radius.")] = None,
+    gauge_table: Annotated[str | None, Field(description="Instead of k_factor: look the bend's value up in this gauge table (see the gauge_table tool) by sheet thickness, angle and bend radius (interpolated between its rows).")] = None,
 ) -> dict:
     """Fold up flanges along edges of a sheet metal part (box sides, mounting tabs, stiffening lips), along the whole edge
     or part of it (width, between). Flanges that meet at a corner are built one after another so SolidWorks trims them
     there; close the corners with closed_corner. Reports the K-factor a bend deduction or allowance comes to."""
     doc = SW.active("part")
-    sheet = SW.cast(_sheet_metal_feature(doc).GetDefinition(), "ISheetMetalFeatureData")
+    _sheet_metal_feature(doc)
     bend = _one_bend_value(k_factor, bend_deduction, bend_allowance)
-    t, radius = to_mm(sheet.Thickness), bend_radius or to_mm(sheet.BendRadius)
-    if gauge_table:
-        if bend:
-            raise SwError(f"Give gauge_table or {bend[0]}, not both.")
-        table = _gauge(gauge_table)
-        gauge_row = gauge_mod.gauge_of_thickness(table, t)
-        bend = gauge_mod.bend_value(table, gauge_row, angle, radius)
-    k = _checked_bend(*bend, angle, radius, t) if bend else None
+    if gauge_table and bend:
+        raise SwError(f"Give gauge_table or {bend[0]}, not both.")
+    table = _gauge(gauge_table) if gauge_table else None
     refs = [g.resolve(doc, e) for e in edges]
     if not refs or any(r.kind != "edge" for r in refs):
         raise SwError("Give one or more straight edges ('edge@x,y,z').")
+    values: list[dict] = []
+    rows: list[str] = []
+    for sheet in {s.Name: s for s in (_sheet_under(doc, r.obj) for r in refs)}.values():
+        t, own_radius = _sheet_size(sheet)
+        if table:
+            gauge_row = gauge_mod.gauge_of_thickness(table, t)
+            bend = gauge_mod.bend_value(table, gauge_row, angle, bend_radius or own_radius)
+        values.append(_new_bend(doc, sheet, bend, angle, bend_radius))
+        if table:
+            rows.append(gauge_row["gauge"])
+            if not gauge_mod.in_table(gauge_row, angle, bend_radius or own_radius):
+                values[-1]["note"] = f"The {_NAMES[bend[0]]} is interpolated between the angles and radii of the table."
+    if any(v != values[0] for v in values):  # a K-factor holds for sheet of any thickness, a length for one
+        raise SwError("The edges lie on bodies whose bends need different values, for they differ in thickness, bend radius or default: use one call for each body.")
     # flanges that meet at a corner, built in one feature, overlap there (each wall runs the full edge). Built as
     # separate features one after another, SolidWorks trims each later flange against the earlier ones, and the
     # corner can be closed with closed_corner. So the edges go into groups with no shared corner, one feature each.
@@ -518,24 +616,20 @@ def edge_flange(
     with _all_or_nothing(doc):
         for grp in groups:
             was = _volume(doc)
-            f = _edge_flange_feature(doc, [middles[i] for i in grp], [spans[i] for i in grp], length, angle, position, bend_radius, bend, relief, trim_side_bends)
+            f = _edge_flange_feature(doc, [middles[i] for i in grp], [spans[i] for i in grp], length, angle, position, bend_radius, bend, relief)
             out = result(doc, f, "edge flange", "Use straight edges on the sheet's top or bottom face, and a length larger than the bend radius.")
             if out.get("volume_mm3") == was:
                 raise SwError("SolidWorks made the edge flange without any material; try the edge on the other face of the sheet.")
             feats.append(out["feature"])
             made += [w for i in grp if spans[i] and (w := _flange_width(f, spans[i])) is not None]
-    _warn_faults(doc, out, "edge flange")
+    out = _report(_warn_faults(doc, out, "edge flange"), values[0])
+    if rows:
+        out["gauge"] = ", ".join(rows)
     out["flanges"] = len(edges)
     if made:
         out["widths_mm"] = made
     if len(feats) > 1:
         out["features"] = feats  # flanges meeting at corners are built one group after another
-    if bend:
-        out["k_factor"] = k_factor if k_factor is not None else round(k, 4)
-        if bend[0] != "k_factor":
-            out[bend[0]] = bend[1]
-    if gauge_table:
-        out["gauge"] = gauge_row["gauge"]
     return out
 
 
@@ -561,7 +655,7 @@ def _sheet_bodies(doc: Any) -> list[tuple[str, Any, Any]]:
         feats = SW.cast_all(b.GetFeatures() or [], "IFeature")
         sm, fp = (next((f for f in feats if f.GetTypeName2() == t), None) for t in ("SheetMetal", "FlatPattern"))
         if fp is not None:
-            out.append((b.Name, sm if sm is not None else _sheet_metal_feature(doc), fp))
+            out.append((b.Name, sm if sm is not None else _sheet_of(doc, b), fp))
     return out
 
 
@@ -590,34 +684,43 @@ def _blank_size(body: Any) -> list[float]:
 
 def _bend_schedule(bends: list[Any], thickness: float) -> list[dict]:
     """What the press brake needs of each bend of a flattened body: the features under its flat pattern stand for the bends,
-    whose own features (their parents) hold the data."""
+    whose own features (their parents) hold the data. A bend that SolidWorks gives no data for is a row with a note, last."""
     out = []
     for f in bends:
         bend = next((d for p in SW.cast_all(f.GetParents() or [], "IFeature")
                      if (d := p.GetDefinition()) is not None and (d := SW.try_cast(d, "IOneBendFeatureData")) is not None), None)
+        name = f.Name.partition("<")[2].partition(">")[0] or f.Name
         if bend is None:
-            raise SwError(f"SolidWorks gives no bend data for {f.Name}.")
+            out.append({"name": name, "order": None, "note": "SolidWorks gives no data for this bend; read it off the model."})
+            continue
         angle, radius = to_deg(bend.BendAngle), to_mm(bend.BendRadius)
         value = _bend_value(bend.GetCustomBendAllowance()) or ("k_factor", bend.KFactor)
         lines = []
         for seg in SW.cast_all(bend.FlatPatternSketchSegments2 or [], "ISketchSegment"):
             line, frame = SW.cast(seg, "ISketchLine"), SketchFrame(SW.cast(seg.GetSketch(), "ISketch"))
             lines.append([frame.to_model([p.X, p.Y, p.Z]) for p in (SW.cast(line.GetStartPoint2(), "ISketchPoint"), SW.cast(line.GetEndPoint2(), "ISketchPoint"))])
-        out.append({
-            "name": f.Name.partition("<")[2].partition(">")[0] or f.Name, "order": bend.BendOrder, "angle": round(angle, 4),
-            "direction": {SW.C.swBendDirection_UP: "up", SW.C.swBendDirection_DOWN: "down"}.get(bend.BendDirection),
-            "radius": round(radius, 4), "k_factor": round(gauge_mod.as_k_factor(*value, angle, radius, thickness), 4),
-            "bend_allowance": round(gauge_mod.bend_length(*value, angle, radius, thickness), 4),
+        row = {"name": name, "order": bend.BendOrder, "angle": round(angle, 4),
+               "direction": {SW.C.swBendDirection_UP: "up", SW.C.swBendDirection_DOWN: "down"}.get(bend.BendDirection), "radius": round(radius, 4)}
+        if value[0] == "bend_deduction":
+            row["bend_deduction"] = round(value[1], 4)
+        if value[0] != "bend_deduction" or angle < 175:  # towards 180 degrees the legs' virtual sharp, from which a deduction counts, is nowhere
+            k = gauge_mod.as_k_factor(*value, angle, radius, thickness)
+            row.update(k_factor=round(k, 4), bend_allowance=round(gauge_mod.bend_length(*value, angle, radius, thickness), 4))
+            if not -0.05 <= k <= 1.05:
+                row["note"] = f"No real bend has this K-factor: its {_NAMES[value[0]]} is for another angle or radius, so the blank is wrong here."
+        else:
+            row["note"] = "A bend deduction says nothing about a hem's length of sheet; give the hem a k_factor and check the blank."
+        out.append(row | {
             "lines": [[[round(to_mm(c), 3) + 0.0 for c in p] for p in line] for line in lines],
             "length": round(to_mm(sum(math.dist(*line) for line in lines)), 3)})
-    return sorted(out, key=lambda b: b["order"])
+    return sorted(out, key=lambda b: math.inf if b["order"] is None else b["order"])
 
 
 def _blank(doc: Any, sm: Any, fp: Any, schedule: bool) -> dict[str, Any]:
     """Sheet metal data and flat size of one body, which is left flat; with `schedule` also its bends."""
     d = SW.cast(sm.GetDefinition(), "ISheetMetalFeatureData")
     out: dict[str, Any] = {"thickness": to_mm(d.Thickness), "bend_radius": to_mm(d.BendRadius), "default_k_factor": None}
-    kind, value = _part_bends(doc)
+    kind, value = _default_bends(doc, sm)
     out[f"default_{kind}"] = round(value, 4)
     _set_flat(doc, fp, True)
     if err := feature_error(fp):
@@ -637,16 +740,15 @@ def _blank(doc: Any, sm: Any, fp: Any, schedule: bool) -> dict[str, Any]:
 @tool(WRITES)
 def flat_pattern(
     action: Annotated[Literal["info", "flatten", "fold"], Field(description="info: sheet metal data and flat blank size (the model is left as it was); flatten / fold: show the part flat or formed.")] = "info",
-    export: Annotated[str | None, Field(description="Also write the flat blank to this .dxf or .dwg file, with bend lines and forming tool outlines (the part must be saved first).")] = None,
+    export: Annotated[str | None, Field(description="Also write the flat blank to this .dxf or .dwg file, with bend lines and forming tool outlines (the part must be saved first). An older file is replaced once the new one is complete.")] = None,
     body: Annotated[str | None, Field(description="In a part with several sheet metal bodies: the one to report, flatten and export ('body:Name'). Default is all: a row for each, and a file for each blank, named after its body.")] = None,
-    bend_schedule: Annotated[bool, Field(description="Also list every bend for the press brake: order, angle (how far it bends from flat), direction, inside radius, K-factor, bend allowance and its lines on the flat blank.")] = False,
+    bend_schedule: Annotated[bool, Field(description="Also list every bend for the press brake: order, angle (how far it bends from flat), direction, inside radius, K-factor, bend allowance (or deduction) and its lines on the flat blank.")] = False,
 ) -> dict:
     """Sheet metal data (thickness, bend radius, K-factor, bend count) and the flat blank size (the smallest rectangle
     around the blank), flatten or fold the part, and export the flat pattern to DXF/DWG for laser, waterjet or
     punch programming. In the bend schedule 'up' bends fold towards the model direction up_is, the side the flat pattern
     is seen from in drawings, 'down' bends away from it."""
     doc = SW.active("part")
-    C = SW.C
     sm = _sheet_metal_feature(doc)
     fps = _flat_patterns(doc)
     if export:
@@ -693,24 +795,46 @@ def flat_pattern(
         out = {"bodies": rows}
     out["state"] = "flat" if any(_is_flat(fp) for fp in fps) else "formed"
     if export:
-        opts = 1 | 4 | 16 | 64  # flat geometry, bend lines, merge coplanar faces, forming tools
-        files = []
-        for name, _, fp in chosen:
-            # SolidWorks puts the second blank of a file on a paper sheet, where cutting software does not look
-            q = p if len(chosen) == 1 else p.with_name(p.stem + "_" + re.sub(r"[^\w.-]+", "_", name) + p.suffix)
-            q.unlink(missing_ok=True)
-            doc.ClearSelection2(True)
-            if several:  # of several flat patterns the selected one is exported
-                fp.Select2(False, 0)
-            ok = SW.part(doc).ExportToDWG2(str(q), doc.GetPathName(), C.swExportToDWG_ExportSheetMetal, True, None, False, False, opts, None)
-            doc.ClearSelection2(True)
-            if not ok or not q.exists():
-                raise SwError(f"SolidWorks could not export the flat pattern to {q.name}.")
-            files.append({"file": str(q), "bytes": q.stat().st_size})
+        files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], select=several)
         out["exported"] = files[0] if len(files) == 1 else {"files": [{"body": c[0]} | f for c, f in zip(chosen, files)]}
         if mark:
             out["marking"] = mark
     return out
+
+
+def _write_blanks(doc: Any, path: Path, blanks: list[tuple[str, Any]], select: bool) -> list[dict]:
+    """Export the flat patterns, each to a file named after its body when there are several, for SolidWorks puts the second
+    blank of a file on a paper sheet, where cutting software does not look. They are written under other names and only take
+    the place of older files when all are there: a failed export leaves those as they were."""
+    targets: list[Path] = []
+    for name, _ in blanks:
+        q = path if len(blanks) == 1 else path.with_name(path.stem + "_" + re.sub(r"[^\w.-]+", "_", name) + path.suffix)
+        targets.append(q if q not in targets else q.with_name(f"{q.stem}_{len(targets) + 1}{q.suffix}"))
+    drafts = [q.with_name(f"{q.stem}~{os.getpid()}{q.suffix}") for q in targets]
+    files: list[dict] = []
+    try:
+        for (_, fp), draft, q in zip(blanks, drafts, targets):
+            draft.unlink(missing_ok=True)
+            doc.ClearSelection2(True)
+            if select:  # of several flat patterns the selected one is exported
+                fp.Select2(False, 0)
+            opts = 1 | 4 | 16 | 64  # flat geometry, bend lines, merge coplanar faces, forming tools
+            ok = SW.part(doc).ExportToDWG2(str(draft), doc.GetPathName(), SW.C.swExportToDWG_ExportSheetMetal, True, None, False, False, opts, None)
+            doc.ClearSelection2(True)
+            if not ok or not draft.exists():
+                raise SwError(f"SolidWorks could not export the flat pattern to {q.name}." + (" The older file is unchanged." if q.exists() else ""))
+        for draft, q in zip(drafts, targets):
+            older = q.exists()
+            try:
+                os.replace(draft, q)
+            except OSError as e:
+                done = f" Already written: {', '.join(Path(f['file']).name for f in files)}." if files else ""
+                raise SwError(f"{q.name} could not be replaced ({e.strerror}): close it in the program that has it open, or export to another name.{done}") from None
+            files.append({"file": str(q), "bytes": q.stat().st_size} | ({"replaced": True} if older else {}))
+    finally:
+        for draft in drafts:
+            draft.unlink(missing_ok=True)
+    return files
 
 
 _HEMS = {"open": "swHemTypeOpen", "closed": "swHemTypeClosed", "teardrop": "swHemTypeTearDrop", "rolled": "swHemTypeRolled", "double": "swHemTypeDouble"}
@@ -726,20 +850,24 @@ def hem(
     angle: Annotated[float, Field(description="Angle in degrees (teardrop and rolled hems).")] = 200.0,
     outside: Annotated[bool, Field(description="Put the hem outside the edge instead of inside the existing outline.")] = False,
     reverse: Annotated[bool, Field(description="Fold to the other side of the sheet.")] = False,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for the hem's bend; default is the sheet's. Give it where that is a bend deduction or allowance, which is for other bends.")] = None,
 ) -> dict:
     """Hem along sheet edges: stiffens and removes the sharp edge of covers, panels and access doors."""
     doc = SW.active("part")
     C = SW.C
     _sheet_metal_feature(doc)
     before = _last_feature(doc).Name
-    doc.ClearSelection2(True)
-    for e in edges:
-        ref = g.resolve(doc, e)
+    refs = [g.resolve(doc, e) for e in edges]
+    for ref in refs:
         if ref.kind != "edge":
-            raise SwError(f"{e} is not an edge.")
+            raise SwError(f"{ref.label} is not an edge.")
+    default = next((d for ref in refs if (d := _default_bends(doc, _sheet_under(doc, ref.obj)))[0] != "k_factor"), None) if k_factor is None else None
+    own = _own_bend(doc, ("k_factor", k_factor) if k_factor is not None else None)
+    doc.ClearSelection2(True)
+    for ref in refs:
         ref.select(doc)
     pos = C.swHemPositionTypeOutside if outside else C.swHemPositionTypeInside
-    f = doc.FeatureManager.InsertSheetMetalHem2(getattr(C, _HEMS[kind]), pos, reverse, mm(length), mm(gap), rad(angle), mm(radius), 0.0, None,
+    f = doc.FeatureManager.InsertSheetMetalHem2(getattr(C, _HEMS[kind]), pos, reverse, mm(length), mm(gap), rad(angle), mm(radius), 0.0, own,
                                                 True, 0, 0, False, 0.5, 0.0, 0.0)
     if f is None:
         doc.ClearSelection2(True)
@@ -749,6 +877,11 @@ def hem(
     if out["feature"] == before:
         raise SwError("SolidWorks did not add the hem.")
     out["edges"] = len(edges)
+    if k_factor is not None:
+        out["k_factor"] = k_factor
+    elif default:
+        out = _report(out, {"warning": f"The hem is flattened with the default {_NAMES[default[0]]} of {default[1]:g} mm, which is for another bend, so the blank is "
+                                       "probably wrong: undo it and give k_factor."})
     return out
 
 
@@ -760,14 +893,19 @@ def sketched_bend(
     position: Annotated[Literal["centerline", "material_inside", "material_outside", "bend_outside"], Field(description="Where the bend sits relative to the line.")] = "centerline",
     radius: Annotated[float | None, Field(gt=0, description="Inside bend radius in mm; default is the part's.")] = None,
     reverse: Annotated[bool, Field(description="Bend to the other side of the sheet.")] = False,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for these bends (0.3-0.5; aluminium alloys often 0.4-0.45); default is the sheet's.")] = None,
+    bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction for this angle and radius, mm.")] = None,
+    bend_allowance: Annotated[float | None, Field(gt=0, description="Instead of k_factor: bend allowance, the length of flat sheet in a bend, mm.")] = None,
 ) -> dict:
     """Bend a sheet metal part along sketched lines (clips, brackets and tabs bent out of a flat blank)."""
     doc = SW.active("part")
     C = SW.C
     _sheet_metal_feature(doc)
+    given = _one_bend_value(k_factor, bend_deduction, bend_allowance)
     p = [mm(c) for c in fixed]
     name = _select_sketch(doc, sketch)  # closes an open sketch first, which invalidates earlier face objects
     face = g.resolve(doc, "face@{},{},{}".format(*fixed)).obj
+    value = _new_bend(doc, _sheet_under(doc, face), given, angle, radius)
     doc.ClearSelection2(True)
     g.select(doc, name if ":" in name else f"sketch:{name}")
     # the fixed side comes from where the face is picked, so select it at the point like a mouse click
@@ -785,11 +923,14 @@ def sketched_bend(
     if radius:
         data.UseDefaultBendRadius = False
         data.BendRadius = mm(radius)
+    if given:
+        data.UseDefaultBendAllowance = False
+        data.SetCustomBendAllowance(_own_bend(doc, given))
     data.SetFixedFace(p[0], p[1], p[2], face)
     f = doc.FeatureManager.CreateFeature(data)
     out = result(doc, f, "sketched bend", f"{name} needs straight lines on a flat face of the sheet.")
     out["angle"] = angle
-    return out
+    return _report(out, value)
 
 
 def _wall_behind(face: Any, at: list[float] | None = None) -> float | None:
@@ -928,6 +1069,9 @@ def miter_flange(
     lip: Annotated[float | None, Field(description=(
         "Return lip at the top of the flange, mm: positive turns out away from the part, negative turns in over it "
         "(Z and C sections, stiffened tray rims). The corner gets the bend radius.") )] = None,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for these bends (0.3-0.5; aluminium alloys often 0.4-0.45); default is the sheet's.")] = None,
+    bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction for 90 degrees and this radius, mm.")] = None,
+    bend_allowance: Annotated[float | None, Field(gt=0, description="Instead of k_factor: bend allowance, the length of flat sheet in a bend, mm.")] = None,
 ) -> dict:
     """Miter flange: one continuous flange along a chain of edges with mitred corners (trays, enclosures,
     avionics boxes), from a profile generated square to the sheet at the free end of the chain: straight, or
@@ -935,9 +1079,11 @@ def miter_flange(
     doc = SW.active("part")
     C = SW.C
     _sheet_metal_feature(doc)
+    given = _one_bend_value(k_factor, bend_deduction, bend_allowance)
     if any(g.resolve(doc, e).kind != "edge" for e in edges):
         raise SwError("Give straight edges ('edge@x,y,z').")
     e0, sheet, _ = _edge_faces(doc, edges[0])
+    value = _new_bend(doc, _sheet_under(doc, e0), given, 90, bend_radius)  # the flange, and its lip, stand square
     e1 = g.resolve(doc, edges[1]).obj if len(edges) > 1 else None
     p = _free_vertex(e0, e1)
     n = _unit(list(sheet.Normal))
@@ -978,12 +1124,12 @@ def miter_flange(
         for e in edges:
             g.resolve(doc, e).select(doc, mark=0)
         f = fm.InsertSheetMetalMiterFlange(bend_radius is None, mm(bend_radius or 0), mm(gap), True, False, 0.5, 0.0, 0.0,
-                                           C.swSheetMetalReliefRectangular, False, getattr(C, _POSITION[position]), 0.0, 0.0, None)
+                                           C.swSheetMetalReliefRectangular, False, getattr(C, _POSITION[position]), 0.0, 0.0, _own_bend(doc, given))
         out = result(doc, f, "miter flange", "The edges must be connected straight edges on one face of the sheet, listed in order.")
         plane.Select2(False, 0)
         doc.BlankRefGeom()  # hide the profile plane
         doc.ClearSelection2(True)
-    _warn_faults(doc, out, "miter flange")
+    out = _report(_warn_faults(doc, out, "miter flange"), value)
     out["edges"] = len(edges)
     return out
 
@@ -991,7 +1137,6 @@ def miter_flange(
 def _forming_tools() -> dict[str, str]:
     """Forming tools of the SolidWorks design library, by name ('dimple', 'louver', 'extruded hole', ...)."""
     import glob
-    import os
 
     roots = [os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"), "SolidWorks", f"SOLIDWORKS {y}", "design library", "forming tools")
              for y in range(2035, 2017, -1)]
@@ -1139,6 +1284,9 @@ def jog(
     angle: Annotated[float, Field(gt=0, lt=90, description="Angle of the jog's slope, degrees.")] = 30.0,
     radius: Annotated[float | None, Field(gt=0, description="Inside bend radius in mm; default is the part's.")] = None,
     reverse: Annotated[bool, Field(description="Jog to the other side of the sheet.")] = False,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for both bends (0.3-0.5; aluminium alloys often 0.4-0.45); default is the sheet's.")] = None,
+    bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction for this angle and radius, mm.")] = None,
+    bend_allowance: Annotated[float | None, Field(gt=0, description="Instead of k_factor: bend allowance, the length of flat sheet in each bend, mm.")] = None,
 ) -> dict:
     """Jog (joggle) in a sheet: two opposite bends that step the far part of the sheet off its plane by offset and
     keep it parallel, as where a skin or bracket passes over a doubler or flange. Built from two sketched bends
@@ -1146,8 +1294,13 @@ def jog(
     from .tools_sketch import finish_sketch, sketch, start_sketch
 
     doc = SW.active("part")
-    data = SW.cast(_sheet_metal_feature(doc).GetDefinition(), "ISheetMetalFeatureData")
-    t, r = data.Thickness, mm(radius) if radius else data.BendRadius
+    _sheet_metal_feature(doc)
+    given = _one_bend_value(k_factor, bend_deduction, bend_allowance)
+    face = g.resolve(doc, "face@{},{},{}".format(*[(line[0][i] + line[1][i]) / 2 for i in range(3)]))
+    sheet_metal = _sheet_under(doc, face.obj)
+    t, r = (mm(x) for x in _sheet_size(sheet_metal))
+    r = mm(radius) if radius else r
+    value = _new_bend(doc, sheet_metal, given, angle, radius)
     slope = math.radians(angle)
     least = (2 * r + t) * (1 - math.cos(slope))  # what the two bends step on their own, without a straight part between them
     if mm(offset) < least - 1e-9:
@@ -1155,7 +1308,6 @@ def jog(
                       f"offset {offset}; use a smaller angle or radius.")
     a, b = ([mm(c) for c in p] for p in line)
     fx = [mm(c) for c in fixed]
-    face = g.resolve(doc, "face@{},{},{}".format(*[(line[0][i] + line[1][i]) / 2 for i in range(3)]))
     n = _unit(list(face.obj.Normal))
     face_pt = list(face.obj.GetClosestPointOn(*a))[:3]
     # onto the face: a sketch takes no points off its plane, and the fixed point may be on the other side of the sheet
@@ -1166,7 +1318,7 @@ def jog(
     u = _unit(_cross(n, _unit([b[i] - a[i] for i in range(3)])))  # in the face, across the line
     if _dot([fx[i] - a[i] for i in range(3)], u) > 0:
         u = [-c for c in u]  # point away from the fixed side
-    flat_bend = mm(gauge_mod.bend_length(*_part_bends(doc), angle, to_mm(r), to_mm(t)))  # length of sheet that goes into one bend
+    flat_bend = mm(gauge_mod.bend_length(*(given or _default_bends(doc, sheet_metal)), angle, to_mm(r), to_mm(t)))  # length of sheet that goes into one bend
 
     def build(d: float) -> tuple[list[str], float | None]:
         made = []
@@ -1176,7 +1328,7 @@ def jog(
             start_sketch(on="face@{},{},{}".format(*fixed))
             sketch(coords="model", entities=[{"type": "line", "from": pts[0], "to": pts[1]}])
             finish_sketch()
-            made.append(sketched_bend(fixed=list(fix), angle=angle, radius=radius, reverse=rev)["feature"])
+            made.append(sketched_bend(fixed=list(fix), angle=angle, radius=radius, reverse=rev, **({given[0]: given[1]} if given else {}))["feature"])
         # the offset: how far the sheet just past the far bend is off the fixed part, on the side of the picked face
         rise = least + (d - flat_bend) * math.sin(slope)
         past = (2 * r + t) * math.sin(slope) + (d - flat_bend) * math.cos(slope) - flat_bend / 2 + min(5e-4, r)
@@ -1204,7 +1356,7 @@ def jog(
             raise SwError(f"Could not reach a jog offset of {offset} mm (got {to_mm(got):.3f}); try a larger angle or smaller radius.")
     out = result(doc, g.feature_by_name(doc, made[-1]), "jog")
     out.update(features=made, offset=round(to_mm(got), 4), spacing=round(to_mm(d), 4), angle=angle)
-    return out
+    return _report(out, value)
 
 
 def _landing_offset(faces: list[Any], n: list[float], origin: list[float], spots: list[list[float]], reach: float) -> float | None:

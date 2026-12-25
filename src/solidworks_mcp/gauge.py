@@ -17,8 +17,8 @@ from .errors import SwError
 
 _NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _REL_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
-_TO_MM = {"millimeters": 1.0, "millimetres": 1.0, "mm": 1.0, "inches": 25.4, "inch": 25.4, "in": 25.4}
-_KINDS = {"k-factor": "k_factor", "bend allowance": "bend_allowance", "bend deduction": "bend_deduction"}
+_TO_MM = {"millimeters": 1.0, "millimetres": 1.0, "millimeter": 1.0, "millimetre": 1.0, "mm": 1.0, "inches": 25.4, "inch": 25.4, "in": 25.4, '"': 25.4}
+_KINDS = {"kfactor": "k_factor", "bendallowance": "bend_allowance", "benddeduction": "bend_deduction"}
 
 
 def _first_sheet(z: zipfile.ZipFile) -> str:
@@ -69,8 +69,10 @@ def read_xlsx(path: str | Path) -> list[dict[str, str]]:
 
 
 def _number(text: str) -> float | None:
-    """A cell's number, also when it was typed as text with a decimal comma; None when it is not one."""
+    """A cell's number, also when it was typed as text with a decimal comma or as a fraction ('7/64', '1 1/2'); None when it is not one."""
     t = (text or "").strip().replace(",", ".")
+    if m := re.fullmatch(r"(?:(\d+)[ -]+)?(\d+)/([1-9]\d*)", t):
+        return int(m.group(1) or 0) + int(m.group(2)) / int(m.group(3))
     return float(t) if re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?", t, re.I) else None
 
 
@@ -85,42 +87,64 @@ def _key(row: dict[str, str]) -> str:
     return row.get("A", "").rstrip(":").strip().lower()
 
 
+def _plain(text: str) -> str:
+    """A header's words as they are compared: 'K-Factor', 'K factor' and 'KFactor' are one."""
+    return re.sub(r"[\s_-]+", "", text).lower()
+
+
 def parse_gauge_table(rows: list[dict[str, str]]) -> dict:
     """A SolidWorks gauge table: header lines (Type, Process, K-Factor or Bend Type, Unit), then the gauges in one of
     two layouts. Either one row each with name, thickness and available bend radii; or, where the bend values depend
     on the angle, a block each with name, thickness, and a grid of K-factors, bend allowances or bend deductions over
-    radius and angle, given as 'values' {angle: [one per bend radius]}. Lengths are returned in mm."""
+    radius and angle, given as 'values' {angle: [one per bend radius]}. Lengths are returned in mm. Gauges whose numbers
+    cannot be read are listed as 'unread'."""
     rows = [r for r in rows if r]
     start = next((i for i, r in enumerate(rows) if _key(r).startswith("gauge")), len(rows))
-    head = {_key(r): r["B"] for r in rows[:start] if _key(r) and r.get("B")}
-    unit = 1.0
-    if "unit" in head:
-        unit = _TO_MM.get(head["unit"].strip().lower(), 0.0)
-        if not unit:
-            raise SwError(f"Unknown gauge table unit '{head['unit']}'.")
+    head = {_plain(_key(r)): r["B"] for r in rows[:start] if _key(r) and r.get("B")}
+    named = head.get("unit") or head.get("units")
+    unit = _TO_MM.get(named.strip().rstrip(".").lower()) if named else 1.0
+    if unit is None:
+        raise SwError(f"Unknown gauge table unit '{named}'; expected millimeters or inches.")
     k = None
-    if "k-factor" in head:
-        k = _number(head["k-factor"])
+    if "kfactor" in head:
+        k = _number(head["kfactor"])
         if k is None or not 0 < k <= 1:
-            raise SwError(f"The gauge table's K-factor '{head['k-factor']}' is not a number between 0 and 1.")
+            raise SwError(f"The gauge table's K-factor '{head['kfactor']}' is not a number between 0 and 1.")
     out = {"type": head.get("type"), "process": head.get("process"), "k_factor": k}
     if start + 1 < len(rows) and _key(rows[start + 1]).startswith("thickness"):
-        kind = _KINDS.get(head.get("bend type", "").strip().lower())
+        kind = _KINDS.get(_plain(head.get("bendtype", "")))
         if kind is None:
-            raise SwError(f"Unknown bend type '{head.get('bend type')}' in the gauge table; expected K-Factor, Bend Allowance or Bend Deduction.")
-        return out | {"kind": kind, "gauges": _angle_blocks(rows[start:], unit, 1.0 if kind == "k_factor" else unit)}
-    gauges = []
-    comma_decimal = "," in head.get("k-factor", "") or any(
-        "," in r.get("B", "") or ("," in r.get("C", "") and ";" in r.get("C", "")) or re.match(r"0,\d", r.get("C", "")) for r in rows[start + 1:])
-    for row in rows[start + 1:]:
+            raise SwError(f"Unknown bend type '{head.get('bendtype')}' in the gauge table; expected K-Factor, Bend Allowance or Bend Deduction.")
+        out |= {"kind": kind, "gauges": _angle_blocks(rows[start:], unit, 1.0 if kind == "k_factor" else unit)}
+    else:
+        out |= _gauge_rows(rows[start + 1:], unit, "," in head.get("kfactor", ""))
+    if not named:  # 0.0747 is a gauge in inches and a foil in millimetres
+        raise SwError("The gauge table does not say its unit: put a row 'Unit:' with 'millimeters' or 'inches' next to it above the gauges.")
+    return out
+
+
+def _gauge_rows(rows: list[dict[str, str]], unit: float, comma_decimal: bool) -> dict:
+    """The gauges of a table with one row each: name, thickness and bend radii."""
+    gauges, unread = [], []
+    comma_decimal = comma_decimal or any(
+        "," in r.get("B", "") or ("," in r.get("C", "") and ";" in r.get("C", "")) or re.match(r"0,\d", r.get("C", "")) for r in rows)
+    for row in rows:
         if _key(row).startswith(("gauge no", "thickness", "angle")):
             raise SwError("The gauge table mixes two layouts; use one of the SolidWorks sample tables as the pattern.")
         a, thickness, radii = row.get("A", ""), _number(row.get("B", "")), _radii(row.get("C", ""), comma_decimal)
         if a and thickness is not None and radii is not None:
             gauges.append({"gauge": " ".join(a.split()), "thickness_mm": round(thickness * unit, 4), "bend_radii_mm": [round(r * unit, 4) for r in radii]})
+        elif a and row.get("B"):  # a remark or a footer has no second cell
+            unread.append({"gauge": " ".join(a.split()), "thickness": row["B"], "bend_radii": row.get("C", "")})
     if not gauges:
-        raise SwError("The table has no gauge rows (expected 'Gauge No.' followed by gauge, thickness and bend radii).")
-    return out | {"gauges": gauges}
+        raise SwError("The table has no gauge rows (expected 'Gauge No.' followed by gauge, thickness and bend radii)." + _unread_text(unread))
+    return {"gauges": gauges} | ({"unread": unread} if unread else {})
+
+
+def _unread_text(unread: list[dict]) -> str:
+    """What to say about gauges whose numbers cannot be read."""
+    rows = "; ".join(f"{g['gauge']} (thickness '{g['thickness']}', radii '{g['bend_radii']}')" for g in unread)
+    return f" These rows are not plain numbers in the table's unit: {rows}." if rows else ""
 
 
 def _angle_blocks(rows: list[dict[str, str]], unit: float, value_unit: float) -> list[dict]:
@@ -165,6 +189,9 @@ def find_gauge(table: dict, gauge: str) -> dict:
         for name, g in zip(names, table["gauges"]):
             if match(name):
                 return g
+        for g in table.get("unread", []):
+            if match(g["gauge"].lower()):
+                raise SwError(f"The gauge '{gauge}' in the table cannot be read." + _unread_text([g]))
     raise SwError(f"No gauge '{gauge}' in the table. Gauges: {', '.join(g['gauge'] for g in table['gauges'])}")
 
 
@@ -173,7 +200,7 @@ def gauge_of_thickness(table: dict, thickness: float) -> dict:
     best = min(table["gauges"], key=lambda g: abs(g["thickness_mm"] - thickness))
     if abs(best["thickness_mm"] - thickness) > 0.01 * thickness:
         sizes = ", ".join(f"{g['gauge']} ({g['thickness_mm']:g} mm)" for g in table["gauges"])
-        raise SwError(f"The gauge table has no gauge {thickness:g} mm thick, as the sheet is. It has {sizes}.")
+        raise SwError(f"The gauge table has no gauge {thickness:g} mm thick, as the sheet is. It has {sizes}." + _unread_text(table.get("unread", [])))
     return best
 
 
@@ -191,18 +218,33 @@ def _between(at: float, grid: list[float], what: str) -> tuple[int, int, float]:
 
 def bend_value(table: dict, gauge: dict, angle: float, radius: float) -> tuple[str, float]:
     """What a gauge table gives for a bend of this angle (degrees) and inside radius (mm): ('k_factor' | 'bend_allowance' |
-    'bend_deduction', the value). Between the angles and radii of a grid the values are interpolated in straight lines."""
+    'bend_deduction', the value). Between the angles and radii of a grid K-factors and allowances are interpolated in straight
+    lines, deductions between angles by the allowances they stand for: with one K-factor an allowance grows evenly with the
+    angle, a deduction with the tangent of half of it."""
     if "values" not in gauge:
         if table.get("k_factor") is None:
             raise SwError("The gauge table gives no K-factor, bend allowance or bend deduction; give one of them yourself.")
         if gauge["bend_radii_mm"] and all(abs(radius - r) > 1e-3 for r in gauge["bend_radii_mm"]):
             raise SwError(f"{gauge['gauge']} allows bend radii {gauge['bend_radii_mm']} mm, not {radius:g}.")
         return "k_factor", table["k_factor"]
-    rows = list(gauge["values"].values())
-    a0, a1, fa = _between(angle, [float(a) for a in gauge["values"]], "a bend angle of")
+    rows, angles, kind, t = list(gauge["values"].values()), [float(a) for a in gauge["values"]], table["kind"], gauge["thickness_mm"]
+    a0, a1, fa = _between(angle, angles, "a bend angle of")
     r0, r1, fr = _between(radius, gauge["bend_radii_mm"], "an inside radius of")
     low, high = (rows[a][r0] + (rows[a][r1] - rows[a][r0]) * fr for a in (a0, a1))
-    return table["kind"], round(low + (high - low) * fa, 6)
+    by_length = kind == "bend_deduction" and a0 != a1
+    if by_length:
+        if max(angles[a0], angles[a1]) > 179:
+            raise SwError(f"The gauge table has no bend deduction for a bend of {angle:g} degrees, only for {angles[a0]:g} and {angles[a1]:g}, and nothing between "
+                          "them can be worked out: towards 180 degrees a deduction grows without limit. Give k_factor or bend_allowance yourself.")
+        low, high = bend_length(kind, low, angles[a0], radius, t), bend_length(kind, high, angles[a1], radius, t)
+    value = low + (high - low) * fa
+    return kind, round(bend_length(kind, value, angle, radius, t) if by_length else value, 6)  # the deduction for a length, as the length for one
+
+
+def in_table(gauge: dict, angle: float, radius: float) -> bool:
+    """Whether a gauge's own value holds for this bend, rather than one worked out between those of its grid."""
+    return "values" not in gauge or all(any(abs(at - v) < 1e-3 for v in grid) for at, grid in (
+        (angle, [float(a) for a in gauge["values"]]), (radius, gauge["bend_radii_mm"])))
 
 
 def bend_length(kind: str, value: float, angle: float, radius: float, thickness: float) -> float:

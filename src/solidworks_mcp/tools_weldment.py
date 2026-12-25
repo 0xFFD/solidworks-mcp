@@ -22,6 +22,7 @@ from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
 from .tools_doc import TEMPLATE_PREFS, write_property
 from .tools_features import _dispatch_array, _sketch_ref, result
+from .tools_inspect import _mass_of
 from .tools_sheetmetal import _all_or_nothing, _blank_size, _cross, _dot, _is_plane, _span, _sub_features, _unit
 from .tools_sketch import SketchFrame, _add, last_sketch
 
@@ -467,6 +468,40 @@ def _axes(body: Any) -> list[list[float]]:
     return out
 
 
+def _member_axis(body: Any, length: float | None = None, slack: float = 0.0) -> list[float] | None:
+    """The direction a body runs along. A structural member can be shorter than it is wide, so it is the one in which the
+    member is as long as the cut list says (`length`, and how far that can be off as `slack`, mm); where that does not tell,
+    the line it was drawn on. Any other body runs along its longest straight edge, or the axis of a round face."""
+    axes = _axes(body)
+    if length is not None and axes:
+        off = [abs(to_mm(hi - lo) - length) for lo, hi in (_span(body, a) for a in axes)]
+        if min(off) <= _length_tolerance(length, slack):
+            axes = [a for a, d in zip(axes, off) if d <= max(min(off), slack) + 1e-3]
+    if len(axes) > 1:
+        for maker in _makers(body):
+            if maker.GetTypeName2() == "WeldMemberFeat":
+                seg = SW.cast(maker.GetDefinition(), "IStructuralMemberFeatureData").GetPathSegmentAt(body)
+                if seg is not None and (line := _line_ends(SW.cast(seg, "ISketchSegment"))) is not None:
+                    along = _unit([y - x for x, y in zip(*line)])
+                    return next((a for a in axes if abs(_dot(a, along)) > 0.9999), axes[0])
+    return next(iter(axes), None)
+
+
+def _length_tolerance(length: float, slack: float) -> float:
+    """How far (mm) a member's body can be from the length the cut list gives and still be the member as listed."""
+    return max(0.5, 0.02 * length, slack)
+
+
+def _member_lengths(doc: Any) -> dict[str, tuple[float, float]]:
+    """(cut length, how far its text can be off) in mm of every member, by the name of its body."""
+    out = {}
+    for f, folder in _cut_list_folders(doc):
+        text = _read_props(SW.cast(f.CustomPropertyManager, "ICustomPropertyManager")).get("LENGTH", "")
+        if length := _in_system_units(doc, SW.C.swLengthUnit, text):
+            out |= {b.Name: (to_mm(length), _rounding(doc, text)) for b in SW.cast_all(folder.GetBodies() or [], "IBody2")}
+    return out
+
+
 def _rounding(doc: Any, text: str) -> float:
     """How far (mm) a length in a property's text can be off for being rounded to the document's display precision."""
     if re.search(r"[/'\"]", text):
@@ -476,25 +511,17 @@ def _rounding(doc: Any, text: str) -> float:
 
 
 def _measure_member(body: Any, about: float | None = None, slack: float = 0.0) -> dict[str, float] | None:
-    """Cut length and end-cut angles of a straight member, measured from its body, or None. SolidWorks' own LENGTH is text,
-    rounded to the document's decimal places: given that as `about`, and how far it can be off as `slack` (mm), the
-    direction whose extent is nearest to it is the member's axis, and None is returned when none comes near (a bent
-    member). Without it the axis is taken to be the longest straight edge, or the axis of a round member."""
+    """Cut length and end-cut angles of a straight member, measured from its body along its axis (see _member_axis), or None.
+    SolidWorks' own LENGTH is text, rounded to the document's decimal places: given that as `about`, and how far it can be
+    off as `slack` (mm), None is returned when the body is not that long in any direction (a bent member)."""
     try:
-        axes = _axes(body)
-        flat = []
-        for f in SW.cast_all(body.GetFaces() or [], "IFace2"):
-            if _is_plane(f):
-                flat.append((list(f.Normal), list(f.GetBox()), f.GetArea()))
-        found = []
-        for axis in axes if about is not None else axes[:1]:
-            hi, lo = body.GetExtremePoint(*axis), body.GetExtremePoint(*[-v for v in axis])
-            if hi[0] and lo[0]:
-                found.append(_cut_from_geometry(axis, list(lo[1:4]), list(hi[1:4]), flat))
-        if about is not None:
-            found = sorted(found, key=lambda m: abs(m["length_mm"] - about))
-            found = [m for m in found[:1] if abs(m["length_mm"] - about) <= max(0.5, 0.02 * about, slack)]
-        return found[0] if found else None
+        axis = _member_axis(body, about, slack)
+        flat = [(list(f.Normal), list(f.GetBox()), f.GetArea()) for f in SW.cast_all(body.GetFaces() or [], "IFace2") if _is_plane(f)]
+        hi, lo = body.GetExtremePoint(*axis), body.GetExtremePoint(*[-v for v in axis])
+        if not (hi[0] and lo[0]):
+            return None
+        out = _cut_from_geometry(axis, list(lo[1:4]), list(hi[1:4]), flat)
+        return out if about is None or abs(out["length_mm"] - about) <= _length_tolerance(about, slack) else None
     except Exception:
         return None
 
@@ -627,11 +654,7 @@ def _stock(doc: Any, folder: Any, member: bool) -> dict[str, Any]:
             out["size_mm"] = size
     config = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name  # a body wants its name
     out["material"] = body.GetMaterialPropertyName(config)[0] or SW.part(doc).GetMaterialPropertyName2("")[0] or None
-    mp = SW.cast(doc.Extension.CreateMassProperty2(), "IMassProperty2")
-    mp.UseSystemUnits = True
-    mp.SelectedItems = _dispatch_array([body])
-    mp.Recalculate()
-    out["mass_kg"] = round(mp.Mass, 4)
+    out["mass_kg"] = round(_mass_of(doc, [body]).Mass, 4)
     return out
 
 
@@ -703,15 +726,16 @@ def cut_list(
 
 
 def _open_ends(doc: Any) -> list[Any]:
-    """Tube end faces (planar, with an inner loop, at an end of the body along its longest edge) that no other body
-    closes off: not mitred or butted against another member and not already capped. Walls and plates with holes in
-    them have inner loops as well, but run along that edge."""
-    bodies = g.bodies(doc)
-    boxes = [list(b.GetBodyBox()) for b in bodies]
+    """Tube end faces (planar, with an inner loop, at an end of the body along its axis) that no other body closes off, a
+    hidden one included: not mitred or butted against another member and not already capped. Walls and plates with holes in
+    them have inner loops as well, but run along that axis."""
+    lengths = _member_lengths(doc)
+    bodies = g.bodies(doc, hidden=True)
+    boxes, shown = [list(b.GetBodyBox()) for b in bodies], {b.Name for b in g.bodies(doc)}
     out = []
     for i, b in enumerate(bodies):
-        rings = [f for f in SW.cast_all(b.GetFaces(), "IFace2") if _is_plane(f) and f.GetLoopCount() >= 2]
-        axis = next(iter(_axes(b)), None) if rings else None
+        rings = [f for f in SW.cast_all(b.GetFaces(), "IFace2") if _is_plane(f) and f.GetLoopCount() >= 2] if b.Name in shown else []
+        axis = _member_axis(b, *lengths.get(b.Name, ())) if rings else None
         if axis is None:
             continue
         lo, hi = _span(b, axis)
@@ -870,6 +894,7 @@ def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
     boundary is moved (direct editing) onto the boundary face that faces it; the cut list follows the body."""
     if len(to) != 1:
         raise SwError("An end trim needs one boundary member in to=[...].")
+    lengths = _member_lengths(doc)
     boundary = g.resolve(doc, to[0] if to[0].startswith("body:") else f"body:{to[0]}").obj
     bbox = list(boundary.GetBodyBox())
     centre = [(bbox[i] + bbox[i + 3]) / 2 for i in range(3)]
@@ -879,7 +904,7 @@ def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
         body = g.resolve(doc, f"body:{name}").obj
         if name == boundary.Name:
             raise SwError(f"{name} is the boundary itself.")
-        axis = next(iter(_axes(body)), None)
+        axis = _member_axis(body, *lengths.get(name, ()))
         ends = sorted(_flat_ends(body, axis) if axis else [], key=lambda e: math.dist(e[2], centre))
         hit = next(((e, d) for e in ends if (d := _facing_wall(e, walls)) is not None), None)
         if hit is None:
@@ -974,9 +999,9 @@ def member_check(
 ) -> dict:
     """Hand-calculation strength check of a structural member (no Simulation licence needed): section
     properties of the profile, bending, axial and shear stresses (peak VQ/It and average), deflection, buckling and
-    margins of safety MS = allowable / (factor x stress) - 1; the shear margin needs shear_strength. The column load is the lowest of flexural (Euler, or Johnson
-    for short columns), torsional-flexural (angles, channels, flat bars) and wall buckling; thin walls are also
-    checked for the compression from bending. Bending of angles is unsymmetric (about both principal axes).
+    margins of safety MS = allowable / (factor x stress) - 1; the shear margin needs shear_strength. The column load is the lower of flexural (Euler, or Johnson
+    for short columns) and torsional-flexural buckling (angles, channels, flat bars), reduced where a thin wall buckles at a
+    similar load (mode 'local with ...', or 'local' when the wall alone decides); thin walls are also checked for the compression from bending. Bending of angles is unsymmetric (about both principal axes).
     Stresses are elastic and sharp-cornered, shear apart from the others; axial and bending are superposed without beam-column amplification,
     so keep compression well below the buckling load. Not covered: twist from loads off the shear centre, sideways
     (lateral-torsional) buckling of deep beams without side support, and joints."""
@@ -1012,6 +1037,8 @@ def member_check(
     if "ms_buckling" in r:
         out["buckling"] = {"mode": r["buckling_mode"], "slenderness": rnd(r["slenderness"]),
                            "critical_load_N": rnd(r["critical_load"]), "ms": round(r["ms_buckling"], 3)}
+        if r["buckling_mode"].startswith("local"):
+            out["buckling"]["method"] = "Johnson-Euler column curve starting from the wall's buckling stress (USAF Stress Analysis Manual 2.3.2, NASA CR-61287)"
     if max_deflection is not None:
         out["deflection_ok"] = r["deflection"] <= max_deflection
     margins = [m for m in (out["ms_yield"], out.get("ms_ultimate"), out.get("ms_shear"), out.get("buckling", {}).get("ms"), out.get("wall_buckling", {}).get("ms"))

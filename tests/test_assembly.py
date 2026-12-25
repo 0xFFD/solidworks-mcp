@@ -33,6 +33,10 @@ CONSTANTS = {
     "swMateSCREW": 17, "swMateUNIVERSALJOINT": 19, "swMateSLOT": 21, "swMateHINGE": 22, "swMateAlignALIGNED": 0, "swMateAlignANTI_ALIGNED": 1,
     "swSelEDGES": 1, "swSelFACES": 2, "swSelVERTICES": 3, "swSelDATUMPLANES": 4, "swSelDATUMAXES": 5, "swSelDATUMPOINTS": 6, "swSelCOMPONENTS": 20,
     "swSelSKETCHSEGS": 10, "swSelSKETCHPOINTS": 11, "swSelEXTSKETCHSEGS": 24, "swSelEXTSKETCHPOINTS": 25,
+    "swMateAlignCLOSEST": 2, "swHingeMateEntityType_Concentric": 0, "swHingeMateEntityType_Coincident": 1, "swDistancePerRevolution": 1, "swMateWidth_Centered": 0,
+    "swSlotMateConstraintOption_Free": 0, "swSlotMateConstraintOption_Centered": 1, "swSlotMateConstraintOption_Distance": 2, "swSlotMateConstraintOption_Percent": 3,
+    "swFmAEMRotationalMotor": 78, "swFmAEMLinearMotor": 77, "swMotionStudyTypePhysicalSimulation": 2,
+    "swMassPropertyMomentAboutCenterOfMass": 0, "swUsePositiveInertiaTensorNotation": 770, "swDetailingNoOptionSpecified": 0,
 }
 
 
@@ -164,6 +168,26 @@ def test_stack_refuses_keys_it_would_not_read():
         ti.tolerance_stack(contributors=[{"nominal": 10, "plus": -0.2, "minus": 0.1}])
     r = ti.tolerance_stack(contributors=c)
     assert ti.tolerance_stack(contributors=r["contributors"])["worst_case"] == r["worst_case"]  # its own rows are accepted
+
+
+def test_limits_on_one_side_of_nominal(sw):
+    sw(Doc("part", dims={"F7": dimension(0.02, tol=7, limits=(2.0e-5, 4.1e-5), fit="F7"), "g6": dimension(0.01, tol=7, limits=(-1.4e-5, -5e-6), fit="g6")}))
+
+    def worst(**limits): return ti.tolerance_stack(contributors=[{"nominal": 20, **limits}])["worst_case"]
+
+    for name, band, signed in (("F7", [20.02, 20.041], (0.02, 0.041)), ("g6", [9.986, 9.995], (-0.014, -0.005))):
+        r = ti.tolerance_stack(contributors=[{"dimension": name}])
+        assert r["worst_case"] == band and (r["contributors"][0]["lower"], r["contributors"][0]["upper"]) == signed
+        assert ti.tolerance_stack(contributors=r["contributors"])["worst_case"] == band  # its own rows are accepted
+    assert worst(lower=0.02, upper=0.041) == [20.02, 20.041] and worst(lower=-0.1, upper=0.1) == [19.9, 20.1]
+    assert worst(plus=0.1, minus=-0.1) == [19.9, 20.1] and worst(plus=0, minus=-0.2) == [19.8, 20]  # a lower deviation with its sign: nothing else it can be
+    assert worst(plus=-0.005, minus=-0.014) == worst(plus=-0.005, minus=0.014) == [19.986, 19.995]
+    assert ti.tolerance_stack(contributors=[{"dimension": "F7", "lower": 0, "upper": 0.02}])["worst_case"] == [20, 20.02]
+    for given, why in ((dict(plus=0.041, minus=-0.02), "minus -0.02 is not clear.*lower 0.02 and upper 0.041"), (dict(plus=-0.2), "does not say where the lower one is"),
+                       (dict(upper=0.1), "go together"), (dict(lower=0.02, upper=0.041, plus=0.05), "something else"), (dict(lower=0.2, upper=0.1), "below the lower")):
+        with pytest.raises(SwError, match=why):
+            worst(**given)
+    assert "No tolerance on #1" in ti.tolerance_stack(contributors=[{"nominal": 20, "lower": 0.1, "upper": 0.1}])["warning"]
 
 
 def test_expression_verdicts_follow_the_real_range():
@@ -353,6 +377,59 @@ def test_mass_properties_checks_what_it_is_asked_for(sw):
             ti.mass_properties(**args)
 
 
+def weighed(sw, comps, exploded=False, **args):
+    """mass_properties of an assembly that SolidWorks weighs as 0.1 kg at x = 120 mm, whatever is in it."""
+    unit = [1e-5, 0, 0, 0, 1e-5, 0, 0, 0, 1e-5]
+    mass = SimpleNamespace(IncludeHiddenBodiesOrComponents=True, Recalculate=lambda: True, Mass=0.1, CenterOfMass=(0.12, 0, 0), GetMomentOfInertia=lambda about: unit, Volume=1e-4,
+                           PrincipalMomentsOfInertia=(1e-5,) * 3, PrincipalAxesOfInertia=lambda i: [float(i == j) for j in range(3)], SurfaceArea=1e-3, Density=1000)
+    doc = sw(Doc("assembly", comps=comps))
+    doc.exploded = exploded
+    doc.Extension = SimpleNamespace(CreateMassProperty2=lambda: mass, GetUserPreferenceToggle=lambda *a: False)
+    return ti.mass_properties(**args)
+
+
+def test_masses_in_a_component_frame_are_as_assembled(sw):
+    frame = Feature("CS1", "CoordSys")
+    frame.GetDefinition = lambda: SimpleNamespace(Transform=SimpleNamespace(ArrayData=[1, 0, 0, 0, 1, 0, 0, 0, 1, 0.01, 0, 0, 1, 0, 0, 0]))
+    flap = Located("flap-1", at=(100, 0, 0), features=[frame], material="Steel")
+    home = flap.Transform2
+    flap.GetSpecificTransform = lambda ignore_explode: home if ignore_explode else flap.Transform2
+    flat = weighed(sw, [flap], coordinate_system="flap-1/CS1")
+    # 0.1 kg at x = 120 mm, 10 mm from the origin of the frame: Iyy = 10 + 0.1 * 10^2 kg mm2
+    assert flat["in_coordinate_system"]["center_of_mass_mm"] == [10, 0, 0] and flat["in_coordinate_system"]["inertia_kg_mm2"]["Iyy"] == pytest.approx(20) and "warning" not in flat
+    flap.Transform2 = Located("x", at=(100, 200, 0)).Transform2
+    assert weighed(sw, [flap], exploded=True, coordinate_system="flap-1/CS1") == flat
+    assert "about is a point of the assembled state" in weighed(sw, [flap], exploded=True, about=[0, 0, 0])["warning"]
+
+
+def test_masses_say_what_makes_them_doubtful(sw, tmp_path):
+    comps = [Located("Kit-1", "C:\\w\\kit.SLDASM"), Located("Kit-1/bolt-1"), Located("Kit-1/gone-1", str(tmp_path / "gone.SLDPRT"), state=0), Located("rib-1", "C:\\w\\rib.SLDPRT", material="Steel"),
+             Located("rib-2", "C:\\w\\rib.SLDPRT", config="-002"), Located("room-1", "C:\\w\\room.SLDPRT", envelope=True), Located("off-1", __file__, state=0), Located("pin-1", "C:\\w\\pin.SLDPRT", state=1),
+             Located("Kit-1/bolt-2", state=1)]
+    comps[7].model = comps[8].model = None  # what the lightweight bolt does not tell, the other one does
+    out = weighed(sw, comps)
+    assert out["file_missing"] == ["Kit-1/gone-1"] and "Kit-1/gone-1 is missing" in out["warning"] and "off-1" not in out["warning"]
+    assert "No material on bolt.SLDPRT, rib.SLDPRT:" in out["warning"] and "whether they have a material: pin-1." in out["warning"]  # rib in its other configuration
+    out = weighed(sw, comps, components=["rib-1"])
+    assert "warning" not in out and "file_missing" not in out
+    assert "room.SLDPRT" in weighed(sw, comps, components=["room-1"])["warning"] and weighed(sw, comps, components=["Kit-1"])["file_missing"] == ["Kit-1/gone-1"]
+
+
+def test_box_leaves_out_envelopes_and_names_missing_files(sw, tmp_path):
+    comps = [Located("a-1"), Located("room-1", "C:\\w\\room.SLDASM", envelope=True), Located("room-1/wall-1"), Located("hall-1", envelope=True), Located("gone-1", str(tmp_path / "gone.SLDPRT"), state=0)]
+    sizes = {"a-1": 0.01, "room-1/wall-1": 2.0, "hall-1": 3.0}
+    for c in comps:
+        body = Block(*[sizes.get(c.Name2, 0)] * 3)
+        body.Visible = True
+        c.GetBodies2 = lambda kind, c=c, body=body: [body] if kind == 0 and c.Name2 in sizes else None
+    sw(Doc("assembly", comps=comps))
+    out = ti.bounding_box()
+    assert out["size"] == [10, 10, 10] and out["envelopes_left_out"] == ["room-1", "hall-1"] and out["file_missing"] == ["gone-1"] and "not in this box" in out["warning"]
+    sw(Doc("assembly", comps=comps[1:4]))
+    with pytest.raises(SwError, match="no visible bodies to measure besides its envelopes .room-1, hall-1"):
+        ti.bounding_box()
+
+
 def test_picture_keeps_all_of_a_dark_model():
     from PIL import Image, ImageDraw
 
@@ -382,6 +459,59 @@ def test_limit_mate_starts_inside_its_limits():
     assert ta._start_value(12, 5, 20, "distance") == 12
     with pytest.raises(SwError, match="distance 0 is outside the limits 5 to 20"):
         ta._start_value(0, 5, 20, "distance")
+
+
+def mated(sw, monkeypatch, adds=lambda: None, comps=(), **args):
+    """add_mate on stand-ins: the result, and what SolidWorks was given (the mate data, or the arguments of AddMate5). `adds`
+    does to the assembly what the new mate would."""
+    class Data:
+        def SetEntitiesToMate(self, kind, entities): pass
+
+    given = []
+    made = Feature("New1", "Mate")
+    made.Select2 = lambda *a: True
+    group = Feature("Mates", "MateGroup")
+    doc = sw(Doc("assembly", [group], comps=comps))
+
+    def add(data):
+        given.append(data)
+        group.subs.append(made)
+        made.error = adds() or 0
+        return object()
+
+    doc.CreateMateData = lambda kind: Data()
+    doc.CreateMate = add
+    doc.AddMate5 = lambda *a: (add(a), 1)
+    doc.Extension = SimpleNamespace(DeleteSelection2=lambda option: group.subs.remove(made))
+    doc.FeatureByName = lambda name: next((f for f in group.subs if f.Name == name), None)
+    monkeypatch.setattr(SW, "assembly", lambda d: d)
+    monkeypatch.setattr(g, "resolve", lambda d, ref: SimpleNamespace(obj=ref))
+    monkeypatch.setattr(g, "select", lambda *a, **k: None)
+    monkeypatch.setattr(ta, "_transform", lambda values: SimpleNamespace(ArrayData=list(values)))
+    try:
+        return ta.add_mate(refs=["face:a-1/0", "face:b-1/0"], **args), given[0]
+    finally:
+        assert (made in group.subs) is bool(given and not made.error)
+
+
+def test_mates_take_their_options_or_say_so(sw, monkeypatch):
+    make = lambda **args: mated(sw, monkeypatch, **args)
+    for args in (dict(type="hinge", faces=["a", "b"]), dict(type="slot"), dict(type="screw", distance=2), dict(type="symmetric", plane="p")):
+        out, data = make(alignment="anti_aligned", **args)
+        assert data.MateAlignment == 1 and "warning" not in out
+        if args["type"] != "symmetric":
+            assert not hasattr(make(**args)[1], "MateAlignment")  # closest: left to SolidWorks
+    out, data = make(type="slot", slot_position="distance", distance=5, flip=True)
+    assert (data.Constraint, data.Distance, data.FlipDirection) == (2, 0.005, True) and "warning" not in out
+    out, data = make(type="slot", distance=5)
+    assert data.Constraint == 0 and "distance had no effect: slot_position='free' does not take it" in out["warning"]
+    assert "alignment, minimum had no effect" in make(type="gear", ratio=[1, 2], alignment="aligned", minimum=0.5, distance=0)[0]["warning"]
+    assert "limit_angle mate besides the hinge" in make(type="hinge", faces=["a", "b"], minimum=-20, maximum=20)[0]["warning"]
+    assert make(type="angle", angle=30)[1][8] == pytest.approx(math.radians(30)) and make(type="distance", distance=0)[1][3] == 0
+    for args, why in ((dict(type="angle", distance=30), "type='angle' needs angle= .degrees"), (dict(type="distance"), "type='distance' needs distance= .mm.*also when it is 0"),
+                      (dict(type="slot", slot_position="distance"), "slot_position='distance' needs distance="), (dict(type="slot", slot_position="percent", percent=150), "from 0 to 100")):
+        with pytest.raises(SwError, match=why):
+            make(**args)
 
 
 class Component:
@@ -476,6 +606,34 @@ class Located(Component):
     def GetBox(self, planes, sketches): return tuple(v / 1000 for v in self.box)
 
 
+@pytest.mark.parametrize("exploded", [False, True])
+def test_refused_mate_puts_components_back_where_they_were_assembled(sw, monkeypatch, exploded):
+    view = SimpleNamespace(on=False)
+
+    class Cover(Located):
+        """Shown 50 mm further up while the assembly is exploded; what is set is the place where it is shown."""
+
+        def GetSpecificTransform(self, ignore_explode): return SimpleNamespace(ArrayData=self.home)
+        @property
+        def Transform2(self): return SimpleNamespace(ArrayData=[v + (0.05 if i == 11 and view.on else 0) for i, v in enumerate(self.home)])
+        @Transform2.setter
+        def Transform2(self, t): self.home = [v - (0.05 if i == 11 and view.on else 0) for i, v in enumerate(t.ArrayData)]
+
+    cover = Cover("cover-1", at=(3, 4, 30))
+    view.on = exploded
+    monkeypatch.setattr(Doc, "IsExploded", lambda d: view.on)
+    monkeypatch.setattr(Doc, "GetExplodedViewNames", lambda d: ["Exploded View1"], raising=False)
+    monkeypatch.setattr(Doc, "ShowExploded2", lambda d, show, name: setattr(view, "on", show), raising=False)
+
+    def pulled():  # the mate pulls the cover to the base, and then contradicts another one
+        cover.home = [*cover.home[:9], 0, 0, 0.010, 1, 0, 0, 0]
+        return 47
+
+    with pytest.raises(SwError, match="was taken out again"):
+        mated(sw, monkeypatch, pulled, [cover], type="concentric")
+    assert cover.home[9:12] == pytest.approx([0.003, 0.004, 0.030]) and view.on is exploded
+
+
 def tree():
     return [Feature("Vorne", "RefPlane"), Feature("Oben", "RefPlane"), Feature("Rechts", "RefPlane"), Feature("Plane1", "RefPlane"),
             Feature("Axis1", "RefAxis"), Feature("1/4-20 Tapped Hole1", "HoleWzd")]
@@ -565,8 +723,8 @@ def test_edit_component_refuses_before_it_changes(sw, monkeypatch, tmp_path):
     assert comps[0].ReferencedConfiguration == "Default"
 
 
-def clearance(sw, comps, distances, **args):
-    """The clearance check with given distances (mm) between parts, and the pairs it measured."""
+def clearance(sw, comps, distances, clashes=(), **args):
+    """The clearance check with given distances (mm) between parts and interferences (names, mm3, ignored), and the pairs it measured."""
     measured = []
 
     def closest(a, b):
@@ -576,7 +734,10 @@ def clearance(sw, comps, distances, **args):
 
     doc = sw(Doc("assembly", comps=comps))
     doc.ClosestDistance = closest
-    doc.InterferenceDetectionManager = SimpleNamespace(GetInterferences=lambda: None, Done=lambda: None)
+    found = [SimpleNamespace(Components=[SimpleNamespace(Name2=n) for n in names], Volume=v * 1e-9, Ignore=off) for names, v, off in clashes]
+    manager = SimpleNamespace(ShowIgnoredInterferences=False, Done=lambda: None)
+    manager.GetInterferences = lambda: [i for i in found if manager.ShowIgnoredInterferences or not i.Ignore] or None
+    doc.InterferenceDetectionManager = manager
     return ta.interference_check(**args), measured
 
 
@@ -605,6 +766,58 @@ def test_clearances_measure_only_what_can_be_close(sw):
         clearance(sw, comps, known, minimum_clearance=3, components=["off-1", "a-1"])
 
 
+def kit_on_a_frame():
+    """A frame, and a sub-assembly of a motor that is bolted to it and a propeller 1 mm off it."""
+    comps = [Located("frame-1", box=(0, 0, 0, 200, 100, 5)), Located("Kit-1", "C:\\w\\kit.SLDASM"), Located("Kit-1/motor-1", box=(0, 0, 5, 20, 20, 20)),
+             Located("Kit-1/prop-1", box=(0, 0, 6, 100, 20, 8))]
+    pair = lambda *names: frozenset(names)
+    return comps, {pair("frame-1", "Kit-1/motor-1"): 0, pair("frame-1", "Kit-1/prop-1"): 1, pair("Kit-1/motor-1", "Kit-1/prop-1"): 0}
+
+
+def test_what_touches_does_not_hide_what_comes_close(sw):
+    comps, known = kit_on_a_frame()
+    for args in (dict(components=["Kit-1"]), dict(treat_subassemblies_as_components=True)):
+        out, _ = clearance(sw, comps, known, minimum_clearance=5, **args)
+        assert out["clearance_ok"] is False and [sorted(t) for t in out["touching"]] == [["Kit-1", "frame-1"]]
+        (row,) = out["clearances"]
+        assert (row["distance_mm"], sorted(row["between"]), row["ok"]) == (1, ["Kit-1/prop-1", "frame-1"], False) and "interferes" not in row
+        out, _ = clearance(sw, comps, known, minimum_clearance=0.5, **args)
+        assert out["clearance_ok"] is True and out["clearances"] == [] and len(out["touching"]) == 1
+    # the propeller cuts into the frame: the row names it, not the motor beside it that only touches
+    comps[3].box, known[frozenset(("frame-1", "Kit-1/prop-1"))] = (0, 0, 4, 100, 20, 8), 0
+    for names in (["Kit-1"], ["Kit-1", "frame-1"]):
+        out, _ = clearance(sw, comps, known, [(["Kit-1/prop-1", "frame-1"], 12, False)], minimum_clearance=5, components=names)
+        assert out["interferences"] == 1 and out["clearances"][0]["between"] == ["Kit-1/prop-1", "frame-1"] and out["clearances"][0]["interferes"] is True
+
+
+def test_ignored_clashes_are_named(sw):
+    comps, known = kit_on_a_frame()
+    known[frozenset(("frame-1", "Kit-1/prop-1"))] = 9
+    press_fit = [(["frame-1", "Kit-1/motor-1"], 12, True)]
+    out, _ = clearance(sw, comps, known, press_fit, minimum_clearance=5)
+    assert out["interferences"] == 0 and out["items"] == [] and out["ignored"] == [{"components": ["frame-1", "Kit-1/motor-1"], "volume_mm3": 12}]
+    assert "1 more marked as ignored" in out["warning"] and out["clearance_ok"] is True  # an overlap that is meant is a contact
+    out, _ = clearance(sw, comps, known, press_fit, minimum_clearance=5, components=["frame-1", "Kit-1/motor-1"])
+    assert out["clearances"][0]["interferes"] is True and out["clearance_ok"] is False
+
+
+def test_clearance_check_leaves_out_envelopes_and_names_missing_files(sw, tmp_path):
+    # a sub-assembly can be an envelope; SolidWorks says so of the sub-assembly itself
+    comps = [Located("a-1", box=(0, 0, 0, 10, 10, 10)), Located("room-1", "C:\\w\\room.SLDASM", envelope=True), Located("room-1/wall-1", box=(11, 0, 0, 12, 10, 10)),
+             Located("b-1", box=(50, 0, 0, 60, 10, 10))]
+    known = {frozenset(("a-1", "b-1")): 40}
+    out, measured = clearance(sw, comps, known, minimum_clearance=5)
+    assert out["clearance_ok"] is True and measured == [] and "warning" not in out and "file_missing" not in out
+    comps.append(Located("gone-1", str(tmp_path / "gone.SLDPRT"), state=0))
+    assert clearance(sw, comps, known)[0]["file_missing"] == ["gone-1"]  # also without the clearance check
+    out, _ = clearance(sw, comps, known, minimum_clearance=5)
+    assert out["clearance_ok"] is False and out["clearances"] == [] and "The file of gone-1 is missing" in out["warning"]
+    out, _ = clearance(sw, comps, known, minimum_clearance=5, components=["a-1", "b-1"])
+    assert out["clearance_ok"] is True and out["file_missing"] == ["gone-1"]  # these two are all that was asked for
+    with pytest.raises(SwError, match="gone-1 has no part to measure to .its file is missing"):
+        clearance(sw, comps, known, minimum_clearance=5, components=["a-1", "gone-1"])
+
+
 def test_restructure_check_covers_every_instance(sw):
     comps = [Located("a-1", at=(1.5875, 0, 0)), Located("a-2", at=(50, 0, 0), state=1), Located("Kit-1", "C:\\w\\kit.SLDASM")]  # one of them lightweight
     before = ta._places(Doc("assembly", comps=comps))
@@ -620,7 +833,8 @@ def test_explode_steps_are_checked_before_any_is_added(sw):
     assert plan[0]["components"] == ["A-1"] and (plan[0]["direction"], plan[0]["axis"]) == ("-y", "y") and plan[1]["axis"] == "z"
     for bad, why in (({"components": ["B-1"], "direction": "up", "distance": 30}, "direction must be"), ({"components": ["C-1"], "distance": 30}, "No component named"),
                      ({"components": ["B-1"]}, "distance or a rotation"), ({"components": ["A-1", "B-1"], "radial": True, "distance": 5, "rotate": 9}, "only moves"),
-                     ({"components": ["A-1"], "radial": True, "distance": 5}, "two or more components"), ({"components": ["A-1"], "rotate": 9, "axis": "w"}, "axis must be")):
+                     ({"components": ["A-1"], "radial": True, "distance": 5}, "two or more components"), ({"components": ["A-1"], "rotate": 9, "axis": "w"}, "axis must be"),
+                     ({"components": ["A-1"], "distance": 5, "angle": 9}, "steps.1. has no angle; it takes axis")):
         with pytest.raises(SwError, match=why):
             ta._explode_plan(doc, [good, bad])
 
@@ -683,6 +897,73 @@ def test_motion_study_looks_often_enough():
     assert len(ta._frames([{"speed": 5, "kind": "linear"}, {"rpm": -600}], 1.0)) == 72 and len(ta._frames([{"rpm": 9000}], 10)) == 400 and len(ta._frames([{"speed": 5}], 1.0)) == 24
 
 
+def study(sw, monkeypatch, angles, limits, ties=("flap-1", "wing-1"), start=0, face="face@flap-1/0,0,0", **args):
+    """motion_study of parts that turn about z by given angles (deg) at the time t, with a limit angle mate between two of them."""
+    clock = SimpleNamespace(t=0.0)
+
+    class Turning(Located):
+        @property
+        def Transform2(self): return SimpleNamespace(ArrayData=[v for r in g.rotation([0, 0, angles[self.Name2](clock.t)]) for v in r] + [0, 0, 0, 1, 0, 0, 0])
+        @Transform2.setter
+        def Transform2(self, t): pass
+
+    class Study:
+        Name, IsActive, IsPlaying, end = "Motion Study 1", False, False, 0.0
+        def Activate(self): pass
+        def SetDuration(self, t): self.end = t
+        def SetTime(self, t): clock.t = t
+        def GetTime(self): return clock.t
+        def CreateDefinition(self, kind): return SimpleNamespace(ConstantSpeedMotor=lambda speed: None)
+        def CreateFeature(self, data): return data
+
+        def Calculate(self):
+            clock.t = self.end
+            return True
+
+    comps = {n: Turning(n, "C:\\w\\kit.SLDASM" if any(o.startswith(n + "/") for o in angles) else "C:\\w\\flap.SLDPRT") for n in angles}
+    for n, c in comps.items():
+        c.fixed = n == "wing-1" or "/" in n  # the first part of a sub-assembly is fixed in it
+    stop = mate("LimitAngle1", "MateLimitPlanarAngleDim", 6, *((comps[n], 2) for n in ties), value=math.radians(start), limits=[math.radians(v - start) for v in limits], angle=True)
+    doc = sw(Doc("assembly", [Feature("Mates", "MateGroup", subs=[stop])], comps=list(comps.values())))
+    doc.GraphicsRedraw2 = lambda: None
+    doc.Extension = SimpleNamespace(GetMotionStudyManager=lambda: SimpleNamespace(CreateMotionStudy=Study, ActivateMotionStudy=lambda label: True))
+    monkeypatch.setattr(g, "resolve", lambda d, ref: SimpleNamespace(obj=ref))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    out = ta.motion_study(motors=[{"face": face, "rpm": 60}], **args)
+    assert not stop.suppressed
+    return out, out["limit_mates_off"][0]
+
+
+def test_angle_limits_are_watched_all_the_time(sw, monkeypatch):
+    still = lambda t: 0
+    swing = lambda size: lambda t: size * math.sin(2 * math.pi * t)  # looked at every 1/36 s
+    out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(60)}, (-30, 30))
+    assert out["results"][0]["components"] == {} and stop["turned_deg"] == [-60, 60]  # back at the start at the end
+    assert stop["exceeded_at_s"] == pytest.approx(4 / 36, abs=1e-4) and (stop["start"], stop["axis"]) == (0, [0, 0, 1])
+    out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(29)}, (-30, 30))
+    assert not {"exceeded_at_s", "possibly_exceeded_at_s"} & stop.keys() and stop["turned_deg"] == [-29, 29]
+    # nothing says which way the mate counts up: 45 deg the wrong way passes 0..90, and the right way it does not
+    out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": lambda t: -45 * t}, (0, 90))
+    assert "exceeded_at_s" not in stop and stop["possibly_exceeded_at_s"] == pytest.approx(1 / 36, abs=1e-4) and "compare axis" in out["note"]
+    out, stop = study(sw, monkeypatch, {"wing-1": still, "flap-1": lambda t: 45 * t}, (-5, 30))
+    assert stop["exceeded_at_s"] == pytest.approx(25 / 36, abs=1e-4) and "possibly_exceeded_at_s" not in stop and "compare axis" not in out["note"]
+    # 20 deg to either side of 10 deg passes 0 whichever way it counts
+    assert study(sw, monkeypatch, {"wing-1": still, "flap-1": swing(20)}, (0, 90), start=10)[1]["exceeded_at_s"] == pytest.approx(22 / 36, abs=1e-4)
+    # both turn on a carrier, and not against each other
+    out, stop = study(sw, monkeypatch, {"rib-1": lambda t: 90 * t, "flap-1": lambda t: 90 * t}, (-30, 30), ties=("flap-1", "rib-1"))
+    assert stop["turned_deg"] == [0, 0] and not {"axis", "exceeded_at_s"} & stop.keys()
+
+
+def test_angle_limits_of_parts_in_sub_assemblies(sw, monkeypatch):
+    turn = lambda t: 60 * t
+    out, stop = study(sw, monkeypatch, {"wing-1": lambda t: 0, "Kit-1": turn, "Kit-1/skin-1": turn}, (-20, 20), ties=("Kit-1/skin-1", "wing-1"), face="face@skin-1/0,0,0", times=[0.25, 0.5])
+    assert stop["components"] == ["Kit-1/skin-1", "wing-1"] and stop["exceeded_at_s"] == pytest.approx(13 / 36, abs=1e-4)
+    assert [list(r["components"]) for r in out["results"]] == [["Kit-1"]] * 2 and out["results"][1]["components"]["Kit-1"]["turned_deg"] == 30
+    assert "motors[0] turned Kit-1/skin-1 by 30.0 deg in 0.5 s, not by the 180.0 deg" in out["motor_note"]
+    with pytest.raises(SwError, match="motors.0. has no reversed"):
+        ta.motion_study(motors=[{"face": "face@skin-1/0,0,0", "rpm": 60, "reversed": True}])
+
+
 def test_failed_motion_study_is_taken_out(sw):
     class Study:
         IsActive, time = True, 5.0
@@ -711,11 +992,11 @@ def test_failed_motion_study_is_taken_out(sw):
 
     manager = Manager()
     with pytest.raises(SwError, match="no motor on that face.$"):
-        ta._run_study(None, manager, build, None, [], {}, 1.0, None, [], [{"rpm": 60}])
+        ta._run_study(None, manager, build, None, [], {}, 1.0, None, [], [{"rpm": 60}], {})
     assert not manager.studies
     manager.keeps = True
     with pytest.raises(SwError, match="Motion Study 2 failed is left in the assembly: delete it in SolidWorks.$"):
-        ta._run_study(None, manager, build, None, [], {}, 1.0, None, [], [{"rpm": 60}])
+        ta._run_study(None, manager, build, None, [], {}, 1.0, None, [], [{"rpm": 60}], {})
     assert not manager.studies[0].IsActive and manager.studies[0].time == 0
 
 

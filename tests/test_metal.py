@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import math
 import zipfile
@@ -10,7 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from solidworks_mcp import com, gauge, registry, shapes
+from solidworks_mcp import com, gauge, registry, shapes, tools_features, tools_inspect
+from solidworks_mcp import geometry as g
 from solidworks_mcp import tools_sheetmetal as sm
 from solidworks_mcp import tools_weldment as tw
 from solidworks_mcp.com import SW
@@ -73,6 +75,37 @@ def test_gauge_table_layout_not_recognised():
         gauge.parse_gauge_table(_rows("K-Factor | 45\nGauge No. | Thickness | Radius\nGauge 5 | 1 | 1; 2\n"))
 
 
+SHOP = """
+{head}
+Gauge No. | Thickness | Radius
+14 | 0.0747 | 0.06, 0.09
+12 | 7/64 | 1/8; 1 1/2
+11 | 0.12 in | 1/8
+10 | 0.1345 | see note
+Sheets above 3 mm are cut by the supplier
+"""
+
+
+def test_gauge_table_headers_and_rows_are_not_dropped_in_silence():
+    for head in ("Units: | inches\nK Factor: | 0.42", "UNIT | in.\nK-factor | 0.42", "Unit : | Inch\nKfactor | 0.42"):
+        t = gauge.parse_gauge_table(_rows(SHOP.format(head=head)))
+        assert t["k_factor"] == 0.42 and [x["gauge"] for x in t["gauges"]] == ["14", "12"]
+        assert t["gauges"][0] == {"gauge": "14", "thickness_mm": 1.8974, "bend_radii_mm": [1.524, 2.286]}
+        assert t["gauges"][1] == {"gauge": "12", "thickness_mm": 2.7781, "bend_radii_mm": [3.175, 38.1]}
+        assert [x["gauge"] for x in t["unread"]] == ["11", "10"]
+    with pytest.raises(SwError, match="'gauge 11' in the table cannot be read.*thickness '0.12 in'"):
+        gauge.find_gauge(t, "gauge 11")
+    with pytest.raises(SwError, match="no gauge 3.05 mm thick.*not plain numbers.*11"):
+        gauge.gauge_of_thickness(t, 3.05)
+    for head in ("K-Factor | 0.42", "Unit: |\nK-Factor | 0.42"):
+        with pytest.raises(SwError, match="does not say its unit"):
+            gauge.parse_gauge_table(_rows(SHOP.format(head=head)))
+    with pytest.raises(SwError, match="Unknown gauge table unit 'thou'"):
+        gauge.parse_gauge_table(_rows(SHOP.format(head="Unit: | thou")))
+    with pytest.raises(SwError, match="does not say its unit"):
+        gauge.parse_gauge_table(_rows(ANGLES.format(kind="K Factor", unit="", t5="1")))
+
+
 def test_every_installed_gauge_table_is_read():
     folder = Path(r"C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\lang\english\Sheet Metal Gauge Tables")
     files = sorted(folder.glob("*.xlsx"))
@@ -97,7 +130,7 @@ def test_gauge_table_with_decimal_commas():
     t = gauge.parse_gauge_table(_rows("K-Factor | 0,45\nUnit: | mm\nGauge No. | Thickness | Radius\n14 | 2 | 0,5;1,0\n16 | 1,5 | 0,8\n18 | 1,0 | 1\n"))
     assert t["k_factor"] == 0.45
     assert [(x["thickness_mm"], x["bend_radii_mm"]) for x in t["gauges"]] == [(2.0, [0.5, 1.0]), (1.5, [0.8]), (1.0, [1.0])]
-    commas = gauge.parse_gauge_table(_rows("Gauge No. | Thickness | Radius\n14 | 2 | 1,2,3\n16 | 1.5 | 1.0; 1.5\n18 | 1 | 1.5, 2.5\n"))
+    commas = gauge.parse_gauge_table(_rows("Unit: | mm\nGauge No. | Thickness | Radius\n14 | 2 | 1,2,3\n16 | 1.5 | 1.0; 1.5\n18 | 1 | 1.5, 2.5\n"))
     assert [x["bend_radii_mm"] for x in commas["gauges"]] == [[1.0, 2.0, 3.0], [1.0, 1.5], [1.5, 2.5]]
 
 
@@ -116,18 +149,46 @@ Angle | Radius
     t = gauge.parse_gauge_table(_rows(grid))
     row = gauge.gauge_of_thickness(t, 2.01)
     assert gauge.bend_value(t, row, 90, 2) == ("bend_deduction", 4.0)
-    assert gauge.bend_value(t, row, 75, 3)[1] == pytest.approx((2 + 3 + 4 + 6) / 4)  # the middle of the grid
-    assert gauge.bend_value(t, row, 80, 4)[1] == pytest.approx(3 + 3 * 20 / 30)
+    assert gauge.bend_value(t, row, 90, 3) == ("bend_deduction", 5.0)  # at one angle a deduction grows evenly with the radius
+    # the middle of the grid: 2.5 at 60 and 5 at 90 degrees leave 2 tan(30) 5 - 2.5 = 3.2735 and 5 mm of sheet, so 4.1367 at 75, and
+    # 2 tan(37.5) 5 - 4.1367 = 3.5366 is the deduction, not the 3.75 halfway
+    assert gauge.bend_value(t, row, 75, 3)[1] == pytest.approx(3.5366, abs=1e-4)
+    assert [gauge.in_table(row, *at) for at in ((90, 2), (90, 3), (75, 2))] == [True, False, False]
     with pytest.raises(SwError, match="bend angle of 120; it goes from 60 to 90"):
         gauge.bend_value(t, row, 120, 2)
     with pytest.raises(SwError, match="inside radius of 1; it goes from 2 to 4"):
         gauge.bend_value(t, row, 90, 1)
     with pytest.raises(SwError, match=r"no gauge 1.5 mm thick.*Gauge 14 \(2 mm\)"):
         gauge.gauge_of_thickness(t, 1.5)
-    plain = gauge.parse_gauge_table(_rows("K-Factor | 0.42\nGauge No. | Thickness | Radius\nGauge 5 | 1 | 1; 2\n"))
-    assert gauge.bend_value(plain, plain["gauges"][0], 33, 2) == ("k_factor", 0.42)
+    plain = gauge.parse_gauge_table(_rows("K-Factor | 0.42\nUnit: | mm\nGauge No. | Thickness | Radius\nGauge 5 | 1 | 1; 2\n"))
+    assert gauge.bend_value(plain, plain["gauges"][0], 33, 2) == ("k_factor", 0.42) and gauge.in_table(plain["gauges"][0], 33, 2)
     with pytest.raises(SwError, match=r"allows bend radii \[1.0, 2.0\] mm, not 5"):
         gauge.bend_value(plain, plain["gauges"][0], 33, 5)
+
+
+def test_deductions_between_the_angles_of_a_table():
+    """A table worked out from one K-factor gives that K-factor back at every angle and radius between its rows."""
+    def deduction(angle: float, radius: float) -> float:
+        a = math.radians(angle)
+        return 2 * math.tan(a / 2) * (radius + 2) - a * (radius + 0.432 * 2)
+
+    def table(*angles: float) -> tuple[dict, dict]:
+        row = {"gauge": "Gauge 14", "thickness_mm": 2.0, "bend_radii_mm": [2.0, 4.0], "values": {f"{a:g}": [deduction(a, r) for r in (2, 4)] for a in angles}}
+        return {"kind": "bend_deduction", "gauges": [row]}, row
+
+    for angles in ((90, 120, 150), (90, 135), (30, 60, 170)):
+        t = table(*angles)
+        for angle in (min(angles), 105, 112.5, 130, 135, max(angles)):
+            for radius in (2, 2.5, 4):
+                assert gauge.bend_value(*t, angle, radius)[1] == pytest.approx(deduction(angle, radius), abs=1e-5)
+    # straight lines between 90 and 120, and 120 and 150 degrees would give 5.68 and 12.69
+    assert deduction(105, 2) == pytest.approx(5.177, abs=1e-3) and deduction(130, 2) == pytest.approx(10.656, abs=2e-3)
+    # 2 tan(90) has no value, so nothing can be worked out next to a row for 180 degrees; the row itself still counts
+    t, row = table(90, 150)
+    row["values"]["180"] = [9.0, 13.0]
+    assert gauge.bend_value(t, row, 180, 3) == ("bend_deduction", 11.0) and gauge.bend_value(t, row, 120, 2)[1] == pytest.approx(deduction(120, 2), abs=1e-5)
+    with pytest.raises(SwError, match="bend of 170 degrees, only for 150 and 180"):
+        gauge.bend_value(t, row, 170, 2)
 
 
 def _workbook(path: Path, tabs: list[tuple[str, str, str]], cells: dict[str, str]) -> None:
@@ -174,8 +235,44 @@ def test_thin_angle_buckles_by_twisting():
     h = 1 - u0**2 / r0_2
     f = (fu + fz) / (2 * h) * (1 - math.sqrt(1 - 4 * fu * fz * h / (fu + fz) ** 2))
     assert fu == pytest.approx(779.3, abs=0.1) and fz == pytest.approx(44.45, abs=0.01) and f == pytest.approx(43.49, abs=0.01)
-    assert r["buckling_mode"] == "torsional-flexural" and r["critical_load"] == pytest.approx(f * 196, rel=1e-6)
-    assert r["critical_load"] == pytest.approx(8520, abs=20) and r["ms_buckling"] < 0
+    assert shapes._torsional_buckling(sec, 600, 71000, 0.33) == pytest.approx(f, rel=1e-6)
+    # the twist and the buckling of a leg (45.1 MPa) are one mode, so the twist is not reduced for it; bending about the weak axis is,
+    # and at 166.4 MPa that leaves 45.1 (1 - 45.1 / (4 * 166.4)) = 42.0
+    leg, weak = 0.43 * math.pi**2 * 71000 / (12 * (1 - 0.33**2)) / 25**2, math.pi**2 * 71000 * sec["imin"] / 196 / 600**2
+    assert leg == pytest.approx(45.1, abs=0.1) and r["critical_load"] == pytest.approx(leg * (1 - leg / (4 * weak)) * 196, rel=0.01)
+    assert r["ms_buckling"] < 0
+    _, r = _check("angle", [50, 50, 2], 200, axial=-10000)  # shorter: the twist alone
+    assert r["buckling_mode"] == "torsional-flexural" and r["critical_load"] == pytest.approx(44.3 * 196, rel=5e-3)
+
+
+def test_wall_and_column_buckling_add_up():
+    """Square tube 100 x 2: at 3.2 m the walls and the column both buckle at 109 MPa, and together at about three quarters of it."""
+    got = {}
+    for length in (1000, 2000, 2800, 3200, 4000, 6000):
+        sec, r = _check("square_tube", [100, 2], length, axial=-50000)
+        got[length] = r["buckling_mode"], r["critical_load"]
+        wall, column = 4 * math.pi**2 * 71000 / (12 * (1 - 0.33**2)) / 49**2, math.pi**2 * 71000 / (length / sec["r_min"]) ** 2
+        assert r["critical_load"] == pytest.approx((column if column < wall / 2 else wall * (1 - wall / (4 * column))) * 784)
+    assert got[1000][0] == "local" and got[3200] == ("local with flexural", pytest.approx(64270, abs=20)) and got[6000][0] == "euler"
+    # AISC 360 E7 lets the wall carry on after it has buckled: 105.0, 89.6, 72.9, 63.8 and 48.0 kN
+    for length, aisc in ((1000, 105.0), (2000, 89.6), (2800, 72.9), (3200, 63.8)):
+        assert 0.79 * aisc < got[length][1] / 1000 < 1.01 * aisc
+    # AISC design example E.10: HSS 12 x 8 x 3/16 (0.174 in), 46 ksi, KL 24 ft, nominal strength 142 / 0.9 = 158 kips (steel: nu 0.3)
+    hss = shapes.section_properties("rect_tube", [304.8, 203.2, 4.42])
+    r = shapes.member_check(hss, 7315, "simply_supported", "point", 0, "y", -1e5, 199950, 317.2, None, 1, 1.5, 0.3)
+    assert r["slenderness"] == pytest.approx(86, abs=0.5) and 0.8 * 158 < r["critical_load"] / 4448 < 158
+    # NASA CR-61287, section V: aluminium channel 6 x 4 x 1/4 in that cripples at 308,000 lb. Its figure 4 starts from there, reads
+    # about 270,000 lb at 20 in, leaves the parabola at half the crippling load at 40 to 43 in and reads about 65,000 lb at 70 in
+    nasa = {"area": 3.5, "imax": 22.5, "imin": 6.05, "centroid": (0.0, 0.0), "principal_angle": 0.0, "torsion": ((-2.74, 0.0), 0.073, 38.4)}
+    loads = {}
+    for length in (1, 20, 43, 70):
+        twist = shapes._torsional_buckling(nasa, length, 10.5e6, 10.5 / 8 - 1)
+        loads[length] = shapes.column_limit(nasa, math.pi**2 * 10.5e6 * 6.05 / 3.5 / length**2, twist, ("flange", 15, 88000.0), 1e9)[1] * 3.5
+    assert loads == {1: pytest.approx(308000, rel=1e-3), 20: pytest.approx(270000, rel=0.02), 43: pytest.approx(154000, rel=0.06),
+                     70: pytest.approx(65000, rel=0.05)}
+    # torsional-flexural stress of a published angle, Zureick, Engineering Journal 1993: L5x3x1/4, 9 ft, 9.98 ksi (with fillets)
+    angle = shapes.section_properties("angle", [76.2, 127, 6.35])
+    assert shapes._torsional_buckling(angle, 2743.2, 199950, 29000 / 22400 - 1) / 6.895 == pytest.approx(9.98, rel=0.015)
 
 
 def test_thin_channel_torsion_uses_shear_centre_and_warping():
@@ -201,8 +298,8 @@ def test_thin_walls_buckle_before_the_column():
     _, r = _check("square_tube", [100, 1], 600, axial=-10000)
     wall = 4 * math.pi**2 * 71000 / (12 * (1 - 0.33**2)) / 99**2
     assert wall == pytest.approx(26.74, abs=0.01)
-    assert r["buckling_mode"] == "local" and r["critical_load"] == pytest.approx(wall * 396) and r["wall_ratio"] == pytest.approx(99)
-    assert r["ms_buckling"] == pytest.approx(wall * 396 / 15000 - 1) and r["ms_wall"] == pytest.approx(r["ms_buckling"])
+    assert r["buckling_mode"] == "local" and r["critical_load"] == pytest.approx(wall * 396, rel=3e-3) and r["wall_ratio"] == pytest.approx(99)
+    assert r["ms_wall"] == pytest.approx(wall * 396 / 15000 - 1) and r["ms_wall"] - 3e-3 < r["ms_buckling"] < r["ms_wall"]
     # bending presses on a wall as well: 4 kN in the middle of 1 m gives 77 MPa
     _, b = _check("square_tube", [100, 1], 1000, load=4000)
     assert "ms_buckling" not in b and b["ms_yield"] > 0 and b["ms_wall"] == pytest.approx(wall / (1.5 * b["bending_stress"]) - 1)
@@ -211,7 +308,7 @@ def test_thin_walls_buckle_before_the_column():
     gamma = 1 - 0.901 * (1 - math.exp(-math.sqrt(99.5) / 16))
     elastic = gamma * 71000 / math.sqrt(3 * (1 - 0.33**2)) / 99.5
     assert gamma == pytest.approx(0.582, abs=1e-3) and elastic == pytest.approx(254, abs=5)
-    assert t["buckling_mode"] == "local" and t["wall_stress"] == pytest.approx(240 * (1 - 240 / (4 * elastic)))
+    assert t["buckling_mode"] == "local with flexural" and t["wall_stress"] == pytest.approx(240 * (1 - 240 / (4 * elastic)))
 
 
 def test_wide_thin_bar_buckles_by_twisting():
@@ -236,7 +333,8 @@ def test_stocky_members_are_judged_as_before():
 
 def test_member_check_reports_wall_buckling_and_what_is_left_out():
     r = tw.member_check(shape="angle", size=[50, 50, 2], length=600, e_modulus=71000, yield_strength=240, axial=-10000)
-    assert r["ok"] is False and r["buckling"]["mode"] == "torsional-flexural" and r["wall_buckling"]["part"] == "leg"
+    assert r["ok"] is False and r["buckling"]["mode"] == "local with flexural" and r["wall_buckling"]["part"] == "leg"
+    assert "Stress Analysis Manual" in r["buckling"]["method"]
     assert r["section"]["shear_centre_mm"] == [1.0, 1.0]
     r = tw.member_check(shape="square_tube", size=[100, 1], length=1000, e_modulus=71000, yield_strength=240, load=4000)
     assert r["ok"] is False and r["ms_yield"] > 0 and r["wall_buckling"]["ms"] < 0 and "note" not in r
@@ -421,12 +519,72 @@ def test_open_ends_are_tube_ends_not_drilled_walls(plain_objects, monkeypatch):
     plate = _box((-150, -5, -150), (150, 0, 150), holes=(up, down))
     post = _box((-20, 0, -15), (20, 200, 15), holes=(up, down, side))  # stands on the plate, with a hole in one side
     monkeypatch.setattr(tw.g, "bodies", lambda doc, hidden=False: here)
+    monkeypatch.setattr(tw, "_member_lengths", lambda doc: {})
     here = [plate, post]
     assert [f.Normal for f in tw._open_ends(None)] == [up]
     here = [plate, post, _box((-20, 200, -15), (20, 200.5, 15))]  # a cap thinner than a millimetre closes the top
     assert tw._open_ends(None) == []
     here = [post, _box((-300, 201, -300), (300, 210, 300))]  # something 1 mm above does not
     assert [f.Normal for f in tw._open_ends(None)] == [down, up]
+    cap = _box((-20, 200, -15), (20, 204, 15))  # a cap that is hidden still closes the top, and is not capped itself
+    plate.Name, post.Name, cap.Name = "plate", "post", "cap"
+    monkeypatch.setattr(tw.g, "bodies", lambda doc, hidden=False: [plate, post, cap] if hidden else [plate, post])
+    assert tw._open_ends(None) == []
+
+
+def _member(length: float, holes: tuple = ((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)), at: float = 0.0, line: list | None = None) -> Obj:
+    """A square tube of 60 x 60 along x, made by a structural member feature on the line given as its direction (default x)."""
+    body = _box((at, -30, -30), (at + length, 30, 30), holes=holes)
+    segment = Obj(line=([0.0, 0.0, 0.0], line or [1.0, 0.0, 0.0]))
+    data = Obj(GetPathSegmentAt=lambda b: segment if b is body else None, WeldmentProfilePath="square_tube_60x3.sldlfp", ConfigurationName="")
+    body.Name, body.GetFeatures = f"stub {length:g}", lambda: [Obj(Name="Structural Member1", GetTypeName2=lambda: "WeldMemberFeat", GetDefinition=lambda: data)]
+    return body
+
+
+def test_members_shorter_than_they_are_wide(plain_objects, monkeypatch):
+    """The longest edge of a stub runs across it: its ends were skipped, and its drilled walls taken for them."""
+    monkeypatch.setattr(tw, "_line_ends", lambda seg: seg.line)
+    lengths: dict[str, tuple[float, float]] = {}
+    monkeypatch.setattr(tw, "_member_lengths", lambda doc: lengths)
+    ends, walls = ((1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)), ((0.0, 1.0, 0.0), (0.0, -1.0, 0.0))
+    for known in (False, True):  # by the line it was drawn on, and by the length in the cut list
+        for length in (200, 61, 60, 59, 50):
+            body = _member(length, holes=ends + walls)
+            lengths.clear()
+            if known:
+                lengths[body.Name] = (float(length), 0.005)
+            monkeypatch.setattr(tw.g, "bodies", lambda doc, hidden=False, body=body: [body])
+            assert sorted(f.Normal for f in tw._open_ends(None)) == sorted(ends), (known, length)
+    # turned a quarter by a later feature, the line no longer tells; the cut list does
+    turned = _member(300, line=[0.0, 1.0, 0.0])
+    assert [abs(c) for c in tw._member_axis(turned, 300.0, 0.005)] == [1, 0, 0]
+    # a copy of a stub (a mirror or a pattern) has no line, but stands in the same cut list item
+    copy = _member(50)
+    copy.GetFeatures = lambda: []
+    assert [abs(c) for c in tw._member_axis(copy, 50.0, 0.005)] == [1, 0, 0] and [abs(c) for c in tw._member_axis(copy)] == [0, 1, 0]
+    # as wide as it is long to the precision of the text (2 3/8 in): both fit, and the line decides
+    assert [abs(c) for c in tw._member_axis(_member(59.5), 60.325, 1.6)] == [1, 0, 0]
+    assert tw._measure_member(_member(50)) == {"length_mm": 50.0, "angle1_deg": 0.0, "angle2_deg": 0.0}  # a cut list without a LENGTH known here
+
+
+def test_end_trim_of_a_stub(plain_objects, monkeypatch):
+    """Its side walls were taken for its ends: one that ran past the post's face was to be moved 160 mm sideways, or refused."""
+    monkeypatch.setattr(tw, "_line_ends", lambda seg: seg.line)
+    monkeypatch.setattr(tw, "_member_lengths", lambda doc: {})
+    monkeypatch.setattr(tw, "_all_or_nothing", lambda doc: contextlib.nullcontext())
+    monkeypatch.setattr(tw, "_cut_list", lambda doc: [])
+    monkeypatch.setattr(com.SolidWorks, "rebuild", lambda self, doc: None)
+    monkeypatch.setattr(SW, "_C", Obj(swMoveFaceTypeOffset=0, swEndCondBlind=0))
+    stub, post = _member(50, at=80), _box((100, -100, -20), (140, 100, 20))
+    post.Name = "post"
+    parts = {"body:stub": stub, "body:post": post}
+    monkeypatch.setattr(tw.g, "resolve", lambda doc, ref: g.Ref(parts[ref], "body", ref))
+    picked, moves = [], []
+    monkeypatch.setattr(g.Ref, "select", lambda self, doc, append=True, mark=0: picked.append(self.obj.Normal))
+    doc = Obj(ClearSelection2=lambda all_: None, FeatureManager=Obj(InsertMoveFace3=lambda *a: moves.append(a) or Obj()))
+    # it runs 30 mm past the post's near face, x = 100
+    assert tw._end_trim(doc, ["stub"], ["post"])["members"] == [{"member": "stub", "moved_mm": -30.0}]
+    assert picked == [(1.0, 0.0, 0.0)] and moves[0][1] is True and moves[0][3] == pytest.approx(0.03)
 
 
 def test_end_trim_measures_from_the_members_middle(plain_objects):
@@ -482,14 +640,15 @@ def cut_list_part(plain_objects, monkeypatch):
     # GetUserUnit(0) is the length unit, (1) the angle unit; SolidWorks turns the whole text into metres or radians
     units = {0: Obj(ConvertToSystemValue=lambda t, _: (True, float(t) * 0.0254) if t else (False, 0.0)),
              1: Obj(ConvertToSystemValue=lambda t, _: (True, math.radians(float(t))) if t else (False, 0.0))}
-    class Mass:
+    class Mass:  # IMassProperty2: hidden bodies weigh nothing until they are to be included, and Recalculate says whether it could
         SelectedItems: list = []
-        Recalculate = lambda self: True  # noqa: E731
+        IncludeHiddenBodiesOrComponents = False
+        Recalculate = lambda self: self.IncludeHiddenBodiesOrComponents  # noqa: E731
         Mass = property(lambda self: sum(b.volume for b in self.SelectedItems) * 2700)
 
-    doc = Obj(ForceRebuild3=lambda top: True, GetUserUnit=lambda kind: units[kind], GetMaterialPropertyName2=lambda config: ("6061", "db"),
+    doc = Obj(ForceRebuild3=lambda top: True, ClearSelection2=lambda all_: cleared.append(1), cleared=(cleared := []), GetUserUnit=lambda kind: units[kind], GetMaterialPropertyName2=lambda config: ("6061", "db"),
               Extension=Obj(CreateMassProperty2=Mass), ConfigurationManager=Obj(ActiveConfiguration=Obj(Name="Default")))
-    monkeypatch.setattr(tw, "_dispatch_array", list)
+    monkeypatch.setattr(tools_inspect, "_dispatch_array", list)
     monkeypatch.setattr(tw.g, "iter_features", lambda doc: iter([solids]))
     monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: doc)
     monkeypatch.setattr(SW, "_C", Obj(swWeldmentCutlist=3, swLengthUnit=0, swAngleUnit=1, swCustomInfoText=30, swCustomPropertyReplaceValue=1,
@@ -506,6 +665,17 @@ def test_cut_list_in_mm_whatever_the_documents_units(cut_list_part):
     assert [i["item"] for i in out["items"]] == ["Item1", "Item2", "Item3"]  # not the one without bodies
     assert out["members"] == 2 and out["plates"] == 2 and out["total_length_mm"] == 600.0 and "saw_plan" not in out
     assert out["total_mass_kg"] == pytest.approx(2 * 1.296 + 1.215 + 0.04 * 0.04 * 0.004 * 2700, abs=1e-3)
+    assert cut_list_part[0].cleared  # weighing leaves the body selected, and later volumes would cover only that
+
+
+def test_volume_covers_the_part_when_a_body_is_selected(plain_objects, monkeypatch):
+    monkeypatch.setattr(SW, "_C", Obj(swSelSOLIDBODIES=76))
+    picked: list[int] = []
+    part = Obj(SelectionManager=Obj(GetSelectedObjectCount2=lambda mark: len(picked), GetSelectedObjectType3=lambda i, mark: picked[i - 1]),
+               ClearSelection2=lambda all_: picked.clear(), Extension=Obj(CreateMassProperty2=lambda: Obj(Volume=1e-6 if 76 in picked else 3e-6)))
+    for kind, kept in ((76, False), (2, True)):  # a body; a face, which the tool that picked it still needs
+        picked[:] = [kind]
+        assert tools_features._volume(part) == 3000 and bool(picked) == kept
 
 
 def test_measured_length_only_when_it_is_the_length(cut_list_part):
@@ -632,6 +802,211 @@ def test_part_of_an_edge_for_a_flange():
             sm._flange_spans(edge, ["a"], bad.get("width"), bad.get("between"))
     with pytest.raises(SwError, match="one edge"):
         sm._flange_spans(edge * 2, ["a", "b"], None, [[0, 0, 10], [50, 0, 10]])
+
+
+# ------------------------------------------------------------------------------------------ a part with two sheet metal bodies
+
+
+def _custom(kind: str = "k_factor", value: float = 0.5) -> Obj:
+    return sm._give_bend_value(Obj(Type=0, KFactor=0.5, BendDeduction=0.0, BendAllowance=0.0), kind, value)
+
+
+class _SheetData:
+    """ISheetMetalFeatureData: changes count when ModifyDefinition takes them; the template refuses the switch."""
+
+    def __init__(self, feature, t, r):
+        self.feature, self.Thickness, self.BendRadius, self.KFactor, self.custom, self.switch = feature, t / 1000, r / 1000, 0.5, _custom(), False
+
+    def GetCustomBendAllowance(self):
+        return Obj(**vars(self.custom))
+
+    def SetCustomBendAllowance(self, custom):
+        self.custom = custom
+
+    def GetOverrideDefaultParameter2(self, parameter):
+        return (2, False) if self.feature.Name == "Sheet-Metal" else (0, self.switch and parameter == 1)
+
+    def SetOverrideDefaultParameter2(self, parameter, on):
+        assert parameter == 1 and self.feature.Name != "Sheet-Metal"
+        self.switch = on
+        return 0
+
+    def AccessSelections(self, doc, component):
+        return True
+
+
+def _sheet_feature(name: str, t: float, r: float) -> Obj:
+    f = Obj(Name=name, GetTypeName2=lambda: "SheetMetal", ModifyDefinition=lambda data, doc, component: True)
+    data = _SheetData(f, t, r)
+    f.GetDefinition = lambda: data
+    return f
+
+
+@pytest.fixture
+def two_sheets(plain_objects, monkeypatch):
+    """A part with a sheet of 1 mm, R1, along x = 0 and one of 3 mm, R3, along x = 100; edges and faces 'thin' and 'thick'."""
+    monkeypatch.setattr(SW, "_C", Obj(swBendAllowanceKFactor=2, swBendAllowanceDirect=3, swBendAllowanceDeduction=4, swBendAllowanceBendTable=1,
+                                      swSheetMetalOverrideDefaultParameters_BendAllowance=1, swHemPositionTypeInside=0, swHemTypeClosed=1,
+                                      swFmBaseFlange=1, swEndCondBlind=0))
+    part = Obj(features=[_sheet_feature("Sheet-Metal1", 1, 1), _sheet_feature("Sheet-Metal2", 3, 3)], passed=[], refs={}, SketchManager=Obj(ActiveSketch=None))
+    template = _sheet_feature("Sheet-Metal", 1, 1)
+    for name, sheet, x in (("thin", part.features[0], 0.0), ("thick", part.features[1], 0.1)):
+        body = Obj(Name=name, GetFeatures=lambda sheet=sheet: [sheet])
+        ends = Obj(StartPoint=(x, 0, 0, 0), EndPoint=(x, 0, 0.05, 0))
+        part.refs[name] = g.Ref(Obj(GetBody=lambda body=body: body, GetCurve=lambda: Obj(IsLine=lambda: True), GetCurveParams3=lambda ends=ends: ends), "edge", name)
+        part.refs[f"face at {name}"] = g.Ref(part.refs[name].obj, "face", name)
+    part.ForceRebuild3 = lambda top: True
+    part.ClearSelection2 = lambda all_: True
+    part.FeatureManager = Obj(GetSheetMetalFolder=lambda: Obj(GetFeature=lambda: template), CreateCustomBendAllowance=_custom)
+    part.default = lambda kind, value: template.GetDefinition().SetCustomBendAllowance(_custom(kind, value))
+    monkeypatch.setattr(com.SolidWorks, "active", lambda self, kind=None: part)
+    monkeypatch.setattr(sm.g, "iter_features", lambda doc: iter(list(part.features)))
+    monkeypatch.setattr(sm.g, "resolve", lambda doc, ref: part.refs[ref if "@" not in ref else "face at thin"])
+    monkeypatch.setattr(g.Ref, "select", lambda self, doc, append=True, mark=0: None)
+    monkeypatch.setattr(sm, "result", lambda doc, f, what, hint="": {"feature": "New", "volume_mm3": 1})
+    monkeypatch.setattr(sm, "_volume", lambda doc: 0)
+    monkeypatch.setattr(sm, "_body_faults", lambda doc: 0)
+    monkeypatch.setattr(sm, "_last_feature", lambda doc: Obj(Name="Old"))
+    monkeypatch.setattr(sm, "_edge_flange_feature", lambda doc, edges, spans, length, angle, position, radius, bend, *rest: part.passed.append(bend))
+    return part
+
+
+def test_flanges_take_the_sheet_they_are_on(two_sheets, monkeypatch):
+    """A 3 mm body behind a 1 mm one was given the gauge, bend radius and limits of the first."""
+    rows = [{"gauge": f"Gauge {n}", "thickness_mm": t, "bend_radii_mm": [t], "values": {"90": [v], "120": [2 * v]}} for n, t, v in ((18, 1.0, 1.75), (10, 3.0, 5.25))]
+    monkeypatch.setattr(sm, "_gauge", lambda table: {"kind": "bend_deduction", "gauges": rows})
+    out = sm.edge_flange(edges=["thick"], length=25, gauge_table="shop.xlsx")
+    assert two_sheets.passed == [("bend_deduction", 5.25)] and out["gauge"] == "Gauge 10" and "note" not in out
+    assert out["k_factor"] == pytest.approx((2 * 6 - 5.25 - math.pi / 2 * 3) / (math.pi / 2 * 3), abs=1e-4)  # 0.432
+    assert "interpolated" in sm.edge_flange(edges=["thin"], length=25, angle=100, gauge_table="shop.xlsx")["note"]
+    assert sm.edge_flange(edges=["thick"], length=25, bend_deduction=5.25)["k_factor"] == out["k_factor"]
+    with pytest.raises(SwError, match="5.25 cannot belong to a 90 degree bend of radius 1 in 1 mm"):
+        sm.edge_flange(edges=["thin"], length=25, bend_deduction=5.25)
+    # both at once: a K-factor or the default fits any thickness, a table's value does not
+    with pytest.raises(SwError, match="one call for each body"):
+        sm.edge_flange(edges=["thin", "thick"], length=25, gauge_table="shop.xlsx")
+    assert sm.edge_flange(edges=["thin", "thick"], length=25, k_factor=0.42)["k_factor"] == 0.42
+    monkeypatch.setattr(sm, "_gauge", lambda table: {"k_factor": 0.4, "gauges": [{k: v for k, v in r.items() if k != "values"} for r in rows]})
+    out = sm.edge_flange(edges=["thin", "thick"], length=25, gauge_table="plain.xlsx")
+    assert out["k_factor"] == 0.4 and out["gauge"] == "Gauge 18, Gauge 10"
+    assert "k_factor" not in sm.edge_flange(edges=["thin", "thick"], length=25)
+    # two 45 degree bends of the thin sheet step it by 3 (1 - cos 45) = 0.879 mm, not by the 2.636 mm of the thick one
+    with pytest.raises(SwError, match="radius 1 in 1 mm sheet already step it by 0.879 mm"):
+        sm.jog(line=[[0, 0, 0], [0, 0, 50]], fixed=[0, 0, 0], offset=0.5, angle=45)
+    two_sheets.refs["thick"].obj.GetBody = lambda: Obj(Name="Imported1", GetFeatures=lambda: [])
+    with pytest.raises(SwError, match="no sheet metal feature for Imported1"):
+        sm.edge_flange(edges=["thick"], length=25)
+
+
+def test_default_deduction_is_checked_for_every_bend(two_sheets, monkeypatch):
+    """3.5 mm is right for 90 degrees in 2 mm sheet with R2; the bends that fall back on it can be others."""
+    for sheet in two_sheets.features:
+        sheet.GetDefinition().Thickness = sheet.GetDefinition().BendRadius = 0.002
+    assert "k_factor" not in sm.edge_flange(edges=["thin"], length=25, angle=60)
+    two_sheets.default("bend_deduction", 3.5)
+    out = sm.edge_flange(edges=["thin"], length=25)
+    assert out["bend_deduction"] == 3.5 and out["k_factor"] == pytest.approx(0.4324, abs=1e-4) and "warning" not in out and two_sheets.passed[-1] is None
+    with pytest.raises(SwError, match=r"3.5 cannot belong to a 60 degree bend.*0.430 and 2.524 mm.*default.*for 90 degrees and radius 2 the default is K-factor 0.432"):
+        sm.edge_flange(edges=["thin"], length=25, angle=60)
+    out = sm.edge_flange(edges=["thin"], length=25, angle=75)  # possible, but no steel or aluminium bends like that
+    assert out["k_factor"] == pytest.approx(0.008, abs=1e-3) and "0.3 to 0.5 is usual" in out["warning"]
+    assert sm.edge_flange(edges=["thin"], length=25, angle=60, k_factor=0.432)["k_factor"] == 0.432
+    monkeypatch.setattr(sm, "_select_sketch", lambda doc, sketch: "sketch:Sketch2")
+    with pytest.raises(SwError, match="cannot belong to a 45 degree bend.*its own k_factor"):
+        sm.sketched_bend(fixed=[0, 0, 0], angle=45)
+    with pytest.raises(SwError, match="cannot belong to a 30 degree bend.*its own k_factor"):
+        sm.jog(line=[[0, 0, 0], [0, 0, 50]], fixed=[0, 0, 0], offset=5)
+    # a hem turns past the virtual sharps from which a deduction counts, so it is made and the blank is doubted
+    got = []
+    two_sheets.FeatureManager.InsertSheetMetalHem2 = lambda *a: got.append(a[8]) or Obj()
+    assert "give k_factor" in sm.hem(edges=["thin"])["warning"] and got[-1] is None
+    out = sm.hem(edges=["thin"], k_factor=0.42)
+    assert out["k_factor"] == 0.42 and "warning" not in out and (got[-1].Type, got[-1].KFactor) == (2, 0.42)
+
+
+def test_second_sheet_keeps_its_bend_value_to_itself(two_sheets, monkeypatch):
+    """The part's default is what the bends of every body fall back on, so another base flange must not change it."""
+    thin, thick = two_sheets.features
+    two_sheets.features[:] = [thin]
+    two_sheets.default("bend_deduction", 1.75)
+    monkeypatch.setattr(sm, "_select_sketch", lambda doc, sketch: "sketch:Sketch2")
+    monkeypatch.setattr(sm.g, "feature_by_name", lambda doc, name: None)
+    monkeypatch.setattr(sm, "_section_bends", lambda doc, f: iter([]))
+    monkeypatch.setattr(sm, "_take_back", lambda doc, before: [])
+    two_sheets.FeatureManager.CreateDefinition = lambda kind: Obj()
+
+    def create(data):
+        assert data.OverrideDefaultSheetMetalParameters
+        two_sheets.features[:] = [thin, thick]
+        return Obj(GetFaces=lambda: [two_sheets.refs["thick"].obj])
+
+    two_sheets.FeatureManager.CreateFeature = create
+    assert sm.sheet_metal_base(thickness=3, bend_radius=3)["bend_deduction"] == 1.75 and not thick.GetDefinition().switch  # as the part
+    two_sheets.features[:] = [thin]
+    out = sm.sheet_metal_base(thickness=3, bend_radius=3, bend_deduction=5.25)
+    assert out["bend_deduction"] == 5.25 and out["k_factor"] is None
+    assert sm._default_bends(two_sheets, thick) == ("bend_deduction", 5.25)
+    assert sm._default_bends(two_sheets, thin) == sm._default_bends(two_sheets, None) == ("bend_deduction", 1.75)
+    # a release that does not take the switch: refused, naming both values
+    thick.GetDefinition().switch, thick.GetDefinition().SetOverrideDefaultParameter2 = False, lambda parameter, on: 1
+    two_sheets.features[:] = [thin]
+    with pytest.raises(SwError, match="kept bend deduction 1.75 instead of K-factor 0.42"):
+        sm.sheet_metal_base(thickness=3, bend_radius=3, k_factor=0.42)
+
+
+def test_bend_schedule_of_hems_and_bends_without_data(plain_objects, monkeypatch):
+    monkeypatch.setattr(SW, "_C", Obj(swBendAllowanceKFactor=2, swBendAllowanceDirect=3, swBendAllowanceDeduction=4, swBendDirection_UP=1, swBendDirection_DOWN=2))
+    monkeypatch.setattr(com.SolidWorks, "try_cast", lambda self, obj, iface: obj)
+
+    def bend(name: str, order: int, angle: float, kind: str, value: float) -> Obj:
+        data = Obj(BendAngle=math.radians(angle), BendRadius=0.002, BendOrder=order, BendDirection=1, FlatPatternSketchSegments2=None,
+                   KFactor=0.5, GetCustomBendAllowance=lambda: _custom(kind, value))
+        return Obj(Name=f"Flat-<{name}>1", GetParents=lambda: [Obj(GetDefinition=lambda: data)])
+
+    lost = Obj(Name="Flat-<Hem2>1", GetParents=lambda: [Obj(GetDefinition=lambda: None)])
+    rows = sm._bend_schedule([lost, bend("Hem1", 3, 180, "bend_deduction", 3.5), bend("Edge", 1, 90, "bend_deduction", 3.5), bend("Lip", 2, 180, "k_factor", 0.42),
+                              bend("Low", 4, 60, "bend_deduction", 3.5)], 2.0)
+    assert [r["name"] for r in rows] == ["Edge", "Lip", "Hem1", "Low", "Hem2"]
+    assert (rows[0]["k_factor"], rows[0]["bend_allowance"], rows[0]["bend_deduction"]) == (0.4324, 4.5, 3.5) and "note" not in rows[0]
+    assert rows[1]["bend_allowance"] == pytest.approx(math.pi * 2.84, abs=1e-4) and "bend_deduction" not in rows[1]  # 8.922
+    assert rows[2]["bend_deduction"] == 3.5 and "k_factor" not in rows[2] and "bend_allowance" not in rows[2] and "k_factor" in rows[2]["note"]
+    assert "No real bend" in rows[3]["note"] and rows[4]["order"] is None and "no data" in rows[4]["note"]
+
+
+def test_blank_replaces_an_older_file_only_when_it_is_complete(plain_objects, monkeypatch, tmp_path: Path):
+    """The older file used to be deleted before SolidWorks had written the new one."""
+    fails = []
+
+    def export(path, *rest):
+        if fails and fails[0] in Path(path).name:
+            return False
+        Path(path).write_text("new")
+        return True
+
+    doc = Obj(ExportToDWG2=export, GetPathName=lambda: "x.sldprt", ClearSelection2=lambda all_: None)
+    monkeypatch.setattr(com.SolidWorks, "part", lambda self, d: d)
+    monkeypatch.setattr(SW, "_C", Obj(swExportToDWG_ExportSheetMetal=1))
+    fp, p = Obj(Select2=lambda append, mark: True), tmp_path / "blank.dxf"
+    assert sm._write_blanks(doc, p, [("", fp)], False) == [{"file": str(p), "bytes": 3}]
+    p.write_text("older")
+    assert sm._write_blanks(doc, p, [("", fp)], False) == [{"file": str(p), "bytes": 3, "replaced": True}] and p.read_text() == "new"
+    p.write_text("older")
+    fails.append("blank")
+    with pytest.raises(SwError, match="blank.dxf. The older file is unchanged"):
+        sm._write_blanks(doc, p, [("", fp)], False)
+    assert p.read_text() == "older" and list(tmp_path.iterdir()) == [p]
+    # several bodies: none is replaced when one cannot be written; names that come out alike stay apart
+    fails[0] = "_B"
+    (tmp_path / "blank_A_1.dxf").write_text("older")
+    with pytest.raises(SwError, match="blank_B.dxf"):
+        sm._write_blanks(doc, p, [("A/1", fp), ("B", fp)], True)
+    assert (tmp_path / "blank_A_1.dxf").read_text() == "older" and len(list(tmp_path.iterdir())) == 2
+    fails.clear()
+    names = [Path(f["file"]).name for f in sm._write_blanks(doc, p, [("A/1", fp), ("B", fp), ("A 1", fp)], True)]
+    assert names == ["blank_A_1.dxf", "blank_B.dxf", "blank_A_1_3.dxf"]
+    with open(p) as held:  # as in a program that shows it
+        assert held and pytest.raises(SwError, sm._write_blanks, doc, p, [("", fp)], False).match("could not be replaced.*close it in the program")
+    assert p.read_text() == "older" and len(list(tmp_path.iterdir())) == 4
 
 
 # ------------------------------------------------------------------------------------------ values that would be ignored

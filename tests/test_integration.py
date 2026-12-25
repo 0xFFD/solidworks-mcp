@@ -2075,7 +2075,8 @@ def test_motion_study_with_limit_mate(tmp_path: Path):
             turned = [r["components"]["flap-1"]["turned_deg"] for r in out["results"]]
             assert turned == pytest.approx([15, 30], abs=0.01)  # 60 deg/s
             lim = out["limit_mates_off"][0]
-            assert (lim["minimum"], lim["maximum"]) == pytest.approx((-20, 20)) and lim["exceeded_at_s"] == 0.5
+            assert (lim["minimum"], lim["maximum"]) == pytest.approx((-20, 20)) and 1 / 3 < lim["exceeded_at_s"] <= 0.42  # the next stored frame
+            assert max(map(abs, lim["turned_deg"])) == pytest.approx(60, abs=0.1) and 0 in lim["turned_deg"] and lim["components"] == ["flap-1", "spar-1"]
             # the limit mate is on again: a second study finds it active and switches it off once more
             again = await c.call("motion_study", motors=[{"face": "face@flap-1/3,0,35", "kind": "rotary", "rpm": 10}], duration=0.25)
             assert [m["mate"] for m in again["limit_mates_off"]] == [lim["mate"]]

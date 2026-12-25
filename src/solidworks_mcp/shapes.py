@@ -1379,14 +1379,44 @@ _BEAM_CASES = {
 _WALL_YIELDS_FIRST = 2.5
 
 
+def wall_limit(sec: dict, e: float, poisson: float, fty: float) -> tuple[str, float, float] | None:
+    """The wall that buckles first, as in _wall_buckling, or None when the walls yield before they buckle."""
+    wall = _wall_buckling(sec, e, poisson)
+    return None if wall and wall[2] >= _WALL_YIELDS_FIRST * fty else wall
+
+
+def johnson(elastic: float, fty: float) -> float:
+    """Johnson's parabola: the elastic buckling stress, reduced for yielding above half the yield stress."""
+    return elastic if elastic <= fty / 2 else fty * (1 - fty / (4 * elastic))
+
+
+def column_limit(sec: dict, flexural: float, torsional: float | None, wall: tuple[str, float, float] | None, fty: float) -> tuple[str, float]:
+    """How a column gives way and at what stress, from the elastic stresses of its flexural and torsional-flexural buckling (None
+    for profiles that are stiff in torsion) and its thin wall (see wall_limit).
+
+    A column whose walls buckle at about the same load gives way well below either: the Johnson-Euler curve then starts from
+    the wall's buckling stress instead of the yield stress (USAF Stress Analysis Manual, AFFDL-TR-69-42, 2.3.2, and for the
+    torsional-flexural mode NASA CR-61287, both with the crippling stress; the first buckling of the wall used here is on the safe
+    side of it). The legs of an angle meet in its shear centre, so their buckling is the twist itself, which is not counted twice."""
+    top = johnson(wall[2], fty) if wall else fty
+    ways = [(johnson(flexural, top), "flexural", flexural, top)]
+    if torsional is not None and torsional < flexural * (1 - 1e-6):
+        own = top if sec["torsion"][2] else fty  # an angle has no warping constant
+        ways.append((johnson(torsional, own), "torsional-flexural", torsional, own))
+    stress, mode, elastic, start = min(ways)
+    if start < fty and elastic > start / 2:
+        return "local" if stress > 0.95 * start else f"local with {mode}", stress  # a short column is no weaker than its walls
+    return ("euler" if flexural <= fty / 2 else "johnson") if mode == "flexural" else mode, stress
+
+
 def member_check(sec: dict, length: float, support: str, load_type: str, load: float, direction: str,
                  axial: float, e: float, fty: float, ftu: float | None, yield_factor: float, ultimate_factor: float,
                  poisson: float = 0.33, fsu: float | None = None) -> dict:
     """Closed-form strength check of a straight prismatic member (mm, N, MPa). load is the transverse load in
     the profile's x or y direction through the shear centre (point load at the tip or mid-span, or the total of a
     uniform load); axial is positive in tension. Bending is unsymmetric (exact for angles), and stresses are summed
-    with the axial stress at the outer fibres. The column load is the lowest of flexural (Euler), torsional-flexural
-    and wall buckling, with Johnson's reduction where the elastic stress is above half the yield stress; a thin wall
+    with the axial stress at the outer fibres. The column load is that of flexural (Euler) or torsional-flexural buckling, with
+    Johnson's reduction for yielding or for walls that buckle first (see column_limit); a thin wall
     is also checked for the highest compressive stress in the member. Margins of safety are
     allowable / (factor x applied) - 1."""
     cm, cd, cv, k = _BEAM_CASES[(support, load_type)]
@@ -1410,27 +1440,15 @@ def member_check(sec: dict, length: float, support: str, load_type: str, load: f
     if fsu:
         out["ms_shear"] = fsu / (ultimate_factor * out["max_shear_stress"]) - 1 if load else math.inf
 
-    def allowable(elastic: float) -> float:
-        """Johnson's parabola: the elastic buckling stress, reduced for yielding above half the yield stress."""
-        return elastic if elastic <= fty / 2 else fty * (1 - fty / (4 * elastic))
-
-    wall = _wall_buckling(sec, e, poisson)
-    if wall and wall[2] >= _WALL_YIELDS_FIRST * fty:
-        wall = None
+    wall = wall_limit(sec, e, poisson, fty)
     compression = max(0.0, bending - axial / area)
     if wall and compression > 0:
-        out.update({"wall": wall[0], "wall_ratio": wall[1], "wall_stress": allowable(wall[2]),
-                    "ms_wall": allowable(wall[2]) / (ultimate_factor * compression) - 1})
+        out.update({"wall": wall[0], "wall_ratio": wall[1], "wall_stress": johnson(wall[2], fty),
+                    "ms_wall": johnson(wall[2], fty) / (ultimate_factor * compression) - 1})
     if axial < 0:
         slender = k * length / sec["r_min"]
         euler = math.pi ** 2 * e / slender ** 2
-        modes = {"euler" if euler <= fty / 2 else "johnson": euler}
-        if (torsional := _torsional_buckling(sec, k * length, e, poisson)) is not None and torsional < euler * (1 - 1e-6):
-            modes["torsional-flexural"] = torsional
-        if wall:
-            modes["local"] = wall[2]
-        mode = min(modes, key=modes.__getitem__)
-        crit = allowable(modes[mode])
+        mode, crit = column_limit(sec, euler, _torsional_buckling(sec, k * length, e, poisson), wall, fty)
         out.update({"slenderness": slender, "buckling_mode": mode, "critical_load": crit * area,
                     "ms_buckling": crit * area / (ultimate_factor * -axial) - 1})
     return out
