@@ -473,3 +473,74 @@ def test_a_plane_on_a_curve_of_several_pieces(sw):
 def test_a_loft_without_ends_is_made_as_before():
     assert not tf._check_ends(True, ("free", "free"), (1.0, 1.0))
     assert tf._check_ends(False, ("free", "tangent"), (1.0, 3.0))
+
+
+def test_bodies_are_told_apart_by_centroid_and_volume(monkeypatch):
+    part, other = [0.0, 0.0, 0.0, 2e-5], [0.1, 0.0, 0.0, 1e-5]
+    assert ts._same_bodies([part, other], [other, [1e-9, 0.0, 0.0, 2e-5]])
+    assert not ts._same_bodies([part, other], [other, [0.0, 0.005, 0.0, 1e-5], [0.0, -0.005, 0.0, 1e-5]])  # the part was cut in two
+    assert not ts._same_bodies([part, other], [part])
+
+    class Body:
+        def __init__(self, name, mass):
+            self.Name, self.mass = name, mass
+
+        def GetMassProperties(self, density):
+            return (*self.mass, 0.0)
+
+    # the block round a part in its middle has the part's centroid
+    monkeypatch.setattr(ts.g, "bodies", lambda doc: [Body("Block", [0.0, 0.0, 0.0, 2e-4]), Body("Part", part)])
+    assert ts._body_at(None, part) == "Part"
+
+
+class Mould:
+    """A part of 1 beside a block that a split divides; `spares` says whether marking the block's pieces keeps the part whole."""
+
+    def __init__(self, spares):
+        self.spares, self.bodies, self.log = spares, {"Part": [0.0, 0.0, 0.0, 1.0], "Block": [0.0, 0.0, 0.0, 8.0]}, []
+
+    def split(self, doc, tools, wanted):
+        self.log.append("marked" if wanted else "all")
+        del self.bodies["Block"]
+        self.bodies |= {"Up": [0.0, 1.0, 0.0, 4.0], "Down": [0.0, -1.0, 0.0, 4.0]}
+        if self.bodies["Part"][0] == 0 and not (wanted and self.spares):
+            del self.bodies["Part"]
+            self.bodies |= {"a": [0.0, 0.1, 0.0, 0.5], "b": [0.0, -0.1, 0.0, 0.5]}
+
+    def move(self, doc, mass, by):
+        name = min(self.bodies, key=lambda n: math.dist(self.bodies[n], mass))
+        self.log.append(f"move {name}")
+        m = self.bodies.pop(name)
+        self.bodies[name] = [*(a + b for a, b in zip(m, by)), m[3]]
+
+    def undo(self, doc, mark):
+        self.log.append("undo")
+        self.bodies = {"Part": [0.0, 0.0, 0.0, 1.0], "Block": [0.0, 0.0, 0.0, 8.0]}
+
+
+@pytest.mark.parametrize("spares, log", [(True, ["marked"]), (False, ["marked", "undo", "move Part", "all", "move Part"])])
+def test_the_split_of_a_mould_block_spares_the_part(spares, log, monkeypatch):
+    mould = Mould(spares)
+
+    class Body:
+        def __init__(self, name):
+            self.Name = name
+            self.obj = self
+
+        def GetMassProperties(self, density):
+            return mould.bodies[self.Name]
+
+    class Frame:
+        def to_model(self, p):
+            return p
+
+    monkeypatch.setattr(ts.g, "bodies", lambda doc: [Body(n) for n in mould.bodies])
+    monkeypatch.setattr(ts.g, "resolve", lambda doc, ref: Body(ref.removeprefix("body:")))
+    monkeypatch.setattr(ts, "_along", lambda body, way: 3.0 if body.Name in ("Block", "Up", "Down") else 0.5)
+    monkeypatch.setattr(ts, "_split_with", mould.split)
+    monkeypatch.setattr(ts, "_move", mould.move)
+    monkeypatch.setattr(tf, "_tree_end", lambda doc: ("x", 1))
+    monkeypatch.setattr(tf, "_discard_after", mould.undo)
+    halves, part = ts._split_block(None, "Block", "Part", ["Sheet"], Frame())
+    assert {b.Name for b in halves} == {"Up", "Down"} and part == "Part" and mould.log == log
+    assert mould.bodies["Part"] == [0.0, 0.0, 0.0, 1.0]

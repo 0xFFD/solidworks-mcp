@@ -10,7 +10,7 @@ import math
 import re
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, NamedTuple
 
 from pydantic import Field
 
@@ -20,9 +20,20 @@ from .com import SW, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
 from .tools_doc import TEMPLATE_PREFS, checked_marking, write_property
-from .tools_features import _dispatch_array, _sketch_ref, result
+from .tools_features import _discard, _dispatch_array, _last_feature, _new_plane, _sketch_ref, result
 from .tools_inspect import _mass_of
-from .tools_sheetmetal import _all_or_nothing, _blank_size, _cross, _dot, _is_plane, _span, _sub_features, _unit
+from .tools_sheetmetal import (
+    _all_or_nothing,
+    _blank_size,
+    _body_faults,
+    _cross,
+    _dot,
+    _in_plane,
+    _is_plane,
+    _span,
+    _sub_features,
+    _unit,
+)
 from .tools_sketch import SketchFrame, _add, last_sketch
 
 SHAPES = {
@@ -923,17 +934,263 @@ def _facing_wall(end: tuple, walls: list[tuple]) -> float | None:
     return best
 
 
-def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
+class _Wall(NamedTuple):
+    """What the end of a member is cut to: a round member (a point on its axis, the axis, its radius) or a flat wall (a point on it, its normal, 0). Metres."""
+
+    at: list[float]
+    along: list[float]
+    radius: float
+
+    def met(self, x: list[float], n: list[float]) -> float | None:
+        """How far (m) from x, along n, a line comes to it first."""
+        off = [a - b for a, b in zip(x, self.at)]
+        if not self.radius:
+            return -_dot(off, self.along) / _dot(n, self.along)
+        p, d = ([a - _dot(v, self.along) * u for a, u in zip(v, self.along)] for v in (off, n))
+        a, b, c = _dot(d, d), _dot(p, d), _dot(p, p) - self.radius**2
+        root = b * b - a * c
+        return None if a < 1e-12 or root < 0 else (-b - math.sqrt(root)) / a
+
+    def grown(self, gap: float) -> _Wall:
+        return self._replace(radius=self.radius + gap) if self.radius else self._replace(at=[a + gap * m for a, m in zip(self.at, self.along)])
+
+    def off_axis(self, x: list[float]) -> float:
+        return math.hypot(*_cross([a - b for a, b in zip(x, self.at)], self.along))
+
+
+class _End(NamedTuple):
+    """How a member's end is to be shaped. Metres and degrees."""
+
+    member: str
+    n: list[float]  # outward at its square end
+    c: list[float]  # the middle of that
+    wall: _Wall
+    move: float | None  # how far the square end goes out before the cut, None when it stays
+    angle: float  # between the two members
+    lost: float  # what the cut then takes off, m3
+    overhang: float  # how far the section reaches past the flat wall
+
+
+def _round_member(body: Any, along: list[float] | None = None) -> _Wall | None:
+    """The outside of a round tube or bar, None for any other body: a square tube has round faces too, at its corners."""
+    found = []
+    for f in SW.cast_all(body.GetFaces(), "IFace2"):
+        s = SW.cast(f.GetSurface(), "ISurface")
+        if s.IsCylinder():
+            prm = list(s.CylinderParams)
+            found.append(_Wall(prm[:3], _unit(prm[3:6]), prm[6]))
+    if along is not None:
+        found = [w for w in found if abs(_dot(w.along, along)) > 0.9999]
+    wall = max(found, key=lambda w: w.radius, default=None)
+    if wall is None or any(abs(hi - lo - 2 * wall.radius) > 1e-6 for lo, hi in (_span(body, d) for d in _in_plane(wall.along))):
+        return None
+    return wall
+
+
+def _section(face: Any) -> list[tuple[float, list[list[float]]]]:
+    """The triangles (area, corners) that a flat end face is shaded with, metres."""
+    t = list(face.GetTessTriangles(True) or ())
+    corners = [[t[i:i + 3], t[i + 3:i + 6], t[i + 6:i + 9]] for i in range(0, len(t) - 8, 9)]
+    return [(math.hypot(*_cross([q - p for p, q in zip(a, b)], [q - p for p, q in zip(a, c)])) / 2, [a, b, c]) for a, b, c in corners]
+
+
+def _shaped_end(name: str, n: list[float], c: list[float], area: float, triangles: list[tuple[float, list[list[float]]]], wall: _Wall, gap: float) -> _End:
+    """Work out how a member with a square end (outward direction n, middle c, cross-section as triangles) is brought to a wall it does not
+    meet squarely. The end is first moved to where all of it lies inside the wall; then what is past the wall is cut off."""
+    points = [p for _, t in triangles for p in t]
+    cut = wall.grown(gap)
+    if wall.radius:
+        slant = abs(_dot(n, wall.along))
+        if slant > 0.9999:
+            raise SwError(f"{name} runs along the member it should be trimmed to.")
+        across = _unit([a - _dot(n, wall.along) * b for a, b in zip(n, wall.along)])
+        end = -_dot([a - b for a, b in zip(c, wall.at)], across) / _dot(n, across)  # to the crossing of the two axes
+        if (reach := max(wall.off_axis([a + end * b for a, b in zip(p, n)]) for p in points)) > cut.radius + 1e-7:
+            raise SwError(f"{name} is wider than the round member where they meet (its section reaches {to_mm(reach):.3f} mm from that member's axis, its radius is {to_mm(wall.radius):.3f} mm): "
+                          "it cannot be coped onto it. Trim the narrower one to the wider one, or bring their axes closer together.")
+        angle, move = math.degrees(math.acos(slant)), end if abs(end) > 1e-7 else None
+    else:
+        end = max(cut.met(p, n) for p in points) + 1e-3
+        angle, move = 90 - math.degrees(math.acos(min(1.0, abs(_dot(n, wall.along))))), end if end > 0 else None
+        end = max(end, 0.0)
+    # what lies between the wall and the end, over the section: the same share of each triangle as at its middle
+    total = sum(a for a, _ in triangles)
+    lost = area * sum(a * (end - cut.met([sum(x) / 3 for x in zip(*t)], n)) for a, t in triangles) / total
+    return _End(name, n, c, wall, move, angle, lost, 0.0)
+
+
+def _plan_shape(name: str, body: Any, axis: list[float], boundary: Any, gap: float) -> _End | None:
+    """The end of a member that the boundary is nearest to, and how it is shaped to it: to a round member, or to the flat wall that
+    the member's axis meets at an angle. None when it meets neither."""
+    round_ = _round_member(boundary)
+    flat = [] if round_ else [(f, _Wall(p, n, 0.0)) for f, n, p, _ in _flat_ends(boundary)]
+    lo, hi = _span(body, axis)
+    options = []
+    for face, n, c, _ in _flat_ends(body, axis):
+        if abs(_dot(c, n) - max(_dot([lo * x for x in axis], n), _dot([hi * x for x in axis], n))) > 1e-6:
+            continue  # a step in the member, not its end
+        if round_:
+            if abs(_dot(n, round_.along)) < 0.9999:
+                p = [a - b for a, b in zip(c, round_.at)]
+                across = _unit([a - _dot(n, round_.along) * b for a, b in zip(n, round_.along)])
+                options.append((-_dot(p, across) / _dot(n, across), face, n, c, round_, 0.0))
+            continue
+        for f, wall in flat:
+            if -0.9999 < _dot(n, wall.along) < -0.05:
+                at = wall.met(c, n)
+                hit = [a + at * b for a, b in zip(c, n)]
+                if math.dist(list(f.GetClosestPointOn(*hit))[:3], hit) < 1e-6:
+                    options.append((at, face, n, c, wall, f))
+    # the boundary must lie at this end of the member, not at the other one: that is cut to shape already then
+    options = [o for o in options if o[0] > -(hi - lo) / 2]
+    if not options:
+        return None
+    at, face, n, c, wall, f = min(options, key=lambda o: (abs(o[0]) if round_ else o[0]))
+    triangles = _section(face)
+    end = _shaped_end(name, n, c, face.GetArea(), triangles, wall, gap)
+    if not wall.radius:
+        feet = [[a + wall.met(p, n) * b for a, b in zip(p, n)] for _, t in triangles for p in t]
+        end = end._replace(overhang=max(math.dist(list(f.GetClosestPointOn(*q))[:3], q) for q in feet))
+    return end
+
+
+def _cutter(doc: Any, boundary: str, wall: _Wall, gap: float) -> str:
+    """What cuts the member: a surface on the outside of a round boundary, or a plane on its flat wall, `gap` (m) off it. Returns the name of the surface body or of the plane."""
+    C = SW.C
+    if wall.radius:
+        had = {s.Name for s in g.surface_bodies(doc, hidden=True)}
+        for reverse in (False, True):
+            faces = [f for f in SW.cast_all(g.resolve(doc, f"body:{boundary}").obj.GetFaces(), "IFace2") if (s := SW.cast(f.GetSurface(), "ISurface")).IsCylinder()
+                     and abs(s.CylinderParams[6] - wall.radius) < 1e-7]
+            doc.ClearSelection2(True)
+            for f in faces:
+                SW.cast(f, "IEntity").Select4(True, None)
+            doc.InsertOffsetSurface(gap, reverse)
+            doc.ClearSelection2(True)
+            new = [s for s in g.surface_bodies(doc) if s.Name not in had]
+            if len(new) != 1:
+                raise SwError(f"SolidWorks could not lay a surface on the outside of {boundary}.")
+            radii = [s.CylinderParams[6] for f in SW.cast_all(new[0].GetFaces(), "IFace2") if (s := SW.cast(f.GetSurface(), "ISurface")).IsCylinder()]
+            if radii and all(abs(r - wall.radius - gap) < 1e-7 for r in radii):
+                return new[0].Name
+            _discard(doc, _last_feature(doc))
+        raise SwError(f"SolidWorks did not lay the surface {to_mm(gap):g} mm outside {boundary}.")
+    for flip in (0, C.swRefPlaneReferenceConstraint_OptionFlip) if gap else (0,):
+        face = next(f for f, n, p, _ in _flat_ends(g.resolve(doc, f"body:{boundary}").obj) if _dot(n, wall.along) > 0.9999 and abs(_dot([a - b for a, b in zip(p, wall.at)], n)) < 1e-7)
+        doc.ClearSelection2(True)
+        g.Ref(face, "face", f"the wall of {boundary}").select(doc, mark=0)
+        made = _new_plane(doc, (C.swRefPlaneReferenceConstraint_Distance | flip, gap, 0, 0, 0, 0) if gap else (C.swRefPlaneReferenceConstraint_Coincident, 0, 0, 0, 0, 0))
+        off = _dot([mm(a) - b for a, b in zip(made["plane"]["origin_mm"], wall.at)], wall.along)
+        if abs(off - gap) < 1e-6 and abs(_dot(made["plane"]["normal"], wall.along)) > 0.9999:
+            return made["feature"]
+        _discard(doc, g.feature_by_name(doc, made["feature"]))
+    raise SwError(f"SolidWorks did not put a plane on the wall of {boundary}.")
+
+
+def _move_end(doc: Any, name: str, body: Any, n: list[float], c: list[float], d: float) -> None:
+    """Move the square end of a member, looked up by its middle, by d (m) outward."""
+    C = SW.C
+    face = min(_flat_ends(body, n), key=lambda e: math.dist(e[2], c))[0]
+    doc.ClearSelection2(True)
+    g.Ref(face, "face", f"end of {name}").select(doc, mark=1)
+    feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeOffset, d < 0, 0.0, abs(d), None, None, C.swEndCondBlind, 0.0)
+    doc.ClearSelection2(True)
+    if feat is None:
+        raise SwError(f"SolidWorks could not move the end of {name}. No member was moved.")
+    SW.rebuild(doc)
+
+
+def _shape_end(doc: Any, end: _End, boundary: str, gap: float) -> dict:
+    """Cut a member's end to the wall it meets, and give its body the name back that it had: cut lists and frame checks go by it."""
+    others = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True) if b.Name != end.member}
+
+    def member() -> Any:  # its name changes with every feature on it
+        own = [b for b in g.bodies(doc, hidden=True) if b.Name not in others]
+        if len(own) != 1:
+            raise SwError(f"SolidWorks cut {end.member} into {len(own)} pieces.")
+        return own[0]
+
+    if end.move is not None:
+        _move_end(doc, end.member, member(), end.n, end.c, end.move)
+    was = member().GetMassProperties(1.0)[3]
+    cutter, round_ = _cutter(doc, boundary, end.wall, gap), bool(end.wall.radius)
+
+    def pick() -> Any:
+        doc.ClearSelection2(True)
+        it = next(s for s in g.surface_bodies(doc) if s.Name == cutter) if round_ else g.feature_by_name(doc, cutter)
+        it.Select2(False, None if round_ else 0)
+        return it
+
+    lost = None
+    for flip in (False, True):
+        before = _last_feature(doc).Name
+        pick()
+        got = doc.FeatureManager.InsertCutSurface(flip, 0, True, False, _dispatch_array([member()]))  # (feature, error code)
+        doc.ClearSelection2(True)
+        if (cut := got[0] if isinstance(got, tuple) else got) is None:
+            continue
+        lost = was - member().GetMassProperties(1.0)[3]
+        if abs(lost - end.lost) < 0.03 * end.lost + 1e-11:
+            break
+        _discard(doc, SW.cast(cut, "IFeature"))  # it kept the other piece
+        lost = None
+        if _last_feature(doc).Name != before:
+            break
+    if lost is None:
+        raise SwError(f"SolidWorks could not cut the end of {end.member} to {boundary} (about {end.lost * 1e9:.0f} mm3 were to go). No member was changed.")
+    it = pick()
+    it.HideBody(True) if round_ else doc.BlankRefGeom()  # the cut depends on it, so it stays
+    doc.ClearSelection2(True)
+    now = member().Name
+    if now != end.member:
+        member().Name = end.member
+        doc.FeatureManager.UpdateFeatureTree()
+        SW.rebuild(doc)
+        now = member().Name
+    if changed := [n for n, v in others.items() if abs(next((b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True) if b.Name == n), 0.0) - v) > 1e-9 * v]:
+        raise SwError(f"SolidWorks changed {', '.join(changed)} as well. No member was changed.")
+    out = {"member": end.member, "method": "surface_cut", "angle_deg": round(end.angle, 3), "volume_mm3": round(member().GetMassProperties(1.0)[3] * 1e9, 3)}
+    if now != end.member:
+        out["renamed"] = now
+    if end.overhang > 1e-5:
+        out["overhang_mm"] = round(to_mm(end.overhang), 2)
+    return out
+
+
+def _cope_template(radius: float, n: list[float], c: list[float], wall: _Wall, steps: int = 72) -> list[tuple[float, float]]:
+    """The cut around a round tube (outside radius in m) as (way round the tube, how far it is cut back from its longest point), mm: a
+    paper strip with this edge, wrapped round the tube. It begins in the middle of the side that makes the sharp angle with the other member."""
+    d = wall.along if wall.radius else [-a for a in wall.along]
+    v = [a - _dot(d, n) * b for a, b in zip(d, n)]
+    v = _unit(v) if math.hypot(*v) > 1e-9 else _in_plane(n)[0]
+    if wall.radius and _dot(n, wall.along) > 0:
+        v = [-a for a in v]
+    w = _cross(n, v)
+    cut = []
+    for k in range(steps + 1):
+        a = 2 * math.pi * k / steps
+        s = wall.met([p + radius * (math.cos(a) * x + math.sin(a) * y) for p, x, y in zip(c, v, w)], n)
+        if s is None:
+            raise SwError("The tube is wider than the member it is cut to, so there is no template.")
+        cut.append((radius * a, s))
+    longest = max(s for _, s in cut)
+    return [(round(to_mm(x), 3), round(to_mm(longest - s), 3) + 0.0) for x, s in cut]
+
+
+def _end_trim(doc: Any, members: list[str], to: list[str], gap: float = 0.0, template: Path | None = None) -> dict:
     """T-joint end trim. SolidWorks' end trim does nothing through the API, so each member's end face nearest the
-    boundary is moved (direct editing) onto the boundary face that faces it; the cut list follows the body."""
+    boundary is moved (direct editing) onto the boundary face that faces it; the cut list follows the body. An end that meets a
+    round member, or a wall at an angle, is cut to it with a surface or a plane instead."""
     if len(to) != 1:
         raise SwError("An end trim needs one boundary member in to=[...].")
     lengths = _member_lengths(doc)
     boundary = g.resolve(doc, to[0] if to[0].startswith("body:") else f"body:{to[0]}").obj
+    main, gap = boundary.Name, mm(gap)
     bbox = list(boundary.GetBodyBox())
     centre = [(bbox[i] + bbox[i + 3]) / 2 for i in range(3)]
     walls = _flat_ends(boundary)
-    plan = []  # every member is looked at before the first is moved
+    plan: list[Any] = []  # every member is looked at before the first is moved
+    strips = []
     for name in dict.fromkeys(ref.removeprefix("body:") for ref in members):
         body = g.resolve(doc, f"body:{name}").obj
         if name == boundary.Name:
@@ -942,27 +1199,39 @@ def _end_trim(doc: Any, members: list[str], to: list[str]) -> dict:
         ends = sorted(_flat_ends(body, axis) if axis else [], key=lambda e: math.dist(e[2], centre))
         hit = next(((e, d) for e in ends if (d := _facing_wall(e, walls)) is not None), None)
         if hit is None:
-            raise SwError(f"No face of {to[0]} lies square across the end of {name}; end trims need the member to meet a flat face.")
-        if abs(hit[1]) > 1e-7:
-            plan.append((name, hit[0][1], hit[0][2], hit[1]))
-    C = SW.C
+            shaped = _plan_shape(name, body, axis, boundary, gap) if axis else None
+            if shaped is None:
+                raise SwError(f"{name} does not end at {to[0]}: an end trim needs a member with a square end whose axis meets a flat face of the other one, square or at an angle, or a round tube or bar.")
+            plan.append(shaped)
+            if template and (tube := _round_member(body, axis)) is not None:
+                strips.append((name, shaped.angle, _cope_template(tube.radius, shaped.n, shaped.c, shaped.wall.grown(gap))))
+        elif abs(hit[1] - gap) > 1e-7:
+            plan.append((name, hit[0][1], hit[0][2], hit[1] - gap))
+    if template and not strips:
+        raise SwError("template is for round tubes that are cut to a round member or to a wall at an angle, and none of these is.")
     moved = []
+    faults = _body_faults(doc) if any(isinstance(p, _End) for p in plan) else 0
     with _all_or_nothing(doc):
-        for name, n, c, d in plan:
+        for p in plan:
+            if isinstance(p, _End):
+                moved.append(_shape_end(doc, p, main, gap))
+                continue
             # look the face up again, objects go stale with each move; and move this face object itself: a point on a tube
             # end resolves to a neighbouring wall too easily
-            face = min(_flat_ends(g.resolve(doc, f"body:{name}").obj, n), key=lambda e: math.dist(e[2], c))[0]
-            doc.ClearSelection2(True)
-            g.Ref(face, "face", f"end of {name}").select(doc, mark=1)
-            feat = doc.FeatureManager.InsertMoveFace3(C.swMoveFaceTypeOffset, d < 0, 0.0, abs(d), None, None, C.swEndCondBlind, 0.0)
-            doc.ClearSelection2(True)
-            if feat is None:
-                raise SwError(f"SolidWorks could not move the end of {name}. No member was moved.")
-            SW.rebuild(doc)
+            name, n, c, d = p
+            _move_end(doc, name, g.resolve(doc, f"body:{name}").obj, n, c, d)
             moved.append({"member": name, "moved_mm": round(d * 1000, 4)})
+        if any(isinstance(p, _End) for p in plan) and (now := _body_faults(doc)) > faults:
+            raise SwError(f"The body check finds {now - faults} faults after the cut. No member was changed.")
+        if template:  # a file that cannot be written (open in Excel) leaves the members as they were
+            _write_csv(template, ["member", "angle_deg", "around_mm", "back_mm"], [[name, round(angle, 3), x, y] for name, angle, strip in strips for x, y in strip])
     out: dict[str, Any] = {"members": moved, "cut_list": _cut_list(doc)}
     if not moved:
         out["note"] = "The members already end on the boundary."
+    if template:
+        out["template"] = {"file": str(template), "tubes": [{"member": name, "circumference_mm": strip[-1][0], "depth_mm": max(y for _, y in strip)} for name, _, strip in strips]}
+    if long := [m for m in moved if "overhang_mm" in m]:
+        out["note"] = f"{', '.join(m['member'] for m in long)}: the section is wider than the flat of {to[0]}, and overhangs it by overhang_mm (over its rounded corner or its end)."
     return out
 
 
@@ -972,13 +1241,26 @@ def trim_members(
     to: Annotated[list[str], Field(min_length=1, description="Members they meet at the corner ('body:Name').")],
     corner: Annotated[Literal["miter", "butt", "butt_other", "end"], Field(description=(
         "miter: both cut at the bisecting angle; butt: `members` end on the face of `to`, which runs to their far side; "
-        "butt_other: the reverse; end: a T-joint, `members` are trimmed or extended to the face of `to`, which is left as it is."))] = "butt",
+        "butt_other: the reverse; end: a T-joint, `members` are trimmed or extended to the face of `to`, which is left as it is: "
+        "cut square, slanted (diagonal braces) or coped round it when `to` is a round tube (fish-mouth)."))] = "butt",
+    gap: Annotated[float, Field(ge=0, le=20, description="corner='end': stop this far short of the other member, mm (a weld gap).")] = 0.0,
+    template: Annotated[str | None, Field(description="corner='end', round tubes: also write the outline to cut to this .csv file (one of that name is replaced), one row every 5 degrees: around_mm along the tube's outside, back_mm behind its longest point (a paper strip to wrap round the tube).")] = None,
 ) -> dict:
     """Trim or extend weldment members to meet at a corner or a T-joint (members drawn short or overshooting, or
     from separate sketches). Reports the cut list afterwards."""
+    if corner != "end" and (gap or template):
+        raise SwError("gap and template are for corner='end'.")
+    path = app().path(template, suffixes=(".csv",)) if template else None
     doc = SW.active("part")
     if corner == "end":
-        return _end_trim(doc, members, to)
+        mark = checked_marking(doc) if path else ""
+        replaced = bool(path and path.exists())
+        if path and replaced:
+            tables.check_replaceable(path)
+        out = _end_trim(doc, members, to, gap, path)
+        if path:
+            out["template"] |= {**({"replaced": True} if replaced else {}), **({"marking": mark} if mark else {})}
+        return out
     picked = []
     for r in members + to:
         ref = g.resolve(doc, r if r.startswith("body:") else f"body:{r}")

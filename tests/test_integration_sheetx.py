@@ -1,0 +1,413 @@
+"""Sheet metal and coped tubes against a real SolidWorks: unfolding for a cut, cuts square to the sheet, drawn flange
+profiles, lofted bends, flanges along arcs, corner reliefs. Every number is worked out by hand from the sheet's size."""
+
+from __future__ import annotations
+
+from math import cos, hypot, pi, radians, sin, sqrt, tan
+from pathlib import Path
+
+import pytest
+from live import Session, needs_solidworks, run
+
+pytestmark = pytest.mark.integration
+needs_solidworks()
+
+
+def _line(a: list[float], b: list[float]) -> dict:
+    return {"type": "line", "from": a, "to": b}
+
+
+def _rect(a: list[float], b: list[float]) -> dict:
+    return {"type": "rectangle", "corner1": a, "corner2": b}
+
+
+async def _sketch(c: Session, on: str, *entities: dict, **how) -> None:
+    await c.call("start_sketch", on=on)
+    await c.call("sketch", entities=list(entities), **how)
+    await c.call("finish_sketch")
+
+
+async def _plate(c: Session, *entities: dict, thickness: float = 1.5, bend_radius: float = 2.0) -> None:
+    """A flat sheet about the origin, 100 x 60 unless drawn otherwise."""
+    await c.call("new_document", kind="part")
+    await _sketch(c, "plane:Top", *(entities or [_rect([-50, -30], [50, 30])]))
+    await c.call("sheet_metal_base", thickness=thickness, bend_radius=bend_radius, k_factor=0.5)
+
+
+async def _volume(c: Session) -> float:
+    return (await c.call("mass_properties"))["volume_mm3"]
+
+
+async def _names(c: Session) -> list[str]:
+    return [f["name"] for f in (await c.call("list_features"))["features"]]
+
+
+def _circles(path: Path) -> list[float]:
+    """Radii of the circles in a DXF file."""
+    lines = [x.strip() for x in path.read_text(errors="replace").splitlines()]
+    codes = list(zip(lines[0::2], lines[1::2]))
+    codes = codes[codes.index(("2", "ENTITIES")):]
+    return [float(next(v for k, v in codes[i:] if k == "40")) for i, c in enumerate(codes) if c == ("0", "CIRCLE")]
+
+
+def test_cut_across_a_bend_in_the_unfolded_sheet(tmp_path: Path):
+    """A round hole on a bend: round in the blank and full size, while the unfolded part is neither saved unnoticed nor released."""
+
+    async def body(c: Session):
+        await _plate(c)
+        try:
+            await c.call("edge_flange", edges=["edge@50,0,0"], length=25)
+            solid, box, tree = await _volume(c), await c.call("bounding_box"), await _names(c)
+            assert "No bend named" in await c.fails("flat_pattern", action="unfold", bends=["Bend9"])
+            assert "not a flat face" in await c.fails("flat_pattern", action="unfold", fixed="edge@-50,0,0")
+            assert await _names(c) == tree
+            # 25 above the sheet and the sheet itself, less the bend's outside setback of 3.5, and half a turn of its middle line
+            half = pi / 2 * (2 + 0.5 * 1.5)
+            far = 50 - 3.5 + half + 26.5 - 3.5
+            made = await c.call("flat_pattern", action="unfold")
+            assert made["unfolded"] == ["EdgeBend1"] and made["state"] == "unfolded"
+            assert made["box_mm"][1][0] == pytest.approx(far, abs=0.01) and made["box_mm"][1][1] - made["box_mm"][0][1] == pytest.approx(1.5, abs=1e-3)
+            assert "unfolded already" in await c.fails("flat_pattern", action="unfold", bends=["EdgeBend1"])
+            middle, flat = 50 - 3.5 + half / 2, await _volume(c)
+            y = float(made["fixed"].split(",")[1])
+            await _sketch(c, made["fixed"], {"type": "circle", "center": [middle, y, 0], "radius": 5}, coords="model")
+            await c.call("extrude", cut=True, end="through_all")
+            assert flat - await _volume(c) == pytest.approx(pi * 25 * 1.5, abs=0.01)
+
+            info = await c.call("flat_pattern")
+            assert info["state"] == "unfolded" and info["unfolded"] == ["EdgeBend1"] and "action='fold'" in info["warning"]
+            assert "still unfolded" in (await c.call("save_document", path="hole.sldprt"))["warning"]
+            assert "still unfolded" in (await c.call("export", path="hole.step"))["warning"]
+            assert "still unfolded" in str(await c.call("release", revision="A", description="FIRST", approved_by="XX", exports=["step"], dry_run=True))
+
+            back = await c.call("flat_pattern", action="fold", export="hole.dxf")
+            assert back["folded"] == ["EdgeBend1"] and back["state"] == "formed" and "warning" not in back
+            assert back["flat_size_mm"] == pytest.approx([far + 50, 60], abs=0.01)
+            assert _circles(tmp_path / "hole.dxf") == pytest.approx([5.0], abs=1e-4)
+            now = await c.call("bounding_box")
+            assert now["min"] == pytest.approx(box["min"], abs=1e-3) and now["max"] == pytest.approx(box["max"], abs=1e-3)
+            assert solid - await _volume(c) == pytest.approx(pi * 25 * 1.5, abs=0.5)
+            assert "warning" not in await c.call("save_document")
+            assert "nothing" not in str(await c.call("flat_pattern", action="fold"))  # as before: the part is formed already
+        finally:
+            await c.call("close_document")
+
+        await _plate(c)  # a tray: four bends open and close in one call, one alone, and the rest after it
+        try:
+            await c.call("edge_flange", edges=["edge@0,0,30", "edge@0,0,-30"], length=15)
+            await c.call("edge_flange", edges=["edge@50,0,0", "edge@-50,0,0"], length=15)
+            box = await c.call("bounding_box")
+            made = await c.call("flat_pattern", action="unfold")
+            assert len(made["unfolded"]) == 4 and made["box_mm"][1][1] - made["box_mm"][0][1] == pytest.approx(1.5, abs=1e-3)
+            assert len((await c.call("flat_pattern", action="fold"))["folded"]) == 4
+            await c.call("flat_pattern", action="unfold", bends=made["unfolded"][:1])
+            assert len((await c.call("flat_pattern", action="unfold"))["unfolded"]) == 3
+            back = await c.call("flat_pattern", action="fold")
+            assert sorted(back["folded"]) == sorted(made["unfolded"]) and len(back["features"]) == 2
+            now = await c.call("bounding_box")
+            assert now["min"] == pytest.approx(box["min"], abs=1e-3) and now["max"] == pytest.approx(box["max"], abs=1e-3)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_cuts_square_to_an_inclined_flange(tmp_path: Path):
+    """An 8 mm circle drawn on the ground plane, cut through walls that lean. Square to the sheet, the hole is what the slanted
+    tool sweeps out of it: the outline as it falls on the wall, lengthened by thickness x tan(lean)."""
+
+    async def body(c: Session):
+        await _plate(c)
+        try:
+            await c.call("edge_flange", edges=["edge@50,0,0"], length=40, angle=45)
+            await c.call("edge_flange", edges=["edge@-50,0,0"], length=40, angle=30)
+
+            async def lost(x: float, **how) -> tuple[float, dict]:
+                was = await _volume(c)
+                await _sketch(c, "plane:Top", {"type": "circle", "center": [x, 0], "radius": 4})
+                made = await c.call("extrude", cut=True, end="through_all_both", **how)
+                gone = was - await _volume(c)
+                await c.call("feature_action", action="delete", features=[made["feature"]])
+                assert await _volume(c) == pytest.approx(was, abs=1e-3)
+                return gone, made
+
+            for x, lean in ((65, 45), (-65, 30), (0, 0)):
+                a = radians(lean)
+                gone, made = await lost(x, normal_to_sheet=True)
+                assert gone == pytest.approx((pi * 16 / cos(a) + 8 * 1.5 * tan(a)) * 1.5, abs=0.05) and made["square_walls"] >= 1
+                gone, made = await lost(x)  # as before without it: a slanted hole
+                assert gone == pytest.approx(pi * 16 * 1.5 / cos(a), abs=0.02) and "square_walls" not in made
+
+            # a block beside the sheet stays whole, and nothing is left of the cut that would have met it
+            await _sketch(c, "plane:Top", _rect([-10, 40], [10, 60]))
+            block = (await c.call("extrude", depth=10, merge=False))["feature"]
+            await _sketch(c, "plane:Top", _rect([-4, 20], [4, 50]))
+            was, tree = await _volume(c), await _names(c)
+            assert f"also meets {block}" in await c.fails("extrude", cut=True, end="through_all_both", normal_to_sheet=True)
+            assert await _names(c) == tree and await _volume(c) == pytest.approx(was)
+        finally:
+            await c.call("close_document")
+
+        await c.call("new_document", kind="part")
+        try:
+            await _sketch(c, "plane:Top", _rect([-20, -20], [20, 20]))
+            await c.call("extrude", depth=5)
+            await _sketch(c, "plane:Top", {"type": "circle", "center": [0, 0], "radius": 4})
+            assert "needs a sheet metal part" in await c.fails("extrude", cut=True, end="through_all_both", normal_to_sheet=True)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_miter_flange_with_a_drawn_profile(tmp_path: Path):
+    """A rim of three lines on two sides of a plate: each side keeps 46.5 (26.5) of the plate's half, 14.5 + 5 + 6.5 mm of the
+    lines between their bends, and three bends of a quarter turn at the middle of the sheet."""
+
+    async def body(c: Session):
+        await _plate(c)
+        try:
+            tree, solid, box = await _names(c), await _volume(c), await c.call("bounding_box")
+            two = ["edge@0,0,30", "edge@50,0,0"]
+            assert "no room for the bends" in await c.fails("miter_flange", edges=two, profile=[[0, 0], [0, 20], [-6, 20], [-6, 10]])
+            assert await _names(c) == tree
+            made = await c.call("miter_flange", edges=two, profile=[[0, 0], [0, 20], [-12, 20], [-12, 10]])
+            side = 3 * pi / 2 * 2.75 + 14.5 + 5 + 6.5
+            assert made["flat_size_mm"] == pytest.approx([50 + 46.5 + side, 30 + 26.5 + side], abs=0.01) and made["bends"] == 6 and "warning" not in made
+            now = await c.call("bounding_box")
+            assert now["max"][1] == pytest.approx(box["max"][1] + 20, abs=1e-3) and now["max"][0] == pytest.approx(50, abs=1e-3)
+            await c.call("close_document")
+            await _plate(c)
+            tall = await c.call("miter_flange", edges=two, length=20)
+            await c.call("close_document")
+            await _plate(c)
+            drawn = await c.call("miter_flange", edges=two, profile=[[0, 0], [0, 20]])
+            assert drawn["volume_mm3"] == pytest.approx(tall["volume_mm3"], abs=1e-3) and tall["volume_mm3"] > solid
+
+            await c.call("close_document")  # leaning lines, and one bend towards the part after one away from it
+            await _plate(c)
+            box = await c.call("bounding_box")
+            made = await c.call("miter_flange", edges=["edge@0,0,30"], profile=[[0, 0], [8, 15], [8, 25], [20, 25]])
+            assert made["bends"] == 3 and max(made["flat_size_mm"]) == pytest.approx(100, abs=0.01) and "warning" not in made
+            # the last line turns away from the part, so the sheet lies on top of it
+            assert (await c.call("bounding_box"))["max"][1] == pytest.approx(box["max"][1] + 25 + 1.5, abs=0.01)
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_lofted_bends_flatten(tmp_path: Path):
+    """A rolled cone, whose blank is a piece of a ring with a known shape, and a round-to-square transition bent on a press brake."""
+
+    async def profiles(c: Session, height: float, *outlines: dict) -> list[str]:
+        await c.call("new_document", kind="part")
+        await _sketch(c, "plane:Top", outlines[0])
+        plane = await c.call("ref_plane", mode="offset", refs=["plane:Top"], distance=height)
+        await _sketch(c, f"plane:{plane['feature']}", outlines[1])
+        return [s["name"] for s in (await c.call("list_features"))["features"] if s["type"] == "ProfileFeature"]
+
+    def ring(r: float) -> dict:  # open by 1 mm
+        y = -sqrt(r * r - 0.25)
+        return {"type": "arc", "center": [0, 0], "start": [0.5, y], "end": [-0.5, y], "direction": "ccw"}
+
+    async def body(c: Session):
+        two = await profiles(c, 80, ring(50), ring(30))
+        try:
+            tree = await _names(c)
+            made = await c.call("lofted_bend", profiles=two, thickness=1.5)
+            slant = hypot(80, 20)
+            r1, r2 = (r + 0.75 * 80 / slant for r in (50, 30))  # of the middle of the sheet, which lies on the outside of the profiles
+            assert made["volume_mm3"] == pytest.approx((pi * (r1 + r2) - 1) * slant * 1.5, rel=0.01) and made["bends"] == 0 and "warning" not in made
+            # unrolled: a ring of r x slant / 20, over 360 degrees x 20 / slant (87.3) less the gap
+            out, inner = r1 * slant / 20, r2 * slant / 20
+            turn = (2 * pi - 0.02) * 20 / slant
+            assert made["flat_size_mm"] == pytest.approx([out * sin(turn), out - inner * cos(turn)], rel=0.02)
+            assert await _names(c) != tree and (await c.call("flat_pattern"))["state"] == "formed"
+        finally:
+            await c.call("close_document")
+
+        square = [[0.5, -40], [40, -40], [40, 40], [-40, 40], [-40, -40], [-0.5, -40]]
+        two = await profiles(c, 70, ring(30), {"type": "polyline", "points": square, "radius": 10})
+        try:
+            made = await c.call("lofted_bend", profiles=two, thickness=1.5, method="bent", bend_radius=2)
+            assert made["bends"] == 4 * 3 and made["volume_mm3"] == pytest.approx(26508.4, rel=2e-3) and made["flat_size_mm"] == pytest.approx([269.77, 106.21], abs=0.2)
+            schedule = (await c.call("flat_pattern", bend_schedule=True))["bend_schedule"]
+            assert len(schedule) == 12 and all(b.get("radius", 2) == pytest.approx(2) for b in schedule)
+        finally:
+            await c.call("close_document")
+
+        for first, says in (({"type": "circle", "center": [0, 0], "radius": 30}, "gap of about 1 mm"), ({"type": "polyline", "points": square}, "sharp corner")):
+            two = await profiles(c, 70, first, ring(20))
+            try:
+                tree = await _names(c)
+                assert says in await c.fails("lofted_bend", profiles=two, thickness=1.5)
+                assert await _names(c) == tree
+            finally:
+                await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_flange_along_a_rounded_end(tmp_path: Path):
+    """A plate 100 wide whose far end is a half circle of radius 50: one 12 mm flange along both sides and round the end."""
+
+    async def body(c: Session):
+        outline = [_line([-50, 0], [-50, 40]), {"type": "arc", "center": [0, 40], "start": [50, 40], "end": [-50, 40], "direction": "ccw"}, _line([50, 40], [50, 0]), _line([50, 0], [-50, 0])]
+        await _plate(c, *outline)
+        try:
+            tree, solid, box = await _names(c), await _volume(c), await c.call("bounding_box")
+            chain = ["edge@0,0,-90", "edge@50,0,-20", "edge@-50,0,-20"]
+            assert "one chain that is open" in await c.fails("edge_flange", edges=["edge@0,0,-90", "edge@0,0,0"], length=12)
+            assert "straight edges" in await c.fails("edge_flange", edges=chain, length=12, width=20)
+            assert await _names(c) == tree
+            made = await c.call("edge_flange", edges=chain, length=12)
+            assert made["method"] == "swept_flange" and made["type"] == "SweptFlange" and "warning" not in made
+            # the wall's section, 10 high above the bend, a quarter ring of 2 to 3.5, less the 3.5 of flat sheet that the bend takes the
+            # place of, along two sides of 40 and round half a turn at the distance of each one's centroid (Pappus)
+            ring, middle = pi / 4 * (3.5**2 - 2**2), 4 / (3 * pi) * (3.5**3 - 2**3) / (3.5**2 - 2**2)
+            parts = [(10 * 1.5, 50 - 0.75), (ring, 46.5 + middle), (-3.5 * 1.5, 50 - 1.75)]
+            assert made["volume_mm3"] - solid == pytest.approx(sum(area * (80 + pi * r) for area, r in parts), abs=0.1)
+            wide = pi / 2 * 2.75 + 10 - 3.5  # what the flange adds to the sheet on each side
+            assert made["flat_size_mm"] == pytest.approx([100 + 2 * wide, 90 + wide], abs=0.01)
+            now = await c.call("bounding_box")
+            assert now["max"][1] == pytest.approx(box["max"][1] + 12, abs=1e-3) and now["size"][0] == pytest.approx(100, abs=1e-3)
+        finally:
+            await c.call("close_document")
+
+        # leaning flanges are as high as their length says; the rim of a hole is refused, and straight edges get the flange they always got
+        await _plate(c, *outline)
+        try:
+            box = await c.call("bounding_box")
+            made = await c.call("edge_flange", edges=chain, length=12, angle=80, bend_radius=3)
+            assert (await c.call("bounding_box"))["max"][1] == pytest.approx(box["max"][1] + 12 * sin(radians(80)), abs=0.01) and "warning" not in made
+        finally:
+            await c.call("close_document")
+        await _plate(c, _rect([-50, -30], [50, 30]), {"type": "circle", "center": [0, 0], "radius": 15})
+        try:
+            assert "runs all the way round" in await c.fails("edge_flange", edges=["edge@15,0,0"], length=6)
+            assert (await c.call("edge_flange", edges=["edge@50,0,0"], length=12))["type"] == "EdgeFlange"
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+async def _tray(c: Session) -> list[float]:
+    """The plate with a flange of 20 on each side; returns its blank size."""
+    await _plate(c)
+    await c.call("edge_flange", edges=["edge@0,0,30", "edge@0,0,-30"], length=20)
+    await c.call("edge_flange", edges=["edge@50,0,0", "edge@-50,0,0"], length=20)
+    return (await c.call("flat_pattern"))["flat_size_mm"]
+
+
+def test_broken_corners_of_a_tray(tmp_path: Path):
+    async def body(c: Session):
+        blank = await _tray(c)
+        try:
+            tree = await _names(c)
+            made = await c.call("closed_corner", faces=["face@0,10,30"], break_radius=3)
+            assert made["corners"] == 2 and made["removed_mm3"] == pytest.approx(2 * (1 - pi / 4) * 9 * 1.5, abs=0.01) and made["flat_size_mm"] == pytest.approx(blank, abs=0.01)
+            made = await c.call("closed_corner", faces=["face@0,10,-30"], break_chamfer=3)
+            assert made["corners"] == 2 and made["removed_mm3"] == pytest.approx(2 * 4.5 * 1.5, abs=0.01)
+            made = await c.call("closed_corner", break_radius=2)  # what is left: the other two walls, whose tops are as long
+            assert made["corners"] >= 4 and made["removed_mm3"] >= 4 * (1 - pi / 4) * 4 * 1.5 - 0.01 and made["bends"] == 4
+            now = await _names(c)
+            assert "has room for 40 mm" in await c.fails("closed_corner", faces=["face@50,10,0"], break_chamfer=40)
+            assert await _names(c) == now and len(now) == len(tree) + 3
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+def test_round_reliefs_in_the_corners_of_a_tray(tmp_path: Path):
+    async def body(c: Session):
+        blank = await _tray(c)
+        try:
+            made = await c.call("closed_corner", relief_diameter=6)
+            assert made["corners"] == 4 and made["bends"] == 4 and "warning" not in made and "rebuild" not in made
+            # round the crossing of two bend lines at least the quarter towards the bottom is sheet, and never more than the whole circle
+            assert 4 * pi * 9 / 4 * 1.5 * 0.99 < made["removed_mm3"] < 4 * pi * 9 * 1.5
+            assert made["flat_size_mm"] == pytest.approx(blank, abs=0.01)
+        finally:
+            await c.call("close_document")
+        await _plate(c)
+        try:
+            tree = await _names(c)
+            assert "no corner" in await c.fails("closed_corner", relief_diameter=6)
+            assert await _names(c) == tree
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
+async def _member(c: Session, shape: str, size: list[float], a: list[float], b: list[float]) -> str:
+    """A structural member along a line of its own; returns the name of its body."""
+    await _sketch(c, "3d", _line(a, b))
+    return (await c.call("structural_member", shape=shape, size=size))["profile_axes"][0]["members"][0]
+
+
+def test_coped_tubes_and_slanted_braces(tmp_path: Path):
+    """What the cut takes off a 30 x 2 tube on a 40 mm one: over its section, how deep each point lies in the big tube."""
+
+    def inside(off: float, lean: float) -> float:
+        rings, steps = [13 + 0.25 * (k + 0.5) for k in range(8)], [2 * pi * (i + 0.5) / 400 for i in range(400)]
+        return sum(sqrt(400 - (off + r * sin(p)) ** 2) * r for r in rings for p in steps) * 0.25 * 2 * pi / 400 / sin(radians(lean))
+
+    async def body(c: Session):
+        tube, material = pi * (15**2 - 13**2), {"e_modulus": 71000, "yield_strength": 276}
+        await c.call("new_document", kind="part")
+        try:
+            main = await _member(c, "round_tube", [40, 2], [-150, 0, 0], [150, 0, 0])
+            post = await _member(c, "round_tube", [30, 2], [0, 0, 3], [0, 200, 3])
+            frame = {"supports": [{"at": [x, 0, 0], "fix": "fixed"} for x in (-150, 150)], "loads": [{"at": [0, 200, 3], "force": [100, 0, 0]}], "links": [[[0, 0, 0], [0, 0, 3]]]}
+            before = {m["member"]: (m["section"], m["max_stress_MPa"]) for m in (await c.call("frame_check", **frame, **material))["members"]}
+            listed, tree, solid = (await c.call("cut_list"))["items"], await _names(c), await _volume(c)
+            assert "wider than the round member" in await c.fails("trim_members", members=[main], to=[post], corner="end")
+            assert await _names(c) == tree and await _volume(c) == pytest.approx(solid)
+
+            made = await c.call("trim_members", members=[post], to=[main], corner="end", template="cope.csv")
+            row = made["members"][0]
+            assert row["member"] == post and row["method"] == "surface_cut" and "renamed" not in row and row["angle_deg"] == pytest.approx(90)
+            assert row["volume_mm3"] == pytest.approx(200 * tube - inside(3, 90), abs=5)
+            assert solid - await _volume(c) == pytest.approx(inside(3, 90), abs=5)  # the main tube is whole
+            assert made["template"]["tubes"][0]["circumference_mm"] == pytest.approx(30 * pi, abs=1e-3) and len((tmp_path / "cope.csv").read_text("utf-8-sig").splitlines()) == 74
+            # cut from the middle of the tube, 200 long, to its longest point, where the big tube is lowest under it
+            now = (await c.call("cut_list"))["items"]
+            assert [i.get("description") for i in now] == [i.get("description") for i in listed] and len(now) == 2
+            assert 200 - sqrt(400 - 18**2) - 0.01 <= min(i["length_mm"] for i in now) <= 200.01
+            await c.call("save_document", path="node.sldprt")
+            await c.call("close_document")
+            await c.call("open_document", path="node.sldprt")
+            await c.call("rebuild")
+            assert {b["name"] for b in (await c.call("list_bodies"))["bodies"]} == {main, post}
+            after = {m["member"]: (m["section"], m["max_stress_MPa"]) for m in (await c.call("frame_check", **frame, **material))["members"]}
+            assert after.keys() == before.keys() and all(after[k][0] == before[k][0] and after[k][1] == pytest.approx(before[k][1]) for k in before)
+        finally:
+            await c.call("close_document")
+
+        await c.call("new_document", kind="part")  # leaning by 60 degrees, and drawn 30 mm short of the axis
+        try:
+            main = await _member(c, "round_tube", [40, 2], [-150, 0, 0], [150, 0, 0])
+            a, b = ([r * cos(radians(60)), r * sin(radians(60)), 0] for r in (30, 230))
+            post = await _member(c, "round_tube", [30, 2], b, a)
+            row = (await c.call("trim_members", members=[post], to=[main], corner="end"))["members"][0]
+            assert row["angle_deg"] == pytest.approx(60) and row["volume_mm3"] == pytest.approx(230 * tube - inside(0, 60), abs=5)
+        finally:
+            await c.call("close_document")
+
+        await c.call("new_document", kind="part")  # a diagonal brace: 25 x sqrt(2) shorter along its axis than drawn
+        try:
+            beam = await _member(c, "square_tube", [50, 3], [-300, 0, 0], [300, 0, 0])
+            brace = await _member(c, "square_tube", [40, 3], [0, 0, 0], [200, 200, 0])
+            area = await _volume(c) - 600 * (50**2 - 44**2)
+            made = await c.call("trim_members", members=[brace], to=[beam], corner="end")
+            row = made["members"][0]
+            assert row["member"] == brace and row["volume_mm3"] == pytest.approx(area * (1 - 25 / 200), rel=1e-3) and row["angle_deg"] == pytest.approx(45)
+            assert (await c.call("check_geometry"))["ok"]
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)

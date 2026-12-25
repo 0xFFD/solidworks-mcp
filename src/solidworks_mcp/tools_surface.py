@@ -190,15 +190,21 @@ def _box(face: Any) -> list[float]:
     return list(box() if callable(box) else box)
 
 
-def _blocked(doc: Any, bodies: list[Any], base: list[Vec], ways: list[Vec]) -> list[bool]:
-    """Which of the rays meet one of the bodies."""
-    out = [False] * len(base)
+def _hits(doc: Any, bodies: list[Any], base: list[Vec], ways: list[Vec]) -> Iterator[tuple[int, Vec]]:
+    """Every place where a ray goes into one of the bodies or comes out of it: (which ray, the point in metres), in no order."""
     for k in range(0, len(base), _RAYS):
         part, way = base[k:k + _RAYS], ways[k:k + _RAYS]
         doc.Extension.RayIntersections(_dispatches(bodies), _doubles([c for p in part for c in p]), _doubles([c for w in way for c in w]), 0, 0.0, 0.0, True)
         hits = doc.GetRayIntersectionsPoints() or ()
         for i in range(1, len(hits), 6):  # body, ray, kind of hit, x, y, z
-            out[k + int(hits[i])] = True
+            yield k + int(hits[i]), list(hits[i + 2:i + 5])
+
+
+def _blocked(doc: Any, bodies: list[Any], base: list[Vec], ways: list[Vec]) -> list[bool]:
+    """Which of the rays meet one of the bodies."""
+    out = [False] * len(base)
+    for n, _ in _hits(doc, bodies, base, ways):
+        out[n] = True
     return out
 
 
@@ -678,9 +684,7 @@ def auto_halves(doc: Any, part: str, plane: str, frame: Any, corners: list[Vec],
     combine(operation="subtract", main=f"body:{block}", tools=[f"body:{made['body']}"])
     block = _new_name(doc, before, "cut the part out of the mould block")
     volume = _volume_of(doc, part)
-    others = _names(g.bodies(doc)) - {block}
-    _split_block(doc, block, [made["surface"], *made["shut_offs"]], frame)
-    pieces = [b for b in g.bodies(doc) if b.Name not in others]
+    pieces, part = _split_block(doc, block, part, [made["surface"], *made["shut_offs"]], frame)
     volumes = {b.Name: b.GetMassProperties(1.0)[3] for b in pieces}
     if len(pieces) != 2:
         raise SwError(f"The parting surface cut the block into {len(pieces)} pieces ({', '.join(f'{v * 1e9:.1f} mm3' for v in volumes.values())}) instead of two. "
@@ -698,31 +702,79 @@ def auto_halves(doc: Any, part: str, plane: str, frame: Any, corners: list[Vec],
                         "walls": walls, "opens": opens}}
 
 
-def _split_block(doc: Any, block: str, tools: list[str], frame: Any) -> None:
-    """Divide the mould block with surfaces. SolidWorks runs a split through every body the surfaces touch, so only the
-    pieces of the block are marked; the part keeps whole."""
+def _split_block(doc: Any, block: str, part: str, tools: list[str], frame: Any) -> tuple[list[Any], str]:
+    """Divide the mould block with surfaces. Returns its pieces and the name the part has then. SolidWorks runs a split through
+    every body the surfaces touch, the part among them. So only the pieces of the block are marked for it, and if that does
+    not spare the part, the split is taken back and made again with the part moved out of the way for the moment."""
+    from .tools_features import _discard_after, _tree_end
+
+    body, o = g.resolve(doc, f"body:{block}").obj, frame.to_model([0.0, 0.0, 0.0])
+    sides = [[sign * (a - b) for a, b in zip(frame.to_model(p), o)] for p in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) for sign in (1.0, -1.0)]
+    reach = [_along(body, w) for w in sides]
+    of_block = lambda b: all(abs(_along(b, w) - r) < 1e-7 for w, r in zip(sides, reach))  # noqa: E731  # a half reaches all four sides
+    rest = lambda: [_mass(b) for b in g.bodies(doc) if not of_block(b)]  # noqa: E731
+    there, at, start = rest(), _mass(g.resolve(doc, f"body:{part}").obj), _tree_end(doc)
+    away = [10 * (reach[0] + reach[1]) * c for c in sides[0]]
+    for aside in (False, True):
+        if aside:
+            _move(doc, at, away)
+        _split_with(doc, tools, None if aside else of_block)
+        if aside:
+            _move(doc, [*_on(at[:3], away, 1.0), at[3]], [-c for c in away])
+        if _same_bodies(there, rest()):
+            return [b for b in g.bodies(doc) if of_block(b)], _body_at(doc, at)
+        if left := _discard_after(doc, start):
+            raise SwError(f"The parting surface also cuts bodies beside the block, and {left} could not be taken back; delete it with feature_action.")
+    raise SwError("The parting surface also cuts other bodies of the part. Hide them or give a smaller margin.")
+
+
+def _split_with(doc: Any, tools: list[str], wanted: Callable[[Any], bool] | None) -> None:
+    """A split by surface bodies, of all solids or of those whose pieces are `wanted`."""
     import pythoncom
     from win32com.client import VARIANT
 
     from .tools_features import _last_feature, created_since
 
-    body, o = g.resolve(doc, f"body:{block}").obj, frame.to_model([0.0, 0.0, 0.0])
-    sides = [[sign * (a - b) for a, b in zip(frame.to_model(p), o)] for p in ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) for sign in (1.0, -1.0)]
-    reach = [_along(body, w) for w in sides]
     doc.ClearSelection2(True)
     for t in tools:
         g.select(doc, f"body:{t}")
     fm = doc.FeatureManager
-    before = _last_feature(doc).Name
-    # a half reaches all four sides of the block
-    pieces = [b for b in SW.cast_all(fm.PreSplitBody2() or (), "IBody2") if b.GetType() == SW.C.swSolidBody and all(abs(_along(b, w) - r) < 1e-7 for w, r in zip(sides, reach))]
-    if len(pieces) < 2:
+    before, count = _last_feature(doc).Name, len(g.bodies(doc))
+    pieces = [b for b in SW.cast_all(fm.PreSplitBody2() or (), "IBody2") if b.GetType() == SW.C.swSolidBody]
+    if len(pieces) <= count:
         doc.ClearSelection2(True)
         raise SwError("The parting surface does not cut the mould block in two; make it yourself and pass it as parting_surface.")
-    nowhere, unnamed = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [None] * len(pieces)), VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, [""] * len(pieces))
-    fm.PostSplitBody2(_dispatches(pieces), False, nowhere, unnamed, "")
-    doc.ClearSelection2(True)
-    created_since(doc, before, "split of the mould block", "")
+    marked = [b for b in pieces if wanted is None or wanted(b)] or pieces
+    nowhere, unnamed = VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, [None] * len(marked)), VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_BSTR, [""] * len(marked))
+    fm.PostSplitBody2(_dispatches(marked), False, nowhere, unnamed, "")
+    created_since(doc, before, "split of the mould block")
+
+
+def _mass(body: Any) -> list[float]:
+    """Centroid and volume: what a body is known by when features rename it."""
+    return list(body.GetMassProperties(1.0))[:4]
+
+
+def _same_bodies(was: list[list[float]], now: list[list[float]]) -> bool:
+    """Whether bodies, given by centroid and volume, are the same ones in the same places."""
+    left = list(now)
+    for b in was:
+        i = next((i for i, c in enumerate(left) if math.dist(b[:3], c[:3]) < 1e-7 and abs(b[3] - c[3]) <= 1e-9 * b[3]), None)
+        if i is None:
+            return False
+        del left[i]
+    return not left
+
+
+def _body_at(doc: Any, mass: list[float]) -> str:
+    """Name of the solid with this centroid and volume. A block round a part can have the same centroid as the part."""
+    return min(g.bodies(doc), key=lambda b: math.dist(_mass(b), mass)).Name
+
+
+def _move(doc: Any, mass: list[float], by: Vec) -> None:
+    from .tools_features import move_body
+
+    move_body(bodies=[f"body:{_body_at(doc, mass)}"], translate=[to_mm(c) for c in by])
 
 
 def _volume_of(doc: Any, name: str) -> float:

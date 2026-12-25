@@ -324,6 +324,8 @@ WHICH TOOL DOES WHAT
 DOCUMENTS AND THE MODEL TREE
 - sw_info: SolidWorks version, licences and open documents. new_document, open_document, activate_document, save_document, close_document.
 - import_file: STEP, IGES, Parasolid, STL and other neutral files of bought-in parts; an import has no features to edit by dimension.
+  replace='motor.step<1>' puts a new revision of the file behind an import that is there. convert_to_features(faces=[...]) replaces holes,
+  fillets and pockets of an import by real features, whose dimensions can then be set.
 - list_features (rebuild errors, broken mates), dimensions and set_dimensions, edit_feature, feature_action (suppress, unsuppress,
   delete), undo, rebuild. list_faces and list_edges give references with position, size and direction.
 
@@ -340,7 +342,7 @@ SKETCHES
 - finish_sketch after edit_sketch also returns the new volume and rebuild_errors, the features that fail now.
 
 FEATURES
-- extrude: boss or cut; up_to a face or plane (also with an offset), a body or a corner; thin= for walls from open profiles. revolve, sweep (also hollow,
+- extrude: boss or cut (normal_to_sheet=true: walls square to a bent sheet); up_to a face or plane (also with an offset), a body or a corner; thin= for walls from open profiles. revolve, sweep (also hollow,
   with thin), loft.
 - hole: plain, counterbore, countersink, tapped, at exact positions. cosmetic_thread; helix for springs and modelled threads.
 - fillet (constant, asymmetric, conic, variable with control points, face, full round), chamfer, shell, draft (volume_change_mm3 tells
@@ -362,15 +364,16 @@ BODIES AND SURFACES
   a solid when closed), thicken (skins), replace_face (put a face of a solid on a surface).
 - mould_split: core and cavity blocks for moulds and layup tools: flat, along a parting surface, or parting='auto' to find the parting
   line on the part. parting.opens says whether the halves come apart. Run draft_check first.
-- delete_faces and move_faces edit directly, for example an imported STEP part.
+- delete_faces and move_faces (by a distance, translate=[...], or about an edge or axis by an angle) edit directly, for example an imported part.
 
 SHEET METAL AND WELDMENTS
-- sheet_metal_base (closed outline or open profile), edge_flange (whole edge, or a tab with width or between), miter_flange, jog (joggles),
-  hem, sketched_bend, closed_corner, convert_to_sheet_metal, forming_tool (dimples, flanged holes, louvres, ribs), create_forming_tool.
+- sheet_metal_base (closed outline or open profile), edge_flange (whole edge, a tab with width or between, or a swept flange round arcs),
+  miter_flange (length, or profile=[[out, up], ...]), lofted_bend (transitions such as round to square, from two open sketches), jog (joggles),
+  hem, sketched_bend, closed_corner (also corner reliefs, broken corners), convert_to_sheet_metal, forming_tool (dimples, flanged holes, louvres, ribs), create_forming_tool.
   Bends take k_factor, bend_deduction, bend_allowance or a gauge_table; a deduction or allowance holds for one angle and radius.
-- flat_pattern: blank size, bend_schedule for the press brake, flatten, DXF export.
+- flat_pattern: blank size, bend_schedule for the press brake, flatten, DXF export; 'unfold', cut across the bend, then 'fold'.
 - structural_member: tube, bar, angle, channel along sketch lines; align_to, angle and mirror turn the profile, profile_axes in the result says
-  how it lies, gap leaves room for the weld. trim_members, end_cap, gusset, cut_list (masses, plate sizes, stock_length for a saw plan, CSV).
+  how it lies, gap leaves room for the weld. trim_members (corner='end' also copes round tubes, with a template), end_cap, gusset, cut_list (masses, plate sizes, stock_length for a saw plan, CSV).
 
 CHECKS
 - screenshot returns an image; labels='faces'|'holes'|'components' numbers them. selection(action='pick', points=[[x, y]]) turns pixels of
@@ -378,8 +381,8 @@ CHECKS
 - recognize_features: holes, pockets, slots and bosses with sizes, positions and references from any part, also an imported one; skipped and
   face_counts say what was not recognised.
 - mass_properties (components=[...], about=[x,y,z], by_component for balance), bounding_box, check_geometry, measure (distance_mm is the
-  clearance), cavity_volume (what a tank holds up to a level), draft_check (undercuts and missing draft), dfm_check (sheet metal, machined
-  or printed part against shop limits; read not_checked as well as findings).
+  clearance), cavity_volume (what a tank holds up to a level), draft_check (undercuts and missing draft), dfm_check (sheet metal, machined,
+  printed or moulded part against shop limits, wall thickness and tool reach when asked; read not_checked as well as findings).
 - tolerance_stack: worst case and RSS; lower and upper for limits on one side of nominal; angles or sensitivities for 2D and 3D, formulas,
   GD&T zones.
 - member_check: bending, deflection, twist, buckling and margins of one member, by shape and size or section='face@x,y,z'; say with load_at
@@ -405,12 +408,12 @@ ENGINEERING DATA
   dash-number family from rows or from an .xlsx or .csv file (from_file; compare=true first lists the differences) and writes one (save_as).
 - add_datum first, then add_geometric_tolerance (composite frames, projected zones), add_datum_target, add_surface_finish: on part faces and
   on component faces in an assembly, carried into drawings. annotation_views groups them by viewing direction; dimxpert applies a complete
-  scheme from chosen datum faces.
+  scheme from chosen datum faces; action='export_list' writes it as an inspection list.
 
 OUTPUT
 - save_document: another existing file is only replaced with overwrite=true. close_document: a part that an open assembly or drawing uses stays
   loaded with its unsaved changes; close those first to discard them.
-- export: STEP AP242/AP214/AP203, IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF, DXF, DWG, PNG; replaces a file of the same
+- export (pmi_warning: tolerances did not get into the STEP file, so send a drawing or an .eprt as well): STEP AP242/AP214/AP203, IGES, Parasolid, STL and 3MF with mesh={'deviation': 0.02}, PDF, DXF, DWG, PNG; replaces a file of the same
   name and says so.
 - create_drawing: standard views, model dimensions and GD&T; sheet_format='iso' or 'ansi' adds border and title block (ISO formats for A4 are
   portrait: sheet='A4V'). section_view (exclude=[shafts, bolts] leaves components uncut), detail_view, projected_view, auxiliary_view,
@@ -419,8 +422,9 @@ OUTPUT
 - drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances), drawing_table (bom with balloons:
   parts, top_level or indented; revision block; hole table; weldment cut list; in free space unless given a position).
 - release: revision, issue files, checksummed log; no PDM needed. dry_run=true first lists everything in the way; components='check' or 'pack'
-  for assemblies; it issues the configuration that the drawing shows, and a dash number under the PartNo of its configuration. One that fails
-  is taken back, so fix the cause and call it again. release_status: what is released, and whether files changed since.
+  for assemblies, 'release' for an assembly with its new and changed parts (ask the user for component_revisions); it issues the configuration that the drawing shows, and a dash number under the PartNo of its configuration. One that fails
+  is taken back, so fix the cause and call it again. release_status: what is released, and whether files changed since;
+  where_used='part.sldprt' before a shared part is changed.
 """
 
 TOPICS = ("workflow", "tools", "multirotor", "fixed_wing", "fasteners", "structures", "sheet_metal", "materials", "release")

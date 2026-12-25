@@ -100,19 +100,26 @@ def test_draft_and_undercuts(tmp_path: Path):
 
 
 def test_mould_parted_along_the_part(tmp_path: Path):
-    """The parting line of a stepped part with a hole and a pocket, and of a cylinder lying across the pull."""
+    """The parting line of a stepped part with a hole and a pocket, of an L, and of a cylinder lying across the pull."""
 
     async def body(c: Session):
         await c.call("new_document", kind="part")
         try:
             part = await stepped(c)
-            name = next(iter(await solids(c)))
             out = await c.call("mould_split", parting_plane="plane:Top", parting="auto", walls="core", above=50, below=20)
             # above the part the cavity is a block 100 x 80 that starts at 20 for x < 0 and at 10 for x > 0, and fills the pocket
             assert out["cavity"]["volume_mm3"] == pytest.approx(280180, abs=0.5)
             assert out["core"]["volume_mm3"] == pytest.approx(560000 - 280180 - part, abs=0.5)
             assert out["parting"]["edges"] == 8 and len(out["parting"]["shut_offs"]) == 1
-            assert (await solids(c))[name] == pytest.approx(part)  # the part is still there
+            assert (await solids(c))[out["part"]] == pytest.approx(part) and len(await solids(c)) == 3  # the part is still there, whole
+        finally:
+            await c.call("close_document")
+        await c.call("new_document", kind="part")
+        try:
+            await outline(c, {"type": "polyline", "points": [[-30, -30], [30, -30], [30, 0], [0, 0], [0, 30], [-30, 30]], "closed": True})
+            await c.call("extrude", depth=20)
+            out = await c.call("mould_split", parting_plane="plane:Top", parting="auto", walls="core", above=40, below=20)
+            assert out["cavity"]["volume_mm3"] == pytest.approx(200000) and out["core"]["volume_mm3"] == pytest.approx(346000)
         finally:
             await c.call("close_document")
         await c.call("new_document", kind="part")
@@ -127,6 +134,8 @@ def test_mould_parted_along_the_part(tmp_path: Path):
             each = 100 * 60 * 20 - math.pi * 50 * 60
             assert out["cavity"]["volume_mm3"] == pytest.approx(each, rel=1e-4)
             assert out["core"]["volume_mm3"] == pytest.approx(each, rel=1e-4)
+            name = out["part"]  # moving it out of the way of the split can rename it
+            assert (await solids(c))[name] == pytest.approx(math.pi * 100 * 60) and len(await solids(c)) == 3
             # on a plane through the axis the halves come apart; 5 mm higher the core holds the cylinder behind an opening that is narrower
             out = await c.call("mould_split", parting_plane="plane:Top", part=f"body:{name}", above=20, below=20)
             assert out["parting"]["opens"].startswith("yes") and "warning" not in out

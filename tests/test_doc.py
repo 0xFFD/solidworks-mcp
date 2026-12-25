@@ -93,6 +93,7 @@ class Doc:
     GetConfigurationNames = lambda self: [c for c in self.levels if c] or ["Default"]  # noqa: E731
     CustomPropertyManager = lambda self, c: self.levels.setdefault(c, Properties())  # noqa: E731
     ForceRebuild3 = lambda self, top: True  # noqa: E731
+    FirstFeature = lambda self: None  # noqa: E731
     NeedsRebuild2 = 0
 
     def Save3(self, *_):

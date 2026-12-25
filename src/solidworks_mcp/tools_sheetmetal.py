@@ -14,11 +14,24 @@ from pydantic import Field
 
 from . import gauge as gauge_mod
 from . import geometry as g
-from .com import SW, mm, rad, to_deg, to_mm
+from .com import SW, doc_kind, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
 from .tools_doc import checked_marking
-from .tools_features import _dispatch_array, _last_feature, _select_sketch, _volume, feature_error, result
+from .tools_features import (
+    _along,
+    _curve_pieces,
+    _discard,
+    _dispatch_array,
+    _free_ends,
+    _last_feature,
+    _select_sketch,
+    _volume,
+    chamfer,
+    feature_error,
+    fillet,
+    result,
+)
 from .tools_sketch import SketchFrame, sketch_name
 
 _POSITION = {"material_inside": "swFlangePositionTypeMaterialInside", "material_outside": "swFlangePositionTypeMaterialOutside",
@@ -549,7 +562,9 @@ def _flange_spans(ends: list[tuple[list[float], list[float]]], labels: list[str]
 
 @tool(WRITES)
 def edge_flange(
-    edges: Annotated[list[str], Field(description="Straight edges of the sheet ('edge@x,y,z'). The flange rises on the side of the sheet face the edge belongs to (pick the top or bottom edge of the sheet).")],
+    edges: Annotated[list[str], Field(description=(
+        "Straight edges of the sheet ('edge@x,y,z'), or one chain of arcs that bulge outward and the straight edges that run on from them without a corner "
+        "(rounded plate ends, ribs). The flange rises on the side of the sheet face the edge belongs to (pick the top or bottom edge of the sheet)."))],
     length: Annotated[float, Field(gt=0, description="Flange length in mm, measured from the face the edge lies on (inner virtual sharp).")],
     angle: Annotated[float, Field(gt=0, lt=180, description="Bend angle in degrees (90 for a right-angle flange).")] = 90.0,
     position: Annotated[Literal["material_inside", "material_outside", "bend_outside"], Field(description="Where the flange sits relative to the edge: material_inside keeps the outer size of the blank.")] = "material_inside",
@@ -564,7 +579,8 @@ def edge_flange(
 ) -> dict:
     """Fold up flanges along edges of a sheet metal part (box sides, mounting tabs, stiffening lips), along the whole edge
     or part of it (width, between). Flanges that meet at a corner are built one after another so SolidWorks trims them
-    there; close the corners with closed_corner. Reports the K-factor a bend deduction or allowance comes to."""
+    there; close the corners with closed_corner. Reports the K-factor a bend deduction or allowance comes to. Along arcs it
+    is one swept flange, whose blank leaves out that the metal stretches or shrinks there."""
     doc = SW.active("part")
     _sheet_metal_feature(doc)
     bend = _one_bend_value(k_factor, bend_deduction, bend_allowance)
@@ -588,13 +604,16 @@ def edge_flange(
                 values[-1]["note"] = f"The {_NAMES[bend[0]]} is interpolated between the angles and radii of the table."
     if any(v != values[0] for v in values):  # a K-factor holds for sheet of any thickness, a length for one
         raise SwError("The edges lie on bodies whose bends need different values, for they differ in thickness, bend radius or default: use one call for each body.")
+    if not all(SW.cast(r.obj.GetCurve(), "ICurve").IsLine() for r in refs):
+        if width is not None or between is not None or relief != "default":
+            raise SwError("width, between and relief are for flanges on straight edges; a flange along an arc runs over the whole chain of edges given.")
+        out = _report(_swept_flange(doc, refs, length, angle, position, bend_radius, bend), values[0])
+        return out | ({"gauge": ", ".join(rows)} if rows else {})
     # flanges that meet at a corner, built in one feature, overlap there (each wall runs the full edge). Built as
     # separate features one after another, SolidWorks trims each later flange against the earlier ones, and the
     # corner can be closed with closed_corner. So the edges go into groups with no shared corner, one feature each.
     ends = []
     for r in refs:
-        if not SW.cast(r.obj.GetCurve(), "ICurve").IsLine():
-            raise SwError(f"{r.label}: edge flanges need straight edges.")
         prm = SW.cast(r.obj.GetCurveParams3(), "ICurveParamData")
         ends.append((list(prm.StartPoint)[:3], list(prm.EndPoint)[:3]))
     spans = _flange_spans(ends, [r.label for r in refs], width, between)
@@ -631,6 +650,110 @@ def edge_flange(
     if len(feats) > 1:
         out["features"] = feats  # flanges meeting at corners are built one group after another
     return out
+
+
+_SWEPT_ERRORS = {1: "the profile is not valid", 2: "the edges are not a valid path", 4: "the flange would cross itself", 8: "the bend radius or the bend value does not fit"}
+
+
+def _curved_path(refs: list[Any], bend: float) -> tuple[list[int], Any, list[float], list[float]]:
+    """What a flange along arcs needs to know of its edges: their order from one end to the other, the sheet's face, the
+    point (m) where it begins and the direction away from the sheet there. `bend`: how far from the edge its bend begins, mm."""
+    ends, centres, faces = [], [], []
+    for r in refs:
+        curve = SW.cast(r.obj.GetCurve(), "ICurve")
+        if not curve.IsLine() and not curve.IsCircle():
+            raise SwError(f"{r.label} is neither straight nor an arc; a flange follows arcs and straight edges.")
+        if r.obj.GetStartVertex() is None:
+            raise SwError(f"{r.label} runs all the way round. Flanged holes are made with forming_tool (tool_name='extruded hole'); a flange needs an edge with two ends.")
+        ends.append([list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (r.obj.GetStartVertex(), r.obj.GetEndVertex())])
+        centres.append(None if curve.IsLine() else list(curve.CircleParams)[:3])
+        flat = [f for f in SW.cast_all(r.obj.GetTwoAdjacentFaces2(), "IFace2") if _is_plane(f)]
+        if not flat:
+            raise SwError(f"{r.label} is not an edge of a flat sheet.")
+        faces.append(max(flat, key=lambda f: f.GetArea()))
+    if any(SW.app.IsSame(f, faces[0]) != 1 for f in faces[1:]):
+        raise SwError("The edges must lie on one face of the sheet; pick them all on its top or all on its bottom.")
+    n = _unit(list(faces[0].Normal))
+    for r, c, (p, _) in zip(refs, centres, ends):
+        if c is None:
+            continue
+        middle = _along(r.obj, 50.0)
+        beyond = [a + (a - b) * 1e-4 / math.dist(middle, c) for a, b in zip(middle, c)]
+        if math.dist(list(faces[0].GetClosestPointOn(*beyond))[:3], beyond) < 1e-6:
+            raise SwError(f"{r.label} curves into the sheet, like the rim of a cut-out; a flange follows arcs that bulge outward only.")
+        if to_mm(math.dist(p, c)) <= bend:
+            raise SwError(f"{r.label} has a radius of {to_mm(math.dist(p, c)):.3f} mm, and the bend takes {bend:.3f} mm of it; make the arc larger or bend_radius smaller.")
+    row = _in_a_row(ends)
+    if not row:
+        raise SwError("The edges must be one chain that is open, each running on from the last; use one call for each chain.")
+
+    def runs(i: int, p: list[float]) -> list[float]:
+        a, b = ends[i]
+        return _unit([y - x for x, y in zip(a, b)] if centres[i] is None else _cross(n, [x - y for x, y in zip(p, centres[i])]))
+
+    for (i, back), (j, _) in zip(row, row[1:]):
+        p = ends[i][0 if back else 1]
+        if math.hypot(*_cross(runs(i, p), runs(j, p))) > 0.01:
+            raise SwError(f"{refs[i].label} and {refs[j].label} meet at a corner; a flange along arcs takes edges that run on into each other. Use one call on each side of the corner.")
+    if centres[row[0][0]] is not None and centres[row[-1][0]] is None:  # it begins at a straight edge where there is one
+        row = [(i, not back) for i, back in reversed(row)]
+    first, back = row[0]
+    p = ends[first][1 if back else 0]
+    away = _outward(refs[first].obj, faces[0]) if centres[first] is None else _unit([a - b for a, b in zip(p, centres[first])])
+    return [i for i, _ in row], faces[0], p, away
+
+
+def _swept_flange(doc: Any, refs: list[Any], length: float, angle: float, position: str, bend_radius: float | None, bend: tuple[str, float] | None) -> dict:
+    """One flange along a chain of arcs and straight edges, which the other flange features do not follow."""
+    C = SW.C
+    t, own_radius = _sheet_size(_sheet_under(doc, refs[0].obj))
+    a = math.radians(angle)
+    order, sheet, p, away = _curved_path(refs, ((bend_radius or own_radius) + t) * math.tan(a / 2) if position == "material_inside" else 0.0)
+    first = refs[order[0]]
+    names = ["edge@{},{},{}".format(*[to_mm(c) for c in _along(refs[i].obj, 50.0)]) for i in order]  # the edges are other objects once the plane is there
+    n = _unit(list(sheet.Normal))
+    # length counts along the inner side from the sheet's face, and the line drawn is the outer side, from the edge
+    drawn = length - t / math.tan(a)
+    if drawn <= 0:
+        raise SwError(f"A flange of {length:g} mm is all bend at {angle:g} degrees; make it longer.")
+    top = length * math.sin(a) + max(0.0, -t * math.cos(a))
+    was = _volume(doc)
+    with _all_or_nothing(doc):
+        plane, name = _end_profile(doc, first.obj, first.label, p, n, away, [[0, 0], [drawn * math.cos(a), drawn * math.sin(a)]])
+        data = SW.cast(doc.FeatureManager.CreateDefinition(C.swFmSweptFlange), "ISweptFlangeFeatureData")
+        data.Path = _dispatch_array([g.resolve(doc, e).obj for e in names])
+        data.Profile = g.feature_by_name(doc, name)
+        data.FlangePosition = {"material_inside": C.swSweptFlangePositionType_MaterialInside, "material_outside": C.swSweptFlangePositionType_MaterialOutside,
+                               "bend_outside": C.swSweptFlangePositionType_BendOutside}[position]
+        data.StartOffset = data.EndOffset = 0.0
+        data.UseDefaultRadius = bend_radius is None
+        if bend_radius:
+            data.BendRadius = mm(bend_radius)
+        data.UseDefaultBendAllowance = bend is None
+        if bend:
+            data.SetCustomBendAllowance(_own_bend(doc, bend))
+        data.UseDefaultBendRelief = True
+        f = doc.FeatureManager.CreateFeature(data)
+        if f is None:
+            code = data.GetErrorCodes()
+            why = "; ".join(text for bit, text in _SWEPT_ERRORS.items() if code & bit) or f"code {code}"
+            raise SwError(f"SolidWorks could not make the flange along these edges ({why}). Try a shorter flange or a smaller bend_radius.")
+        out = result(doc, f, "swept flange")
+        if out.get("volume_mm3") is not None and was is not None and out["volume_mm3"] <= was:
+            raise SwError("SolidWorks made the flange without any material; try the edges on the other face of the sheet.")
+        f = g.feature_by_name(doc, out["feature"])
+        high = max(_dot([x - y for x, y in zip(SW.cast(v, "IVertex").GetPoint(), p)], n) for s in SW.cast_all(f.GetFaces() or [], "IFace2")
+                   for e in SW.cast_all(s.GetEdges() or [], "IEdge") for v in (e.GetStartVertex(), e.GetEndVertex()) if v is not None)
+        if abs(to_mm(high) - top) > 0.01:
+            raise SwError(f"SolidWorks made the flange {to_mm(high):.3f} mm high where a length of {length:g} mm at {angle:g} degrees comes to {top:.3f} mm.")
+        if faults := _body_faults(doc):
+            raise SwError(f"The flange runs into itself or into another one (the body check finds {faults} faults); make it shorter.")
+        plane.Select2(False, 0)
+        doc.BlankRefGeom()  # hide the profile plane
+        doc.ClearSelection2(True)
+        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+    return out | {"flanges": 1, "method": "swept_flange",
+                  "note": "Along the arcs the blank is as wide as the bent section is long; that the metal stretches or shrinks there when it is formed is left out, so allow for trimming."}
 
 
 def _flange_width(feat: Any, span: tuple[list[float], list[float]]) -> float | None:
@@ -739,17 +862,26 @@ def _blank(doc: Any, sm: Any, fp: Any, schedule: bool) -> dict[str, Any]:
 
 @tool(WRITES)
 def flat_pattern(
-    action: Annotated[Literal["info", "flatten", "fold"], Field(description="info: sheet metal data and flat blank size (the model is left as it was); flatten / fold: show the part flat or formed.")] = "info",
+    action: Annotated[Literal["info", "flatten", "unfold", "fold"], Field(description=(
+        "info: sheet metal data and flat blank size (the model is left as it was); flatten / fold: show the part flat or formed. "
+        "unfold: open bends so that a hole, slot or notch across them can be sketched and cut in the flat sheet; fold then closes them again."))] = "info",
     export: Annotated[str | None, Field(description="Also write the flat blank to this .dxf or .dwg file, with bend lines and forming tool outlines (the part must be saved first). An older file is replaced once the new one is complete.")] = None,
     body: Annotated[str | None, Field(description="In a part with several sheet metal bodies: the one to report, flatten and export ('body:Name'). Default is all: a row for each, and a file for each blank, named after its body.")] = None,
     bend_schedule: Annotated[bool, Field(description="Also list every bend for the press brake: order, angle (how far it bends from flat), direction, inside radius, K-factor, bend allowance (or deduction) and its lines on the flat blank.")] = False,
+    bends: Annotated[list[str] | None, Field(min_length=1, description="unfold: the bends to open, by their names in bend_schedule (['EdgeBend1']); default is all.")] = None,
+    fixed: Annotated[str | None, Field(description="unfold: the flat face of the sheet that stays in place ('face@x,y,z'); default is the largest of the wall the part was begun with.")] = None,
 ) -> dict:
     """Sheet metal data (thickness, bend radius, K-factor, bend count) and the flat blank size (the smallest rectangle
     around the blank), flatten or fold the part, and export the flat pattern to DXF/DWG for laser, waterjet or
     punch programming. In the bend schedule 'up' bends fold towards the model direction up_is, the side the flat pattern
-    is seen from in drawings, 'down' bends away from it."""
+    is seen from in drawings, 'down' bends away from it. Cuts across a bend: unfold, sketch and extrude(cut=true) in the
+    flat sheet, fold (drawn on the folded part they come out distorted in the blank)."""
     doc = SW.active("part")
     sm = _sheet_metal_feature(doc)
+    if action != "unfold" and (bends or fixed):
+        raise SwError("bends and fixed are for action='unfold'; fold closes what was unfolded, with the same face in place.")
+    if action == "unfold" and (export or bend_schedule):
+        raise SwError("action='unfold' takes bends, fixed and body only; export and bend_schedule show the whole blank, which info gives folded or not.")
     fps = _flat_patterns(doc)
     if export:
         p = app().path(export, suffixes=(".dxf", ".dwg"))
@@ -757,6 +889,19 @@ def flat_pattern(
             raise SwError("Save the part with save_document before exporting its flat pattern.")
         mark = checked_marking(doc)
     was_flat = [fp for fp in fps if _is_flat(fp)]  # one at most: SolidWorks flattens one body at a time
+    refolded = {}
+    if action == "unfold" or (action == "fold" and _unfolded(doc)):
+        for fp in was_flat:  # nothing can be added after a flat pattern that is shown
+            _set_flat(doc, fp, False)
+        try:
+            if action == "unfold":
+                return _unfold(doc, bends, fixed, body)
+            refolded = _fold_back(doc)
+        except Exception:
+            for name in [fp.Name for fp in was_flat]:
+                _set_flat(doc, g.feature_by_name(doc, name), True)
+            raise
+        sm, fps, was_flat = _sheet_metal_feature(doc), _flat_patterns(doc), []
     chosen = [("", sm, fps[0])]
     several = len(fps) > 1
     try:
@@ -793,13 +938,181 @@ def flat_pattern(
         out = rows[0] if body else {k: v for k, v in rows[0].items() if k != "body"}
     else:
         out = {"bodies": rows}
+    out |= refolded
     out["state"] = "flat" if any(_is_flat(fp) for fp in fps) else "formed"
+    if left := unfolded_note(doc):
+        out |= {"unfolded": list(_unfolded(doc)), "warning": left} | ({"state": "unfolded"} if out["state"] == "formed" else {})
     if export:
         files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], select=several)
         out["exported"] = files[0] if len(files) == 1 else {"files": [{"body": c[0]} | f for c, f in zip(chosen, files)]}
         if mark:
             out["marking"] = mark
     return out
+
+
+def _is_bend(feat: Any) -> bool:
+    """Whether a feature is a single bend, as they stand under the flange or section that makes them. (UiBend is a bend as the flat pattern shows it.)"""
+    kind = feat.GetTypeName2()
+    return kind.endswith("Bend") and kind not in ("UiBend", "LoftedBend", "SM3dBend")
+
+
+def _bends(doc: Any) -> list[tuple[str, Any]]:
+    """(name of the feature it belongs to, bend) of every bend of the part, in the order they were made."""
+    return [(f.Name, s) for f in g.iter_features(doc) if f.GetTypeName2() not in ("FlatPattern", "UnFold", "Fold") for s in _sub_features(f) if _is_bend(s)]
+
+
+def _unfolded(doc: Any) -> dict[str, str]:
+    """The bends that stand unfolded at the end of the feature tree, each with the Unfold feature that opened it: a Fold after it closes them again."""
+    out: dict[str, str] = {}
+    for f in g.iter_features(doc):
+        kind = f.GetTypeName2()
+        if kind in ("UnFold", "Fold") and _is_flat(f):  # not suppressed
+            bends = [p.Name for p in SW.cast_all(f.GetParents() or [], "IFeature") if _is_bend(p)]
+            if kind == "UnFold":
+                out |= dict.fromkeys(bends or [f.Name], f.Name)
+            else:  # one that names no bends closes all, as those that this server makes do
+                out = {b: u for b, u in out.items() if bends and b not in bends and b != u}
+    return out
+
+
+def unfolded_note(doc: Any) -> str | None:
+    """What to tell of a part that was left unfolded, for the tools that pass it on; None when it is folded."""
+    if doc_kind(doc) != "part" or not (left := _unfolded(doc)):
+        return None
+    opened = ", ".join(b for b, u in left.items() if b != u) or "bends"
+    return (f"The part is still unfolded: {', '.join(dict.fromkeys(left.values()))} opened {opened}, and no Fold follows, so this is not its finished shape. "
+            "Fold it with flat_pattern(action='fold').")
+
+
+def _fixed_face(body: Any) -> Any:
+    """The face that stays in place while a body is unfolded: the largest flat one of the wall it was begun with, or of all when
+    SolidWorks does not tell which that is."""
+    flat = [f for f in SW.cast_all(body.GetFaces(), "IFace2") if _is_plane(f)]
+    first = [f for f in flat if (m := f.GetFeature()) is not None and SW.cast(m, "IFeature").GetTypeName2() in ("SMBaseFlange", "SolidToSheetMetal")]
+    return max(first or flat, key=lambda f: f.GetArea())
+
+
+def _face_point(face: Any) -> list[float]:
+    """A point inside a flat face, metres."""
+    box = list(face.GetBox())
+    return g._inner_point(face, [(box[i] + box[i + 3]) / 2 for i in range(3)], True)
+
+
+def _box_mm(body: Any) -> list[list[float]]:
+    spans = [_span(body, [float(i == k) for i in range(3)]) for k in range(3)]
+    return [[round(to_mm(s[e]), 3) + 0.0 for s in spans] for e in (0, 1)]
+
+
+def _turn_bends(doc: Any, what: Literal["Unfold", "Fold"], face: Any, names: list[str]) -> tuple[Any, list[list[float]]]:
+    """Insert an Unfold or a Fold feature for these bends; `face` stays where it is. Returns the feature and the body's box."""
+    n, p = _unit(list(face.Normal)), _face_point(face)
+    was, before = _box_mm(SW.cast(face.GetBody(), "IBody2")), _last_feature(doc).Name
+    doc.ClearSelection2(True)
+    g.Ref(face, "face", "the fixed face").select(doc, mark=1)
+    for _, bend in _bends(doc):
+        if bend.Name in names and not bend.Select2(True, 4):
+            raise SwError(f"Could not select {bend.Name}.")
+    doc.InsertSheetMetalUnfold() if what == "Unfold" else doc.InsertSheetMetalFold()  # they return nothing
+    doc.ClearSelection2(True)
+    f = _last_feature(doc)
+    if f.Name == before or f.GetTypeName2() != {"Unfold": "UnFold", "Fold": "Fold"}[what]:
+        raise SwError(f"SolidWorks did not {what.lower()} {', '.join(names)}. Give fixed= a flat face of the sheet, not of its edge, that a bend starts from.")
+    if err := feature_error(f):
+        raise SwError(f"SolidWorks could not {what.lower()} {', '.join(names)} ({err}).")
+    now = _box_mm(SW.cast(_plane_through(doc, n, p).GetBody(), "IBody2"))
+    if all(math.dist(a, b) < 1e-3 for a, b in zip(was, now)):
+        raise SwError(f"SolidWorks made {f.Name}, but {', '.join(names)} did not move.")
+    return f, now
+
+
+def _plane_through(doc: Any, n: list[float], p: list[float]) -> Any:
+    """The flat face with this normal in the plane through p, the nearest to p: a face that stayed in place while others turned."""
+    near, best = math.inf, None
+    for f in g.faces(doc):
+        if _is_plane(f) and _dot(list(f.Normal), n) > 0.9999:
+            off = [a - b for a, b in zip(list(f.GetClosestPointOn(*p))[:3], p)]
+            if abs(_dot(off, n)) < 1e-6 and math.hypot(*off) < near:
+                near, best = math.hypot(*off), f
+    if best is None:
+        raise SwError("The face that was fixed while unfolding is not there any more; delete the Unfold feature (feature_action) and unfold again with another fixed face.")
+    return best
+
+
+def _unfold(doc: Any, bends: list[str] | None, fixed: str | None, body: str | None) -> dict:
+    """Open bends with an Unfold feature, which later features build on, unlike the flat pattern."""
+    every, had = _bends(doc), _unfolded(doc)
+    names = [b.removeprefix("feature:") for b in bends or []]
+    if unknown := [n for n in names if n not in [b.Name for _, b in every]]:
+        raise SwError(f"No bend named {', '.join(unknown)}. Bends of this part: {', '.join(b.Name for _, b in every) or 'none'}.")
+    if again := [n for n in names if n in had]:
+        raise SwError(f"{', '.join(again)} {'is' if len(again) == 1 else 'are'} unfolded already.")
+    face = None
+    if fixed:
+        ref = g.resolve(doc, fixed)
+        if ref.kind != "face" or not _is_plane(ref.obj):
+            raise SwError(f"{fixed} is not a flat face; fixed is the face of the sheet that stays in place.")
+        face = ref.obj
+    sheets = [b for b in g.bodies(doc) if b.IsSheetMetal()]
+    makers = lambda b: {f.Name for f in SW.cast_all(b.GetFeatures() or [], "IFeature")}
+    if len(sheets) > 1:
+        owners = {o for o, b in every if b.Name in names}
+        found = [b for b in sheets if (b.Name == SW.cast(face.GetBody(), "IBody2").Name if face is not None else b.Name == body.removeprefix("body:") if body
+                                       else owners and owners <= makers(b))]
+        if len(found) != 1:
+            raise SwError(f"The part has several sheet metal bodies ({', '.join(b.Name for b in sheets)}); say which with body= or by a face in fixed=, one at a time.")
+        own = makers(found[0])
+        every = [(o, b) for o, b in every if o in own]
+        if other := [n for n in names if n not in [b.Name for _, b in every]]:
+            raise SwError(f"{', '.join(other)} is not a bend of {found[0].Name}.")
+    elif not sheets:
+        raise SwError("The part has no visible sheet metal body.")
+    else:
+        found = sheets
+    names = names or [b.Name for _, b in every if b.Name not in had]
+    if not names:
+        raise SwError(f"There is nothing to unfold: {'all bends are open already' if had else 'the sheet has no bends'}.")
+    if doc.SketchManager.ActiveSketch is not None:
+        doc.SketchManager.InsertSketch(True)
+    with _all_or_nothing(doc):
+        face = face if face is not None else _fixed_face(found[0])
+        at = "face@{},{},{}".format(*[round(to_mm(c), 4) + 0.0 for c in _face_point(face)])
+        f, box = _turn_bends(doc, "Unfold", face, names)
+        out = result(doc, f, "unfold feature")
+    return out | {"unfolded": names, "fixed": at, "box_mm": box, "state": "unfolded",
+                  "next_step": f"The bends lie in the plane of {at}: sketch on that face and cut with extrude(cut=true, end='through_all'), "
+                               "then close them with flat_pattern(action='fold')."}
+
+
+def _fold_back(doc: Any) -> dict:
+    """Close what the last Unfold features opened, with the face that they kept in place."""
+    left = _unfolded(doc)
+    if doc.SketchManager.ActiveSketch is not None:
+        doc.SketchManager.InsertSketch(True)
+    made = {}
+    with _all_or_nothing(doc):
+        for unfold in reversed(list(dict.fromkeys(left.values()))):  # the last one first, as they were nested
+            names = [b for b, u in left.items() if u == unfold and b != u]
+            data = SW.cast(g.feature_by_name(doc, unfold).GetDefinition(), "IFoldsFeatureData")
+            if not data.AccessSelections(doc, None):  # rolls the part back, where the faces are those it was made with
+                raise SwError(f"SolidWorks does not show what {unfold} was made of.")
+            try:
+                names = names or [b.Name for b in SW.cast_all(data.Bends or [], "IFeature")]
+                fixed = SW.cast(data.FixedFace, "IFace2")
+                kept = (_unit(list(fixed.Normal)), _face_point(fixed)) if fixed is not None else None
+            finally:
+                data.ReleaseSelectionAccess()
+            if kept is None or not names:
+                raise SwError(f"SolidWorks does not say which face and bends {unfold} was made of. Fold it in SolidWorks (Insert > Sheet Metal > Fold).")
+            f, box = _turn_bends(doc, "Fold", _plane_through(doc, *kept), names)
+            made[f.Name] = names
+        out = result(doc, g.feature_by_name(doc, list(made)[-1]), "fold feature")
+        if faults := _body_faults(doc):
+            raise SwError(f"The part does not fold up again: the body check finds {faults} faults, probably where a cut meets a bend or a flange.")
+        if still := _unfolded(doc):
+            raise SwError(f"{', '.join(still)} did not fold.")
+    if len(made) > 1:
+        out["features"] = list(made)
+    return out | {"folded": [b for names in made.values() for b in names], "box_mm": box}
 
 
 def _write_blanks(doc: Any, path: Path, blanks: list[tuple[str, Any]], select: bool) -> list[dict]:
@@ -948,6 +1261,62 @@ def _wall_behind(face: Any, at: list[float] | None = None) -> float | None:
     return min(found, default=None)
 
 
+def _skins(body: Any, thickness: float) -> list[Any]:
+    """The faces that are the two sides of a sheet, not its cut edges: those with another one a sheet's thickness behind
+    them, flat walls as well as bends."""
+    flat, bent = [], []
+    for f in SW.cast_all(body.GetFaces(), "IFace2"):
+        surf = SW.cast(f.GetSurface(), "ISurface")
+        if surf.IsPlane():
+            flat.append((f, _unit(list(f.Normal)), list(f.GetBox())))
+        elif surf.IsCylinder():
+            prm = list(surf.CylinderParams)
+            bent.append((f, prm[:3], _unit(prm[3:6]), prm[6]))
+    slack = 1e-7 + 1e-4 * thickness
+    near = lambda a, b: all(a[i] < b[i + 3] + thickness and b[i] < a[i + 3] + thickness for i in range(3))
+    behind = lambda n, a, b: _dot([p - q for p, q in zip(_on(a), _on(b))], n)
+    out = [f for f, n, box in flat if any(_dot(n, m) < -0.9999 and near(box, other) and abs(behind(n, f, h) - thickness) < slack for h, m, other in flat)]
+    for f, p, axis, r in bent:
+        for _, q, other, s in bent:
+            if abs(abs(r - s) - thickness) < slack and abs(_dot(axis, other)) > 0.9999 and math.hypot(*_cross([a - b for a, b in zip(p, q)], axis)) < slack:
+                out.append(f)
+                break
+    return out
+
+
+def _on(face: Any) -> list[float]:
+    """Some point of a face, metres."""
+    box = list(face.GetBox())
+    return list(face.GetClosestPointOn(*[(box[i] + box[i + 3]) / 2 for i in range(3)]))[:3]
+
+
+def square_walls(feat: Any) -> int:
+    """How many walls of a cut meet the sides of the sheet, all of them squarely; an error when one does not, or when there are none to look at."""
+    walls = SW.cast_all(feat.GetFaces() or [], "IFace2")
+    if not walls:
+        raise SwError("The cut left no walls in the sheet to check.")
+    skins: dict[str, list[Any]] = {}
+    normal = lambda f, p: _unit(list(SW.cast(f.GetSurface(), "ISurface").EvaluateAtPoint(*p))[:3])
+    square, worst = 0, 0.0
+    for w in walls:
+        body = SW.cast(w.GetBody(), "IBody2")
+        if body.Name not in skins:
+            skins[body.Name] = _skins(body, mm(_sheet_size(_sheet_of(SW.active("part"), body))[0])) if body.IsSheetMetal() else []
+        leans = []
+        for edge in SW.cast_all(w.GetEdges() or [], "IEdge"):
+            for side in SW.cast_all([f for f in edge.GetTwoAdjacentFaces2() or [] if f is not None], "IFace2"):
+                if SW.app.IsSame(side, w) != 1 and any(SW.app.IsSame(side, s) == 1 for s in skins[body.Name]):
+                    # a slanted round hole is square to the sheet at two places all the same, so look at several
+                    leans += [abs(_dot(normal(w, p), normal(side, p))) for p in (_along(edge, k) for k in (15.0, 40.0, 65.0, 90.0))]
+        square += bool(leans)
+        worst = max(worst, *leans, 0.0)
+    if worst > 0.01:
+        raise SwError(f"SolidWorks cut the sheet {math.degrees(math.asin(min(1.0, worst))):.1f} degrees off square. Across a bend, unfold it first: flat_pattern(action='unfold').")
+    if not square:
+        raise SwError("The walls of the cut do not meet the sides of the sheet, so it could not be checked that they are square to it.")
+    return square
+
+
 def _rounding_loss(edge: Any, thickness: float, radius: float) -> float:
     """Material (m3) that a sharp corner of a wall loses when it becomes a bend of this inside radius."""
     a, b = (_unit(list(f.Normal)) for f in SW.cast_all(edge.GetTwoAdjacentFaces2(), "IFace2"))
@@ -1012,14 +1381,173 @@ def convert_to_sheet_metal(
     return info
 
 
+def _free_corners(body: Any, thickness: float, walls: list[Any]) -> list[dict]:
+    """The sharp outside corners of a sheet's outline: the middle of the edge through the thickness, by how many degrees the
+    outline turns there, and the two sides it lies between, each with its length. `walls`: only the corners of these faces. Metres."""
+    sides_of = [(f, _unit(list(f.Normal))) for f in _skins(body, thickness) if _is_plane(f)]
+    touches = lambda f, p: math.dist(list(f.GetClosestPointOn(*p))[:3], p) < 1e-7
+    out = []
+    for e in SW.cast_all(body.GetEdges(), "IEdge"):
+        if e.GetStartVertex() is None or not SW.cast(e.GetCurve(), "ICurve").IsLine():
+            continue
+        a, b = (list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (e.GetStartVertex(), e.GetEndVertex()))
+        if abs(math.dist(a, b) - thickness) > 1e-6:
+            continue
+        through = _unit([y - x for x, y in zip(a, b)])
+        sheet = [next((f for f, n in sides_of if abs(_dot(n, through)) > 0.9999 and touches(f, p)), None) for p in (a, b)]
+        beside = SW.cast_all([f for f in e.GetTwoAdjacentFaces2() or [] if f is not None], "IFace2")
+        if None in sheet or len(beside) != 2 or not all(_is_plane(f) for f in beside):
+            continue
+        n1, n2 = (_unit(list(f.Normal)) for f in beside)
+        turn = math.degrees(math.acos(max(-1.0, min(1.0, _dot(n1, n2)))))
+        if turn < 1:
+            continue
+        step = _unit([x - y for x, y in zip(n1, n2)])
+        if touches(sheet[0], [p + 2e-5 * s for p, s in zip(a, step)]):  # there is sheet beside both sides: the corner of a notch or a cut-out
+            continue
+        if walls and not any(touches(w, p) for w in walls for p in (a, b)):
+            continue
+        sides = []
+        for f in beside:
+            on = [x for x in SW.cast_all(f.GetEdges(), "IEdge") if (ends := [list(SW.cast(v, "IVertex").GetPoint())[:3] for v in (x.GetStartVertex(), x.GetEndVertex()) if v is not None])
+                  and any(math.dist(p, a) < 1e-9 for p in ends) and not any(math.dist(p, b) < 1e-9 for p in ends)]
+            sides.append((tuple(round(c, 7) + 0.0 for c in f.GetBox()), g.edge_length(on[0]) if on else 0.0))
+        out.append({"at": [(x + y) / 2 for x, y in zip(a, b)], "turn": turn, "sides": sides})
+    return out
+
+
+def _breakable(corners: list[dict], size: float, chamfer: bool) -> tuple[list[dict], float]:
+    """The corners whose sides are long enough to be broken with this radius or chamfer distance (m), next to the other
+    corners on the same sides, and the area of sheet (m2) they lose."""
+    need = lambda c: size if chamfer else size * math.tan(math.radians(c["turn"]) / 2)
+    taken: dict[Any, float] = {}
+    for c in corners:
+        for key, _ in c["sides"]:
+            taken[key] = taken.get(key, 0.0) + need(c)
+    fit = [c for c in corners if all(taken[key] < length - 1e-7 for key, length in c["sides"])]
+    half = [math.radians(c["turn"]) / 2 for c in fit]
+    return fit, sum(size**2 * (math.sin(2 * h) / 2 if chamfer else math.tan(h) - h) for h in half)
+
+
+def _break_corners(doc: Any, body: Any, walls: list[Any], size: float, chamfered: bool) -> dict:
+    """Round or chamfer the sharp outside corners of a sheet, with the ordinary fillet and chamfer."""
+    t = _sheet_size(_sheet_of(doc, body))[0]
+    found = _free_corners(body, mm(t), walls)
+    fit, area = _breakable(found, mm(size), chamfered)
+    if not found:
+        raise SwError("There are no sharp outside corners" + (" on these walls." if walls else " on this sheet."))
+    if not fit:
+        raise SwError(f"None of the {len(found)} outside corners has room for {size:g} mm beside it; give a smaller size.")
+    was = _volume(doc)
+    refs = ["edge@{},{},{}".format(*[to_mm(x) for x in c["at"]]) for c in fit]
+    with _all_or_nothing(doc):
+        out = chamfer(distance=size, distance2=size, edges=refs) if chamfered else fillet(radius=size, edges=refs, tangent_propagation=False)
+        gone, expected = was - out["volume_mm3"], area * 1e6 * t
+        if "rebuild" in out or abs(gone - expected) > 0.01 * expected + 0.001:
+            raise SwError(f"SolidWorks broke the corners differently from what was asked ({gone:.3f} mm3 less where {expected:.3f} was expected); give a smaller size, or the walls with faces=.")
+        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+    out |= {"corners": len(fit), "removed_mm3": round(gone, 3)}
+    if left := [c for c in found if c not in fit]:
+        out["left_sharp"] = [[round(to_mm(x), 3) + 0.0 for x in c["at"]] for c in left[:20]]
+        out["note"] = f"{len(left)} corners stay sharp: a side beside them is too short for {size:g} mm."
+    return out
+
+
+def _round_walls(doc: Any, body: str) -> list[float]:
+    """The radii (mm) of the round walls through the blank of a sheet metal body: of its holes, also those that lie on a bend, and of rounded corners."""
+    several = len(_flat_patterns(doc)) > 1
+    fp = next(f for name, _, f in _sheet_bodies(doc) if name == body) if several else _flat_patterns(doc)[0]
+    was = _is_flat(fp)
+    try:
+        if not was:
+            _set_flat(doc, fp, True)
+        faces = SW.cast_all(fp.GetFaces() or [], "IFace2")
+        blank = SW.cast_all((SW.cast(faces[0].GetBody(), "IBody2") if faces else g.bodies(doc)[0]).GetFaces(), "IFace2")
+        n = _unit(list(max((f for f in blank if _is_plane(f)), key=lambda f: f.GetArea()).Normal))
+        rounds = [list(s.CylinderParams) for f in blank if (s := SW.cast(f.GetSurface(), "ISurface")).IsCylinder()]
+        return [to_mm(p[6]) for p in rounds if abs(_dot(_unit(p[3:6]), n)) > 0.9999]
+    finally:
+        if not was:
+            _set_flat(doc, fp, False)
+
+
+def _relieve_corners(doc: Any, body: Any, diameter: float) -> dict:
+    """A round hole where two bends of a sheet meet at a corner, at every such corner of the body."""
+    C = SW.C
+    name, was = body.Name, _volume(doc)
+    held = _round_walls(doc, name)
+
+    def attempt(width: float) -> tuple[dict, int, list[float]]:
+        data = SW.cast(doc.FeatureManager.CreateDefinition(C.swFmCornerRelief), "ICornerReliefFeatureData")
+        sheets = [b for b in g.bodies(doc) if b.IsSheetMetal()]  # a feature that was taken out again can leave the body with another name
+        scope = next((b for b in sheets if b.Name == name or len(sheets) == 1), None)
+        if not data.Initialize(C.swCornerReliefBendType_TwoBend) or data.SetBodyScope(scope) != C.swCornerReliefError_None:
+            raise SwError(f"SolidWorks takes no corner reliefs on {name}.")
+        code, corners = data.CollectAllCorners(C.swCornerCircularRelief)  # an error code, 0 for success
+        if code != C.swCornerReliefError_None or not corners:
+            raise SwError(f"SolidWorks finds no corner on {name} where two bends meet" + (f" (code {code})." if code else "."))
+        for c in SW.cast_all(corners, "ISMCornerReliefData"):
+            c.ReliefType = C.swCornerCircularRelief
+            c.RatioToThickness = False
+            c.CenterOnBendLines = True
+            c.SlotWidth = mm(width)
+        out = result(doc, doc.FeatureManager.CreateFeature(data), "corner relief", "Try another diameter.")
+        made = SW.cast_all(g.feature_by_name(doc, out["feature"]).GetFaces() or [], "IFace2")
+        radii = _round_walls(doc, SW.cast(made[0].GetBody(), "IBody2").Name if made else name)
+        for r in held:  # the walls that were round before
+            if (k := next((k for k, x in enumerate(radii) if abs(x - r) < 1e-3), None)) is not None:
+                radii.pop(k)
+        return out, len(corners), radii
+
+    right = lambda radii, r: sum(abs(x - r) < 1e-3 for x in radii)
+    with _all_or_nothing(doc):
+        out, corners, radii = attempt(diameter)
+        if not right(radii, diameter / 2) and right(radii, diameter):  # its width was the radius after all
+            _discard(doc, g.feature_by_name(doc, out["feature"]))
+            out, corners, radii = attempt(diameter / 2)
+        if right(radii, diameter / 2) < corners:
+            raise SwError(f"SolidWorks did not make {corners} round reliefs of {diameter:g} mm" + (f", but of {', '.join(f'{2 * r:.3f}' for r in sorted(set(radii))[:5])} mm" if radii else "") + ".")
+        if "rebuild" in out or not out["volume_mm3"] < was:
+            raise SwError(f"The corner relief removes nothing ({out.get('rebuild', 'no change of volume')}).")
+        if faults := _body_faults(doc):
+            raise SwError(f"The body check finds {faults} faults after the corner relief; give another diameter.")
+        gone = was - out["volume_mm3"]
+        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+    return out | {"corners": corners, "removed_mm3": round(gone, 3)}
+
+
 @tool(WRITES)
 def closed_corner(
-    faces: Annotated[list[str], Field(description="End faces of flanges at the corners to close ('face@x,y,z'; list_faces near the corner shows the small end faces).")],
+    faces: Annotated[list[str] | None, Field(description=(
+        "Without the options below: end faces of flanges at the corners to close ('face@x,y,z'; list_faces near the corner shows the small end faces). "
+        "With them: flat faces of the walls meant, or with relief_diameter one face of the body meant."))] = None,
+    break_radius: Annotated[float | None, Field(gt=0, description="Instead: round the sharp outside corners of the sheet (of the walls in faces, default all) with this radius, mm.")] = None,
+    break_chamfer: Annotated[float | None, Field(gt=0, description="Instead: cut those corners off this far along both sides, mm.")] = None,
+    relief_diameter: Annotated[float | None, Field(gt=0, description="Instead: a round relief hole of this diameter in mm wherever two bends meet at a corner of the body, so that the corners do not tear.")] = None,
 ) -> dict:
-    """Close the gaps where two flanges meet at a corner of a sheet metal box or tray, by extending one
-    flange's end face up to the other (sealed avionics enclosures, drip-proof trays)."""
+    """Corners of a sheet metal box or tray. With faces alone: close the gaps where two flanges meet, by extending one
+    flange's end face up to the other (sealed avionics enclosures, drip-proof trays). Or break the sharp corners of the
+    outline (break_radius=3), or put corner reliefs where the bends meet; the blank and its DXF then have them too."""
     doc = SW.active("part")
     _sheet_metal_feature(doc)
+    ways = {"break_radius": break_radius, "break_chamfer": break_chamfer, "relief_diameter": relief_diameter}
+    chosen = [k for k, v in ways.items() if v is not None]
+    if len(chosen) > 1:
+        raise SwError(f"Give one of {' and '.join(chosen)}, and use one call for each.")
+    if not chosen and not faces:
+        raise SwError("Give faces (the end faces of flanges to extend), or break_radius, break_chamfer or relief_diameter.")
+    if chosen:
+        refs = [g.resolve(doc, f) for f in faces or []]
+        if wrong := [r.label for r in refs if r.kind != "face" or not _is_plane(r.obj)]:
+            raise SwError(f"{', '.join(wrong)} is not a flat face.")
+        sheets = [b for b in g.bodies(doc) if b.IsSheetMetal()]
+        named = {SW.cast(r.obj.GetBody(), "IBody2").Name for r in refs}
+        found = [b for b in sheets if b.Name in named] if named else sheets
+        if len(found) != 1 or len(named) > 1:
+            raise SwError(f"Say with faces= which sheet metal body is meant, one at a time: {', '.join(b.Name for b in sheets) or 'none is visible'}.")
+        if relief_diameter:
+            return _relieve_corners(doc, found[0], relief_diameter)
+        return _break_corners(doc, found[0], [r.obj for r in refs], break_radius or break_chamfer, bool(break_chamfer))
     before = _last_feature(doc).Name
     doc.ClearSelection2(True)
     for f in faces:
@@ -1059,10 +1587,103 @@ def _free_vertex(e0: Any, e1: Any | None) -> list[float]:
     return max(ends, key=lambda p: min(math.dist(p, q) for q in other))
 
 
+def _end_profile(doc: Any, edge: Any, label: str, p: list[float], n: list[float], out_dir: list[float], outline: list[list[float]]) -> tuple[Any, str]:
+    """A plane square to an edge at its end point p, and on it a sketch of lines through these [out, up] points (mm) from p,
+    out along out_dir and up along the sheet's normal n. Returns the plane and the sketch's name."""
+    C = SW.C
+    doc.ClearSelection2(True)
+    g.Ref(edge, "edge", label).select(doc, mark=0)
+    vertex = next(v for v in (edge.GetStartVertex(), edge.GetEndVertex()) if math.dist(list(SW.cast(v, "IVertex").GetPoint())[:3], p) < 1e-9)
+    data = SW.cast(SW.cast(doc.SelectionManager, "ISelectionMgr").CreateSelectData(), "ISelectData")
+    data.Mark = 1
+    SW.cast(vertex, "IEntity").Select4(True, data)
+    before = _last_feature(doc).Name
+    doc.FeatureManager.InsertRefPlane(C.swRefPlaneReferenceConstraint_Perpendicular, 0, C.swRefPlaneReferenceConstraint_Coincident, 0, 0, 0)
+    plane = _last_feature(doc)
+    if plane is None or plane.Name == before:
+        raise SwError(f"Could not build the profile plane at the end of {label}.")
+    doc.ClearSelection2(True)
+    plane.Select2(False, 0)
+    sm = doc.SketchManager
+    sm.InsertSketch(True)
+    sk = SW.cast(sm.ActiveSketch, "ISketch")
+    frame = SketchFrame(sk)
+    at = [frame.to_sketch([p[i] + n[i] * mm(up) + out_dir[i] * mm(away) for i in range(3)]) for away, up in outline]
+    sm.AddToDB = True
+    try:
+        for a, b in zip(at, at[1:]):
+            sm.CreateLine(a[0], a[1], 0, b[0], b[1], 0)
+    finally:
+        sm.AddToDB = False
+    name = sketch_name(doc, sk)
+    sm.InsertSketch(True)
+    doc.ClearSelection2(True)
+    return plane, name
+
+
+def _cross_at(a: list[float], b: list[float], c: list[float], d: list[float]) -> bool:
+    """Whether the lines from a to b and from c to d (2D) touch each other."""
+    side = lambda p, q, r: (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    within = lambda p, q, r: all(min(p[i], q[i]) - 1e-9 <= r[i] <= max(p[i], q[i]) + 1e-9 for i in (0, 1))
+    s = [side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b)]
+    if s[0] * s[1] < 0 and s[2] * s[3] < 0:
+        return True
+    return any(abs(x) < 1e-9 and within(*on) for x, on in zip(s, ((a, b, c), (a, b, d), (c, d, a), (c, d, b))))
+
+
+def _profile_bends(points: list[list[float]], thickness: float, radius: float, inside: bool) -> list[float]:
+    """The bend angles (degrees) of a flange drawn as [out, up] points from the edge of the sheet, the bend off the sheet
+    first. Refused: what no sheet can be bent to. The points lie on the side of the flange that looks away from the part, so
+    a bend towards the part takes (radius + thickness) x tan(angle / 2) off the lines beside it, one away from it radius x
+    tan(angle / 2). `inside`: the flange stands within the sheet's outline (material_inside)."""
+    if len(points) < 2 or any(len(p) != 2 or not all(math.isfinite(c) for c in p) for p in points) or math.hypot(*points[0]) > 1e-9:
+        raise SwError("profile is a list of [out, up] points in mm from the edge of the sheet, the first [0, 0]: [[0, 0], [0, 20], [-12, 20]].")
+    name = lambda i: f"the line from {points[i]} to {points[i + 1]}"
+    lines = [[b - a for a, b in zip(p, q)] for p, q in zip(points, points[1:])]
+    for i, d in enumerate(lines):
+        if math.hypot(*d) < 1e-6:
+            raise SwError(f"Points {i + 1} and {i + 2} of the profile are the same: {points[i]}.")
+    if lines[0][1] <= 1e-9:
+        raise SwError(f"The profile has to rise off the sheet first: {name(0)} does not go up. For a flange on the other side, pick the edge on that face of the sheet.")
+    turns, before = [], [1.0, 0.0]  # it comes out of the sheet
+    for i, d in enumerate(lines):
+        turn = math.degrees(math.atan2(before[0] * d[1] - before[1] * d[0], _dot(before, d)))
+        if abs(turn) < 0.1:
+            raise SwError(f"{points[i]} is no corner: the lines beside it run straight on. Leave it out.")
+        if abs(turn) > 179:
+            raise SwError(f"The profile turns straight back at {points[i]}; a fold onto itself is made with hem.")
+        turns.append(turn)
+        before = d
+    far = 1.0 + max(abs(c) for p in points for c in p)
+    for i in range(len(lines)):
+        for j in range(i + 2, len(lines)):
+            if _cross_at(points[i], points[i + 1], points[j], points[j + 1]):
+                raise SwError(f"The profile crosses itself: {name(i)} and {name(j)}.")
+        if i and any(_cross_at(points[i], points[i + 1], [-far, -y], [0.0, -y]) for y in (0.0, thickness)):
+            raise SwError(f"The profile runs into the sheet: {name(i)}.")
+    for i, d in enumerate(lines):
+        taken = 0.0
+        for k, turn in enumerate(turns[i:i + 2]):
+            a = math.radians(abs(turn))
+            taken += (radius + (thickness if turn > 0 and i + k else 0.0)) * math.tan(a / 2) - (thickness / math.tan(a) if inside and not i + k else 0.0)
+        if math.hypot(*d) < taken + 1e-6:
+            raise SwError(f"There is no room for the bends in {name(i)}: it is {math.hypot(*d):.3f} mm long and they take {taken:.3f} mm of it. Make it longer, or bend_radius smaller.")
+    return [abs(t) for t in turns]
+
+
+def _flat_of(feat: Any) -> dict:
+    """Blank size and number of bends of the body that a new feature is on; an error when the body no longer flattens."""
+    faces = SW.cast_all(feat.GetFaces() or [], "IFace2")
+    if not faces:
+        raise SwError(f"SolidWorks made {feat.Name} without any material.")
+    info = flat_pattern("info", body=SW.cast(faces[0].GetBody(), "IBody2").Name if len(_flat_patterns(SW.active("part"))) > 1 else None)
+    return {k: info[k] for k in ("flat_size_mm", "bends")}
+
+
 @tool(WRITES)
 def miter_flange(
     edges: Annotated[list[str], Field(min_length=1, description="Connected straight edges of the sheet, in order around the part ('edge@x,y,z' on the top or bottom face).")],
-    length: Annotated[float, Field(gt=0, description="Flange height in mm, from the sheet face.")],
+    length: Annotated[float | None, Field(gt=0, description="Flange height in mm, from the sheet face; or give profile.")] = None,
     position: Annotated[Literal["material_inside", "material_outside", "bend_outside"], Field(description="Where the flanges sit relative to the edges.")] = "material_inside",
     bend_radius: Annotated[float | None, Field(gt=0, description="Inside bend radius in mm; default is the part's.")] = None,
     gap: Annotated[float, Field(ge=0, description="Rip gap at the mitred corners, mm.")] = 0.1,
@@ -1072,10 +1693,18 @@ def miter_flange(
     k_factor: Annotated[float | None, Field(gt=0, lt=1, description="K-factor for these bends (0.3-0.5; aluminium alloys often 0.4-0.45); default is the sheet's.")] = None,
     bend_deduction: Annotated[float | None, Field(gt=0, description="Instead of k_factor: the shop's bend deduction for 90 degrees and this radius, mm.")] = None,
     bend_allowance: Annotated[float | None, Field(gt=0, description="Instead of k_factor: bend allowance, the length of flat sheet in a bend, mm.")] = None,
+    profile: Annotated[list[list[float]] | None, Field(min_length=2, description=(
+        "Instead of length and lip: any chain of straight lines, as points [out, up] in mm from the edge (out: away from the part, "
+        "up: off the sheet face), the first [0, 0], sharp (each corner gets the bend radius), e.g. a stiffened rim "
+        "[[0, 0], [0, 20], [-12, 20], [-12, 10]]. They are the side of the flange that looks away from the part; its thickness lies on the part's side."))] = None,
 ) -> dict:
     """Miter flange: one continuous flange along a chain of edges with mitred corners (trays, enclosures,
-    avionics boxes), from a profile generated square to the sheet at the free end of the chain: straight, or
-    with a return lip."""
+    avionics boxes), from a profile generated square to the sheet at the free end of the chain: straight,
+    with a return lip, or drawn with profile (hat, joggled and stiffened rims)."""
+    if (length is None) == (profile is None):
+        raise SwError("Give length (with lip for a return lip) or profile, one of the two.")
+    if profile and lip:
+        raise SwError("lip goes with length; draw it as the last line of profile.")
     doc = SW.active("part")
     C = SW.C
     _sheet_metal_feature(doc)
@@ -1083,54 +1712,157 @@ def miter_flange(
     if any(g.resolve(doc, e).kind != "edge" for e in edges):
         raise SwError("Give straight edges ('edge@x,y,z').")
     e0, sheet, _ = _edge_faces(doc, edges[0])
-    value = _new_bend(doc, _sheet_under(doc, e0), given, 90, bend_radius)  # the flange, and its lip, stand square
+    under = _sheet_under(doc, e0)
+    angles = [90.0]  # the flange, and its lip, stand square
+    if profile:
+        t, own_radius = _sheet_size(under)
+        angles = sorted({round(a, 3) for a in _profile_bends(profile, t, bend_radius or own_radius, position == "material_inside")})
+        if len(angles) > 1 and given and given[0] != "k_factor":
+            raise SwError(f"One {_NAMES[given[0]]} does not hold for the profile's bends of {', '.join(f'{a:g}' for a in angles)} degrees; give k_factor.")
+    values = [_new_bend(doc, under, given, a, bend_radius) for a in angles]
     e1 = g.resolve(doc, edges[1]).obj if len(edges) > 1 else None
     p = _free_vertex(e0, e1)
+    outline = profile or [[0, 0], [0, length], *([[lip, length]] if lip else [])]
+    out_dir = _outward(e0, sheet) if profile or lip else [0.0] * 3  # now: the edge is another object once the plane is there
     n = _unit(list(sheet.Normal))
-    fm = doc.FeatureManager
-    doc.ClearSelection2(True)
-    g.Ref(e0, "edge", edges[0]).select(doc, mark=0)
-    vertex = next(v for v in (e0.GetStartVertex(), e0.GetEndVertex()) if math.dist(list(SW.cast(v, "IVertex").GetPoint())[:3], p) < 1e-9)
-    data = SW.cast(SW.cast(doc.SelectionManager, "ISelectionMgr").CreateSelectData(), "ISelectData")
-    data.Mark = 1
-    SW.cast(vertex, "IEntity").Select4(True, data)
-    before = _last_feature(doc).Name
-    out_dir = _outward(e0, sheet) if lip else []
     with _all_or_nothing(doc):
-        fm.InsertRefPlane(C.swRefPlaneReferenceConstraint_Perpendicular, 0, C.swRefPlaneReferenceConstraint_Coincident, 0, 0, 0)
-        plane = _last_feature(doc)
-        if plane is None or plane.Name == before:
-            raise SwError(f"Could not build the profile plane at the end of {edges[0]}.")
-        doc.ClearSelection2(True)
-        plane.Select2(False, 0)
-        sm = doc.SketchManager
-        sm.InsertSketch(True)
-        sk = SW.cast(sm.ActiveSketch, "ISketch")
-        frame = SketchFrame(sk)
-        top = [p[i] + n[i] * mm(length) for i in range(3)]
-        a, b = frame.to_sketch(p), frame.to_sketch(top)
-        sm.AddToDB = True
-        try:
-            sm.CreateLine(a[0], a[1], 0, b[0], b[1], 0)
-            if lip:
-                c = frame.to_sketch([top[i] + out_dir[i] * mm(lip) for i in range(3)])
-                sm.CreateLine(b[0], b[1], 0, c[0], c[1], 0)
-        finally:
-            sm.AddToDB = False
-        name = sketch_name(doc, sk)
-        sm.InsertSketch(True)
-        doc.ClearSelection2(True)
+        plane, name = _end_profile(doc, e0, edges[0], p, n, out_dir, outline)
         g.feature_by_name(doc, name).Select2(False, 0)
         for e in edges:
             g.resolve(doc, e).select(doc, mark=0)
-        f = fm.InsertSheetMetalMiterFlange(bend_radius is None, mm(bend_radius or 0), mm(gap), True, False, 0.5, 0.0, 0.0,
-                                           C.swSheetMetalReliefRectangular, False, getattr(C, _POSITION[position]), 0.0, 0.0, _own_bend(doc, given))
+        f = doc.FeatureManager.InsertSheetMetalMiterFlange(bend_radius is None, mm(bend_radius or 0), mm(gap), True, False, 0.5, 0.0, 0.0,
+                                                           C.swSheetMetalReliefRectangular, False, getattr(C, _POSITION[position]), 0.0, 0.0, _own_bend(doc, given))
         out = result(doc, f, "miter flange", "The edges must be connected straight edges on one face of the sheet, listed in order.")
         plane.Select2(False, 0)
         doc.BlankRefGeom()  # hide the profile plane
         doc.ClearSelection2(True)
-    out = _report(_warn_faults(doc, out, "miter flange"), value)
+        if profile:
+            if faults := _body_faults(doc):
+                raise SwError(f"The flange runs into itself or into another flange (the body check finds {faults} faults); draw a smaller profile.")
+            out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+    out = _report(_warn_faults(doc, out, "miter flange"), values[0])
+    for value in values[1:]:  # their K-factors differ only when the default is a deduction, which the warning tells
+        out = _report(out, {"warning": value["warning"]} if "warning" in value else {})
     out["edges"] = len(edges)
+    return out
+
+
+def _in_a_row(ends: list[Any]) -> list[tuple[int, bool]]:
+    """The pieces of an open line in their order from one end to the other, each as its number and whether it runs
+    backwards, from the two end points of every piece; empty when they are closed or not one line."""
+    free = _free_ends([p for e in ends for p in e])
+    if len(free) != 2 or any(len(e) != 2 for e in ends):
+        return []
+    row = [(free[0] // 2, free[0] % 2 == 1)]
+    while len(row) < len(ends):
+        i, back = row[-1]
+        at, used = ends[i][0 if back else 1], {r[0] for r in row}
+        on = [(j, k == 1) for j, e in enumerate(ends) if j not in used for k in (0, 1) if math.dist(e[k], at) <= 1e-7]
+        if len(on) != 1:
+            return []
+        row += on
+    return row
+
+
+def _loft_profile(doc: Any, name: str) -> tuple[list[float], list[float]]:
+    """(a point, the normal) of the plane of a sketch for lofted_bend, once it is sure that sheet can be bent along it."""
+    f = g.feature_by_name(doc, name)
+    if f is None or f.GetTypeName2() != "ProfileFeature":
+        raise SwError(f"{name} is not a sketch on a plane or face; profiles are the names of two sketches (['Sketch1', 'Sketch2']).")
+    frame = SketchFrame(SW.cast(f.GetSpecificFeature2(), "ISketch"))
+    at = frame.to_model([0.0, 0.0, 0.0])
+    n = [b - a for a, b in zip(at, frame.to_model([0.0, 0.0, 1.0]))]
+    try:
+        pieces = _curve_pieces(doc, f"sketch:{name}", whole=True)
+    except SwError:
+        raise SwError(f"{name} has something other than lines, arcs and splines in it, which lofted_bend does not take.") from None
+    if not pieces:
+        raise SwError(f"{name} has no lines or arcs.")
+    ends = [[p for _, p in ps] for _, ps in pieces]
+    if not all(ends) or not _free_ends([p for e in ends for p in e]):
+        raise SwError(f"{name} is closed, and sheet cannot be bent round without a seam: leave a gap of about 1 mm in the outline where the seam goes, in both profiles on the same side.")
+    if not (row := _in_a_row(ends)):
+        raise SwError(f"{name} is not one line from end to end; give each profile a sketch with a single open outline.")
+
+    def runs(i: int, p: list[float]) -> list[float] | None:  # along the piece at one of its ends, either way
+        seg, e = pieces[i][0], ends[i]
+        if seg.GetType() == SW.C.swSketchLINE:
+            return _unit([b - a for a, b in zip(*e)])
+        if seg.GetType() != SW.C.swSketchARC:
+            return None
+        c = SW.cast(SW.cast(seg, "ISketchArc").GetCenterPoint2(), "ISketchPoint")
+        return _unit(_cross(n, [a - b for a, b in zip(p, frame.to_model([c.X, c.Y, c.Z]))]))
+
+    for (i, back), (j, _) in zip(row, row[1:]):
+        p = ends[i][0 if back else 1]
+        a, b = runs(i, p), runs(j, p)
+        if a and b and math.hypot(*_cross(a, b)) > 0.01:
+            raise SwError(f"{name} has a sharp corner at {[round(to_mm(c), 3) + 0.0 for c in p]}; round it (a polyline with radius=, or modify_sketch): sheet has a bend there.")
+    return at, _unit(n)
+
+
+@tool(WRITES)
+def lofted_bend(
+    profiles: Annotated[list[str], Field(min_length=2, max_length=2, description="Two sketches on parallel planes, each one open outline with rounded corners: leave a gap of about 1 mm where the seam goes, on the same side in both.")],
+    thickness: Annotated[float, Field(gt=0, description="Sheet thickness in mm.")],
+    method: Annotated[Literal["formed", "bent"], Field(description="formed: rolled to a smooth shape, no bend lines; bent: flat facets with bends for the press brake.")] = "formed",
+    bend_radius: Annotated[float | None, Field(gt=0, description="bent (needed there): inside bend radius in mm.")] = None,
+    bends_per_corner: Annotated[int | None, Field(ge=1, le=30, description="bent: into how many bends each rounded corner is broken up; default 3.")] = None,
+    outside: Annotated[bool, Field(description="Put the thickness on the outside of the profiles; false: inside them.")] = True,
+    k_factor: Annotated[float | None, Field(gt=0, lt=1, description="bent: K-factor for its bends (0.3-0.5); default SolidWorks' 0.5, or the part's.")] = None,
+) -> dict:
+    """Sheet metal transition between two open profiles (round to square, duct reducers, cones, hoppers, fairing cuffs) that
+    flattens to a blank, which a loft does not. Example: lofted_bend(profiles=['Sketch1', 'Sketch2'], thickness=1.5,
+    method='bent', bend_radius=2). Returns the blank size and the number of bends."""
+    if method == "formed" and (bend_radius or bends_per_corner or k_factor):
+        raise SwError("bend_radius, bends_per_corner and k_factor are for method='bent'; a formed transition is rolled, without bend lines.")
+    if method == "bent" and not bend_radius:
+        raise SwError("method='bent' needs bend_radius, the inside radius of its bends in mm.")
+    names = [p.removeprefix("sketch:") for p in profiles]
+    if names[0] == names[1]:
+        raise SwError("Give two different sketches.")
+    doc = SW.active("part")
+    C = SW.C
+    if doc.SketchManager.ActiveSketch is not None:
+        doc.SketchManager.InsertSketch(True)
+    (p, n), (q, m) = (_loft_profile(doc, name) for name in names)
+    if abs(_dot(n, m)) < 0.99999:
+        raise SwError(f"{names[0]} and {names[1]} are not on parallel planes, which a lofted bend needs (ref_plane mode='offset' makes one).")
+    if abs(_dot([b - a for a, b in zip(p, q)], n)) < 1e-6:
+        raise SwError(f"{names[0]} and {names[1]} are on the same plane.")
+    earlier = {f.Name for f in g.iter_features(doc) if f.GetTypeName2() == "SheetMetal"}
+    others = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True)}
+    with _all_or_nothing(doc):
+        doc.ClearSelection2(True)
+        for name in names:
+            g.select(doc, f"sketch:{name}", mark=1)
+        f = doc.FeatureManager.InsertSheetMetalLoftedBend2(0 if outside else 1, mm(thickness), method == "formed", mm(bend_radius or 0), True, C.swBendsPerTransitionSegment,
+                                                            0.0, bends_per_corner or 3, 0.0, 0.0)
+        out = result(doc, f, "lofted bend", "The gaps of the two profiles must lie on the same side, and the walls between them must not cross.")
+        f = g.feature_by_name(doc, out["feature"])
+        if out["type"] != "LoftedBend" or "rebuild" in out:
+            raise SwError(f"SolidWorks could not build the lofted bend properly ({out.get('rebuild', out['type'])}).")
+        now = {b.Name: b.GetMassProperties(1.0)[3] for b in g.bodies(doc, hidden=True)}
+        if changed := [b for b, v in others.items() if abs(now.get(b, 0.0) - v) > 1e-6 * v]:
+            raise SwError(f"It would change {', '.join(changed)}, which is in the part already: make the transition in a part of its own.")
+        sheet = _sheet_under(doc, SW.cast_all(f.GetFaces() or [], "IFace2")[0])
+        if abs((t := _sheet_size(sheet)[0]) - thickness) > 1e-4:
+            raise SwError(f"SolidWorks made it {t:g} mm thick, as the sheet that is in the part already; make the transition in a part of its own.")
+        if k_factor:
+            own = sheet if earlier else None
+            _set_default_bends(doc, "k_factor", k_factor, own)
+            if (got := _default_bends(doc, own)) != ("k_factor", k_factor):
+                raise SwError(f"SolidWorks kept {_NAMES[got[0]]} {got[1]:g} instead of K-factor {k_factor:g}.")
+        if faults := _body_faults(doc):
+            raise SwError(f"The walls of the transition run into each other (the body check finds {faults} faults); draw the two shapes closer in size, or further apart.")
+        out |= _flat_of(g.feature_by_name(doc, out["feature"]))
+        if method == "bent" and not out["bends"]:
+            raise SwError("SolidWorks made the transition without bends.")
+        if (v := _volume(doc)) is not None:
+            out["volume_mm3"] = v
+    out.update(thickness=thickness, method=method)
+    if method == "formed":
+        out["note"] = "The blank is how SolidWorks unrolls the shape; where the shape curves both ways that is an approximation, so check it on a first piece."
     return out
 
 

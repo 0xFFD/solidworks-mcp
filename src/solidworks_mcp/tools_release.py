@@ -245,6 +245,13 @@ def _check_flat(model: Any) -> None:
     _sheet_metal_feature(model)
 
 
+def _check_folded(model: Any) -> None:
+    from .tools_sheetmetal import unfolded_note
+
+    if left := unfolded_note(model):
+        raise SwError(left)
+
+
 def _check_drawing_given(ddoc: Any) -> None:
     if ddoc is None:
         raise SwError("pdf and dxf are made from the drawing; give drawing= (or release from the drawing), or leave them out.")
@@ -1169,6 +1176,7 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
         need(_check_components, [p for p in parts if _key(p["file"], p["part_no"]) not in coming])
     for d in docs:
         need(_check_rebuild, d, not dry_run)
+    need(_check_folded, model)
     notes = [*_renumbered(model, part_no, rows or []), *_component_notes(parts)]
     if dry_run:
         notes = [*marked, *notes]

@@ -1,7 +1,8 @@
-"""Manufacturability checks: a part measured against shop limits for sheet metal, machining or 3D printing.
+"""Manufacturability checks: a part measured against shop limits for sheet metal, machining, 3D printing or moulding.
 
 What is measured follows from the faces and edges of the body alone. The first half reads them from SolidWorks into plain
-data (millimetres), the second half works on that data only.
+data (millimetres), the second half works on that data only. Wall thickness and what a tool reaches are looked at by rays
+from points spread over the faces, as draft_check looks at undercuts.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ from .tools_sheetmetal import (
     flat_pattern,
 )
 from .tools_sketch import _doubles
+from .tools_surface import _FLAT, _LIFT, _MINOR, Spot, _blocked, _box, _hits, _onto_cylinder, _spots, draft_check
 
 Vec = list[float]
 
@@ -52,6 +54,7 @@ class Rule:
 
 
 _GUIDE = "design_guide('{}'), a rule of thumb"
+_THIN = "Make the wall thicker, or support it with a rib: a thin one {}."
 RULES: dict[str, dict[str, Rule]] = {
     "sheet_metal": {
         "hole_to_bend_t": Rule(2.5, _GUIDE.format("sheet_metal"), "mm", "Move the hole away from the bend, or cut it after bending: next to a bend it is pulled out of shape."),
@@ -67,10 +70,18 @@ RULES: dict[str, dict[str, Rule]] = {
                                "A sharp one takes spark erosion or broaching."),
         "hole_depth_d": Rule(5.0, "rule of thumb for twist drills; deeper holes take pecking, gun drilling or boring", "x diameter",
                              "Make the hole wider or shallower, step it, or drill it from both sides.", most=True),
+        "wall": Rule(None, "no default", "mm", _THIN.format("bends away from the cutter and chatters")),
     },
     "printed": {
         "overhang_deg": Rule(45.0, _GUIDE.format("structures") + " for FDM, resin and metal powder bed (LPBF); not for SLS and MJF", "degrees from horizontal",
                              "Turn the part (up=), give the face a chamfer of 45 degrees, or allow for supports there."),
+        "wall": Rule(None, "no default", "mm", _THIN.format("comes out with gaps, warps or breaks when the supports are taken off")),
+    },
+    "moulded": {
+        "draft_deg": Rule(1.0, "rule of thumb for injection moulding; a textured face takes more", "degrees", "Give the wall draft with draft(), or let the parting line run elsewhere (pull=)."),
+        "wall": Rule(None, "no default", "mm", _THIN.format("does not fill")),
+        "wall_ratio": Rule(1.25, "rule of thumb for injection moulding: walls within about 25 % of each other", "x the usual wall",
+                           "Core the thick place out and stiffen it with ribs: it cools last, sinks in and warps the part.", most=True),
     },
 }
 
@@ -900,6 +911,245 @@ def _print_readings(body: Any, up: Vec, limit: float) -> tuple[list[Reading], fl
     return found, stands, unseen
 
 
+# ------------------------------------------------------------------------------------------ walls and reach, by rays
+
+_MOST_RAYS = 20000  # in one check: SolidWorks takes about half a millisecond for each
+_FACING = math.cos(math.radians(30))  # how squarely the far side of a wall has to look back; less is an edge or a corner
+
+
+class _Skin:
+    """The faces of a body, for telling on which of them a ray came out. In metres, as the spots are."""
+
+    def __init__(self, faces: list[Any]):
+        self.rows = []
+        for f in faces:
+            surf = SW.cast(f.GetSurface(), "ISurface")
+            plane = (list(f.Normal)[:3], list(surf.PlaneParams)[3:6]) if surf.IsPlane() else None
+            box = _box(f)
+            self.rows.append((f, surf, [c - 1e-6 for c in box[:3]] + [c + 1e-6 for c in box[3:6]], plane, list(surf.CylinderParams) if surf.IsCylinder() else None))
+
+    def at(self, p: Vec, way: Vec) -> tuple[int, Vec] | None:
+        """The face through which a ray along `way` leaves the material at p, and the outward normal there."""
+        x, y, z = p
+        for i, (f, surf, b, plane, axis) in enumerate(self.rows):
+            if x < b[0] or y < b[1] or z < b[2] or x > b[3] or y > b[4] or z > b[5]:
+                continue
+            if plane:
+                n, q = plane[0], _on(p, plane[0], _dot(_sub(plane[1], p), plane[0]))
+            else:
+                q, n = _onto_cylinder(p, axis) if axis else (list(f.GetClosestPointOn(*p))[:3], None)
+            if math.dist(p, q) > 2e-6:
+                continue
+            if not plane:
+                n = [(-c if f.FaceInSurfaceSense() else c) for c in n or list(surf.EvaluateAtPoint(*q))[:3]]
+            if _dot(n, way) > 0:  # not a face in the same plane that looks the other way
+                return i, n
+        return None
+
+
+@dataclass
+class Wall:
+    """The material straight behind one spot, up to a face that looks away from it."""
+
+    thick: float  # mm
+    spot: Spot
+    far: int  # the face on the other side
+    out: Vec  # where the ray came out, metres
+
+
+def _behind(doc: Any, body: Any, skin: _Skin, spots: list[Spot]) -> list[Wall]:
+    ways = [[-c for c in s.normal] for s in spots]
+    first: dict[int, tuple[float, Vec]] = {}
+    for n, p in _hits(doc, [body], [_on(s.at, w, _LIFT) for s, w in zip(spots, ways)], ways):
+        t = _dot(_sub(p, spots[n].at), ways[n])
+        if t > _LIFT and (n not in first or t < first[n][0]):
+            first[n] = t, p
+    return [Wall(t * 1000, spots[n], there[0], p) for n, (t, p) in sorted(first.items())
+            if (there := skin.at(p, ways[n])) and _dot(there[1], ways[n]) > _FACING]
+
+
+def _wall_readings(walls: list[Wall], limit: float) -> list[Reading]:
+    """The thinnest place between each two faces."""
+    thinnest: dict[tuple[int, int], Wall] = {}
+    for w in walls:
+        pair = (min(w.spot.face, w.far), max(w.spot.face, w.far))
+        if pair not in thinnest or w.thick < thinnest[pair].thick:
+            thinnest[pair] = w
+    out = []
+    for w in thinnest.values():
+        a, b = _mm(w.spot.at), _mm(w.out)
+        out.append(Reading("wall", w.thick, limit, [(x + y) / 2 for x, y in zip(a, b)], Face("other", [], point=a), f"wall, through to {_point(Face('other', [], point=b))}"))
+    return out
+
+
+def _usual(walls: list[Wall]) -> float:
+    """The thickness that half of the surface lies below."""
+    half, seen = sum(w.spot.area for w in walls) / 2, 0.0
+    for w in sorted(walls, key=lambda w: w.thick):
+        seen += w.spot.area
+        if seen >= half:
+            return w.thick
+    return 0.0
+
+
+def _thickest(doc: Any, body: Any, walls: list[Wall], above: float, rays: int) -> tuple[Wall | None, int]:
+    """The thickest wall, and how many rays that took. From the narrow edge of a plate the material goes on for the whole
+    length of the plate, which is no thickness: what is thinner across, half way in, does not count when it is `above`."""
+    left, used = sorted(walls, key=lambda w: -w.thick), 0
+    while left:
+        part, left = left[:200], left[200:]
+        if part[0].thick <= above:
+            return part[0], used
+        if used + 4 * len(part) > rays:
+            return None, used
+        base, ways = [], []
+        for w in part:
+            middle = [(a + b) / 2 for a, b in zip(w.spot.at, w.out)]
+            for d in _in_plane(w.spot.normal):
+                base += [middle, middle]
+                ways += [d, [-c for c in d]]
+        free = [math.inf] * len(base)
+        for n, p in _hits(doc, [body], base, ways):
+            free[n] = min(free[n], math.dist(p, base[n]) * 1000)
+        used += len(base)
+        for k, w in enumerate(part):
+            if w.thick <= above or min(free[4 * k] + free[4 * k + 1], free[4 * k + 2] + free[4 * k + 3]) > 0.98 * w.thick:
+                return w, used
+    return None, used
+
+
+def _named(d: Vec) -> str:
+    """A direction as `up` takes it."""
+    k = max(range(3), key=lambda i: abs(d[i]))
+    return ("-" if d[k] < 0 else "+") + "xyz"[k] if abs(d[k]) > 1 - 1e-9 else ",".join(f"{round(c, 4) + 0.0:g}" for c in d)
+
+
+def _views(doc: Any, body: Any, skin: _Skin, spots: list[Spot], rays: int) -> tuple[list[tuple[Vec, set[int]]], int, bool]:
+    """From where a straight tool gets to which spots: along the axes of the part first, then square to the flat faces and along the
+    round ones that were not reached so. With the rays it took, and whether these were enough to try them all."""
+    out: list[tuple[Vec, set[int]]] = []
+    left, used = set(range(len(spots))), 0
+
+    def look(ways: list[Vec]) -> bool:
+        nonlocal used
+        among = range(len(spots)) if not out else sorted(left)
+        ask = [(n, i) for n, d in enumerate(ways) for i in among if _dot(spots[i].normal, d) > -_FLAT]
+        if used + len(ask) > rays:
+            return False
+        used += len(ask)
+        seen: list[set[int]] = [set() for _ in ways]
+        for (n, i), hit in zip(ask, _blocked(doc, [body], [_on(spots[i].at, spots[i].normal, _LIFT) for _, i in ask], [ways[n] for n, _ in ask])):
+            if not hit:
+                seen[n].add(i)
+        out.extend((d, s) for d, s in zip(ways, seen) if s)
+        left.difference_update(*seen)
+        return True
+
+    whole = look([[s * float(k == n) for k in range(3)] for n in range(3) for s in (1, -1)])
+    for i in sorted({spots[k].face for k in left}):
+        if not any(spots[k].face == i for k in left):
+            continue
+        _, _, _, plane, axis = skin.rows[i]
+        ways = [plane[0]] if plane else [axis[3:6], [-c for c in axis[3:6]]] if axis else []
+        ways = [w for w in ways if max(abs(c) for c in w) < 1 - 1e-9]
+        whole = (look(ways) if ways else True) and whole
+    return out, used, whole
+
+
+def _set_ups(views: list[tuple[Vec, set[int]]], spots: list[Spot]) -> list[dict[str, Any]]:
+    """The directions that are needed to get everywhere that can be reached, the one that does most first."""
+    area = lambda ks: sum(spots[k].area for k in ks) * 1e6
+    # of two that reach the same, the one that sees it from the front and not along the side of the tool
+    ahead = lambda v: sum(spots[k].area * max(0.0, _dot(spots[k].normal, v[0])) for k in v[1] & left)
+    left = set().union(*(s for _, s in views)) if views else set()
+    enough, out = 1e-3 * area(left), []
+    while area(left) > enough:
+        d, seen = max(views, key=lambda v: (round(area(v[1] & left), 1), ahead(v)))
+        out.append({"tool_from": _named(d), "area_mm2": round(area(seen & left), 1)})
+        left -= seen
+    return out
+
+
+def _spread(spots: list[Spot], most: int) -> tuple[list[Spot], int]:
+    """At most so many of the spots, and how many faces have none then. As long as it goes every face keeps one."""
+    of: dict[int, list[Spot]] = {}
+    for s in spots:
+        of.setdefault(s.face, []).append(s)
+    if len(spots) <= most:
+        return spots, 0
+    step = math.ceil(len(spots) / max(1, most - len(of)))
+    kept = []
+    for mine in sorted(of.values(), key=lambda m: -sum(s.area for s in m))[:most]:
+        some, whole = mine[::step], sum(s.area for s in mine)
+        scale = whole / sum(s.area for s in some)
+        kept += [Spot(s.face, s.at, s.normal, s.area * scale) for s in some]
+    return kept, max(0, len(of) - most)
+
+
+@dataclass
+class _Rays:
+    """What a check has looked at by rays."""
+
+    left: int = _MOST_RAYS
+    used: int = 0
+    points: int = 0
+    area: float = 0.0  # of the surface, mm2
+    faced: float = 0.0  # of that, what has another face behind it
+
+    def took(self, n: int) -> None:
+        self.used, self.left = self.used + n, self.left - n
+
+    def told(self) -> dict[str, Any]:
+        each = self.area / max(1, self.points)
+        out = {"rays": self.used, "points": self.points, "mm2_per_point": round(each, 3), "points_apart_mm": round(math.sqrt(each), 2)}
+        return out | ({"share_with_a_wall_behind": round(self.faced / self.area, 3)} if self.faced else {})
+
+
+def _looked_at(doc: Any, body: Any, rays: _Rays, most: int, each: int, gaps: list[tuple[str, tuple[str, ...]]], rules: tuple[str, ...]) -> tuple[_Skin, list[Spot]]:
+    """The spots of a body, few enough that `each` rays from every one stay within `most`."""
+    faces = SW.cast_all(body.GetFaces(), "IFace2")
+    spots, dark = _spread(_spots(faces), most // each)
+    if dark:
+        gaps.append((f"{body.Name}: {dark} of its {len(faces)} faces, the smallest, because the check stops at {_MOST_RAYS} rays; check bodies one by one", rules))
+    rays.points += len(spots)
+    rays.area += sum(s.area for s in spots) * 1e6
+    return _Skin(faces), spots
+
+
+def _by_rays(doc: Any, bodies: list[Any], wall: float | None, reach: bool, gaps: list[tuple[str, tuple[str, ...]]]) -> tuple[list[Reading], dict[str, Any], list[tuple[str, float, float]]]:
+    """Walls and reach of machined and printed bodies: the readings, what goes into the result, and the faces that no tool gets to
+    as (reference, mm2, share of the face)."""
+    rays, found, shut, out = _Rays(), [], [], {}
+    rules = (*(("wall",) if wall is not None else ()), *(("reach",) if reach else ()))
+    for n, b in enumerate(bodies):
+        most = rays.left // (len(bodies) - n)
+        # a spot asks in five of the six directions along the axes at most; one more is for the slanted ones
+        skin, spots = _looked_at(doc, b, rays, most, (wall is not None) + 6 * reach, gaps, rules)
+        spent = 0
+        if wall is not None:
+            walls = _behind(doc, b, skin, spots)
+            spent = len(spots)
+            rays.faced += sum(w.spot.area for w in walls) * 1e6
+            found += _wall_readings(walls, wall)
+        if reach:
+            views, took, whole = _views(doc, b, skin, spots, most - spent)
+            spent += took
+            out.setdefault("set_ups", {})[b.Name] = _set_ups(views, spots)
+            if not whole:
+                gaps.append((f"{b.Name}: not every slanted direction was tried, because the check stops at {_MOST_RAYS} rays", ("reach",)))
+            seen = set().union(*(s for _, s in views)) if views else set()
+            of: dict[int, list[int]] = {}
+            for k, s in enumerate(spots):
+                of.setdefault(s.face, []).append(k)
+            for mine in of.values():
+                hidden = [k for k in mine if k not in seen]
+                if (area := sum(spots[k].area for k in hidden)) > _MINOR * (all_ := sum(spots[k].area for k in mine)):
+                    shut.append((_point(Face("other", [], point=_mm(max((spots[k] for k in hidden), key=lambda s: s.area).at))), area * 1e6, area / all_))
+        rays.took(spent)
+    out["sampled"] = rays.told()
+    return found, out, shut
+
+
 # ------------------------------------------------------------------------------------------ the tool
 
 
@@ -908,8 +1158,10 @@ def _limits(process: str, given: dict[str, float] | None) -> dict[str, float | N
     if unknown := [k for k in given or {} if k not in rules]:
         raise SwError(f"limits: {', '.join(unknown)} is not a limit for '{process}'. It takes {', '.join(rules)}.")
     out = {k: r.limit for k, r in rules.items()} | {k: float(v) for k, v in (given or {}).items()}
-    if bad := [k for k, v in out.items() if v is not None and (not 0 <= v < 1e6 or process == "machined" and not v)]:  # these divide
+    if bad := [k for k, v in out.items() if v is not None and (not 0 <= v < 1e6 or not v and k in ("corner_depth_r", "hole_depth_d", "wall_ratio"))]:  # the first two divide
         raise SwError(f"limits: {', '.join(bad)} has to be a positive number" + (" (a large one, such as 1000, switches the rule off)." if process == "machined" else " (0 switches the rule off)."))
+    if (out.get("draft_deg") or 0) >= 45:
+        raise SwError("limits: draft_deg is an angle in degrees below 45.")
     return out
 
 
@@ -968,7 +1220,7 @@ def _report(process: str, found: list[Reading], limits: dict[str, float | None],
     findings, checked, advice, more = [], {}, {}, {}
     for name, rule in rules.items():
         mine = [r for r in found if r.rule == name]
-        if limits[name] is None:
+        if limits.get(name) is None:
             continue
         checked[name] = {"measured": len(mine), "limit": limits[name], "source": source(name)}
         mine.sort(key=lambda r: -r.value / r.limit if rule.most else r.value - r.limit)
@@ -1008,26 +1260,38 @@ def _chosen(doc: Any, body: str | None) -> list[Any]:
 
 @tool(WRITES, changes=lambda a: a["process"] == "sheet_metal" and bool(a["stock"] or a["gauge_table"]))
 def dfm_check(
-    process: Annotated[Literal["sheet_metal", "machined", "printed"], Field(description="How the part is made.")],
+    process: Annotated[Literal["sheet_metal", "machined", "printed", "moulded"], Field(description="How the part is made; moulded: in a two-part mould, by injection moulding or casting.")],
     limits: Annotated[dict[str, float] | None, Field(description=(
         "The shop's own limits, instead of the defaults. sheet_metal, in thicknesses t: hole_to_bend_t 2.5 (edge of a hole to where the bend begins), hole_diameter_t 1, "
         "hole_to_edge_t 2, web_t 2 (between openings), flange_t 4 (outside height), bend_radius_t (inside radius; default by alloy), and edge_distance_d 2 (hole centre to edge, in "
-        "diameters). machined: corner_depth_r 6 (depth of an inside corner / its radius), hole_depth_d 5 (depth / diameter). printed: overhang_deg 45 (from horizontal; give 0 for SLS and MJF, which need no supports)."))] = None,
+        "diameters). machined: corner_depth_r 6 (depth of an inside corner / its radius), hole_depth_d 5 (depth / diameter). printed: overhang_deg 45 (from horizontal; give 0 for SLS and MJF, which need no supports). "
+        "moulded: draft_deg 1, wall_ratio 1.25 (thickest wall / usual wall). machined, printed and moulded: wall, the thinnest wall in mm, checked only when given: about 1.0 for aluminium, "
+        "1.5 titanium, 1.2 FDM, 1.0 SLS, 0.5 metal powder bed; 0 only measures."))] = None,
     up: Annotated[str, Field(description="printed: the build direction, '+z', '-x' ... or 'x,y,z'.")] = "+z",
     stock: Annotated[list[float] | None, Field(description="Largest size available, mm. sheet_metal: [length, width] of the sheet the flat blank is cut from; machined: [a, b, c] of the block; printed: [width, depth, height] of the printer.")] = None,
     gauge_table: Annotated[str | None, Field(description="sheet_metal: also compare thickness, bend radii and K-factor with this gauge table (see the gauge_table tool): the sheets and bending tools the shop has.")] = None,
     body: Annotated[str | None, Field(description="Check only this body ('body:Name'); default is every visible solid body.")] = None,
+    pull: Annotated[str | None, Field(description="moulded: the direction the part leaves the mould, as in draft_check ('y', 'plane:Top', a flat face); default is the best of X, Y and Z.")] = None,
+    reach: Annotated[bool, Field(description="machined: also find the faces no straight tool gets to, and from which sides the others are cut (set_ups).")] = False,
 ) -> dict:
     """Check a part for manufacture against limits you can set: sheet metal (holes near bends and edges, small holes, short
-    flanges, tight bend radii, blank size), machined (inside corners too tight for their depth, deep holes) or 3D printed
-    (overhangs). Every finding gives the rule and its source, the measured value, the limit and a face or edge to go to;
+    flanges, tight bend radii, blank size), machined (inside corners too tight for their depth, deep holes; with limits={'wall': 1.0} thin
+    walls and floors, with reach=true undercuts), 3D printed (overhangs, thin walls) or moulded (undercuts and draft as draft_check
+    finds them, thin and thick walls). Walls and reach are looked at from points spread over the faces, which takes up to some 20 s: `sampled` says how far
+    apart they are, and something smaller can be missed. Every finding gives the rule and its source, the measured value, the limit and a face or edge to go to;
     'not_checked' says what was not looked at. The model is not changed (stock and gauge_table flatten a sheet metal part and
     fold it again). 'ok' is true only when nothing fails and every rule could be applied wherever it belongs: 'incomplete' names
     the rules that could not, and 'not_checked' begins with the places and the reasons."""
     wanted = _limits(process, limits)
     if process != "sheet_metal" and gauge_table:
         raise SwError("gauge_table is for process='sheet_metal'.")
-    size = {"sheet_metal": 2, "machined": 3, "printed": 3}[process]
+    if process != "moulded" and pull:
+        raise SwError("pull is the direction the part leaves the mould, for process='moulded'.")
+    if process != "machined" and reach:
+        raise SwError("reach is for process='machined'.")
+    if process == "moulded" and stock is not None:
+        raise SwError("stock is for sheet_metal, machined and printed parts.")
+    size = {"sheet_metal": 2}.get(process, 3)
     if stock is not None and (len(stock) != size or min(stock) <= 0):
         raise SwError(f"stock: give {size} positive sizes in mm for process='{process}'.")
     way = _up(up)
@@ -1037,8 +1301,12 @@ def dfm_check(
     bodies = _chosen(doc, body)
     if process == "sheet_metal":
         out = _check_sheet(doc, bodies, wanted, limits, stock, gauge_table)
+    elif process == "machined":
+        out = _check_machined(doc, bodies, wanted, limits, stock, reach)
+    elif process == "printed":
+        out = _check_printed(doc, bodies, wanted, limits, stock, way, _material(doc))
     else:
-        out = _check_machined(bodies, wanted, limits, stock) if process == "machined" else _check_printed(bodies, wanted, limits, stock, way, _material(doc))
+        out = _check_moulded(doc, bodies, wanted, limits, pull)
     out["findings"].sort(key=lambda r: r["severity"] != "fail")
     return {"process": process} | {k: out[k] for k in ("ok", "incomplete") if k in out} | out
 
@@ -1145,7 +1413,7 @@ def _face_area(face: Face) -> float:
     return face.com.GetArea() * 1e6
 
 
-def _check_machined(bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None) -> dict[str, Any]:
+def _check_machined(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None, reach: bool) -> dict[str, Any]:
     found: list[Reading] = []
     missed: Missed = []
     gaps: list[tuple[str, tuple[str, ...]]] = []
@@ -1155,8 +1423,17 @@ def _check_machined(bodies: list[Any], wanted: dict, given: dict | None, stock: 
         holes = list(_drill_readings(faces, _face_area, wanted["hole_depth_d"], missed))
         missed += _shut_in(faces, [r.ref for r in corners + holes], wanted["corner_depth_r"])
         found += corners + holes
-        gaps += _alone(faces, b.Name, wanted)
-    out = _report("machined", found, wanted, given, {})
+        gaps += _alone(faces, b.Name, {k: v for k, v in wanted.items() if k != "wall"})
+    walled, rayed, shut = _by_rays(doc, bodies, wanted["wall"], reach, gaps) if reach or wanted["wall"] is not None else ([], {}, [])
+    out = _report("machined", found + walled, wanted, given, {}) | rayed
+    if reach:
+        out["checked"]["reach"] = {"measured": out["sampled"]["points"], "limit": 0, "source": "geometry"}
+        for at, area, share in sorted(shut, key=lambda s: -s[1])[:_ROWS]:
+            _add(out, "reach", f"{share:.0%} of this face is hidden from every direction tried", round(area, 3), 0, "mm2", at, "geometry")
+        if shut:
+            out.setdefault("advice", {})["reach"] = "Open the undercut to one side, or plan for a T-slot or lollipop cutter, spark erosion or a part in two."
+        if len(shut) > _ROWS:
+            out.setdefault("not_listed", {})["reach"] = f"{len(shut) - _ROWS} more"
     for rule, what in (("corner_depth_r", "inside corner(s) that a cutter can only come in along, if at all, whose depth was not read (undercuts, slots open at an end, compartments, walls with a free-form outline)"),
                        ("hole_depth_d", "deep hole(s) that are tapered or open along the side")):
         if refs := [r for r, k in missed if k == rule]:
@@ -1166,17 +1443,75 @@ def _check_machined(bodies: list[Any], wanted: dict, given: dict | None, stock: 
         out.setdefault("size_mm", {})[b.Name] = size
         if any(a > s + 1e-6 for a, s in zip(sorted(size), sorted(stock))):
             _add(out, "stock", "size along X, Y and Z", size, stock, "mm", f"body:{b.Name}", "your stock")
-    _settle(out, gaps, ["wall and floor thickness, whether a tool reaches each face, and pockets in a curved face with conical or free-form walls", "tolerances, threads, holes on a slope, clamping, number of set-ups, cost"], wanted)
+    scope = [*(["wall and floor thickness: give limits={'wall': 1.0} (mm)"] if wanted["wall"] is None else []),
+             "whether a tool reaches each face: give reach=true" if not reach else "the width and length of the tool that reaches a face: a straight line of sight counts, however narrow the gap",
+             "pockets in a curved face with conical or free-form walls"]
+    _settle(out, gaps, [*scope, f"tolerances, threads, holes on a slope, clamping, {'' if reach else 'number of set-ups, '}cost"], wanted)
     out["note"] = ("Corners are those of pockets and windows with a closed outline in a flat face, where the cutter has to come in through the opening; their depth is that of the wall. "
                    "A corner has to have a radius of at least depth / corner_depth_r.")
+    if rayed:
+        out["note"] += _seen_from(out["sampled"])
     return out
 
 
-def _check_printed(bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None, way: Vec, material: str | None) -> dict[str, Any]:
+def _seen_from(sampled: dict[str, Any]) -> str:
+    return (f" Walls and reach were looked at from {sampled['points']} points about {sampled['points_apart_mm']:g} mm apart: something smaller can be missed, and a wall that "
+            "tapers can be a little thinner between them.")
+
+
+def _check_moulded(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, pull: str | None) -> dict[str, Any]:
+    if len(bodies) > 1:
+        raise SwError(f"A mould is for one body: name it with body=, one of {', '.join(b.Name for b in bodies[:30])}.")
+    (b,), gaps = bodies, []
+    drawn = draft_check(pull=pull, min_draft=wanted["draft_deg"] or 0.01, body=f"body:{b.Name}")
+    rays = _Rays(left=_MOST_RAYS - (6000 if pull else 15000))  # draft_check takes up to two from each spot for one direction, five for three
+    skin, spots = _looked_at(doc, b, rays, 4000, 1, gaps, ("wall", "wall_ratio"))
+    walls = _behind(doc, b, skin, spots)
+    rays.took(len(spots))
+    rays.faced = sum(w.spot.area for w in walls) * 1e6
+    found = _wall_readings(walls, wanted["wall"] or 0.0)
+    if usual := _usual(walls):
+        thick, used = _thickest(doc, b, walls, usual * wanted["wall_ratio"], rays.left)
+        rays.took(used)
+        if thick is None:
+            gaps.append((f"{b.Name}: its thickest wall, which would have taken more than {_MOST_RAYS} rays", ("wall_ratio",)))
+        else:
+            at = _mm(thick.spot.at)
+            found.append(Reading("wall_ratio", thick.thick / usual, wanted["wall_ratio"], at, Face("other", [], point=at), f"wall of {thick.thick:.3g} mm, where {usual:.3g} mm is usual", "warn"))
+    else:
+        gaps.append((f"{b.Name}: its walls, because no two of its faces lie opposite each other", ("wall", "wall_ratio")))
+    thin = min((r for r in found if r.rule == "wall"), key=lambda r: r.value, default=None)
+    out = _report("moulded", found, wanted, given, {})
+    source = "your limits" if "draft_deg" in (given or {}) else RULES["moulded"]["draft_deg"].source
+    for row in drawn["undercuts"]:
+        _add(out, "undercut", "no half of the mould can form this face", row["area_mm2"], 0, "mm2", row["face"], "geometry")
+    for row in [*drawn["no_draft"], *drawn["low_draft"]] if wanted["draft_deg"] else []:
+        _add(out, "draft_deg", f"wall of {row['area_mm2']:g} mm2 with too little draft", row.get("draft_deg", 0.0), wanted["draft_deg"], "degrees", row["face"], source)
+    out["checked"] |= {"undercut": {"measured": len(skin.rows), "limit": 0, "source": "geometry"}, "draft_deg": {"measured": len(skin.rows), "limit": wanted["draft_deg"], "source": source}}
+    if drawn["undercuts"]:
+        out.setdefault("advice", {})["undercut"] = "Turn the part in the mould (pull=), open the undercut to one side, or plan for a slide."
+    if any(r["rule"] == "draft_deg" for r in out["findings"]):
+        out.setdefault("advice", {})["draft_deg"] = RULES["moulded"]["draft_deg"].advice
+    out["pull"] = drawn["pull"]
+    out |= {k: drawn[k] for k in ("directions", "both_halves", "minor_low_draft_mm2") if drawn.get(k)}
+    if more := {k: f"{drawn[k + '_not_shown']} more" for k in ("undercuts", "no_draft", "low_draft") if drawn.get(k + "_not_shown")}:
+        out["not_listed"] = more
+    if usual:
+        out["walls_mm"] = {"usual": round(usual, 3)} | ({"thinnest": round(thin.value, 3), "thinnest_at": _point(thin.ref)} if thin else {})
+    out["sampled"] = rays.told()
+    _settle(out, gaps, ["how the mould fills, weld lines, sink marks behind ribs (a rib of more than about 60 % of the wall shows), gates, ejectors, shrinkage", "tolerances, texture, cost"], wanted)
+    out["note"] = "Undercuts and draft: " + drawn["note"] + _seen_from(out["sampled"]).replace("Walls and reach", "Walls")
+    return out
+
+
+def _check_printed(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, stock: list[float] | None, way: Vec, material: str | None) -> dict[str, Any]:
     found: list[Reading] = []
     stands, unseen = {}, 0
     sources = {}
-    scope = ["wall thickness, small holes and gaps, trapped powder or resin, warping, strength across the layers"]
+    gaps: list[tuple[str, tuple[str, ...]]] = []
+    scope = ["small holes and gaps, trapped powder or resin, warping, strength across the layers"]
+    if wanted["wall"] is None:
+        scope[0] = "wall thickness (give limits={'wall': 1.2}, in mm), " + scope[0]
     if re.search(r"\b(?:SLS|MJF)\b", material or "") and "overhang_deg" not in (given or {}):
         wanted["overhang_deg"] = 0.0
         sources["overhang_deg"] = f"{material}: the powder it is printed in holds the part up"
@@ -1188,7 +1523,8 @@ def _check_printed(bodies: list[Any], wanted: dict, given: dict | None, stock: l
         found += readings
         stands[b.Name] = round(area, 3)
         unseen += dark
-    out = _report("printed", found, wanted, given, sources)
+    walled, rayed, _ = _by_rays(doc, bodies, wanted["wall"], False, gaps) if wanted["wall"] is not None else ([], {}, [])
+    out = _report("printed", found + walled, wanted, given, sources) | rayed
     out["up"] = [round(c, 6) + 0.0 for c in way]
     out["overhang_area_mm2"] = round(sum(r.area for r in found), 3)
     out["stands_on_mm2"] = stands
@@ -1200,11 +1536,13 @@ def _check_printed(bodies: list[Any], wanted: dict, given: dict | None, stock: l
         out.setdefault("size_mm", {})[b.Name] = size
         if size[2] > stock[2] + 1e-6 or any(a > s + 1e-6 for a, s in zip(sorted(size[:2]), sorted(stock[:2]))):
             _add(out, "stock", "width, depth and height as printed", size, stock, "mm", f"body:{b.Name}", "your stock")
-    _settle(out, [(f"{unseen} curved face(s) that SolidWorks shows without triangles", ("overhang_deg",))] if unseen else [], scope, wanted)
+    _settle(out, [*([(f"{unseen} curved face(s) that SolidWorks shows without triangles", ("overhang_deg",))] if unseen else []), *gaps], scope, wanted)
     out["note"] = "Flat faces are exact. Curved faces are judged on the triangles they are displayed with, so their angles and areas are approximate."
     if wanted["overhang_deg"]:
         out["note"] += (" Overhangs and the build plate matter where a part needs supports: FDM, resin and metal powder bed (LPBF). "
                         "Nylon printed in a powder bed (SLS, MJF) needs none: limits={'overhang_deg': 0} switches both off.")
+    if rayed:
+        out["note"] += _seen_from(out["sampled"]).replace("Walls and reach", "Walls")
     return out
 
 

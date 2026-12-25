@@ -732,7 +732,16 @@ def save_document(
     out = {"saved": doc.GetPathName(), "warnings_code": warn or None}
     if note:
         out["note"] = note
+    if left := _left_unfolded(doc):
+        out["warning"] = left
     return out
+
+
+def _left_unfolded(doc: Any) -> str | None:
+    """What to tell of a sheet metal part that was unfolded for a cut and not folded back."""
+    from .tools_sheetmetal import unfolded_note
+
+    return unfolded_note(doc)
 
 
 @tool(WRITES)
@@ -779,6 +788,8 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
         warnings.insert(0, f"Files are missing: {_missing_note(missing)}. " + (
             "The views that show them may be incomplete or out of date." if kind == "drawing" else
             "The export goes out without them: SolidWorks treats a component whose file is missing as suppressed."))
+    if left := _left_unfolded(doc):
+        warnings.append(left)
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     if sfx in _FRAMED and not framed and (frame := _users_frame(doc)):
         warnings.append(f"SolidWorks' own export options name {frame} as the output coordinate system, so the file has its origin and axes and not the model's.")
