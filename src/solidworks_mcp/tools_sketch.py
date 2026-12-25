@@ -919,7 +919,7 @@ def _reason(err: Exception, name: str) -> str:
 
 # What each entity takes beside type, construction and mirror. A type that is not here checks its own keys.
 _ENTITY_KEYS = {
-    "line": "from to", "centerline": "from to", "polyline": "points closed radius", "rectangle": "corner1 corner2 radius",
+    "line": "from to", "centerline": "from to", "polyline": "points closed radius", "rectangle": "corner1 corner2 center width height radius",
     "center_rectangle": "center size radius", "rounded_rectangle": "corner1 corner2 radius", "circle": "center radius diameter",
     "bolt_circle": "center pcd count hole_diameter start_angle", "circle_grid": "origin count pitch diameter", "arc": "center start end direction",
     "ellipse": "center radius_x radius_y angle", "polygon": "center sides radius across_flats angle inscribed",
@@ -946,9 +946,16 @@ def _known(what: str, given: dict, takes: str) -> None:
 def _copies(e: dict, frame: SketchFrame | None, is3d: bool) -> list[dict]:
     """An entity in sketch coordinates with its mirrored copies."""
     t = (e.get("type") or "").lower()
+    if t in ("rectangle", "center_rectangle", "rounded_rectangle") and e.get("center") is not None and e.get("corner1") is e.get("corner2") is None:
+        # by its centre, whatever it is called, with size=[w, h] or width and height
+        sides = [e.get("width"), e.get("height")]
+        e = {k: v for k, v in e.items() if k not in ("width", "height")} | {"type": "center_rectangle"} | ({"size": sides} if e.get("size") is None and None not in sides else {})
+        t = "center_rectangle"
     if t in _ENTITY_KEYS:
         takes = "start mid end" if is3d and t == "arc" else _ENTITY_KEYS[t]
         _known(t + " in a 3D sketch" * is3d, {k: v for k, v in e.items() if k not in ("type", "mirror" if is3d else "")}, takes + " construction" + " mirror" * (not is3d))
+    if t == "rectangle" and any(e.get(k) is not None for k in ("center", "width", "height")):
+        raise SwError("rectangle takes either corner1 and corner2, or center, width and height.")
     if t == "text" and isinstance(e.get("arc"), dict):
         _known("text.arc", e["arc"], "center radius angle direction")
         if e.get("angle"):
@@ -992,7 +999,7 @@ def sketch(
         "Entities to add, in mm. Points are [x, y] in sketch coordinates (or [x, y, z] with coords='model'). Types: "
         "{type:'line', from, to}, {type:'centerline', from, to}, "
         "{type:'polyline', points:[...], closed, radius} (radius: corner fillet in mm, one value or one per point; draws any rounded outline such as a frame plate or arm), "
-        "{type:'rectangle', corner1, corner2}, {type:'center_rectangle', center, size:[w, h], radius (optional)}, {type:'rounded_rectangle', corner1, corner2, radius}, "
+        "{type:'rectangle', corner1, corner2, radius (optional)}, {type:'rectangle', center, width, height, radius (optional)}, "
         "{type:'circle', center, radius|diameter}, "
         "{type:'bolt_circle', center, pcd, count, hole_diameter, start_angle} (pcd: pitch circle diameter; a square S x S pattern is pcd S*1.4142 at start_angle 45), "
         "{type:'circle_grid', origin, count:[nx, ny], pitch:[dx, dy], diameter}, "

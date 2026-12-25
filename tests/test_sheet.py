@@ -122,6 +122,7 @@ class View:
         self.ReferencedDocument, self.ReferencedConfiguration, self.base, self.orientation, self.next = model, configuration, base, orientation, None
         self.dims = [a for a in annotations if isinstance(a, Dimension)]
         self.ModelToViewTransform = SimpleNamespace(ArrayData=(1, 0, 0, 0, 1, 0, 0, 0, 1, *box[:2], 0, scale))
+        self.Position = (box[0] + box[2]) / 2, (box[1] + box[3]) / 2
 
     GetAnnotations = lambda s: s.annotations
     GetOutline = lambda s: (s.box[0] - 0.005, s.box[1] - 0.005, s.box[2] + 0.005, s.box[3] + 0.005)
@@ -129,7 +130,13 @@ class View:
     GetBaseView = lambda s: s.base
     GetOrientationName = lambda s: s.orientation
     GetReferencedModelName = lambda s: s.ReferencedDocument.path if s.ReferencedDocument else ""
-    GetPolylines7 = lambda s, o, x: (None, [n for a, b in rows(s.box) for n in (0, 0, 0, 0, 0, 0, 0, 0, 2, *a, 0, *b, 0)])
+
+    def GetPolylines7(self, option, _):
+        """As SolidWorks has them: at the size of the model, round the view's position."""
+        def at(p):
+            return [(c - o) / self.ScaleDecimal for c, o in zip(p, self.Position)]
+
+        return None, [n for a, b in rows(self.box) for n in (0, 0, 0, 0, 0, 0, 0, 0, 2, *at(a), 0, *at(b), 0)]
 
 
 class Drawing:
@@ -729,3 +736,15 @@ def test_the_whole_view_again_keeps_what_was_drawn_in_it(paper, monkeypatch):
     with pytest.raises(SwError, match="kept the crop of V1.*Remove Crop..$"):
         td._crop(SimpleNamespace(EditUndo2=lambda n: segments.append(crop)), drw, view, None)
     assert segments == [centre_line, crop]
+
+
+@pytest.mark.parametrize("turn, name", [
+    ((1, 0, 0, 0, 0, 1, 0, -1, 0), "*Top"), ((0, 0, 1, 0, 1, 0, -1, 0, 0), "*Right"), ((0, 0, -1, 0, 1, 0, 1, 0, 0), "*Left"),
+    ((1, 0, 0, 0, 0, -1, 0, 1, 0), "*Bottom"), ((0.866, 0, 0.5, -0.5, 0, 0.866, 0, -1, 0), "")])
+def test_a_projected_view_is_named_after_its_side(paper, turn, name):
+    """The rotations are those SolidWorks gives; the last is a top view beside a front view that was turned."""
+    view = View("Drawing View2", (0, 0, 0.1, 0.1), kind=C.swDrawingProjectedView, orientation="")
+    view.ModelToViewTransform = SimpleNamespace(ArrayData=(*turn, 0, 0, 0, 1))
+    assert td._orientation(view) == name
+    view.Type = C.swDrawingSectionView
+    assert td._orientation(view) == ""

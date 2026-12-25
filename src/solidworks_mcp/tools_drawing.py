@@ -1211,9 +1211,18 @@ def _local_view_name(model_path: Path, english: str) -> str:
     return _model_view_names(SW.app.GetOpenDocumentByName(str(model_path)))[_STANDARD_VIEWS.index(english)]
 
 
+# what points right and up on the sheet in each of the six views square to the model
+_SIDES = {"*Front": ((1, 0, 0), (0, 1, 0)), "*Back": ((-1, 0, 0), (0, 1, 0)), "*Left": ((0, 0, 1), (0, 1, 0)), "*Right": ((0, 0, -1), (0, 1, 0)),
+          "*Top": ((1, 0, 0), (0, 0, -1)), "*Bottom": ((1, 0, 0), (0, 0, 1))}
+
+
 def _orientation(view: Any) -> str:
-    """A drawing view's orientation with standard views under their English names, whatever SolidWorks' language."""
+    """A drawing view's orientation with standard views under their English names, whatever SolidWorks' language. A projected
+    view has no name of its own; it gets the one of the side it shows."""
     name = view.GetOrientationName() or ""
+    if not name and view.Type == SW.C.swDrawingProjectedView:
+        m = list(SW.cast(view.ModelToViewTransform, "IMathTransform").ArrayData)
+        name = next((k for k, axes in _SIDES.items() if all(abs(m[3 * i + j] - axis[i]) < 1e-6 for j, axis in enumerate(axes) for i in range(3))), "")
     if name and name not in _STANDARD_VIEWS and name not in _ENGLISH_VIEW:
         try:
             if (model := view.ReferencedDocument) is not None:

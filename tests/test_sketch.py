@@ -530,6 +530,7 @@ def test_every_key_the_tools_describe_is_taken():
                 odd = {k for k in re.findall(r"[,|]\s*(\w+)", rest) if not k.isdigit()} - {*tables[kind][name].split()}
                 assert not odd, (name, odd)
                 seen[kind].add(name)
+    seen["type"].add("center_rectangle")  # an older name for a rectangle with a center, still taken
     assert seen == {kind: {*table} for kind, table in tables.items()}
 
 
@@ -1536,3 +1537,14 @@ def test_rectangle_is_four_lines_with_relations(fake, monkeypatch):
     with pytest.raises(SwError, match="rectangle: the corners are 0 x 30 mm apart"):
         ts.sketch([{"type": "rectangle", "corner1": [5, 0], "corner2": [5, 30]}])
     assert len(sk.segments) == 4
+
+
+def test_a_rectangle_by_its_centre():
+    from solidworks_mcp import tools_sketch as ts
+
+    whole = {"type": "center_rectangle", "center": [1, 2], "size": [60, 40]}
+    for given in (whole, {"type": "rectangle", "center": [1, 2], "width": 60, "height": 40}, {"type": "rectangle", "center": [1, 2], "size": [60, 40]}):
+        assert ts._copies(given, None, False) == [whole]
+    assert ts._copies({"type": "rectangle", "center": [1, 2], "width": 60, "height": 40, "radius": 5}, None, False) == [{**whole, "radius": 5}]
+    with pytest.raises(SwError, match="either corner1 and corner2, or center, width and height"):
+        ts._copies({"type": "rectangle", "corner1": [0, 0], "corner2": [9, 9], "width": 60}, None, False)

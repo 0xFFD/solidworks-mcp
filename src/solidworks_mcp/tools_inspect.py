@@ -483,8 +483,7 @@ def configurations(
     elif action == "activate":
         if name not in known:
             raise SwError(f"No configuration named '{name}'. Configurations: {known}")
-        if not doc.ShowConfiguration2(name):
-            raise SwError(f"SolidWorks could not activate '{name}'.")
+        _show_configuration(doc, name)  # ShowConfiguration2 itself says False for the one that is active already
         SW.rebuild(doc)
     elif action == "delete":
         if name not in known:

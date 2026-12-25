@@ -282,12 +282,14 @@ def _note(view: str, note: Any, a: Any, data: Any = None) -> Item | None:
 
 
 def _edges(view: Any) -> list[Segment]:
-    """The visible edges of the model as drawn in a view, without hatching."""
+    """The visible edges of the model on the sheet (metres) as drawn in a view, without hatching. SolidWorks gives them at the
+    size of the model, round the view's position."""
     data, out, i = list(view.GetPolylines7(1, None)[1] or []), [], 0
+    (x, y), size = list(view.Position)[:2], view.ScaleDecimal
     while i + 1 < len(data):  # type, size of its geometry, that geometry, six numbers of colour, style and layer, points
         i += 2 + int(data[i + 1]) + 6
         n = int(data[i])
-        points = [(data[i + 1 + 3 * k], data[i + 2 + 3 * k]) for k in range(n)]
+        points = [(x + size * data[i + 1 + 3 * k], y + size * data[i + 2 + 3 * k]) for k in range(n)]
         out += zip(points, points[1:])
         i += 1 + 3 * n
     return out
