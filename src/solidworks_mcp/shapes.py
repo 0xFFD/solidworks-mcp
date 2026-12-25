@@ -1225,7 +1225,7 @@ def section_properties(shape: str, d: list[float]) -> dict:
             raise SwError("The tube wall is too thick for its diameter.")
         area = math.pi * (r * r - ri * ri)
         i = math.pi * (r ** 4 - ri ** 4) / 4
-        cx = cy = ixx_o = iyy_o = ixy_o = 0.0
+        cx = cy = 0.0
         ixx, iyy, ixy = i, i, 0.0
         fibres = [(r * math.cos(k * math.pi / 36), r * math.sin(k * math.pi / 36)) for k in range(72)]
     else:
@@ -1249,21 +1249,38 @@ def section_properties(shape: str, d: list[float]) -> dict:
             outlines = [([(x, y - h / 2) for x, y in pts], 1)]
         else:
             raise SwError(f"Unknown profile shape '{shape}'.")
-        tot = [0.0] * 6
-        for pts, sign in outlines:
-            m = _polygon_moments(pts)
-            s = sign * (1 if m[0] > 0 else -1)  # orientation-independent
-            tot = [u + s * v for u, v in zip(tot, m)]
-        area, qx, qy, ixx_o, iyy_o, ixy_o = tot
-        cx, cy = qy / area, qx / area
-        ixx, iyy, ixy = ixx_o - area * cy * cy, iyy_o - area * cx * cx, ixy_o - area * cx * cy
+        area, (cx, cy), ixx, iyy, ixy = _outline_moments(outlines)
         fibres = [(x - cx, y - cy) for x, y in outlines[0][0]]
+    sec = _properties(area, (cx, cy), ixx, iyy, ixy, fibres) | {
+        "shear": _peak_shear(shape, d, (cx, cy), ixx, iyy, ixy), "shape": shape, "twist": _twist(shape, d), **_thin_wall_properties(shape, d)}
+    return sec | {"wagner": _wagner(sec, d)}
+
+
+def _outline_moments(outlines: list[tuple[list[tuple[float, float]], int]]) -> tuple[float, tuple[float, float], float, float, float]:
+    """Area, centroid and centroidal Ixx, Iyy, Ixy of polygons that add (+1) or take away (-1), however they are turned."""
+    tot = [0.0] * 6
+    for pts, sign in outlines:
+        m = _polygon_moments(pts)
+        s = sign * (1 if m[0] > 0 else -1)
+        tot = [u + s * v for u, v in zip(tot, m)]
+    area, qx, qy, ixx, iyy, ixy = tot
+    cx, cy = qy / area, qx / area
+    return area, (cx, cy), ixx - area * cy * cy, iyy - area * cx * cx, ixy - area * cx * cy
+
+
+def _properties(area: float, centroid: tuple[float, float], ixx: float, iyy: float, ixy: float, fibres: list[tuple[float, float]]) -> dict:
     mean, half = (ixx + iyy) / 2, math.hypot((ixx - iyy) / 2, ixy)
     imax, imin = mean + half, mean - half
     angle = 0.5 * math.degrees(math.atan2(-2 * ixy, ixx - iyy)) if half > 1e-12 * mean else 0.0
-    return {"area": area, "centroid": (cx, cy), "ixx": ixx, "iyy": iyy, "ixy": ixy, "imax": imax, "imin": imin,
-            "principal_angle": angle, "r_min": math.sqrt(imin / area), "fibres": fibres, "shear": _peak_shear(shape, d, (cx, cy), ixx, iyy, ixy),
-            **_thin_wall_properties(shape, d)}
+    return {"area": area, "centroid": centroid, "ixx": ixx, "iyy": iyy, "ixy": ixy, "imax": imax, "imin": imin,
+            "principal_angle": angle, "r_min": math.sqrt(imin / area), "fibres": fibres}
+
+
+def outline_properties(outer: list[tuple[float, float]], holes: list[list[tuple[float, float]]]) -> dict:
+    """Section properties of any outline with holes, as polygons. What the bending needs only: peak shear, torsion constant
+    and walls cannot be told from an outline, so they are missing here and are not checked."""
+    area, (cx, cy), *inertia = _outline_moments([(outer, 1), *((h, -1) for h in holes)])
+    return _properties(area, (cx, cy), *inertia, [(x - cx, y - cy) for x, y in outer])
 
 
 def _peak_shear(shape: str, d: list[float], centroid: tuple[float, float], ixx: float, iyy: float, ixy: float) -> dict[str, float]:
@@ -1326,8 +1343,54 @@ def _thin_wall_properties(shape: str, d: list[float]) -> dict:
         hc, bc = h - t, b - t / 2
         e = 3 * bc ** 2 / (6 * bc + hc)  # the shear centre lies behind the web
         cw = t * bc ** 3 * hc ** 2 / 12 * (3 * bc + 2 * hc) / (6 * bc + hc)
-        return {"walls": [("web", hc, t, _HELD), ("flange", b, t, _FREE)], "torsion": ((t / 2 - e, 0.0), (hc + 2 * bc) * t ** 3 / 3, cw)}
+        # The sectorial coordinate is linear along the walls, zero in the middle of the web: e hc / 2 where the web meets a flange and
+        # (bc - e) hc / 2 of the other sign at the flange's tip. Signed for the top (y > 0) of a section turned from x towards y,
+        # against bending that presses on the bottom, for the corners in the order of section_properties.
+        tip, corner = -(bc - e) * hc / 2, e * hc / 2
+        half = [corner, tip, tip, corner]
+        return {"walls": [("web", hc, t, _HELD), ("flange", b, t, _FREE)], "torsion": ((t / 2 - e, 0.0), (hc + 2 * bc) * t ** 3 / 3, cw),
+                "warping": [-w for w in half] + half[::-1]}
     return {"walls": []}
+
+
+def _wagner(sec: dict, d: list[float]) -> float:
+    """What bending about the strong axis does to the twisting stiffness of a profile that is not symmetric about that axis: with tension
+    on the positive side of the weak axis a moment M adds M times this many mm to G J. It is the integral of v (u^2 + v^2) over the section by
+    the strong moment of inertia, less twice the shear centre's v, in principal axes (AISC 360 F10 and its table C-F10.1 for angles: beta w)."""
+    if sec["shape"] == "angle":
+        a, b, t = d
+        blocks = [(0.0, 0.0, a, t), (0.0, t, t, b)]
+    elif sec["shape"] == "channel":
+        h, b, t = d
+        blocks = [(0.0, -h / 2, t, h / 2), (t, -h / 2, b, t - h / 2), (t, h / 2 - t, b, h / 2)]
+    else:
+        return 0.0
+    (cx, cy), (sx, sy) = sec["centroid"], sec["torsion"][0]
+    total, r = 0.0, math.sqrt(1 / 3)  # two points each way are exact for a cubic
+    for x0, y0, x1, y1 in blocks:
+        points = [((x0 + x1 + p * (x1 - x0)) / 2 - cx, (y0 + y1 + q * (y1 - y0)) / 2 - cy) for p in (-r, r) for q in (-r, r)]
+        total += (x1 - x0) * (y1 - y0) / 4 * sum(v * (u * u + v * v) for u, v in _principal(sec, points))
+    return total / sec["imax"] - 2 * _principal(sec, [(sx - cx, sy - cy)])[0][1]
+
+
+def _twist(shape: str, d: list[float]) -> tuple[float, float]:
+    """Torsion constant J (mm4) and the highest shear stress per unit of torque (1/mm3), both without the ends' resistance to
+    warping: Roark's Formulas for Stress and Strain (8th ed.), table 10.7 (circle, tube, rectangle, thin tube), and for
+    open profiles J = sum(b t^3) / 3 with the stress T t / J on the walls' faces (Timoshenko, Strength of Materials II)."""
+    if shape in ("round_tube", "round_bar"):
+        r = d[0] / 2
+        j = math.pi / 2 * (r ** 4 - ((r - d[1]) ** 4 if shape == "round_tube" else 0.0))
+        return j, r / j
+    if shape in ("rect_tube", "square_tube"):
+        w, h, t = (d[0], d[1], d[2]) if shape == "rect_tube" else (d[0], d[0], d[1])
+        inside = (w - t) * (h - t)  # by the middle of the walls
+        return 2 * t * inside ** 2 / (w + h - 2 * t), 1 / (2 * inside * t)
+    j = _thin_wall_properties(shape, d)["torsion"][1]
+    if shape == "flat_bar":
+        w, t = max(d), min(d)
+        k = t / w
+        return j, 3 / (w * t * t) * (1 + 0.6095 * k + 0.8865 * k ** 2 - 1.8023 * k ** 3 + 0.9100 * k ** 4)
+    return j, d[2] / j
 
 
 def _wall_buckling(sec: dict, e: float, poisson: float) -> tuple[str, float, float] | None:
@@ -1336,13 +1399,19 @@ def _wall_buckling(sec: dict, e: float, poisson: float) -> tuple[str, float, flo
         r, t = sec["tube"]
         gamma = 1 - 0.901 * (1 - math.exp(-math.sqrt(r / t) / 16))
         return "tube wall", 2 * r / t + 1, gamma * e / math.sqrt(3 * (1 - poisson ** 2)) * t / r
-    walls = [(name, b / t, k * math.pi ** 2 * e / (12 * (1 - poisson ** 2)) * (t / b) ** 2) for name, b, t, k in sec["walls"]]
+    walls = [(name, b / t, k * math.pi ** 2 * e / (12 * (1 - poisson ** 2)) * (t / b) ** 2) for name, b, t, k in sec.get("walls", ())]
     return min(walls, key=lambda w: w[2]) if walls else None
 
 
-def _torsional_buckling(sec: dict, k_length: float, e: float, poisson: float) -> float | None:
+def twists_as_it_bends(sec: dict) -> bool:
+    """Whether a column of this profile twists as it bows out, because its shear centre is beside its centroid."""
+    return "torsion" in sec and math.dist(sec["torsion"][0], sec["centroid"]) > 1e-6
+
+
+def _torsional_buckling(sec: dict, k_length: float, e: float, poisson: float, twist: float | None = None) -> float | None:
     """Lowest elastic stress at which a column of an open or flat profile buckles by twisting and bending together
-    (the lowest root of the usual cubic, in principal axes), or None for profiles that are stiff in torsion."""
+    (the lowest root of the usual cubic, in principal axes), or None for profiles that are stiff in torsion. `twist` is the stress at
+    which it twists alone, when that is known better than from its length."""
     if "torsion" not in sec:
         return None
     (sx, sy), j, cw = sec["torsion"]
@@ -1351,7 +1420,7 @@ def _torsional_buckling(sec: dict, k_length: float, e: float, poisson: float) ->
     u, v = dx * math.cos(angle) + dy * math.sin(angle), dy * math.cos(angle) - dx * math.sin(angle)
     ip = sec["imax"] + sec["imin"] + area * (u * u + v * v)  # polar, about the shear centre
     fu, fv = (math.pi ** 2 * e * i / (area * k_length ** 2) for i in (sec["imax"], sec["imin"]))
-    ft = (e / (2 * (1 + poisson)) * j + math.pi ** 2 * e * cw / k_length ** 2) / ip
+    ft = (e / (2 * (1 + poisson)) * j + math.pi ** 2 * e * cw / k_length ** 2) / ip if twist is None else twist
 
     def cubic(f: float) -> float:
         return (f - fu) * (f - fv) * (f - ft) - f * f * area / ip * ((f - fv) * u * u + (f - fu) * v * v)
@@ -1377,6 +1446,8 @@ _BEAM_CASES = {
 # limits on width over thickness (AISC 360: 1.40 sqrt(E/Fy) for tube walls, 0.45 sqrt(E/Fy) for legs; the Aluminum Design
 # Manual's first slenderness limits) lie at 1.9 to 2.6
 _WALL_YIELDS_FIRST = 2.5
+# Compression below this part of the elastic buckling load does not weaken a member in bending (EN 1993-1-1, 6.3.1.2 (4))
+SLIGHT_COMPRESSION = 0.04
 
 
 def wall_limit(sec: dict, e: float, poisson: float, fty: float) -> tuple[str, float, float] | None:
@@ -1409,48 +1480,297 @@ def column_limit(sec: dict, flexural: float, torsional: float | None, wall: tupl
     return ("euler" if flexural <= fty / 2 else "johnson") if mode == "flexural" else mode, stress
 
 
-def member_check(sec: dict, length: float, support: str, load_type: str, load: float, direction: str,
+def amplified(support: str, load_type: str, press: float, length: float, ei: float) -> tuple[float, float]:
+    """How a compressive force makes the largest moment and the deflection of a beam grow, as (moment factor, deflection
+    factor): the exact solutions of E I v'''' + P v'' = q (Timoshenko and Gere, Theory of Elastic Stability, 2nd ed., chapter 1).
+    Infinite from the buckling load on."""
+    cm, cd, _, k = _BEAM_CASES[(support, load_type)]
+    part = press * (k * length) ** 2 / (math.pi ** 2 * ei)  # of the buckling load
+    if part >= 1:
+        return math.inf, math.inf
+    if part < 1e-3:  # the formulas below lose their digits
+        return 1 / (1 - part), 1 / (1 - part)
+    v = length * math.sqrt(press / ei)
+    u = v / 2
+    if support == "cantilever":
+        m = math.tan(v) / v if load_type == "point" else 2 * (v * math.tan(v) + 1 - 1 / math.cos(v)) / v ** 2
+    elif support == "simply_supported":
+        m = math.tan(u) / u if load_type == "point" else 2 * (1 / math.cos(u) - 1) / u ** 2
+    else:  # at the ends
+        m = math.tan(u / 2) / (u / 2) if load_type == "point" else 3 * (1 - u / math.tan(u)) / u ** 2
+    # the deflection follows from equilibrium: the moments are those of the load and of the force on the deflected member
+    if support != "fixed_fixed":
+        return m, cm * (m - 1) / (cd * v ** 2)
+    middle = m / 8 if load_type == "point" else (u / math.sin(u) - 1) / (4 * u ** 2)
+    return m, (cm * m + middle - (1 / 4 if load_type == "point" else 1 / 8)) / (cd * v ** 2)
+
+
+def twisted(support: str, load_type: str, torque: float, length: float, gj: float, ecw: float) -> tuple[float, float]:
+    """Largest twist (rad) and bimoment (N mm2) of a member twisted by a torque applied like the load, whole or spread
+    evenly: E Cw th'''' - G J th'' = m (Vlasov; Timoshenko and Gere, chapter 5). A fixed end holds the section against warping, a
+    simple support only against twist. Without a warping constant the bimoment is zero."""
+    a = math.sqrt(ecw / gj)
+    if support == "cantilever":
+        plain, x = torque * length * (1 if load_type == "point" else 1 / 2), length / a if a else 0.0
+    else:
+        plain, x = torque * length * (1 / 4 if load_type == "point" else 1 / 8), length / (2 * a) if a else 0.0
+    if not a:
+        return plain / gj, 0.0
+    sech = 1 / math.cosh(min(x, 700.0))
+    spread = torque * a * a / length
+    if support == "cantilever":
+        b = torque * a * math.tanh(x) if load_type == "point" else spread * (x * math.tanh(x) - 1 + sech)
+        return (plain - b) / gj, b
+    if support == "simply_supported":
+        b = torque / 2 * a * math.tanh(x) if load_type == "point" else spread * (1 - sech)
+        return (plain - b) / gj, b
+    if load_type == "point":  # each quarter is a cantilever
+        b = torque / 2 * a * math.tanh(x / 2)
+        return (plain - 2 * b) / gj, b
+    b = spread * (x / math.tanh(x) - 1)
+    return (plain - b - spread * (1 - x / math.sinh(min(x, 700.0)))) / gj, b
+
+
+def _shifted_legendre(n: int, x: float) -> list[tuple[float, float, float]]:
+    """For k = 1..n on 0..1: the integral from 0 to x of the Legendre polynomial of degree k - 1, that polynomial, and its slope.
+    From k = 2 on the first is zero at both ends."""
+    s = 2 * x - 1
+    p, slope = [1.0, s], [0.0, 1.0]
+    for i in range(2, n + 1):
+        p.append(((2 * i - 1) * s * p[-1] - (i - 1) * p[-2]) / i)
+        slope.append(slope[-2] + (2 * i - 1) * p[i - 1])
+    return [(x if k == 1 else (p[k] - p[k - 2]) / (2 * (2 * k - 1)), p[k - 1], 2 * slope[k - 1]) for k in range(1, n + 1)]
+
+
+def _is_positive(m: list[list[float]]) -> bool:
+    """Whether a symmetric matrix is positive definite (its Cholesky factor exists)."""
+    n = len(m)
+    low = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+        for j in range(i + 1):
+            v = m[i][j] - sum(low[i][k] * low[j][k] for k in range(j))
+            if i == j:
+                if v <= 1e-12 * abs(m[i][i]):
+                    return False
+                low[i][i] = math.sqrt(v)
+            else:
+                low[i][j] = v / low[j][j]
+    return True
+
+
+def lateral_buckling(moment: Callable[[float], float], length: float, ei_side: float, gj: float, ecw: float = 0.0, free_end: bool = False,
+                     point: tuple[float, float] | None = None, spread: float = 0.0, height: float = 0.0, skew: float = 0.0) -> float:
+    """By what factor the loads on a member may grow before it buckles sideways (lateral-torsional buckling). `moment` gives
+    the moment about the strong axis (N mm) at x = 0..1 along it. Both ends are held against twist and sideways movement,
+    but may turn sideways and warp; with free_end only the end at 0 is held, and there against turning sideways as well.
+    `point` (x, N) and `spread` (N, along the whole length) are loads that sit `height` mm beyond the shear centre, on the side they push from.
+    `skew` is that of `_wagner`, for which the moment needs its sign: positive with tension on the positive side of the weak axis.
+
+    Energy method (Timoshenko and Gere, chapter 6): with the sideways curvature that belongs to a twist put in, half the integral of
+    E Cw th''^2 + (G J + M skew) th'^2 - M^2 th^2 / (E Iy) less the work of the raised loads, height x load x th^2 / 2, is zero at
+    buckling. The twist is a series of polynomials, which converges on the exact value from above (within 1e-4 here)."""
+    n, steps = 8, 200
+    first = 1 if free_end else 2  # the first shape is not zero at the far end
+    twist = [[0.0] * n for _ in range(n)]
+    bend = [[0.0] * n for _ in range(n)]
+    lift = [[0.0] * n for _ in range(n)]
+    warp = ecw / (gj * length ** 2)
+    for s in range(steps + 1):
+        x = s / steps
+        w = (1 if s in (0, steps) else 4 if s % 2 else 2) / (3 * steps)  # Simpson; a kink in the middle falls between two panels
+        shapes_ = _shifted_legendre(n + first - 1, x)[first - 1:]
+        m = w * moment(x) ** 2 * length ** 2 / (ei_side * gj)
+        q = w * height * spread * length / gj
+        r = w * skew * moment(x) / gj
+        for i, (f, d, c) in enumerate(shapes_):
+            for j, (g, e, h) in enumerate(shapes_[:i + 1]):
+                twist[i][j] += w * (d * e + warp * c * h)
+                bend[i][j] += m * f * g
+                lift[i][j] += q * f * g - r * d * e
+    if point:
+        shapes_ = _shifted_legendre(n + first - 1, point[0])[first - 1:]
+        for i in range(n):
+            for j in range(i + 1):
+                lift[i][j] += height * point[1] * length / gj * shapes_[i][0] * shapes_[j][0]
+    for m_ in (twist, bend, lift):
+        for i in range(n):
+            for j in range(i):
+                m_[j][i] = m_[i][j]
+
+    def stands(f: float) -> bool:
+        return _is_positive([[twist[i][j] - f * f * bend[i][j] - f * lift[i][j] for j in range(n)] for i in range(n)])
+
+    hi = 1.0
+    while stands(hi):
+        hi *= 4
+        if hi > 1e12:
+            return math.inf
+    lo = hi / 4 if hi > 1 else 0.0
+    while hi - lo > 1e-7 * hi:
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if stands(mid) else (lo, mid)
+    return lo
+
+
+def _sideways(sec: dict, load: float, support: str, load_type: str, length: float, e: float, poisson: float) -> tuple[float, float] | None:
+    """Factors on the load (N, across the strong axis) at which a profile that is bent about its strong axis buckles sideways,
+    with the load at its outer edge, pushing from there, and at its shear centre; None for profiles that do not."""
+    if not load or not may_buckle_sideways(sec):
+        return None
+    cm, *_ = _BEAM_CASES[(support, load_type)]
+    size = load * length
+    if support == "cantilever":
+        moment = (lambda x: -size * (1 - x)) if load_type == "point" else (lambda x: -size * (1 - x) ** 2 / 2)
+    else:
+        end = cm if support == "fixed_fixed" else 0.0
+        moment = (lambda x: size * (min(x, 1 - x) / 2 - end)) if load_type == "point" else (lambda x: size * (x * (1 - x) / 2 - end))
+    ecw = e * sec["torsion"][2] if "torsion" in sec else 0.0
+    centre = _principal(sec, [(sec["torsion"][0][0] - sec["centroid"][0], sec["torsion"][0][1] - sec["centroid"][1])])[0][1] if "torsion" in sec else 0.0
+    edge = max(0.0, max(math.copysign(1, load) * (centre - v) for _, v in _principal(sec, sec["fibres"])))
+    on = {"point": (1.0 if support == "cantilever" else 0.5, abs(load))} if load_type == "point" else {"spread": abs(load)}
+    return tuple(lateral_buckling(moment, length, e * sec["imin"], shear_modulus(e, poisson) * sec["twist"][0], ecw, support == "cantilever",
+                                  height=h, skew=sec["wagner"], **on) for h in (edge, 0.0))
+
+
+def may_buckle_sideways(sec: dict) -> bool:
+    """Whether a profile bent about its strong axis can buckle sideways."""
+    return sec.get("shape") in ("flat_bar", "rect_tube", "angle", "channel") and sec["imax"] > 1.001 * sec["imin"]
+
+
+def yields_before_sideways(sec: dict, elastic: float, fty: float) -> bool:
+    """Whether a beam with this elastic lateral buckling stress is so stocky that it does not buckle sideways: up to a slenderness
+    sqrt(Fty / stress) of 0.4, or 0.6 for solid bars, whose section does not buckle locally (EN 1999-1-1, 6.3.2.2: 0.6 for
+    classes 1 and 2, 0.4 for 3 and 4; EN 1993-1-1, 6.3.2.3: 0.4). AISC 360, F11, gives flat bars at least their yield moment up to 1."""
+    return elastic >= fty / (0.36 if sec["shape"] == "flat_bar" else 0.16)
+
+
+def shear_modulus(e: float, poisson: float) -> float:
+    return e / (2 * (1 + poisson))
+
+
+def _principal(sec: dict, points: list[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Points or vectors of the section in its principal axes, the strong one first."""
+    c, s = math.cos(math.radians(sec["principal_angle"])), math.sin(math.radians(sec["principal_angle"]))
+    return [(x * c + y * s, y * c - x * s) for x, y in points]
+
+
+def member_check(sec: dict, length: float, support: str, load_type: str, load: float, direction: str | tuple[float, float],
                  axial: float, e: float, fty: float, ftu: float | None, yield_factor: float, ultimate_factor: float,
-                 poisson: float = 0.33, fsu: float | None = None) -> dict:
-    """Closed-form strength check of a straight prismatic member (mm, N, MPa). load is the transverse load in
-    the profile's x or y direction through the shear centre (point load at the tip or mid-span, or the total of a
-    uniform load); axial is positive in tension. Bending is unsymmetric (exact for angles), and stresses are summed
-    with the axial stress at the outer fibres. The column load is that of flexural (Euler) or torsional-flexural buckling, with
-    Johnson's reduction for yielding or for walls that buckle first (see column_limit); a thin wall
-    is also checked for the highest compressive stress in the member. Margins of safety are
-    allowable / (factor x applied) - 1."""
+                 poisson: float = 0.33, fsu: float | None = None, offset: tuple[float, float] = (0.0, 0.0), braced: bool = False) -> dict:
+    """Closed-form strength check of a straight prismatic member (mm, N, MPa). load is the transverse load along the
+    profile's x or y, or a unit vector in those axes (point load at the tip or mid-span, or the total of a
+    uniform load), `offset` mm from the shear centre; axial is positive in tension. Bending is unsymmetric (exact for angles), and stresses are
+    summed with the axial stress at the outer fibres. The column load is that of flexural (Euler) or torsional-flexural
+    buckling, with Johnson's reduction for yielding or for walls that buckle first (see column_limit); a thin wall
+    is also checked for the highest compressive stress in the member.
+
+    An axial compression makes the bending grow (see `amplified`), which is not proportional to the load, so the stresses behind the
+    margins are those of the factored loads: a margin is allowable / stress at the factored loads - 1. A load off the
+    shear centre twists the member (see `twisted`): warping stress joins the bending stress, the turned section is also bent
+    about its other axis, and the shear stresses count by von Mises, as if the highest were at the most stressed point.
+    A flat bar, angle, channel or rectangular tube that is bent about its strong axis and not `braced` can buckle sideways."""
     cm, cd, cv, k = _BEAM_CASES[(support, load_type)]
-    ixx, iyy, ixy, area = sec["ixx"], sec["iyy"], sec["ixy"], sec["area"]
-    det = ixx * iyy - ixy * ixy
-    m = cm * load * length
-    if direction == "y":  # moment about x
-        stress = [m * (iyy * y - ixy * x) / det for x, y in sec["fibres"]]
-        flex = math.hypot(iyy, ixy) / det
-    else:  # moment about y
-        stress = [m * (ixx * x - ixy * y) / det for x, y in sec["fibres"]]
-        flex = math.hypot(ixx, ixy) / det
-    bending = max(abs(s) for s in stress)
-    combined = max(max(abs(axial / area + s), abs(axial / area - s)) for s in stress)
-    out = {"bending_moment": m, "bending_stress": bending, "axial_stress": axial / area, "max_stress": combined,
-           "shear_force": cv * abs(load), "average_shear_stress": cv * abs(load) / area, "max_shear_stress": cv * abs(load) * sec["shear"][direction],
-           "deflection": cd * abs(load) * length ** 3 * flex / e}
-    out["ms_yield"] = fty / (yield_factor * combined) - 1 if combined > 0 else math.inf
+    area, imax, imin = sec["area"], sec["imax"], sec["imin"]
+    way = {"x": (1.0, 0.0), "y": (0.0, 1.0)}[direction] if isinstance(direction, str) else direction
+    [(across, along)] = _principal(sec, [(load * way[0], load * way[1])])  # the load along the strong axis and along the weak one
+    spots = _principal(sec, sec["fibres"])
+    strong = [cm * along * length * v / imax for _, v in spots]  # stresses of the bending about each axis at the limit load
+    weak = [cm * across * length * u / imin for u, _ in spots]
+    torque = load * (way[1] * offset[0] - way[0] * offset[1])
+    twist = bimoment = 0.0
+    warp = [0.0] * len(spots)
+    if torque:
+        cw = sec["torsion"][2] if "torsion" in sec else 0.0
+        twist, bimoment = twisted(support, load_type, torque, length, shear_modulus(e, poisson) * sec["twist"][0], e * cw)
+        if cw:
+            warp = [bimoment * w / cw for w in sec["warping"]]
+
+    press = max(0.0, -axial)
+    slender = k * length / sec["r_min"]
+    euler = math.pi ** 2 * e / slender ** 2
+    torsional = _torsional_buckling(sec, k * length, e, poisson)
+    sideways = None if braced else _sideways(sec, along, support, load_type, length, e, poisson)
+
+    def at(f: float) -> list[tuple[float, float, float]] | None:
+        """Bending about the strong axis, the other direct stresses but the axial one, and what the turning of the section adds, for
+        every fibre at f times the limit load; None when the member has buckled by then."""
+        grow_strong, grow_weak = (amplified(support, load_type, f * press, length, e * i)[0] for i in (imax, imin))
+        spare = 1 - (f * press / (torsional * area) if torsional else 0.0) - (f / sideways[0] if sideways else 0.0)
+        if math.isinf(grow_strong) or math.isinf(grow_weak) or spare <= 0:
+            return None
+        turn = f * abs(twist) / spare
+        return [(f * grow_strong * s, f * (grow_weak * w + b / spare),
+                 turn * f * (abs(grow_strong * cm * along * length * u) / imin + abs(grow_weak * cm * across * length * v) / imax))
+                for s, w, b, (u, v) in zip(strong, weak, warp, spots)]
+
+    def peak(state: list[tuple[float, float, float]]) -> float:
+        """Highest direct stress without the axial one. A cantilever has its moment at the end that does not turn; in the
+        middle there is at most half of it."""
+        return max(max(abs(s + r), (abs(s + r) + t) / 2) if support == "cantilever" else abs(s + r) + t for s, r, t in state)
+
+    def buckled(f: float) -> float:
+        """The margin of a member that does not stand f times the limit load: how much of it it carries."""
+        used = f * press / (min(euler, torsional or euler) * area) + (f / sideways[0] if sideways else 0.0)
+        return min(0.0, 1 / used - 1)
+
+    bending = max(abs(s + w) for s, w in zip(strong, weak))
+    now = at(1.0)
+    direct = peak(now) + abs(axial) / area if now else math.inf
+    shear = None
+    if sec.get("shear"):
+        shear = cv * abs(load) * (abs(way[0]) * sec["shear"]["x"] + abs(way[1]) * sec["shear"]["y"])
+    torsion_shear = cv * abs(torque) * sec["twist"][1] if torque else 0.0
+    push = [amplified(support, load_type, press, length, e * i)[1] for i in (imax, imin)]
+    out = {"bending_moment": cm * load * length, "bending_stress": bending, "axial_stress": axial / area, "max_stress": direct,
+           "shear_force": cv * abs(load), "average_shear_stress": cv * abs(load) / area,
+           "max_shear_stress": None if shear is None else shear + torsion_shear,
+           "deflection": cd * length ** 3 / e * math.hypot(along * push[0] / imax, across * push[1] / imin) if load else 0.0}
+    if not now:  # it does not stand the limit load
+        out["deflection"] = math.inf
+    if press and load:
+        out["amplification"] = max((g for g, part in zip((amplified(support, load_type, press, length, e * i)[0] for i in (imax, imin)), (along, across))
+                                    if abs(part) > 1e-9 * abs(load)), default=1.0)
+    if torque:
+        spare = 1 - (press / (torsional * area) if torsional else 0.0) - (1 / sideways[0] if sideways else 0.0)
+        out.update({"torque": torque, "twist": abs(twist), "twist_growth": 1 / spare if now else math.inf, "warping_stress": max(map(abs, warp)), "torsion_shear": torsion_shear})
+
+    def margin(allowable: float, f: float) -> float:
+        """Against yielding or breaking at f times the limit load."""
+        state = at(f)
+        if state is None:
+            return buckled(f)
+        stress = peak(state) + f * abs(axial) / area
+        if torque:
+            stress = math.sqrt(stress ** 2 + 3 * (f * out["max_shear_stress"]) ** 2)
+        return allowable / stress - 1 if stress > 0 else math.inf
+
+    out["ms_yield"] = margin(fty, yield_factor)
     if ftu:
-        out["ms_ultimate"] = ftu / (ultimate_factor * combined) - 1 if combined > 0 else math.inf
-    if fsu:
+        out["ms_ultimate"] = margin(ftu, ultimate_factor)
+    if fsu and shear is not None:
         out["ms_shear"] = fsu / (ultimate_factor * out["max_shear_stress"]) - 1 if load else math.inf
 
+    factored = at(ultimate_factor)
     wall = wall_limit(sec, e, poisson, fty)
-    compression = max(0.0, bending - axial / area)
+    compression = max(0.0, peak(factored) / ultimate_factor - axial / area) if factored else math.inf
     if wall and compression > 0:
-        out.update({"wall": wall[0], "wall_ratio": wall[1], "wall_stress": johnson(wall[2], fty),
-                    "ms_wall": johnson(wall[2], fty) / (ultimate_factor * compression) - 1})
+        limit = johnson(wall[2], fty)
+        out.update({"wall": wall[0], "wall_ratio": wall[1], "wall_stress": limit,
+                    "ms_wall": limit / (ultimate_factor * compression) - 1 if factored else buckled(ultimate_factor)})
+    used = 0.0  # of what the member carries as a column
     if axial < 0:
-        slender = k * length / sec["r_min"]
-        euler = math.pi ** 2 * e / slender ** 2
-        mode, crit = column_limit(sec, euler, _torsional_buckling(sec, k * length, e, poisson), wall, fty)
-        out.update({"slenderness": slender, "buckling_mode": mode, "critical_load": crit * area,
-                    "ms_buckling": crit * area / (ultimate_factor * -axial) - 1})
+        mode, crit = column_limit(sec, euler, torsional, wall, fty)
+        used = ultimate_factor * press / (crit * area)
+        out.update({"slenderness": slender, "buckling_mode": mode, "critical_load": crit * area, "ms_buckling": 1 / used - 1})
+        if load and ultimate_factor * press > SLIGHT_COMPRESSION * min(euler, torsional or euler, wall[2] if wall else euler) * area:
+            # P / Pcr + bending stress / Fty <= 1 with the grown bending: the interaction formula of a column with side loads
+            # (AISC 360, H1, with whole instead of 8/9 bending; Bruhn, Analysis and Design of Flight Vehicle Structures, C4)
+            out["ms_beam_column"] = 1 / (used + peak(factored) / fty) - 1 if factored else buckled(ultimate_factor)
+    if sideways and not yields_before_sideways(sec, sideways[0] * max(map(abs, strong)), fty):
+        limit = johnson(sideways[0] * max(map(abs, strong)), fty)
+        out.update({"lateral_moment": sideways[0] * cm * abs(along) * length, "lateral_moment_centre": sideways[1] * cm * abs(along) * length,
+                    "lateral_stress": limit})
+        out["ms_lateral"] = (1 / (used + max(abs(s) / limit + (abs(r) + t) / fty for s, r, t in factored)) - 1) if factored else buckled(ultimate_factor)
     return out
 
 

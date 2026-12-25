@@ -968,52 +968,168 @@ def trim_members(
     return out
 
 
-_BEAM_NOTE = {
-    "flat_bar": "A flat bar bent about its strong axis can buckle sideways, which is not checked: support it sideways along its length.",
-    "angle": "A load that does not pass through the shear centre (the corner of the legs, shear_centre_mm) also twists the angle, and an unsupported "
-             "angle can buckle sideways; neither is checked.",
-    "channel": "A load in y that does not pass through the shear centre (behind the web, shear_centre_mm) also twists the channel, and an unsupported "
-               "channel can buckle sideways; neither is checked.",
-}
+def _loop_points(face: Any) -> list[tuple[list[list[float]], int]]:
+    """The outline of a flat face as closed chains of points (m): the outer one with +1, holes with -1. Curves are cut into 180 pieces."""
+    out = []
+    for loop in SW.cast_all(face.GetLoops() or [], "ILoop2"):
+        pieces = []
+        for e in SW.cast_all(loop.GetEdges() or [], "IEdge"):
+            curve, prm = SW.cast(e.GetCurve(), "ICurve"), SW.cast(e.GetCurveParams3(), "ICurveParamData")
+            n = 1 if curve.IsLine() else 180
+            pieces.append([list(curve.Evaluate2(prm.UMinValue + (prm.UMaxValue - prm.UMinValue) * k / n, 0))[:3] for k in range(n + 1)])
+        chain = pieces.pop(0)
+        while pieces:
+            gap, i, back = min((math.dist(chain[-1], p[-back]), i, back) for i, p in enumerate(pieces) for back in (0, 1))
+            if gap > 1e-6:
+                raise SwError("The outline of this face could not be followed.")
+            chain += (pieces.pop(i)[::-1] if back else pieces.pop(i))[1:]
+        if math.dist(chain[0], chain[-1]) > 1e-6:
+            raise SwError("The outline of this face is not closed.")
+        out.append((chain[:-1], 1 if loop.IsOuter() else -1))
+    return out
+
+
+def _face_section(doc: Any, ref: str) -> tuple[dict, dict[str, Any], list[list[float]], list[str]]:
+    """The cross-section of a member that a flat end face shows: (section as shapes.member_check takes it, its description, the two axes
+    of the section and the member's direction in the model, warnings). Principal values and area are SolidWorks' own; the directions come from the outline,
+    whose own values must agree with them."""
+    r = g.resolve(doc, ref)
+    if r.kind != "face" or not _is_plane(r.obj):
+        raise SwError(f"{ref} is not a flat face; section takes the end face of a member that is cut square.")
+    face = r.obj
+    n = list(face.Normal)
+    for e in SW.cast_all(face.GetEdges() or [], "IEdge"):
+        for side in SW.cast_all(e.GetTwoAdjacentFaces2() or [], "IFace2"):
+            s = SW.cast(side.GetSurface(), "ISurface")
+            slant = abs(_dot(list(side.Normal), n)) if s.IsPlane() else 1 - abs(_dot(list(s.CylinderParams)[3:6], n)) if s.IsCylinder() else 0.0
+            if 1e-3 < slant < 1 - 1e-9:
+                raise SwError(f"{ref} is not square to the faces around it (a slanted cut, a chamfer or a taper), so it is larger than the member's cross-section. Pick an end that is cut "
+                              "square, or cut the member square in a copy.")
+    u = _unit(_cross([1.0, 0.0, 0.0] if abs(n[0]) < 0.9 else [0.0, 1.0, 0.0], n))
+    v = _cross(n, u)
+    loops = _loop_points(face)
+    at = loops[0][0][0]
+    flat = [([(to_mm(_dot([a - b for a, b in zip(p, at)], u)), to_mm(_dot([a - b for a, b in zip(p, at)], v))) for p in pts], sign) for pts, sign in loops]
+    outer = [pts for pts, sign in flat if sign > 0]
+    if len(outer) != 1:
+        raise SwError(f"{ref} has no single outline.")
+    sec = shapes.outline_properties(outer[0], [pts for pts, sign in flat if sign < 0])
+    doc.ClearSelection2(True)
+    try:
+        own = list(doc.Extension.GetSectionProperties2(_dispatch_array([face])) or [1])
+    finally:
+        doc.ClearSelection2(True)
+    if own[0] != 0:
+        raise SwError(f"SolidWorks could not work out the section properties of {ref} (code {own[0]}).")
+    area, principal = own[1] * 1e6, sorted((abs(i) * 1e12 for i in own[13:15]), reverse=True)
+    if abs(area / sec["area"] - 1) > 2e-3 or any(abs(a / b - 1) > 5e-3 for a, b in zip(principal, (sec["imax"], sec["imin"]))):
+        raise SwError(f"The section properties of {ref} by SolidWorks (area {area:.2f} mm2, I {principal[0]:.1f} and {principal[1]:.1f} mm4) and from its outline ({sec['area']:.2f}, "
+                      f"{sec['imax']:.1f}, {sec['imin']:.1f}) differ, so neither is used.")
+    sec |= {"area": area, "imax": principal[0], "imin": principal[1], "r_min": math.sqrt(principal[1] / area)}
+    warnings = []
+    body = SW.cast(face.GetBody(), "IBody2")
+    lo, hi = _span(body, n)
+    fill = body.GetMassProperties(1.0)[3] * 1e9 / (area * to_mm(hi - lo))
+    if abs(fill - 1) > 5e-3:
+        warnings.append(f"The body has {fill:.1%} of the volume of this section over its whole length ({to_mm(hi - lo):.1f} mm): the section changes along it (holes, cuts, other parts), "
+                        "and it can be weaker elsewhere.")
+    c, s = math.cos(math.radians(sec["principal_angle"])), math.sin(math.radians(sec["principal_angle"]))
+    middle = [a + (sec["centroid"][0] * p + sec["centroid"][1] * q) / 1000 for a, p, q in zip(at, u, v)]
+    shown = {"centroid_mm": [round(to_mm(x), 3) + 0.0 for x in middle], "strong_axis": [round(c * p + s * q, 4) + 0.0 for p, q in zip(u, v)],
+             "weak_axis": [round(c * q - s * p, 4) + 0.0 for p, q in zip(u, v)]}
+    return sec, shown, [u, v, n], warnings
+
+
+def _load_point(shape: str, d: list[float], load_at: Any, centre: tuple[float, float], centroid: tuple[float, float]) -> tuple[float, float]:
+    """The point of the profile that the load's line runs through, in the profile's axes."""
+    if load_at == "shear_centre":
+        return centre
+    if load_at == "centroid":
+        return centroid
+    if load_at == "web":
+        if shape != "channel":
+            raise SwError("load_at='web' is for a channel; give a point [x, y] of the profile.")
+        return d[2] / 2, 0.0
+    if isinstance(load_at, str) or len(load_at) != 2:
+        raise SwError("load_at is 'shear_centre', 'web', 'centroid' or a point [x, y] in the profile's axes, in mm.")
+    return float(load_at[0]), float(load_at[1])
 
 
 @tool(READ_ONLY)
 def member_check(
-    shape: Annotated[Literal["rect_tube", "square_tube", "round_tube", "round_bar", "flat_bar", "angle", "channel"], Field(description="Profile shape, as in structural_member.")],
-    size: Annotated[list[float], Field(description="Profile dimensions in mm, as in structural_member.")],
     length: Annotated[float, Field(gt=0, description="Span or cantilever length in mm (cut_list gives member lengths).")],
     e_modulus: Annotated[float, Field(gt=0, description="Young's modulus in MPa (e.g. 71000 for 7075-T6).")],
     yield_strength: Annotated[float, Field(gt=0, description="Tensile yield allowable Fty in MPa, from your design allowables.")],
+    shape: Annotated[Literal["rect_tube", "square_tube", "round_tube", "round_bar", "flat_bar", "angle", "channel"] | None, Field(description="Profile shape, as in structural_member.")] = None,
+    size: Annotated[list[float] | None, Field(description="Profile dimensions in mm, as in structural_member.")] = None,
+    section: Annotated[str | None, Field(description="Instead of shape and size: a flat, square-cut end face of any member in the active part ('face@x,y,z'), for extrusions, spars and other sections.")] = None,
     ultimate_strength: Annotated[float | None, Field(gt=0, description="Tensile ultimate allowable Ftu in MPa, for the ultimate margin.")] = None,
     support: Annotated[Literal["cantilever", "simply_supported", "fixed_fixed"], Field(description="End conditions; also set the buckling length (K = 2, 1, 0.5).")] = "simply_supported",
     load_type: Annotated[Literal["point", "distributed"], Field(description="Point load at the tip (cantilever) or mid-span, or a uniform load.")] = "point",
-    load: Annotated[float, Field(description="Transverse limit load in N (total for a distributed load), acting through the shear centre.")] = 0.0,
-    direction: Annotated[Literal["x", "y"], Field(description=(
-        "Load direction in the profile's sketch axes: rect tube width and channel flanges along x; angle legs along +x and +y."))] = "y",
+    load: Annotated[float, Field(description="Transverse limit load in N (total for a distributed load).")] = 0.0,
+    direction: Annotated[Literal["x", "y"] | list[float], Field(description=(
+        "Load direction in the profile's sketch axes: rect tube width and channel flanges along x; angle legs along +x and +y. With section: a direction [x, y, z] in the model."))] = "y",
+    load_at: Annotated[Literal["shear_centre", "web", "centroid"] | list[float], Field(description=(
+        "Where the load's line runs through the profile: the shear centre (no twist), the middle of a channel's web, the centroid, or a point [x, y] mm in the profile's axes. "
+        "Off the shear centre it also twists the member."))] = "shear_centre",
+    braced: Annotated[bool, Field(description="The compressed side is held sideways all along (skin, floor), so the member cannot buckle sideways.")] = False,
     axial: Annotated[float, Field(description="Axial limit load in N, positive in tension, negative in compression.")] = 0.0,
     yield_factor: Annotated[float, Field(gt=0, description="Factor on limit load for the yield margin.")] = 1.0,
     ultimate_factor: Annotated[float, Field(gt=0, description="Factor of safety on limit load for the ultimate and buckling margins.")] = 1.5,
     max_deflection: Annotated[float | None, Field(gt=0, description="Allowed deflection in mm, to check against.")] = None,
     shear_strength: Annotated[float | None, Field(gt=0, description="Shear ultimate allowable Fsu in MPa, for the shear margin (short, heavily loaded members).")] = None,
-    poisson: Annotated[float, Field(ge=0, lt=0.5, description="Poisson's ratio (0.33 aluminium, 0.3 steel); used for wall buckling and torsion.")] = 0.33,
+    poisson: Annotated[float, Field(ge=0, lt=0.5, description="Poisson's ratio (0.33 aluminium, 0.3 steel); used for buckling and torsion.")] = 0.33,
 ) -> dict:
-    """Hand-calculation strength check of a structural member (no Simulation licence needed): section
-    properties of the profile, bending, axial and shear stresses (peak VQ/It and average), deflection, buckling and
-    margins of safety MS = allowable / (factor x stress) - 1; the shear margin needs shear_strength. The column load is the lower of flexural (Euler, or Johnson
-    for short columns) and torsional-flexural buckling (angles, channels, flat bars), reduced where a thin wall buckles at a
-    similar load (mode 'local with ...', or 'local' when the wall alone decides); thin walls are also checked for the compression from bending. Bending of angles is unsymmetric (about both principal axes).
-    Stresses are elastic and sharp-cornered, shear apart from the others; axial and bending are superposed without beam-column amplification,
-    so keep compression well below the buckling load. Not covered: twist from loads off the shear centre, sideways
-    (lateral-torsional) buckling of deep beams without side support, and joints."""
-    names = SHAPES[shape]
-    if len(size) != len(names) or min(size) <= 0:
-        raise SwError(f"A {shape} profile needs size = [{', '.join(names)}] in mm, all above 0.")
-    sec = shapes.section_properties(shape, [float(v) for v in size])
-    r = shapes.member_check(sec, length, support, load_type, load, direction, axial, e_modulus, yield_strength,
-                            ultimate_strength, yield_factor, ultimate_factor, poisson, shear_strength)
+    """Hand-calculation strength check of one straight member (no Simulation licence needed), by shape and size or by an end face
+    of the model: section properties, bending, axial and shear stresses (peak VQ/It and average), deflection, buckling and
+    margins of safety MS = allowable / stress at the factored loads - 1; the shear margin needs shear_strength. Example:
+    member_check(shape='channel', size=[100,50,4], length=1000, support='cantilever', load=500, load_at='web', e_modulus=71000,
+    yield_strength=276). The column load is the lower of flexural (Euler, or Johnson for short columns) and torsional-flexural
+    buckling (angles, channels, flat bars), reduced where a thin wall buckles at a similar load (mode 'local with ...', or 'local' when the wall
+    alone decides); compression makes the bending grow (beam-column); flat bars, angles, channels and rectangular tubes
+    bent the strong way can buckle sideways unless braced (load taken on the outer edge, the worst case); thin walls are also checked for the compression
+    from bending. Bending of angles is unsymmetric. Stresses are elastic and sharp-cornered. Not covered:
+    stress concentrations, joints (joint_check); for frames use frame_check. With section, wall, twist and sideways
+    buckling and the peak shear are not known: they are listed in not_checked and ok is null unless something fails.
+    For sizing and cross-checking, not a substitute for a released stress analysis."""
+    warnings: list[str] = []
+    shown: dict[str, Any] = {}
+    offset = (0.0, 0.0)
+    if (section is None) == (shape is None):
+        raise SwError("Give the profile as shape and size, or section='face@x,y,z', one of them.")
+    if section is not None:
+        if size is not None or load_at != "shear_centre":
+            raise SwError("size and load_at go with shape; what a load off the shear centre does to a measured section is not known.")
+        way = [float(c) for c in direction] if not isinstance(direction, str) else []
+        if load and (len(way) != 3 or not any(way)):
+            raise SwError("With section, direction is the load's direction in the model, such as [0, -1, 0].")
+        sec, shown, (u, v, n), warnings = _face_section(SW.active("part"), section)
+        unit: Any = (1.0, 0.0)
+        if load:
+            way = _unit(way)
+            if abs(_dot(way, n)) > 0.02:
+                raise SwError(f"The load must run across the member, whose axis is {[round(c, 4) + 0.0 for c in n]}; give the part along it as axial.")
+            across = math.hypot(_dot(way, u), _dot(way, v))
+            unit = (_dot(way, u) / across, _dot(way, v) / across)
+    else:
+        names = SHAPES[shape]
+        if size is None or len(size) != len(names) or min(size) <= 0:
+            raise SwError(f"A {shape} profile needs size = [{', '.join(names)}] in mm, all above 0.")
+        if direction not in ("x", "y"):
+            raise SwError("With shape and size, direction is 'x' or 'y' of the profile.")
+        unit, d = direction, [float(v) for v in size]
+        sec = shapes.section_properties(shape, d)
+        centre = sec["torsion"][0] if "torsion" in sec else sec["centroid"]
+        at = _load_point(shape, d, load_at, centre, sec["centroid"])
+        offset = (at[0] - centre[0], at[1] - centre[1])
+    r = shapes.member_check(sec, length, support, load_type, load, unit, axial, e_modulus, yield_strength,
+                            ultimate_strength, yield_factor, ultimate_factor, poisson, shear_strength, offset, braced)
 
-    def rnd(v: float, n: int = 4) -> float:
-        return float(f"{v:.{n}g}") if math.isfinite(v) else v
+    def rnd(v: float | None, n: int = 4) -> float | None:
+        return float(f"{v:.{n}g}") if v is not None and math.isfinite(v) else None
+
+    def ms(v: float) -> float | None:
+        return round(v, 3) if math.isfinite(v) else None
 
     out: dict[str, Any] = {
         "section": {"area_mm2": rnd(sec["area"]), "centroid_mm": [round(c, 3) for c in sec["centroid"]],
@@ -1023,29 +1139,61 @@ def member_check(
         "bending_moment_Nmm": rnd(r["bending_moment"]), "bending_stress_MPa": rnd(r["bending_stress"]),
         "axial_stress_MPa": rnd(r["axial_stress"]), "max_stress_MPa": rnd(r["max_stress"]),
         "average_shear_stress_MPa": rnd(r["average_shear_stress"]), "max_shear_stress_MPa": rnd(r["max_shear_stress"]), "deflection_mm": rnd(r["deflection"]),
-        "ms_yield": round(r["ms_yield"], 3) if math.isfinite(r["ms_yield"]) else None,
+        "ms_yield": ms(r["ms_yield"]),
     }
+    if section is not None:  # its own axes mean nothing to the caller
+        out["section"] = {k: v for k, v in out["section"].items() if k in ("area_mm2", "imax_mm4", "imin_mm4", "r_min_mm")} | shown
     if "ms_ultimate" in r:
-        out["ms_ultimate"] = round(r["ms_ultimate"], 3) if math.isfinite(r["ms_ultimate"]) else None
+        out["ms_ultimate"] = ms(r["ms_ultimate"])
     if "ms_shear" in r:
-        out["ms_shear"] = round(r["ms_shear"], 3) if math.isfinite(r["ms_shear"]) else None
+        out["ms_shear"] = ms(r["ms_shear"])
     if "torsion" in sec:
         out["section"]["shear_centre_mm"] = [round(c, 3) for c in sec["torsion"][0]]
+    if "amplification" in r:
+        out["moment_amplification"] = rnd(r["amplification"])
+    if "torque" in r:
+        out["torsion"] = {"torque_Nmm": rnd(r["torque"]), "twist_deg": rnd(math.degrees(r["twist"])), "warping_stress_MPa": rnd(r["warping_stress"]),
+                          "shear_stress_MPa": rnd(r["torsion_shear"]), "growth_near_buckling": rnd(r["twist_growth"])}
     if "ms_wall" in r:
         out["wall_buckling"] = {"part": r["wall"], "width_over_thickness": rnd(r["wall_ratio"]), "critical_stress_MPa": rnd(r["wall_stress"]),
-                                "ms": round(r["ms_wall"], 3)}
+                                "ms": ms(r["ms_wall"])}
     if "ms_buckling" in r:
         out["buckling"] = {"mode": r["buckling_mode"], "slenderness": rnd(r["slenderness"]),
-                           "critical_load_N": rnd(r["critical_load"]), "ms": round(r["ms_buckling"], 3)}
+                           "critical_load_N": rnd(r["critical_load"]), "ms": ms(r["ms_buckling"])}
         if r["buckling_mode"].startswith("local"):
             out["buckling"]["method"] = "Johnson-Euler column curve starting from the wall's buckling stress (USAF Stress Analysis Manual 2.3.2, NASA CR-61287)"
+    if "ms_beam_column" in r:
+        out["beam_column"] = {"rule": "axial / column load + grown bending stress / yield strength = 1", "ms": ms(r["ms_beam_column"])}
+    if "ms_lateral" in r:
+        out["lateral_buckling"] = {"critical_moment_Nmm": rnd(r["lateral_moment"]), "with_load_at_shear_centre_Nmm": rnd(r["lateral_moment_centre"]),
+                                   "stress_limit_MPa": rnd(r["lateral_stress"]), "ms": ms(r["ms_lateral"])}
     if max_deflection is not None:
         out["deflection_ok"] = r["deflection"] <= max_deflection
-    margins = [m for m in (out["ms_yield"], out.get("ms_ultimate"), out.get("ms_shear"), out.get("buckling", {}).get("ms"), out.get("wall_buckling", {}).get("ms"))
-               if m is not None]
+    checks = [out, *(out.get(k, {}) for k in ("wall_buckling", "buckling", "beam_column", "lateral_buckling"))]
+    margins = [m for c in checks for k in ("ms", "ms_yield", "ms_ultimate", "ms_shear") if (m := c.get(k)) is not None]
     out["ok"] = all(m >= 0 for m in margins) and out.get("deflection_ok", True)
     if load == 0 and axial == 0:
-        out["warning"] = "No load given; only the section properties are meaningful."
-    elif load and "torsion" in sec:
-        out["note"] = _BEAM_NOTE[shape]
+        warnings.append("No load given; only the section properties are meaningful.")
+    if not math.isfinite(r["max_stress"]):
+        warnings.append("The member buckles below the limit load, so it has no stresses or deflection there; the margins say how much of the load it stands.")
+    if "torque" in r and r["twist"] * r["twist_growth"] > math.radians(10):
+        warnings.append("The member twists by more than 10 degrees, too much for these formulas: use a closed section or bring the load to the shear centre.")
+    if section is not None:
+        if load or axial:
+            out["not_checked"] = ["wall buckling, torsional buckling" + ("" if braced else ", sideways buckling") + " and the peak shear stress: a measured outline does not give the walls, the torsion "
+                                  "constant or the shear centre. The load is taken to act through the shear centre; elsewhere it also twists the member."]
+            out["ok"] = None if out["ok"] else False
+    elif load and (note := _beam_note(shape, unit, load_at)):
+        out["note"] = note
+    if warnings:
+        out["warning"] = " ".join(warnings)
     return out
+
+
+def _beam_note(shape: str, direction: str, load_at: Any) -> str:
+    """What the check of a bent member leaves open."""
+    if load_at != "shear_centre" or not (shape == "angle" or (shape == "channel" and direction == "y")):
+        return ""
+    where = "at the corner of the legs" if shape == "angle" else "behind the web"
+    return (f"The load is taken through the shear centre, which lies {where} (shear_centre_mm). One that acts elsewhere also twists the {shape}: give load_at"
+            + (", 'web' for a load on the web." if shape == "channel" else "."))
