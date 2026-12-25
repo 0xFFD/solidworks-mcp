@@ -33,14 +33,17 @@ from .com import SW, const_name, doc_kind
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, _explain, app, tool
 from .tools_doc import (
+    _active_configuration,
     _drawing_models,
     _drawing_views,
     _export_step,
     _listed,
     _loaded,
+    _parent_configuration,
     export,
     export_marking,
     marking,
+    model_frame,
     open_document,
     resolve_components,
     save_in_place,
@@ -122,19 +125,6 @@ def _name(doc: Any) -> str:
     return Path(doc.GetPathName() or doc.GetTitle()).name
 
 
-def _active_configuration(model: Any) -> str:
-    return SW.cast(model.ConfigurationManager.ActiveConfiguration, "IConfiguration").Name
-
-
-def _parent_configuration(model: Any, name: str) -> str:
-    """The configuration that a flat pattern view or a SpeedPak belongs to: SolidWorks derives one of its own for them."""
-    cfg = SW.cast(model.GetConfigurationByName(name), "IConfiguration")
-    parent = SW.cast(cfg.GetParent(), "IConfiguration") if cfg is not None else None
-    if parent is not None and (cfg.Type in (SW.C.swConfiguration_SheetMetal, SW.C.swConfiguration_SpeedPak) or name == f"{parent.Name}SM-FLAT-PATTERN"):
-        return parent.Name
-    return name
-
-
 def _views_show(ddoc: Any, model: Any) -> list[str]:
     """The configurations in which a drawing shows a model."""
     return list(dict.fromkeys(v.ReferencedConfiguration for v in _drawing_views(ddoc) if v.ReferencedConfiguration
@@ -153,24 +143,24 @@ def _configuration_to_issue(model: Any, ddoc: Any) -> str:
     return active
 
 
+def _show(model: Any, configuration: str) -> None:
+    if _active_configuration(model) != configuration and not model.ShowConfiguration2(configuration):
+        raise SwError(f"SolidWorks did not switch {_name(model)} to configuration {configuration}.")
+
+
 @contextlib.contextmanager
 def _showing(model: Any, configuration: str) -> Iterator[Callable[[], None]]:
     """The model with this configuration active, because the exports and most checks are made of the active one. Gives
     what puts the one back that was active, which is done at the end if not before."""
     was = _active_configuration(model)
-
-    def show(name: str) -> None:
-        if _active_configuration(model) != name and not model.ShowConfiguration2(name):
-            raise SwError(f"SolidWorks did not switch {_name(model)} to configuration {name}.")
-
     try:
-        show(configuration)
-        yield lambda: show(was)
+        _show(model, configuration)
+        yield lambda: _show(model, was)
     except BaseException:
         with contextlib.suppress(Exception):
-            show(was)
+            _show(model, was)
         raise
-    show(was)
+    _show(model, was)
 
 
 def _part_number(doc: Any, configuration: str | None = None) -> str:
@@ -631,22 +621,55 @@ def _write_log(log: Path, records: list[dict]) -> None:
         f.write(data)
 
 
+def _revision_block(drw: Any) -> tuple[Any, Any]:
+    """(sheet, revision table) of a drawing, the active sheet's before those of the others; (active sheet, None) without one."""
+    active = SW.cast(drw.GetCurrentSheet(), "ISheet")
+    sheets = [active] + [SW.cast(drw.Sheet(n), "ISheet") for n in drw.GetSheetNames() or [] if n != active.GetName()]
+    return next(((s, SW.cast(t, "IRevisionTableAnnotation")) for s in sheets if (t := s.RevisionTable) is not None), (active, None))
+
+
+def _revision_notes(doc: Any, added: bool) -> list[str]:
+    """What is to be said of the revision block of a drawing, as drawing_table does: what it has no column for and, when a row
+    has been `added`, what the block covers now."""
+    from .tools_drawing import _fixed_things, _overlap, _revision_columns, _table_box, _view_things
+
+    drw = SW.drawing(doc)
+    sheet, rt = _revision_block(drw)
+    if rt is None:  # the one that a release makes has them all
+        return []
+    ta, notes = SW.cast(rt, "ITableAnnotation"), []
+    cols = _revision_columns(ta)
+    if lost := [k for k in ("rev", "description", "date", "approved") if k not in cols]:
+        notes.append(f"The revision block of {_name(doc)} has no column for {', '.join(lost)}, so that is not shown.")
+    if added:
+        on, active = sheet.GetName(), SW.cast(drw.GetCurrentSheet(), "ISheet").GetName()
+        try:
+            if on != active:  # views, notes and tables are those of the active sheet
+                drw.ActivateSheet(on)
+            box = _table_box(ta)
+            if box and (hit := [n for n, b in _view_things(drw) + _fixed_things(drw, table=ta) if _overlap(box, b)]):
+                notes.append(f"With the new row the revision block of {_name(doc)} overlaps {', '.join(dict.fromkeys(hit))}; move the view with edit_view.")
+        except Exception:  # noqa: BLE001 - no reason to stop a release; whatever comes next fails by itself when SolidWorks is gone
+            notes.append(f"Whether the revision block of {_name(doc)} covers something could not be checked; look at the drawing.")
+        finally:
+            if on != active:
+                drw.ActivateSheet(active)
+    return notes
+
+
 def _add_revision_row(doc: Any, rev: str, description: str, approved: str, date: str, undo: Undo) -> str:
     """Add the revision to the drawing's revision table, creating the table (top right of the active sheet) when there
     is none. A row that has the revision already is filled in instead of being repeated. Returns what was done."""
     from .tools_drawing import _add_revision, _revision_columns, _revision_feature, _table_template, drawing_table
 
     drw = SW.drawing(doc)
-    active = SW.cast(drw.GetCurrentSheet(), "ISheet")
-    sheets = [active] + [SW.cast(drw.Sheet(n), "ISheet") for n in drw.GetSheetNames() or [] if n != active.GetName()]
-    rt = next((t for s in sheets if (t := s.RevisionTable) is not None), None)
+    rt = _revision_block(drw)[1]
     created = rt is None
     if created:
         drawing_table(kind="revision")
-        rt = SW.cast(drw.GetCurrentSheet(), "ISheet").RevisionTable
+        rt = _revision_block(drw)[1]
         if rt is None:
             raise SwError(f"Could not add a revision table ({_table_template('standard revision block.sldrevtbt')}).")
-    rt = SW.cast(rt, "IRevisionTableAnnotation")
     ta = SW.cast(rt, "ITableAnnotation")
 
     def remove_table() -> None:
@@ -1084,7 +1107,8 @@ def release(
     dry_run: Annotated[bool, Field(description="Only check: change and write nothing, and list everything that stands in the way of this release.")] = False,
 ) -> dict:
     """Release a part or assembly (and its drawing) at a revision, without a PDM vault: refuses a revision already
-    released or not after the last one, and models with rebuild errors (an assembly's components included); stamps
+    released or not after the last one, models with rebuild errors and sheet metal that is shown flat or left unfolded
+    (an assembly's components included); stamps
     Revision, ReleaseDate and ApprovedBy on the model and drawing, adds the revision row to the drawing, exports the
     issue files into releases/<part number>/<revision>/, saves both documents and adds a copy of these native files, and
     logs every file with its SHA-256 checksum (manifest.json there, and releases/release_log.csv for the history). Issued
@@ -1179,7 +1203,7 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
     need(_check_folded, model)
     notes = [*_renumbered(model, part_no, rows or []), *_component_notes(parts)]
     if dry_run:
-        notes = [*marked, *notes]
+        notes = [*marked, *notes, *(_revision_notes(ddoc, added=False) if ddoc is not None else [])]
         if stale := [_name(d) for d in docs if SW.cast(d.Extension, "IModelDocExtension").NeedsRebuild2]:
             notes.append(f"{', '.join(stale)} needs a rebuild, which a release makes: call rebuild first, because errors may show only then.")
         if step_ap == "242" and "step" in exports and exportable:
@@ -1219,6 +1243,7 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
             _stamp(ddoc, "", [], stamp, undo)
             out["revision_table"] = _add_revision_row(ddoc, rev, description, approved_by, date, undo)
             ddoc.ForceRebuild3(True)
+            warnings += _revision_notes(ddoc, added=True)  # the table has its size after the rebuild
         # The exports are made of the documents as they are in SolidWorks, before these are saved: when one fails, the files are untouched.
         folder.mkdir(parents=True, exist_ok=True)
         issued: list[Path] = []
@@ -1226,7 +1251,8 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
         for kind in exports:
             suffix = "easm" if kind == "eprt" and doc_kind(model) == "assembly" else kind
             target = folder / (f"{safe}_{rev}_FLAT.dxf" if kind == "flat_dxf" else f"{safe}_{rev}.{suffix}")
-            with a.releasing():
+            _show(model, configuration)  # to read a property of another one for the stamp can have left that one active
+            with a.releasing(), model_frame(model):
                 if kind == "flat_dxf":
                     from .tools_sheetmetal import flat_pattern
 
@@ -1238,7 +1264,7 @@ def _release(model: Any, ddoc: Any, configuration: str, put_back: Callable[[], N
                     got, made_files = {}, [Path(f["file"]) for f in made.get("files", [made])]  # one for each sheet metal body
                 else:
                     SW.activate(ddoc if kind in ("pdf", "dxf") else model)
-                    # an STL stays on the model's origin, whatever the user's option is
+                    # an STL is not moved into positive coordinates, whatever the user's option is
                     got, made_files = export(path=str(target), step_ap=step_ap, mesh={"keep_position": True} if kind == "stl" else None), [target]
             told = ("warning", "note", "pmi_note") if {"eprt", "pdf", "dxf"} & {*exports} else ("warning", "note", "pmi_warning")  # with one of these the tolerances go out as well
             warnings += [f"{target.name}: {got[k]}" for k in told if got.get(k)]

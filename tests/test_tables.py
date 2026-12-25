@@ -324,10 +324,13 @@ def test_parents_come_first():
 
 C = SimpleNamespace(swDimensionParamTypeDoubleLinear=0, swDimensionParamTypeDoubleAngular=1, swDimensionParamTypeInteger=2, swDimensionDriven=1, swThisConfiguration=1, swSpecifyConfiguration=3,
                     swAllConfiguration=2, swSetValue_InAllConfigurations=2, swSetValue_InSpecificConfigurations=3, swSetValue_InThisConfiguration=1, swSuppressFeature=0, swUnSuppressFeature=1, swUnitsLinear=9,
-                    swMM=0, swCM=1, swMETER=2, swINCHES=3, swFEET=4, swBOMPartNumber_DocumentName=1, swBOMPartNumber_ConfigurationName=2, swBOMPartNumber_ParentName=4, swBOMPartNumber_UserSpecified=8)
+                    swMM=0, swCM=1, swMETER=2, swINCHES=3, swFEET=4, swBOMPartNumber_DocumentName=1, swBOMPartNumber_ConfigurationName=2, swBOMPartNumber_ParentName=4, swBOMPartNumber_UserSpecified=8,
+                    swConfiguration_SheetMetal=3, swConfiguration_SpeedPak=4)
 
 
 class Configuration:
+    Type = 0
+
     def __init__(self, name, parent=None):
         self.Name, self.Description, self.parent, self.source, self.AlternateName, self.UseAlternateNameInBOM = name, name, parent, 2, "", False
         self.dims, self.off, self.props, self.material = {}, set(), {}, ("", "")
@@ -732,6 +735,56 @@ def test_table_without_columns(part, tmp_path: Path):
         doc.AddConfiguration2(f"x{i}", "", "", 0, "", "", True).off = {"Hole"}
     out = ti.configuration_table()
     assert out["configurations"][1] == {"config": "-001"} and len(out["configurations"]) == 302 and "906 values of the table are not listed here" in out["note"]
+
+
+def test_what_solidworks_derives_is_no_variant(part, tmp_path: Path, monkeypatch):
+    """The configuration of a flat pattern view: the same part with its flat pattern on, and none that anybody could order."""
+    doc = part()
+    ti.configuration_table(rows=[{"config": "-001", "dimensions": {"D1@Boss": 6}}])
+    flat = doc.AddConfiguration2("-001SM-FLAT-PATTERN", "", "", 0, "-001", "", True)
+    flat.Type, flat.off, flat.dims = 3, {"Hole"}, dict(doc.configs["-001"].dims)
+    doc.active = doc.configs["Default"]
+    assert [t["config"] for t in ti.configuration_table(columns=["D1@Boss"])["configurations"]] == ["Default", "-001", "-001SM-FLAT-PATTERN"]  # to read, all of them
+    out = ti.configuration_table(export_csv="a.csv")  # no $PARENT and no $STATE@Hole, which only that one has
+    assert (tmp_path / "a.csv").read_text().splitlines() == ["config,D1@Boss", "Default,5.0", "-001,6.0"]
+    assert "Not in the file: -001SM-FLAT-PATTERN, which SolidWorks derives for flat pattern views" in out["note"]
+    assert ti.configuration_table(save_as="a.xlsx")["saved_columns"] == ["D1@Boss"] and list(tables.read_table(tmp_path / "a.xlsx").rows) == ["Default", "-001"]
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False, require_marking=True)))
+    for n in ("Default", "-001"):
+        doc.configs[n].props["ExportControl"] = "EAR99"
+    assert ti.configuration_table(columns=["D1@Boss"], export_csv="b.csv")["marking"] == "EAR99"  # nobody marks the derived one
+    del doc.configs["-001"].props["ExportControl"], doc.configs["Default"].props["ExportControl"]
+    monkeypatch.setattr(registry, "APP", registry.App(Settings(workspace=tmp_path, audit_enabled=False)))
+    out = ti.configuration_table(rows=[{"config": flat.Name, "dimensions": {"D1@Boss": 6}}], export_csv="c.csv")  # asked for by name
+    assert (tmp_path / "c.csv").read_text().splitlines()[-1] == "-001SM-FLAT-PATTERN,6.0" and "Not in the file" not in out["note"]
+    # nor is it a dash number on a drawing
+    monkeypatch.setattr(tools_drawing.SW, "activate", lambda d: None)
+    monkeypatch.setattr(tools_drawing, "_length_unit", lambda d: tools_drawing._LENGTH_UNITS[0])
+    sheet = SimpleNamespace(Extension=SimpleNamespace(GetUserPreferenceInteger=lambda *a: 1))
+    monkeypatch.setattr(sys.modules[__name__].C, "swUnitsLinearDecimalPlaces", 47, raising=False)
+    cells = lambda *names: [r[0] for r in tools_drawing._tabulated_cells(sheet, doc, {"D1@Boss": "L"}, list(names) or None)]
+    assert cells() == ["CONFIG", "Default", "-001"] and cells("-001SM-FLAT-PATTERN") == ["CONFIG", "-001SM-FLAT-PATTERN"]
+
+
+def test_reading_properties_leaves_the_active_configuration(part, monkeypatch):
+    """Working out a property of a configuration that was never active can leave that one active, as the help page of Get6 warns."""
+    doc = part()
+    ti.configuration_table(rows=[{"config": "-001", "properties": {"PartNo": "7"}}])
+    get, asked = Configuration.Get6, []
+
+    def wandering(self, name, cached):
+        asked.append(cached)
+        if not cached:
+            doc.active = self
+        return get(self, name, cached)
+
+    monkeypatch.setattr(Configuration, "Get6", wandering)
+    assert ti.configuration_table(columns=["$PRP@PartNo"]) == {"active": "Default", "configurations": [{"config": "Default", "$PRP@PartNo": None}, {"config": "-001", "$PRP@PartNo": "7"}]}
+    assert doc.active.Name == "Default" and asked == [False, False]
+    doc.configs[""] = Configuration("")
+    assert tools_drawing._part_number_property(doc, "-001") == "PartNo" and doc.active.Name == "Default"
+    monkeypatch.setattr(Configuration, "Get6", lambda self, name, cached: (0, "7", "", False, False))  # not worked out yet
+    assert tools_drawing._part_number_property(doc, "-001") == "PartNo"
 
 
 def test_gauges_the_file_does_not_tell(tmp_path: Path):

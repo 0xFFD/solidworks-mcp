@@ -293,6 +293,33 @@ def _checked(marks: list[str], shown: dict[str, str]) -> list[str]:
     return marks
 
 
+def _active_configuration(model: Any) -> str:
+    return SW.cast(model.ConfigurationManager.ActiveConfiguration, "IConfiguration").Name
+
+
+def _parent_configuration(model: Any, name: str) -> str:
+    """The configuration that a flat pattern view or a SpeedPak belongs to: SolidWorks derives one of its own for them."""
+    cfg = SW.cast(model.GetConfigurationByName(name), "IConfiguration")
+    parent = SW.cast(cfg.GetParent(), "IConfiguration") if cfg is not None else None
+    if parent is not None and (cfg.Type in (SW.C.swConfiguration_SheetMetal, SW.C.swConfiguration_SpeedPak) or name == f"{parent.Name}SM-FLAT-PATTERN"):
+        return parent.Name
+    return name
+
+
+@contextlib.contextmanager
+def keeping_configuration(model: Any) -> Iterator[None]:
+    """For reading the properties of a configuration that need not be the active one: to work them out SolidWorks can activate
+    it, and stay there."""
+    was = _active_configuration(model)
+    try:
+        yield
+    finally:
+        back = _active_configuration(model) == was or model.ShowConfiguration2(was)
+    if not back:
+        raise SwError(f"SolidWorks went to configuration {_active_configuration(model)} to read a property, and did not go back to {was}. "
+                      f"Activate it with configurations(action='activate', name='{was}').")
+
+
 def _listed(markings: dict[str, str]) -> str:
     return ", ".join(f"{n}: {m or 'unmarked'}" for n, m in sorted(markings.items()))
 
@@ -738,7 +765,7 @@ def save_document(
 
 
 def _left_unfolded(doc: Any) -> str | None:
-    """What to tell of a sheet metal part that was unfolded for a cut and not folded back."""
+    """What to tell of sheet metal that is not in its finished shape: shown flat, or unfolded for a cut and not folded back."""
     from .tools_sheetmetal import unfolded_note
 
     return unfolded_note(doc)
@@ -762,7 +789,8 @@ def export(
     existing file of that name is replaced, and the result says so (replaced: true). Mesh files (.stl, .3mf) are in mm;
     the result gives the triangles and the size read back from the file, and moved_mm when the mesh does not lie where
     the model is. pmi_warning says that datums and tolerances of the model did not get into a STEP file; an eDrawings file
-    (.eprt, .easm) shows them (pmi: 'present')."""
+    (.eprt, .easm) shows them (pmi: 'present'). An exploded assembly goes into STEP, mesh and other model files as
+    assembled; a warning names sheet metal that goes out flat or unfolded."""
     if coordinate_system:
         return _export_in_frame(SW.active(), coordinate_system, path, app().path(path).suffix.lower(), step_ap, mesh)
     return _export(path, step_ap, all_sheets, mesh)
@@ -788,14 +816,19 @@ def _export(path: str, step_ap: str, all_sheets: bool, mesh: dict[str, Any] | No
         warnings.insert(0, f"Files are missing: {_missing_note(missing)}. " + (
             "The views that show them may be incomplete or out of date." if kind == "drawing" else
             "The export goes out without them: SolidWorks treats a component whose file is missing as suppressed."))
-    if left := _left_unfolded(doc):
+    if sfx not in IMAGES and (left := _left_unfolded(doc)):  # a picture shows what it shows
         warnings.append(left)
     ext = SW.cast(doc.Extension, "IModelDocExtension")
     if sfx in _FRAMED and not framed and (frame := _users_frame(doc)):
         warnings.append(f"SolidWorks' own export options name {frame} as the output coordinate system, so the file has its origin and axes and not the model's.")
     doc.ClearSelection2(True)  # a selection would limit some exports to the selected entities
-    with _replacing(p) as old:
+    with _as_assembled(doc, kind, sfx) as exploded, _replacing(p) as old:
         out = _write_export(doc, kind, ext, p, sfx, step_ap, all_sheets, fineness)
+    if framed and out.pop("moved_mm", None):  # away from the model's own frame, as asked
+        del out["note"]
+    if exploded:
+        out["note"] = " ".join(filter(None, [out.get("note"), "The assembly is shown exploded; the file has it as assembled. It was collapsed for the export and " + (
+            "exploded again, which SolidWorks can count as an unsaved change." if doc.IsExploded() else "SolidWorks did not explode it again; exploded_view(show=true) does.")]))
     out = {"file": str(p), "bytes": p.stat().st_size, **({"replaced": True} if old else {}), **out}
     if mark:
         out["marking"] = mark
@@ -870,7 +903,7 @@ def _write_export(doc: Any, kind: str, ext: Any, p: Path, sfx: str, step_ap: str
             out["units"] = "mm"
             out["size_mm"] = box["size"]
             if sfx != ".wrl":
-                out.update(_read_back(p, box), **({"mesh": used} if used else {}))
+                out.update(_read_back(p, box, bool(fineness.get("keep_position"))), **({"mesh": used} if used else {}))
         elif sfx in (".eprt", ".easm"):
             out.update(pmi.shown(doc, p))
     return out
@@ -890,6 +923,42 @@ def _users_frame(doc: Any) -> str | None:
     name = SW.app.GetUserPreferenceStringValue(SW.C.swExportOutputCoordinateSystem)
     f = g.feature_by_name(doc, name) if name else None
     return f.Name if f is not None and f.GetTypeName2() == "CoordSys" else None
+
+
+@contextlib.contextmanager
+def model_frame(doc: Any) -> Iterator[None]:
+    """For exports that have to lie on the model's own origin and axes, whatever coordinate system the user's export options name."""
+    if not _users_frame(doc):
+        yield
+        return
+    sw, option = SW.app, SW.C.swExportOutputCoordinateSystem
+    was = sw.GetUserPreferenceStringValue(option)
+    try:
+        for default in ("", "-- default --"):  # the second is what the list in SolidWorks' options shows
+            sw.SetUserPreferenceStringValue(option, default)
+            if not _users_frame(doc):
+                break
+        else:
+            raise SwError(f"SolidWorks keeps {was} as the output coordinate system of its export options, so the files would have its origin and axes and not "
+                          "the model's. Set it to the default there (Save As, a STEP file, Options), then call again.")
+        yield
+    finally:
+        sw.SetUserPreferenceStringValue(option, was)
+
+
+@contextlib.contextmanager
+def _as_assembled(doc: Any, kind: str, sfx: str) -> Iterator[bool]:
+    """An exploded assembly collapsed while a model file is written of it: what reads such a file takes the places of the components
+    for the real ones. eDrawings files, pictures and PDFs show it as it is. Gives whether it was exploded."""
+    if kind != "assembly" or sfx not in _FRAMED or not doc.IsExploded():
+        yield False
+        return
+    from .tools_assembly import _collapsed
+
+    with _collapsed(doc):
+        if doc.IsExploded():
+            raise SwError("The assembly is shown exploded and SolidWorks did not collapse it; nothing was written. Collapse it with exploded_view(show=false), then export.")
+        yield True
 
 
 def _export_in_frame(doc: Any, name: str, path: str, sfx: str, step_ap: str, mesh: dict[str, Any] | None) -> dict:
@@ -912,8 +981,6 @@ def _export_in_frame(doc: Any, name: str, path: str, sfx: str, step_ap: str, mes
         out = _export(path, "214" if step_ap == "auto" else step_ap, True, {**(mesh or {}), "keep_position": True} if sfx in (".stl", ".3mf") else mesh, framed=True)
     finally:
         sw.SetUserPreferenceStringValue(option, was)  # the user's own, for what is saved in the SolidWorks window as well
-    if out.pop("moved_mm", None):  # away from the model's own frame, as asked
-        del out["note"]
     if sfx == ".wrl":
         del out["size_mm"]  # measured along the model's own axes; that of the others is read from their file
     return {**out, "coordinate_system": f.Name}
@@ -976,8 +1043,9 @@ def _fineness(options: dict[str, Any]) -> Iterator[dict[str, Any]]:
             sw.SetUserPreferenceIntegerValue(C.swSTLQuality, was_quality)
 
 
-def _read_back(p: Path, box: dict) -> dict[str, Any]:
-    """What a mesh file holds, and how far it lies from the model it was made of (the model's bounding box)."""
+def _read_back(p: Path, box: dict, kept: bool = False) -> dict[str, Any]:
+    """What a mesh file holds, and how far it lies from the model it was made of (the model's bounding box). `kept` when it was
+    written with keep_position."""
     m = read_mesh(p)
     if not m.triangles:
         raise SwError(f"SolidWorks wrote {p.name} without a single triangle; check that the model has visible bodies.")
@@ -988,8 +1056,9 @@ def _read_back(p: Path, box: dict) -> dict[str, Any]:
     moved = [round(a - b, 3) if abs(a - b) > abs(full - got) + 0.01 else 0.0 for a, b, full, got in zip(low, box["min"], box["size"], size)]
     if any(moved):
         out["moved_mm"] = moved
-        out["note"] = ("The mesh does not lie where the model is: SolidWorks' options move an STL into positive coordinates. "
-                       "Pass mesh={'keep_position': true} to keep the model's origin.")
+        out["note"] = "The mesh does not lie where the model is" + (
+            ", although it was to keep its place. The likely reason is the output coordinate system in SolidWorks' own export options; set that to the default." if kept else
+            ": SolidWorks' options move an STL into positive coordinates. Pass mesh={'keep_position': true} to keep the model's origin.")
     return out
 
 
@@ -1210,11 +1279,12 @@ def custom_properties(
         done.append(k)
         doc.SetSaveFlag()  # SolidWorks does not take a property for a change, and would close the document without a word about it
     props = {}
-    for name in cpm.GetNames() or ():
-        r = cpm.Get6(name, False)
-        props[name] = r[2] if r[2] != r[1] else r[1]
-        if r[1] != r[2]:
-            props[name] = {"value": r[1], "resolved": r[2]}
+    with keeping_configuration(doc) if configuration else contextlib.nullcontext():
+        for name in cpm.GetNames() or ():
+            r = cpm.Get6(name, False)
+            props[name] = r[2] if r[2] != r[1] else r[1]
+            if r[1] != r[2]:
+                props[name] = {"value": r[1], "resolved": r[2]}
     mark = marking(doc, configuration) if configuration else effective_marking(doc)  # what an export goes by
     return {"configuration": configuration or "(file)", "properties": props, "marking_property": app().settings.marking_property,
             "marked": bool(mark), "marking": mark or None}

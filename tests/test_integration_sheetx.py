@@ -50,6 +50,51 @@ def _circles(path: Path) -> list[float]:
     return [float(next(v for k, v in codes[i:] if k == "40")) for i, c in enumerate(codes) if c == ("0", "CIRCLE")]
 
 
+def test_what_is_left_flat_is_not_released(tmp_path: Path):
+    """A bracket that was flattened to look at its blank: saving and exporting say so, of an assembly with it as well, and neither is released.
+    The flat view on its drawing is no reason to refuse, and its configuration no dash number."""
+
+    async def body(c: Session):
+        what = dict(revision="A", description="FIRST", approved_by="QA", exports=["step"], step_ap="214")
+        await _plate(c)
+        await c.call("edge_flange", edges=["edge@50,0,0"], length=25)
+        size = next(iter((await c.call("dimensions"))["dimensions"].values()))[0]["name"]
+        await c.call("save_document", path="bracket.sldprt")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="bracket.sldprt", fix=True)
+            assert "warning" not in await c.call("save_document", path="top.sldasm") and (await c.call("release", dry_run=True, **what))["ready"]
+            await c.call("activate_document", name="bracket.sldprt")
+            made = await c.call("flat_pattern", action="flatten")
+            assert made["state"] == "flat" and "warning" not in made
+            assert "shown flat (Flat-Pattern1)" in (await c.call("save_document"))["warning"] and "shown flat" in (await c.call("export", path="flat.step", step_ap="214"))["warning"]
+            assert "warning" not in await c.call("export", path="flat.png")
+            assert "shown flat" in (await c.call("release", dry_run=True, **what))["problems"][0] and "shown flat" in await c.fails("release", **what)
+            await c.call("activate_document", name="top.sldasm")
+            await c.call("rebuild")
+            assert "bracket.SLDPRT (shown flat: Flat-Pattern1)" in (await c.call("export", path="top.step", step_ap="214"))["warning"]
+            assert "not in its finished shape" in await c.fails("release", **what)
+            assert not (tmp_path / "releases" / "bracket").exists() and not (tmp_path / "releases" / "top").exists()
+            await c.call("activate_document", name="bracket.sldprt")
+            await c.call("flat_pattern", action="fold")
+            assert "warning" not in await c.call("save_document")
+            await c.call("create_drawing", sheet="A3", isometric=False, annotations=False, save_as="bracket.slddrw")
+            await c.call("add_view", orientation="flat_pattern")
+            table = await c.call("drawing_table", kind="general", dimensions={size: "L"})
+            assert [row[0] for row in table["cells"]] == ["CONFIG", "Default"], table
+            await c.call("save_document")
+            await c.call("activate_document", name="bracket.sldprt")
+            names = [r["config"] for r in (await c.call("configuration_table", columns=[size], export_csv="bracket.csv"))["configurations"]]
+            assert len(names) == 2 and [line.split(",")[0] for line in (tmp_path / "bracket.csv").read_text("utf-8-sig").splitlines()] == ["config", "Default"], names
+            assert (await c.call("release", drawing="bracket.slddrw", **what))["configuration"] == "Default"
+        finally:
+            for name in ("bracket.slddrw", "top.sldasm", "bracket.sldprt"):
+                if name in str((await c.call("sw_info"))["documents"]).lower():
+                    await c.call("close_document", name=name)
+
+    run(tmp_path, body)
+
+
 def test_cut_across_a_bend_in_the_unfolded_sheet(tmp_path: Path):
     """A round hole on a bend: round in the blank and full size, while the unfolded part is neither saved unnoticed nor released."""
 

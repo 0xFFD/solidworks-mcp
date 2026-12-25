@@ -1037,7 +1037,8 @@ def _part_number_property(model: Any, configuration: str = "") -> str | None:
         cpm = SW.cast(ext.CustomPropertyManager(cfg), "ICustomPropertyManager")
         names = {n.lower(): n for n in cpm.GetNames() or ()} if cpm is not None else {}
         for key in _PART_NO_PROPS:
-            if (name := names.get(key.lower())) and cpm.Get6(name, False)[2]:
+            # a configuration's cached: working it out could leave that configuration active
+            if (name := names.get(key.lower())) and any(cpm.Get6(name, bool(cfg))[1:3]):
                 return name
     return None
 
@@ -2772,6 +2773,7 @@ def _tabulated(value: float | None, unit_mm: float | None, places: int) -> str:
 
 def _tabulated_cells(doc: Any, model: Any, dimensions: dict[str, str], configurations: list[str] | None) -> list[list[str]]:
     """The rows of a tabulated drawing table: one per configuration of the model, one column per dimension."""
+    from .tools_doc import _parent_configuration
     from .tools_inspect import configuration_table
 
     if odd := [k for k in dimensions if k.startswith("$")]:
@@ -2787,6 +2789,8 @@ def _tabulated_cells(doc: Any, model: Any, dimensions: dict[str, str], configura
         if missing := [c for c in configurations if c not in by_cfg]:
             raise SwError(f"No configuration {', '.join(missing)}; the model has {', '.join(by_cfg)}.")
         rows = [by_cfg[c] for c in configurations]
+    else:  # what SolidWorks derives for a flat pattern view or a SpeedPak is no dash number
+        rows = [r for r in rows if _parent_configuration(model, r["config"]) == r["config"]]
     size = _length_unit(doc)[0]
     places = SW.cast(doc.Extension, "IModelDocExtension").GetUserPreferenceInteger(SW.C.swUnitsLinearDecimalPlaces, 0)
     return [["CONFIG", *dimensions.values()]] + [
@@ -2824,7 +2828,7 @@ def drawing_table(
         "general: a tabulated drawing table of the model's configurations instead of cells, {dimension: column heading}, "
         "e.g. {'D1@Sketch1': 'L', 'D1@Boss-Extrude1': 'T'}; one row per configuration."))] = None,
     configurations: Annotated[list[str] | None, Field(description=(
-        "general with dimensions: the configurations to tabulate, in order (e.g. ['-001', '-002']); default every one."))] = None,
+        "general with dimensions: the configurations to tabulate, in order (e.g. ['-001', '-002']); default every one that is no flat pattern or SpeedPak of another."))] = None,
 ) -> dict:
     """Tables on the active drawing sheet: bill of materials with balloons, revision block with revision
     rows, or a hole table with tags, positions from a datum corner and hole callouts."""

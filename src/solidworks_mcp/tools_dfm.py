@@ -1369,12 +1369,11 @@ def _check_sheet(doc: Any, bodies: list[Any], wanted: dict, given: dict | None, 
 
 def _check_blank(out: dict[str, Any], names: list[str], facts: dict, stock: list[float] | None, gauge_table: str | None, gaps: list[tuple[str, tuple[str, ...]]]) -> None:
     """The flat blank against the sheet it is cut from, and the part's sheet and bends against the shop's gauge table."""
-    info = flat_pattern("info")
-    rows = {r["body"]: r for r in info["bodies"]} if "bodies" in info else {names[0]: info}
     for n in names:
-        row = rows.get(n)
-        if row is None:
-            gaps.append((f"{n}: its blank, because SolidWorks gave no flat pattern of it", (*(("stock",) if stock else ()), *(("gauge_table",) if gauge_table else ()))))
+        try:
+            row = flat_pattern("info", body=f"body:{n}")
+        except SwError as e:  # one that does not flatten: what was measured on it, and the other bodies, still count
+            gaps.append((f"{n}: its blank ({str(e).rstrip('.')})", (*(("stock",) if stock else ()), *(("gauge_table",) if gauge_table else ()))))
             continue
         size, face = row["flat_size_mm"], f"body:{n}"
         if stock:
@@ -1394,7 +1393,9 @@ def _compare_gauge(out: dict[str, Any], table: dict, thickness: float, radii: li
         near = sorted({x["thickness_mm"] for x in table["gauges"]}, key=lambda x: abs(x - thickness))[:3]
         _add(out, "gauge_thickness", "sheet thickness that is not in the gauge table", thickness, near, "mm", at, source)
         return
-    for r in radii:
+    if radii and not row["bend_radii_mm"]:  # as sheet_metal_base reads it: any radius
+        gaps.append((f"bend radii: the table lists none for {row['gauge']}, so they were not compared", ()))
+    for r in radii if row["bend_radii_mm"] else ():
         if not any(close(r, x) for x in row["bend_radii_mm"]):
             _add(out, "gauge_radius", f"bend radius the table does not have for {row['gauge']}", r, row["bend_radii_mm"], "mm", at, source)
     if not radii:

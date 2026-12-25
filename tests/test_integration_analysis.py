@@ -64,6 +64,32 @@ def test_frame_check_reads_the_weldment(tmp_path: Path):
     run(tmp_path, body)
 
 
+def test_a_member_trimmed_to_another_is_whole(tmp_path: Path):
+    """The end of a post that stands on a 30 mm beam is moved out of it by 15 mm: that is no cut. A hole drilled through the post is."""
+    async def body(c: Session):
+        await c.call("new_document", kind="part")
+        try:
+            await _lines(c, "plane:Front", ([0, 0], [300, 0]))
+            await c.call("structural_member", shape="square_tube", size=[30, 3])
+            beam = (await c.call("list_bodies"))["bodies"][0]["name"]
+            await _lines(c, "plane:Front", ([150, 200], [150, 0]))
+            await c.call("structural_member", shape="rect_tube", size=[60, 40, 3])
+            post = next(b["name"] for b in (await c.call("list_bodies"))["bodies"] if b["name"] != beam)
+            assert [m["moved_mm"] for m in (await c.call("trim_members", members=[post], to=[beam], corner="end"))["members"]] == pytest.approx([-15])
+            case = {"supports": [{"at": [x, 0, 0], "fix": "fixed"} for x in (0, 300)], "loads": [{"at": [150, 200, 0], "force": [100, 0, 0]}], "e_modulus": 71000, "yield_strength": 276}
+            r = await c.call("frame_check", **case)
+            assert r["members_read"] == 2 and not [w for w in r.get("warnings", []) if "cuts, holes" in w], r
+            await c.call("start_sketch", on="plane:Front")
+            await c.call("sketch", entities=[{"type": "circle", "center": [150, 100], "diameter": 10}])
+            await c.call("finish_sketch")
+            await c.call("extrude", depth=0, cut=True, end="through_all_both")
+            assert [w.count(",") for w in (await c.call("frame_check", **case))["warnings"] if "cuts, holes" in w] == [2]  # those of the sentence: one member
+        finally:
+            await c.call("close_document")
+
+    run(tmp_path, body)
+
+
 def test_sections_and_holes_from_the_model(tmp_path: Path):
     """member_check with the end face of an angle gives what its shape and size give; a 14x1 tube has 40.84 mm2 and 867.9 mm4; a
     slanted end is refused. A bolt pattern read from four holes gives the hand-calculated 912.0 and 504.8 N."""

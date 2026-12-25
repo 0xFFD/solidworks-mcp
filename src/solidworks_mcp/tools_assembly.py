@@ -15,7 +15,7 @@ from . import motor_laws
 from .com import SW, const_name, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import NATIVE, load_failure
+from .tools_doc import NATIVE, keeping_configuration, load_failure
 from .tools_features import _dispatch_array, _doubles, feature_error
 
 MATES = {"coincident": "swMateCOINCIDENT", "concentric": "swMateCONCENTRIC", "perpendicular": "swMatePERPENDICULAR",
@@ -1116,8 +1116,9 @@ def bom(
             continue
         row: dict[str, Any] = {"qty": 1, "file": Path(path).name, "configuration": cfg}
         if model is not None:
-            row["part_no"] = _prop(model, "PartNo", cfg) or _prop(model, "PartNumber", cfg) or None
-            row["description"] = _prop(model, "Description", cfg) or None
+            with keeping_configuration(model):
+                row["part_no"] = _prop(model, "PartNo", cfg) or _prop(model, "PartNumber", cfg) or None
+                row["description"] = _prop(model, "Description", cfg) or None
             if is_part:
                 row["material"] = material
         try:  # from the assembly: the part's own document gives the mass of whichever configuration is active in it
@@ -1293,7 +1294,8 @@ def interference_check(
 def _collapsed(doc: Any) -> Iterator[None]:
     """The assembly as assembled while the body runs, and exploded again afterwards if it was."""
     asm, exploded = SW.assembly(doc), bool(doc.IsExploded())
-    name = list(asm.GetExplodedViewNames() or [""])[0] if exploded else ""
+    names = list(asm.GetExplodedViewNames() or [""]) if exploded else [""]
+    name = names[0] if len(names) == 1 else SW.cast(doc.Extension, "IModelDocExtension").IsExploded()[1]  # of several the one that is shown
     if exploded:
         asm.ShowExploded2(False, name)
         SW.rebuild(doc)

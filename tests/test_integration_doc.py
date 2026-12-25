@@ -31,11 +31,24 @@ async def block(c: Session, x: float, y: float, z: float, **doc) -> None:
     await c.call("extrude", depth=z)
 
 
-def stl_size(path: Path) -> list[float]:
+def stl_box(path: Path) -> tuple[list[float], list[float]]:
     data = path.read_bytes()
     n = struct.unpack("<I", data[80:84])[0]
     pts = [struct.unpack_from("<3f", data, 84 + 50 * i + 12 + 12 * k) for i in range(n) for k in range(3)]
-    return [max(p[a] for p in pts) - min(p[a] for p in pts) for a in range(3)]
+    return [min(p[a] for p in pts) for a in range(3)], [max(p[a] for p in pts) for a in range(3)]
+
+
+def stl_size(path: Path) -> list[float]:
+    return [b - a for a, b in zip(*stl_box(path))]
+
+
+async def imported_box(c: Session, path: str) -> dict:
+    """The box of the model in a STEP or Parasolid file."""
+    await c.call("import_file", path=path)
+    try:
+        return await c.call("bounding_box")
+    finally:
+        await c.call("close_document")
 
 
 def test_mesh_units_and_the_users_options(tmp_path: Path):
@@ -373,6 +386,139 @@ def test_a_step_file_holds_solids_whatever_the_options(tmp_path: Path):
         assert raw(options) == (1, True)
     finally:
         raw(lambda sw: options(sw, *was))
+
+
+def test_an_exploded_assembly_goes_out_as_assembled(tmp_path: Path):
+    """Two blocks of 20 x 10 x 20 side by side, 50 apart, are 70 x 10 x 20 (x 0 to 70, z -20 to 0); the second one is shown 100 up and 200 to
+    the left. The files have the first, and the assembly is shown as it was."""
+
+    async def body(c: Session):
+        await block(c, 20, 20, 10)
+        await c.call("save_document", path="plate.sldprt")
+        await c.call("close_document")
+        await c.call("new_document", kind="assembly")
+        try:
+            await c.call("insert_component", path="plate.sldprt", fix=True)
+            await c.call("insert_component", path="plate.sldprt", position=[50, 0, 0])
+            await c.call("custom_properties", set={"PartNo": "TOP-1"})
+            await c.call("exploded_view", steps=[{"components": ["plate-2"], "direction": "y", "distance": 100}, {"components": ["plate-2"], "direction": "-x", "distance": 200}])
+            await c.call("save_document", path="top.sldasm")
+            exploded = lambda: raw(lambda sw: bool(sw.active().IsExploded()))
+            assert exploded()
+            out = await c.call("export", path="a.stl", mesh={"keep_position": True})
+            assert stl_box(tmp_path / "a.stl") == (pytest.approx([0, 0, -20], abs=1e-3), pytest.approx([70, 10, 0], abs=1e-3)), out
+            assert "moved_mm" not in out and "the file has it as assembled" in out["note"] and exploded()
+            for name in ("a.step", "a.x_t"):
+                out = await c.call("export", path=name, step_ap="214")
+                assert "the file has it as assembled" in out["note"] and exploded(), name
+            done = await c.call("release", revision="A", description="FIRST", approved_by="QA", exports=["stl", "x_t"])
+            assert stl_size(Path(done["folder"]) / "TOP-1_A.stl") == pytest.approx([70, 10, 20], abs=1e-3)
+            assert sum("the file has it as assembled" in w for w in done["warnings"]) == 2 and exploded()
+        finally:
+            close_all(tmp_path)
+        for name in ("a.step", "a.x_t"):
+            box = await imported_box(c, name)
+            assert (box["min"], box["size"]) == (pytest.approx([0, 0, -20], abs=1e-3), pytest.approx([70, 10, 20], abs=1e-3)), name
+
+    run(tmp_path, body)
+
+
+def test_a_release_lies_on_the_models_origin(tmp_path: Path):
+    """The user's export options name CS1, at (100, 0, 0) from the origin: an export says so, a release does not follow it. The block is at
+    x 0 to 20, y 0 to 10, z -20 to 0, and in CS1 100 further left."""
+
+    def option(sw, *value):
+        was = sw.app.GetUserPreferenceStringValue(sw.C.swExportOutputCoordinateSystem)
+        if value:
+            sw.app.SetUserPreferenceStringValue(sw.C.swExportOutputCoordinateSystem, value[0])
+        return was
+
+    async def body(c: Session):
+        await block(c, 20, 20, 10)
+        try:
+            await c.call("coordinate_system", origin=[100, 0, 0], name="CS1")
+            await c.call("custom_properties", set={"PartNo": "BRK-1"})
+            await c.call("save_document", path="brk.sldprt")
+            raw(lambda sw: option(sw, "CS1"))
+            assert raw(option) == "CS1"
+            out = await c.call("export", path="a.stl", mesh={"keep_position": True})
+            assert "name CS1 as the output coordinate system" in out["warning"]
+            assert out["moved_mm"] == pytest.approx([-100, 0, 0]) and "Pass mesh=" not in out["note"], out
+            done = await c.call("release", revision="A", description="FIRST", approved_by="QA", exports=["step", "x_t", "stl"], step_ap="214")
+            assert raw(option) == "CS1" and not [w for w in done.get("warnings", []) if "coordinate system" in w]
+        finally:
+            close_all(tmp_path)
+        folder = Path(done["folder"])
+        assert stl_box(folder / "BRK-1_A.stl")[0] == pytest.approx([0, 0, -20], abs=1e-3)
+        for kind in ("step", "x_t"):
+            assert (await imported_box(c, str(folder / f"BRK-1_A.{kind}")))["min"] == pytest.approx([0, 0, -20], abs=1e-3), kind
+
+    was = raw(option)
+    try:
+        run(tmp_path, body)
+    finally:
+        raw(lambda sw: option(sw, was))
+
+
+def test_reading_properties_leaves_the_configuration(tmp_path: Path):
+    """Of a file as it is opened, whose other configuration was not active yet. One part number in two configurations, both on the drawing
+    and both stamped: the files are those of the active one, 10 high and not 30."""
+
+    async def body(c: Session):
+        await block(c, 20, 20, 10)
+        await c.call("save_document", path="brk.sldprt")
+        await c.call("configuration_table", rows=[{"config": n, "dimensions": {"D1@Boss-Extrude1": h}, "properties": {"PartNo": "BRK-1", "Revision": "-"}} for n, h in (("-001", 10), ("-002", 30))])
+        await c.call("configurations", action="activate", name="-001")
+        await c.call("save_document")
+        await c.call("close_document")
+        await c.call("open_document", path="brk.sldprt")
+        try:
+            active = lambda: raw(lambda sw: sw.cast(sw.active("part").ConfigurationManager.ActiveConfiguration, "IConfiguration").Name)
+            assert (await c.call("custom_properties", configuration="-002"))["properties"]["PartNo"] == "BRK-1" and active() == "-001"
+            table = await c.call("configuration_table", columns=["$PRP@PartNo"])
+            assert {r["config"]: r["$PRP@PartNo"] for r in table["configurations"]} == {"Default": None, "-001": "BRK-1", "-002": "BRK-1"} and active() == "-001"
+            await c.call("create_drawing", sheet="A3", isometric=False, configuration="-001", save_as="brk.slddrw")
+            await c.call("add_view", orientation="isometric", configuration="-002")
+            await c.call("save_document")
+            done = await c.call("release", revision="A", description="FIRST", approved_by="QA", exports=["stl", "x_t"])
+            assert done["configuration"] == "-001" and stl_size(Path(done["folder"]) / "BRK-1_A.stl") == pytest.approx([20, 10, 20], abs=1e-3)
+            await c.call("activate_document", name="brk.sldprt")
+            assert active() == "-001"
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
+
+
+def test_a_release_tells_what_the_revision_block_leaves_out(tmp_path: Path):
+    """A block without a column for who approved, as company templates have them, on the other sheet of the drawing."""
+
+    def drop_approved(sw):
+        from solidworks_mcp.tools_drawing import _revision_columns
+
+        ta = sw.cast(sw.cast(sw.drawing(sw.active("drawing")).GetCurrentSheet(), "ISheet").RevisionTable, "ITableAnnotation")
+        assert ta.DeleteColumn(_revision_columns(ta)["approved"])
+
+    async def body(c: Session):
+        await block(c, 20, 20, 10)
+        await c.call("custom_properties", set={"PartNo": "BRK-1"})
+        await c.call("save_document", path="brk.sldprt")
+        try:
+            await c.call("create_drawing", sheet="A3", isometric=False, annotations=False, save_as="brk.slddrw")
+            await c.call("drawing_table", kind="revision", revisions=[{"rev": "A", "description": "FIRST"}])
+            raw(drop_approved)
+            await c.call("sheets", action="add", name="Sheet2")
+            await c.call("save_document")
+            what = dict(revision="B", description="HOLE WAS 6.0", approved_by="J. SMITH", exports=["pdf"])
+            lost = "The revision block of brk.SLDDRW has no column for approved, so that is not shown."
+            assert lost in (await c.call("release", dry_run=True, **what))["warnings"]
+            done = await c.call("release", **what)
+            assert done["revision_table"] == "added" and lost in done["warnings"] and not [w for w in done["warnings"] if "could not be checked" in w]
+            assert raw(lambda sw: sw.cast(sw.drawing(sw.active("drawing")).GetCurrentSheet(), "ISheet").GetName()) == "Sheet2"
+        finally:
+            close_all(tmp_path)
+
+    run(tmp_path, body)
 
 
 def test_closing_tells_what_is_lost(tmp_path: Path):

@@ -25,7 +25,7 @@ def plain_objects(monkeypatch):
     """Let the stand-ins below pass where the code casts COM objects."""
     monkeypatch.setattr(com.SolidWorks, "cast", lambda self, obj, iface: obj)
     monkeypatch.setattr(com.SolidWorks, "cast_all", lambda self, objs, iface: list(objs or []))
-    monkeypatch.setattr(SW, "_C", Obj(swThisConfiguration=1))
+    monkeypatch.setattr(SW, "_C", Obj(swThisConfiguration=1, swConfiguration_SheetMetal=3, swConfiguration_SpeedPak=4))
 
 
 def _tree(*features) -> Obj:
@@ -67,8 +67,19 @@ def test_which_bends_stand_unfolded():
     assert sm._unfolded(_tree(*SHEET, ("Unfold1", "UnFold"), ("Fold1", "Fold", two))) == {}
 
 
-def test_only_parts_are_asked_for_open_bends():
-    assert sm.unfolded_note(Obj(GetType=lambda: 2)) is None and sm.unfolded_note(Obj(GetType=lambda: 3)) is None
+def test_a_part_that_is_shown_flat():
+    flat = ("Flat-Pattern1", "FlatPattern")
+    assert sm.unfolded_note(_tree(*SHEET, (*flat, [], True))) is None and sm._unfolded(_tree(*SHEET, flat)) == {}
+    own = Obj(Name="Default", GetParent=lambda: None)
+    for more, said in (((), "The part is shown flat (Flat-Pattern1), so this is its blank and not its finished shape. Fold it"),
+                       ([("Unfold1", "UnFold", ["EdgeBend1"])], "not its finished shape. The part is still unfolded: Unfold1 opened EdgeBend1, and no Fold follows")):
+        part = _tree(*SHEET, *more, flat)
+        part.ConfigurationManager, part.GetConfigurationByName = Obj(ActiveConfiguration=own), lambda name: own
+        assert said in sm.unfolded_note(part) and sm.unfolded_note(part).count("flat_pattern(action='fold')") == 1
+
+
+def test_only_models_are_asked_for_open_bends():
+    assert sm.unfolded_note(Obj(GetType=lambda: 2, GetComponents=lambda top: None)) is None and sm.unfolded_note(Obj(GetType=lambda: 3)) is None
 
 
 def test_bends_and_fixed_belong_to_unfold(monkeypatch):

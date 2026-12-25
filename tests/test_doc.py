@@ -11,7 +11,17 @@ from pathlib import Path
 import pytest
 import pywintypes
 
-from solidworks_mcp import cli, mesh, registry, tools_doc, tools_release
+from solidworks_mcp import (
+    cli,
+    mesh,
+    registry,
+    tools_assembly,
+    tools_doc,
+    tools_drawing,
+    tools_inspect,
+    tools_release,
+    tools_sheetmetal,
+)
 from solidworks_mcp.config import Settings
 from solidworks_mcp.errors import SwError
 
@@ -21,6 +31,7 @@ CONSTANTS = {
     "swOpenDocOptions_Silent": 1, "swOpenDocOptions_ReadOnly": 2, "swOpenDocOptions_OverrideDefaultLoadLightweight": 64, "swFileNotFoundError": 2,
     "swCustomInfoText": 30, "swCustomInfoDate": 64, "swNote": 6, "swComponentSuppressed": 0, "swCustomPropertyReplaceValue": 2, "swCustomPropertyDeleteAndAdd": 1, "swCustomInfoAddResult_AddedOrChanged": 0,
     "swCustomInfoDeleteResult_OK": 0, "swCustomInfoDeleteResult_NotPresent": 1, "swConfiguration_SheetMetal": 3, "swConfiguration_SpeedPak": 4,
+    "swThisConfiguration": 1, "swSpecifyConfiguration": 3, "swExportOutputCoordinateSystem": 134,
     "swStepAP": 75, "swStepExportPreference": 142, "swAcisOutputAsSolidAndSurface": 0, "swStepExportAtomicSave": 786,
     "swGenericSaveError": 1, "swReadOnlySaveError": 2, "swFileNameEmpty": 4, "swFileNameContainsAtSign": 8, "swFileLockError": 16,
     "swFileSaveFormatNotAvailable": 32, "swFileSaveWithRebuildError": 64, "swFileSaveAsDoNotOverwrite": 128,
@@ -72,6 +83,7 @@ class Doc:
         self.Extension = self
         self.saves, self.save_result, self.read_only, self.changed = 0, (True, 0, 0), False, False
         self.components, self.views, self.notes, self.sheets = [], [], {}, ["Sheet1"]
+        self.sheet, self.revision_tables = "Sheet1", {}  # the active one, and the revision table of each that has one
 
     ConfigurationManager = property(lambda self: types.SimpleNamespace(ActiveConfiguration=types.SimpleNamespace(Name=self.active)))
 
@@ -94,6 +106,7 @@ class Doc:
     CustomPropertyManager = lambda self, c: self.levels.setdefault(c, Properties())  # noqa: E731
     ForceRebuild3 = lambda self, top: True  # noqa: E731
     FirstFeature = lambda self: None  # noqa: E731
+    IsExploded = lambda self: False  # noqa: E731
     NeedsRebuild2 = 0
 
     def Save3(self, *_):
@@ -115,7 +128,9 @@ class Doc:
 
     # a drawing: views are given as (sheet, model, configuration)
     GetSheetNames = lambda self: self.sheets  # noqa: E731
-    GetCurrentSheet = lambda self: types.SimpleNamespace(GetName=lambda: self.sheets[0])  # noqa: E731
+    GetCurrentSheet = lambda self: self.Sheet(self.sheet)  # noqa: E731
+    Sheet = lambda self, name: types.SimpleNamespace(GetName=lambda: name, RevisionTable=self.revision_tables.get(name))  # noqa: E731
+    ActivateSheet = lambda self, name: setattr(self, "sheet", name)  # noqa: E731
 
     def GetViews(self):
         out = []
@@ -131,7 +146,7 @@ class Doc:
 
 def component(name, doc, configuration="", suppressed=False, path=""):
     return types.SimpleNamespace(Name2=name, GetModelDoc2=lambda: doc, GetPathName=lambda: doc.path if doc else str(path), IsVirtual=False,
-                                 ReferencedConfiguration=configuration, GetSuppression2=lambda: 0 if suppressed else 2)
+                                 ReferencedConfiguration=configuration, GetSuppression2=lambda: 0 if suppressed else 2, IsHidden=lambda _: suppressed)
 
 
 class FakeApp(types.SimpleNamespace):
@@ -172,6 +187,7 @@ class FakeSW:
     cast = staticmethod(lambda obj, iface: obj)
     cast_all = staticmethod(lambda objs, iface: list(objs or []))
     drawing = assembly = part = staticmethod(lambda doc: doc)
+    rebuild = staticmethod(lambda doc: True)
 
     def active(self, kind=None):
         return self.docs[0]
@@ -184,8 +200,8 @@ class FakeSW:
 @pytest.fixture
 def sw(monkeypatch, tmp_path: Path):
     fake = FakeSW()
-    monkeypatch.setattr(tools_doc, "SW", fake)
-    monkeypatch.setattr(tools_release, "SW", fake)
+    for module in (tools_doc, tools_release, tools_sheetmetal, tools_assembly, tools_doc.g):
+        monkeypatch.setattr(module, "SW", fake)
     monkeypatch.setattr(registry, "APP", None)
     fake.start = lambda **kw: registry.configure(Settings(workspace=tmp_path / "ws", **kw))
     fake.ws = tmp_path / "ws"
@@ -377,7 +393,9 @@ def test_a_moved_mesh_is_told(tmp_path: Path):
     assert tools_doc._read_back(tmp_path / "a.stl", box) == {"triangles": 1, "size_mm": [19.8, 20, 5]}
     (tmp_path / "b.stl").write_bytes(_stl(*[tuple((x + 9.9, y, z) for x, y, z in t) for t in disc]))
     out = tools_doc._read_back(tmp_path / "b.stl", box)
-    assert out["moved_mm"] == [10, 0, 0] and "keep_position" in out["note"]
+    assert out["moved_mm"] == [10, 0, 0] and "Pass mesh={'keep_position': true}" in out["note"]
+    out = tools_doc._read_back(tmp_path / "b.stl", box, kept=True)  # what is advised has been done already
+    assert out["moved_mm"] == [10, 0, 0] and "keep_position" not in out["note"] and "output coordinate system in SolidWorks' own export options" in out["note"]
     (tmp_path / "c.stl").write_bytes(_stl())
     with pytest.raises(SwError, match="without a single triangle"):
         tools_doc._read_back(tmp_path / "c.stl", box)
@@ -411,7 +429,6 @@ def model(sw):
     for n in ("IntegerValue", "Toggle"):
         setattr(sw.app, f"GetUserPreference{n}", options.get)
         setattr(sw.app, f"SetUserPreference{n}", options.__setitem__)
-    sw.C.swExportOutputCoordinateSystem = 134
     sw.app.GetUserPreferenceStringValue = lambda option: part.frame
     part.frame = ""
     sw.docs = [part]
@@ -492,6 +509,102 @@ def test_an_export_tells_of_the_users_own_output_frame(sw, model, monkeypatch):
         assert ("name CNC zero as the output coordinate system" in tools_doc.export("a.step").get("warning", "")) == told
 
 
+def test_a_mesh_is_only_told_to_have_moved_when_nobody_asked_for_it(sw, model, monkeypatch):
+    monkeypatch.setattr(tools_doc.g, "feature_by_name", lambda doc, n: types.SimpleNamespace(Name=n, GetTypeName2=lambda: "CoordSys") if n == "CS1" else None)
+    monkeypatch.setattr(tools_inspect, "bounding_box", lambda: {"min": [0, 0, 0], "size": [10, 20, 5]})
+    monkeypatch.setitem(tools_doc._MESH_UNIT_PREFS, ".stl", "swStlUnits")
+    vars(sw.C).update(swStlUnits=211, swMM=0, swSTLDontTranslateToPositive=71, swSTLComponentsIntoOneFile=72)
+    model.options.update({211: 3, 71: False})
+    seen = []
+
+    def save(path, *_):
+        seen.append((model.frame, model.options[71]))
+        Path(path).write_bytes(_stl(((0, 0, 100), (10, 20, 105), (0, 0, 100))))
+        return True, 0, 0
+
+    model.SaveAs3, sw.app.SetUserPreferenceStringValue = save, lambda option, v: setattr(model, "frame", v)
+    out = tools_doc.export("a.stl", coordinate_system="CS1")
+    assert not {"moved_mm", "note", "warning"} & {*out} and out["coordinate_system"] == "CS1" and seen == [("CS1", True)] and model.frame == ""
+    model.frame = "CS1"  # the user's own: the warning names it, and nobody is told to do what was done
+    out = tools_doc.export("a.stl", mesh={"keep_position": True})
+    assert out["moved_mm"] == [0, 0, 100] and "Pass mesh=" not in out["note"] and "name CS1 as the output coordinate system" in out["warning"]
+
+
+def _flatten(doc, *configurations):
+    """Leave a part flat in these configurations."""
+    doc.FirstFeature = lambda: types.SimpleNamespace(
+        Name="Flat-Pattern1", GetTypeName2=lambda: "FlatPattern", GetNextFeature=lambda: None,
+        IsSuppressed2=lambda which, names: ((doc.active if which == 1 else names.value[0]) not in configurations,))
+
+
+def test_a_part_shown_flat_is_told_of_when_it_goes_out(sw, model):
+    assert not {"warning"} & {*tools_doc.export("a.step"), *tools_doc.save_document()}
+    _flatten(model, "Default")
+    told = "The part is shown flat (Flat-Pattern1), so this is its blank and not its finished shape. Fold it with flat_pattern(action='fold')."
+    assert tools_doc.export("a.step")["warning"] == tools_doc.save_document()["warning"] == told and model.saves == 2
+    assert "warning" not in tools_doc.export("a.png")  # which can be wanted of the blank
+    _flatten(model, "-001SM-FLAT-PATTERN")
+    model.active = "-001SM-FLAT-PATTERN"  # to fold this one would spoil the flat view on a drawing
+    said = tools_doc.export("a.step")["warning"]
+    assert "activate -001 (configurations action='activate')" in said and "action='fold'" not in said
+
+
+def test_flat_parts_of_an_assembly_are_told_of(sw):
+    tray, other = Doc(sw.ws / "tray.sldprt", configurations={"-001": {}, "-002": {}}), Doc(sw.ws / "lid.sldprt")
+    top = Doc(sw.ws / "top.sldasm", 2)
+    _flatten(tray, "-002", "-002SM-FLAT-PATTERN")
+    top.components = [component("lid-1", other, "Default"), component("tray-1", tray, "-001"), component("gone-1", None, path=sw.ws / "gone.sldprt")]
+    sw.docs = [top]
+    assert tools_doc._left_unfolded(top) is None  # it is used in a configuration that is formed, whichever is active in its file
+    top.components += [component("tray-2", tray, "-002", suppressed=True), component("tray-3", tray, "-002SM-FLAT-PATTERN"), component("sub-1", Doc(sw.ws / "sub.sldasm", 2))]
+    assert tools_doc._left_unfolded(top) is None  # one is not there, the other is meant to be flat
+    top.components += [component("tray-4", tray, "-002"), component("sub-1/tray-1", tray, "-002")]
+    _flatten(other, "Default")
+    said = tools_doc.save_document()["warning"]
+    assert "finished shape: lid.sldprt (shown flat: Flat-Pattern1); tray.sldprt, configuration -002 (shown flat: Flat-Pattern1). Open the part" in said
+
+
+@pytest.fixture
+def exploded(sw, model):
+    """An assembly that is shown exploded; `seen` has how it was shown when each file was written."""
+    top = model
+    top.path, top.kind, top.shown, top.seen, write = str(sw.ws / "top.sldasm"), 2, True, [], model.SaveAs3
+    top.IsExploded, top.GetExplodedViewNames = lambda: top.shown, lambda: ("Exploded View1",)
+    top.ShowExploded2 = lambda show, name: setattr(top, "shown", show and name == "Exploded View1")
+
+    def save(path, *a):
+        top.seen.append((Path(path).suffix, top.shown))
+        return write(path, *a)
+
+    top.SaveAs3 = save
+    return top
+
+
+def test_an_exploded_assembly_goes_out_as_assembled(sw, exploded):
+    for name in ("a.step", "a.x_t"):
+        out = tools_doc.export(name)
+        assert "shown exploded; the file has it as assembled" in out["note"] and exploded.shown is True
+    assert "AP242 not available" in tools_doc.export("a.step")["note"]  # and what else there is to say
+    exploded.GetConfigurationNames = lambda: ["Default"]
+    assert "note" not in tools_doc.export("a.png")  # a picture shows it as it is
+    assert exploded.seen == [(".step", False), (".x_t", False), (".step", False), (".png", True)]
+    exploded.ShowExploded2 = lambda show, name: setattr(exploded, "shown", False)
+    assert "SolidWorks did not explode it again" in tools_doc.export("a.x_t")["note"]
+    assert "note" not in tools_doc.export("a.x_t") and exploded.shown is False  # it was not exploded this time
+
+
+def test_an_export_that_fails_leaves_the_assembly_exploded(sw, exploded):
+    (sw.ws / "a.x_t").write_text("old")
+    exploded.SaveAs3 = lambda *a: (False, 1, 0)
+    with pytest.raises(SwError, match="Export to a.x_t failed"):
+        tools_doc.export("a.x_t")
+    assert exploded.shown is True and (sw.ws / "a.x_t").read_text() == "old"
+    exploded.ShowExploded2 = lambda show, name: False  # and one that does not collapse
+    with pytest.raises(SwError, match="did not collapse it; nothing was written"):
+        tools_doc.export("a.x_t")
+    assert (sw.ws / "a.x_t").read_text() == "old"
+
+
 def test_a_step_file_holds_the_solids_of_the_model(sw, model):
     tools_doc.export("a.step")
     assert model.wrote == [("a.step", {75: 214, 142: 0, 786: False})] and model.options == {75: 214, 142: 1, 786: True}  # not by the user's options
@@ -547,6 +660,24 @@ def test_a_property_of_another_type_takes_the_new_value(sw):
     p.Add3 = lambda *a: 1
     with pytest.raises(SwError, match="did not take 'B' for the property Revision"):
         tools_doc.write_property(p, "Revision", "B")
+
+
+def _wanders(doc, configuration):
+    """Working out a property of this configuration leaves it active, as the help page of Get6 warns."""
+    level = doc.levels[configuration]
+    get = level.Get6
+    level.Get6 = lambda name, cached: (cached or doc.ShowConfiguration2(configuration), get(name, cached))[1]
+
+
+def test_reading_a_property_leaves_the_configuration_active_that_was(sw):
+    part = Doc(sw.ws / "brk.sldprt", configurations={"-001": {}, "-002": {"PartNo": "BRK-2"}})
+    sw.docs = [part]
+    _wanders(part, "-002")
+    assert tools_doc.custom_properties(configuration="-002")["properties"] == {"PartNo": "BRK-2"} and part.active == "-001"
+    show = part.ShowConfiguration2
+    part.ShowConfiguration2 = lambda name: name == "-002" and show(name)
+    with pytest.raises(SwError, match="went to configuration -002 to read a property, and did not go back to -001. Activate it"):
+        tools_doc.custom_properties(configuration="-002")
 
 
 def test_a_property_is_an_unsaved_change(sw):
@@ -900,6 +1031,7 @@ def shop(sw, monkeypatch):
         Path(path).write_text("issued")
         return {"file": path, **shop.says.get(kind, {})}
 
+    shop.add_row = tools_release._add_revision_row
     monkeypatch.setattr(tools_release, "_add_revision_row", lambda *a: row(*a[:-1], undo=a[-1]))
     monkeypatch.setattr(tools_release, "_rebuild_errors", lambda d, rebuild=True: [])
     monkeypatch.setattr(tools_release, "export", export)
@@ -1016,6 +1148,107 @@ def test_the_files_are_those_of_the_configuration_on_the_drawing(sw, family):
     assert "-001 is active" in family.release("B", dry_run=True)["problems"][0]
     family.part.active = "-003"
     assert family.release("B", dry_run=True)["configuration"] == "-003"
+
+
+def test_the_stamp_does_not_change_which_configuration_goes_out(sw, family):
+    """A drawing that shows two configurations with one part number: both are stamped, and to look at the second can leave it active."""
+    p = family.part
+    p.levels["-002-ALT"], p.active = Properties(PartNo="BRK-1-002", Revision="-"), "-002"
+    family.drawing.views = [("Sheet1", p, c) for c in ("-002", "-002-ALT")]
+    _wanders(p, "-002-ALT")
+    assert family.release("A", exports=["step", "pdf", "stl"])["configuration"] == "-002"
+    assert [e[:2] for e in family.exported] == [(".step", "-002"), (".pdf", "-002"), (".stl", "-002")] and p.active == "-002"
+    assert p.levels["-002-ALT"].rows["Revision"] == (30, "A")
+
+
+class RevisionTable:
+    """A revision block without a column for who approved: a title, the headers and the revisions."""
+    Anchored, AnchorType, ColumnCount = False, 2, 3
+
+    def __init__(self):
+        self.cells = [["REVISIONS", "", ""], ["REV", "DESCRIPTION", "DATE"]]
+
+    RowCount = property(lambda self: len(self.cells))
+    GetColumnType = lambda self, c: 0  # noqa: E731 - a template can leave the types out
+    Text2 = lambda self, r, c, shown: self.cells[r][c]  # noqa: E731
+    GetColumnWidth, GetRowHeight = lambda self, c: 0.05, lambda self, r: 0.01
+    GetAnnotation = lambda self: types.SimpleNamespace(GetPosition=lambda: (0.4, 0.28, 0))  # noqa: E731
+
+    def SetText(self, r, c, v):
+        self.cells[r][c] = v
+
+    def AddRevision(self, rev):
+        self.cells.append([rev, "", ""])
+        return len(self.cells) - 1
+
+    GetRevisionForId = lambda self, i: self.cells[i][0]  # noqa: E731
+    GetRowNumberForId = lambda self, i: i  # noqa: E731
+
+
+def test_what_the_revision_block_does_not_show_is_told(sw, shop, monkeypatch):
+    monkeypatch.setattr(tools_drawing, "SW", sw)
+    vars(sw.C).update({f"swRevisionTableColumnType_{n}": i for i, n in enumerate(("Zone", "Revision", "Description", "Date", "Approved"), 1)})
+    monkeypatch.setattr(tools_release, "_add_revision_row", shop.add_row)
+    d = shop.drawing
+    looked = []
+    monkeypatch.setattr(tools_drawing, "_view_things", lambda drw: (looked.append(drw.sheet), [("Drawing View1", (0.25, 0.10, 0.35, 0.255)), ("Drawing View2", (0, 0, 0.1, 0.1))])[1])
+    monkeypatch.setattr(tools_drawing, "_fixed_things", lambda drw, table: [])
+    table = RevisionTable()
+    d.sheets, d.revision_tables = ["Sheet1", "Sheet2"], {"Sheet2": table}
+    lost = "The revision block of brk.slddrw has no column for approved, so that is not shown."
+    dry = shop.release("A", dry_run=True)
+    assert dry["ready"] and dry["warnings"] == [lost] and looked == [] and table.RowCount == 2
+    # 150 x 20 mm hung up at (400, 280) reaches down to 260 mm; with a row more to 250 mm, over the view
+    done = shop.release("A")
+    assert table.cells[2] == ["A", "CHANGED", done["date"]] and looked == ["Sheet2"] and d.sheet == "Sheet1"
+    assert done["warnings"] == [lost, "With the new row the revision block of brk.slddrw overlaps Drawing View1; move the view with edit_view."]
+    monkeypatch.setattr(tools_drawing, "_view_things", lambda drw: 1 / 0)
+    assert "could not be checked; look at the drawing" in shop.release("B")["warnings"][1] and d.sheet == "Sheet1"
+
+
+def test_what_is_shown_flat_is_not_released(family):
+    _flatten(family.part, "-002")
+    assert "The part is shown flat (Flat-Pattern1)" in family.release("A", dry_run=True)["problems"][0]
+    with pytest.raises(SwError, match="shown flat .*Fold it with flat_pattern"):
+        family.release("A")
+    assert family.exported == [] and family.part.levels["-002"].rows == {"PartNo": (30, "BRK-1-002")}  # before the stamp
+    _flatten(family.part, "-001", "-002SM-FLAT-PATTERN")  # not the one that goes out, though it is active; and the drawing's own flat view
+    assert family.release("A")["revision"] == "A"
+
+
+def test_an_assembly_with_a_flat_part_is_not_released(frame):
+    _flatten(frame.plate, "Default")
+    frame.top.components[0].ReferencedConfiguration = "Default"
+    for how in ("ignore", "pack"):
+        assert "plate.sldprt (shown flat: Flat-Pattern1)" in frame.release(components=how, dry_run=True)["problems"][0]
+        with pytest.raises(SwError, match="not in its finished shape: plate.sldprt"):
+            frame.release(components=how)
+    frame.top.components[0].ReferencedConfiguration = "DefaultSM-FLAT-PATTERN"
+    assert frame.release()["revision"] == "A"
+
+
+def test_a_release_lies_on_the_models_origin(sw, shop, monkeypatch):
+    monkeypatch.setattr(tools_doc.g, "feature_by_name", lambda doc, n: types.SimpleNamespace(Name=n, GetTypeName2=lambda: "CoordSys") if n == "CS1" else None)
+    sw.templates[134], sw.app.SetUserPreferenceStringValue, export, frames = "CS1", sw.templates.__setitem__, tools_release.export, []
+
+    def recorded(path, **kw):
+        frames.append(tools_doc._users_frame(shop.part))
+        return export(path, **kw)
+
+    monkeypatch.setattr(tools_release, "export", recorded)
+    assert "warnings" not in shop.release("A", exports=["step", "x_t", "stl"])
+    assert frames == [None] * 3 and sw.templates[134] == "CS1"  # the user's own again
+    shop.fail = ".step"
+    with pytest.raises(SwError, match="no licence"):
+        shop.release("B")
+    assert sw.templates[134] == "CS1"
+    shop.fail = None
+    sw.app.SetUserPreferenceStringValue = lambda option, v: sw.templates.update({option: v or "CS1"})  # an empty one is not the default
+    assert shop.release("B", exports=["step"])["revision"] == "B" and frames[-1] is None and sw.templates[134] == "CS1"
+    sw.app.SetUserPreferenceStringValue = lambda option, v: None
+    with pytest.raises(SwError, match="SolidWorks keeps CS1 as the output coordinate system.*Nothing was released. The revision stamp was taken back"):
+        shop.release("C", exports=["step"])
+    assert len(frames) == 5
 
 
 def test_dash_numbers_are_released_one_by_one(sw, family):

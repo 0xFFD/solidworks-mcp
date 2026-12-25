@@ -17,7 +17,7 @@ from . import geometry as g
 from .com import SW, doc_kind, mm, rad, to_deg, to_mm
 from .errors import SwError
 from .registry import READ_ONLY, WRITES, app, tool
-from .tools_doc import checked_marking
+from .tools_doc import _active_configuration, _parent_configuration, checked_marking
 from .tools_features import (
     _along,
     _curve_pieces,
@@ -76,8 +76,14 @@ def _flat_patterns(doc: Any) -> list[Any]:
     return found
 
 
-def _is_flat(fp: Any) -> bool:
-    sup = fp.IsSuppressed2(SW.C.swThisConfiguration, None)
+def _is_flat(fp: Any, configuration: str | None = None) -> bool:
+    """Whether a flat pattern feature is not suppressed, so that it shows its body flat: in the active configuration or in this one."""
+    if configuration is None:
+        sup = fp.IsSuppressed2(SW.C.swThisConfiguration, None)
+    else:
+        from .tools_inspect import _name_array
+
+        sup = fp.IsSuppressed2(SW.C.swSpecifyConfiguration, _name_array([configuration]))
     return not (sup[0] if isinstance(sup, (tuple, list)) else sup)
 
 
@@ -940,8 +946,8 @@ def flat_pattern(
         out = {"bodies": rows}
     out |= refolded
     out["state"] = "flat" if any(_is_flat(fp) for fp in fps) else "formed"
-    if left := unfolded_note(doc):
-        out |= {"unfolded": list(_unfolded(doc)), "warning": left} | ({"state": "unfolded"} if out["state"] == "formed" else {})
+    if left := _unfolded(doc):
+        out |= {"unfolded": list(left), "warning": f"{_left_open(left)} {_FOLD}"} | ({"state": "unfolded"} if out["state"] == "formed" else {})
     if export:
         files = _write_blanks(doc, p, [(name, fp) for name, _, fp in chosen], select=several)
         out["exported"] = files[0] if len(files) == 1 else {"files": [{"body": c[0]} | f for c, f in zip(chosen, files)]}
@@ -963,25 +969,74 @@ def _bends(doc: Any) -> list[tuple[str, Any]]:
 
 def _unfolded(doc: Any) -> dict[str, str]:
     """The bends that stand unfolded at the end of the feature tree, each with the Unfold feature that opened it: a Fold after it closes them again."""
+    return _not_formed(doc)[1]
+
+
+def _not_formed(doc: Any, configuration: str | None = None) -> tuple[list[str], dict[str, str]]:
+    """What keeps a part from its finished shape, in the active configuration or in this one: the flat patterns that are switched on,
+    and the bends that stand unfolded (see _unfolded)."""
+    flat: list[str] = []
     out: dict[str, str] = {}
     for f in g.iter_features(doc):
         kind = f.GetTypeName2()
-        if kind in ("UnFold", "Fold") and _is_flat(f):  # not suppressed
+        if kind == "FlatPattern" and _is_flat(f, configuration):
+            flat.append(f.Name)
+        elif kind in ("UnFold", "Fold") and _is_flat(f, configuration):  # not suppressed
             bends = [p.Name for p in SW.cast_all(f.GetParents() or [], "IFeature") if _is_bend(p)]
             if kind == "UnFold":
                 out |= dict.fromkeys(bends or [f.Name], f.Name)
             else:  # one that names no bends closes all, as those that this server makes do
                 out = {b: u for b, u in out.items() if bends and b not in bends and b != u}
-    return out
+    return flat, out
+
+
+_FOLD = "Fold it with flat_pattern(action='fold')."
+
+
+def _left_open(left: dict[str, str]) -> str:
+    opened = ", ".join(b for b, u in left.items() if b != u) or "bends"
+    return f"The part is still unfolded: {', '.join(dict.fromkeys(left.values()))} opened {opened}, and no Fold follows, so this is not its finished shape."
 
 
 def unfolded_note(doc: Any) -> str | None:
-    """What to tell of a part that was left unfolded, for the tools that pass it on; None when it is folded."""
-    if doc_kind(doc) != "part" or not (left := _unfolded(doc)):
+    """What to tell of a part that is shown flat or was left unfolded, or of an assembly that shows such a part, for the tools that
+    pass the shape on; None when everything is as formed."""
+    kind = doc_kind(doc)
+    if kind == "assembly":
+        return _open_components(doc)
+    if kind != "part":
         return None
-    opened = ", ".join(b for b, u in left.items() if b != u) or "bends"
-    return (f"The part is still unfolded: {', '.join(dict.fromkeys(left.values()))} opened {opened}, and no Fold follows, so this is not its finished shape. "
-            "Fold it with flat_pattern(action='fold').")
+    flat, left = _not_formed(doc)
+    if flat:
+        said = f"The part is shown flat ({', '.join(flat)}), so this is its blank and not its finished shape."
+        active = _active_configuration(doc)
+        if (parent := _parent_configuration(doc, active)) != active:  # folded, it would spoil the flat view that it was made for
+            return f"{said} The active configuration, {active}, is the one for a flat pattern view; activate {parent} (configurations action='activate')."
+        return f"{said} {_left_open(left)} {_FOLD}" if left else f"{said} {_FOLD}"
+    return f"{_left_open(left)} {_FOLD}" if left else None
+
+
+def _open_components(asm: Any) -> str | None:
+    """The same of the parts that an assembly shows, each in the configuration in which it is used. One that is used in the
+    configuration of a flat pattern view is meant to be flat."""
+    found, seen = [], set()
+    for c in SW.cast_all(SW.assembly(asm).GetComponents(False) or [], "IComponent2"):
+        key = (c.GetPathName().lower(), c.ReferencedConfiguration)
+        if key in seen or not key[0].endswith(".sldprt") or c.IsHidden(True):  # True: a suppressed one counts as hidden
+            continue
+        seen.add(key)
+        m, used = SW.cast(c.GetModelDoc2(), "IModelDoc2"), c.ReferencedConfiguration or None
+        if m is None:
+            continue
+        flat, left = _not_formed(m, used)
+        if not (flat or left) or used and _parent_configuration(m, used) != used:
+            continue
+        where = f", configuration {used}" if used and len(m.GetConfigurationNames() or ()) > 1 else ""
+        found.append(f"{Path(c.GetPathName()).name}{where} ({'shown flat: ' + ', '.join(flat) if flat else 'left unfolded: ' + ', '.join(dict.fromkeys(left.values()))})")
+    if not found:
+        return None
+    return (f"The assembly shows sheet metal that is not in its finished shape: {'; '.join(found)}. Open the part with open_document, activate that configuration "
+            "and fold it with flat_pattern(action='fold').")
 
 
 def _fixed_face(body: Any) -> Any:

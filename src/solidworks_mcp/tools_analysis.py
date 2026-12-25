@@ -143,6 +143,15 @@ def _same_size(sec: dict, reach: list[float]) -> tuple[float, float] | None:
     return min(xs) - reach[0], min(ys) - reach[2]
 
 
+def _has_full_section(body: Any, area: float, length: float) -> bool:
+    """Whether a member has its section (mm2) over its whole length (mm), going by the features that made it. trim_members moves the
+    face of an end, which leaves the section whole; a wall that was moved shows in the volume."""
+    kinds = {f.GetTypeName2() for f in SW.cast_all(body.GetFeatures() or [], "IFeature")} - {*_SHAPES_ENDS}
+    if kinds == {"MoveFace"}:
+        return abs(body.GetMassProperties(1.0)[3] * 1e9 - area * length) <= 0.005 * area * length
+    return not kinds
+
+
 def _weldment_members(doc: Any, profiles: dict[str, tuple[str, Any]], warnings: list[str]) -> tuple[list[fr.Member], list[dict]]:
     """The straight members of the part's structural member features, with the profile's axes and the point of it that
     follows the line as SolidWorks placed them, and the bodies that are not members. `profiles` gives shape and size for
@@ -208,7 +217,7 @@ def _weldment_members(doc: Any, profiles: dict[str, tuple[str, Any]], warnings: 
             lo, hi = (to_mm(v) - tw._dot(start, along) for v in tw._span(body, along))
             real = [[a + s * u for a, u in zip(start, along)] for s in (lo, hi)]
             parts.append(fr.Member(name, start, end, *(list(v) for v in xy), sec, label, at, (real[0], real[1])))
-            if any(f.GetTypeName2() not in _SHAPES_ENDS for f in SW.cast_all(body.GetFeatures() or [], "IFeature")):
+            if not _has_full_section(body, sec["area"], hi - lo):
                 cut.append(name)
     if not parts:
         raise SwError("This part has no structural members. Make them with structural_member, or give the frame as members=[...].")

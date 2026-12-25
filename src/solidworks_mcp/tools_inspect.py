@@ -410,6 +410,14 @@ def _config_names(doc: Any) -> list[str]:
     return list(doc.GetConfigurationNames() or [])
 
 
+def _table_names(doc: Any, named: Iterable[str] = ()) -> list[str]:
+    """The configurations that a table file lists: not those that SolidWorks derives for flat pattern views and SpeedPaks, which are
+    no variants, unless they are named."""
+    from .tools_doc import _parent_configuration
+
+    return [n for n in _config_names(doc) if n in named or _parent_configuration(doc, n) == n]
+
+
 def _config_scope(doc: Any, configurations: list[str] | None, all_value: int, specific_value: int) -> tuple[int, Any]:
     """SolidWorks 'which configurations' arguments: all, or the named ones (checked to exist)."""
     if not configurations:
@@ -1200,7 +1208,13 @@ def _cell_reader(doc: Any, column: tables.Column, digits: int = 6) -> Callable[[
     if kind == "component":
         return lambda c: "S" if _configuration(doc, c).GetComponentSuppressionState(name) else "U"
     if kind == "property":
-        return lambda c: SW.cast(doc.Extension.CustomPropertyManager(c), "ICustomPropertyManager").Get6(name, False)[1] or None
+        from .tools_doc import keeping_configuration
+
+        def text(c: str) -> str | None:
+            with keeping_configuration(doc):
+                return SW.cast(doc.Extension.CustomPropertyManager(c), "ICustomPropertyManager").Get6(name, False)[1] or None
+
+        return text
     if kind == "material":
         def material(c: str) -> str | None:
             got = SW.part(doc).GetMaterialPropertyName2(c)
@@ -1438,11 +1452,11 @@ def _idle_mates(doc: Any) -> dict[tables.Column, set[str]]:
     return {tables.Column("state", row["name"]): {n for part, where in absent.items() if where and _ties(tied, part) for n in where} for row, tied in map(_mate_row, g.mates(doc))}
 
 
-def _telling_columns(doc: Any) -> list[tables.Column]:
-    """The columns that describe a model's configurations: their descriptions, part numbers, parents and properties where they have
+def _telling_columns(doc: Any, names: list[str]) -> list[tables.Column]:
+    """The columns that describe these configurations of a model: their descriptions, part numbers, parents and properties where they have
     any, and the dimensions, states and material that are not the same in all of them. Where no dimension differs, all of
     them: a file to start a family from."""
-    Column, names = tables.Column, _config_names(doc)
+    Column = tables.Column
 
     def values(column: tables.Column) -> dict[str, Any]:
         read = _cell_reader(doc, column)
@@ -1470,13 +1484,13 @@ def _telling_columns(doc: Any) -> list[tables.Column]:
     return out
 
 
-def _save_table(doc: Any, path: Any, columns: list[tables.Column], unit: str) -> None:
-    """Write the configurations to a table file and read it back."""
+def _save_table(doc: Any, path: Any, columns: list[tables.Column], unit: str, names: list[str]) -> None:
+    """Write these configurations to a table file and read it back."""
     readers = {c: _cell_reader(doc, c, 10) for c in columns}
     size = {c: tables.UNITS[unit] for c in columns if _is_length(doc, c)}
     idle = _idle_mates(doc) if any(c.kind == "state" for c in columns) else {}
     rows = {}
-    for name in tables.parents_first({n: _cell_reader(doc, tables.Column("parent"))(n) for n in _config_names(doc)}, []):
+    for name in tables.parents_first({n: _cell_reader(doc, tables.Column("parent"))(n) for n in names}, []):
         cells = {c: read(name) for c, read in readers.items()}
         for c, v in list(cells.items()):
             # SolidWorks gives the name when there is no description
@@ -1525,7 +1539,7 @@ def configuration_table(
         "unsuppress: [...], properties: {'PartNo': 'BRK-1001-001'}, part_number (for SolidWorks' own part number column; the tools here go by the property "
         "PartNo), material ('library:name'), parent (when it is created)}. Missing configurations are created. Omit rows to read the table: columns, or without them what differs between the configurations."))] = None,
     columns: Annotated[list[str] | None, Field(description="More to report for every configuration, besides the dimensions named in rows: dimensions, or headers as in a table file ('$STATE@Fillet1', '$PRP@PartNo', '$PARTNUMBER').")] = None,
-    export_csv: Annotated[str | None, Field(description="Also write the table that is returned to this .csv file (configuration, then a column for each value, lengths in mm). It replaces a file of that name unless notes or values the model does not have would be lost.")] = None,
+    export_csv: Annotated[str | None, Field(description="Also write the table that is returned to this .csv file (configuration, then a column for each value, lengths in mm), without the configurations that SolidWorks derives for flat pattern views and SpeedPaks. It replaces a file of that name unless notes or values the model does not have would be lost.")] = None,
     from_file: Annotated[str | None, Field(description=(
         "Apply a table kept in an .xlsx or .csv file, in the layout of a SolidWorks design table: title in A1, headers from B2 on "
         "('D1@Sketch1', '$STATE@Fillet1' with S or U, '$PRP@PartNo', '$DESCRIPTION', '$PARTNUMBER', '$PARENT', '$LIBRARY:MATERIAL@Part1'), configuration "
@@ -1571,7 +1585,7 @@ def configuration_table(
     existing = _config_names(doc)
     if written:  # before anything is changed; the rows can bring the marking with them
         marked = {str(row.get("config") or "").strip() for row in rows if (row.get("properties") or {}).get(app().settings.marking_property)}
-        table_marking(doc, [n for n in existing if n not in marked])
+        table_marking(doc, [n for n in _table_names(doc) if n not in marked])
     base = SW.cast(SW.cast(doc.ConfigurationManager, "IConfigurationManager").ActiveConfiguration, "IConfiguration").Name
     out: dict[str, Any] = {"active": base}
     wanted: dict[str, dict[tables.Column, Any]] = {}
@@ -1621,9 +1635,10 @@ def configuration_table(
     in_rows = _row_columns(doc, rows) if from_file is None else in_file
     chosen = list(dict.fromkeys([*asked, *in_rows]))
     shown = chosen if from_file is not None or target else [c for c in chosen if c in asked or c.kind == "dimension"]
+    listed = _table_names(doc, wanted)
     by_itself = not shown and (written is not None or not (rows or from_file is not None))  # nothing says what to list
     if by_itself:
-        shown = chosen = list(dict.fromkeys([*kept, *chosen, *_telling_columns(doc)]))
+        shown = chosen = list(dict.fromkeys([*kept, *chosen, *_telling_columns(doc, listed)]))
     readers = {asked.get(c, c.header): _cell_reader(doc, c) for c in shown}
     table = [{"config": cfg, **{header: read(cfg) for header, read in readers.items()}} for cfg in _config_names(doc)]
     mismatch, by_name = [], {t["config"]: t for t in table}
@@ -1643,19 +1658,21 @@ def configuration_table(
         out["configurations"] = table
     if written:
         try:
-            mark = table_marking(doc, _config_names(doc))
+            mark = table_marking(doc, listed)
         except SwError as e:
             raise SwError(f"{e}" + (" The changes to the model are done." if applied else "")) from None
         if mark:
             out["marking"] = mark
+        if derived := [n for n in by_name if n not in listed]:
+            notes.append(f"Not in the file: {', '.join(derived)}, which SolidWorks derives for flat pattern views or SpeedPaks.")
     if csv_file:
         idle = _idle_mates(doc) if any(c.kind == "state" for c in shown) else {}
-        tables.replace_file(csv_file, tables.csv_bytes([["config", *readers], *([t["config"], *(None if t["config"] in idle.get(c, ()) else t[h] for c, h in zip(shown, readers))] for t in table)]))
+        tables.replace_file(csv_file, tables.csv_bytes([["config", *readers], *([t["config"], *(None if t["config"] in idle.get(c, ()) else t[h] for c, h in zip(shown, readers))] for t in table if t["config"] in listed)]))
         out["exported"] = str(csv_file)
     if target:
         unit = _table_unit(doc, units, unit)
         try:
-            _save_table(doc, target, chosen, unit)
+            _save_table(doc, target, chosen, unit, listed)
         except SwError as e:
             raise SwError(f"{e}" + (" The changes to the model are done; call again with save_as alone." if applied else "")) from None
         out |= {"units": unit, "saved_as": str(target), "saved_columns": [c.header for c in chosen]}

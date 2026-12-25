@@ -847,6 +847,10 @@ def test_sheet_against_a_gauge_table():
     (text, rules), = compare(2.0, [2.0], None)[1]
     assert text.startswith("K-factor: the table") and rules == ("k_factor",)
     assert compare(2.0, [], None)[1] == [] and compare(2.0, [], 0.5)[0]["findings"] == []  # nothing is bent
+    table["gauges"][1]["bend_radii_mm"] = []  # a row without radii: sheet_metal_base bends that sheet with any
+    out, skipped = compare(2.0, [2.0, 5.0], 0.44)
+    assert out["ok"] and out["findings"] == [] and skipped == [("bend radii: the table lists none for Gauge 12, so they were not compared", ())]
+    assert [f["rule"] for f in compare(2.0, [2.0], 0.5)[0]["findings"]] == ["k_factor"] and compare(2.0, [], 0.44)[1] == []
 
 
 def _closed(faces: list[dfm.Face]) -> list[dfm.Face]:
@@ -879,12 +883,18 @@ class _Printed:
 def checked(monkeypatch):
     """dfm_check on made-up bodies: lists of faces, or _Printed ones."""
 
+    def blank(action, body, blanks, t, k):
+        name = body.removeprefix("body:")
+        if name not in blanks:
+            raise SwError("The part does not flatten (it cuts itself). Check the flanges with list_features.")
+        return {"body": name, "flat_size_mm": blanks[name], "thickness": t, "default_k_factor": k}
+
     def check(process, *bodies, material=None, t=1.6, blanks=None, k=None, **kw):
         there = [b if isinstance(b, _Printed) else SimpleNamespace(Name=f"Body{n + 1}", faces=b) for n, b in enumerate(bodies)]
         for name, new in {"SW": SimpleNamespace(cast=lambda o, _: o, cast_all=lambda o, _: list(o), active=lambda _: None), "_chosen": lambda *_: there, "_material": lambda _: material,
                           "_read": lambda b: b.faces, "_sheet_metal_feature": lambda _: None, "_flat_patterns": lambda _: [], "_face_area": lambda f: 2 * math.pi * f.radius * 20,
                           "_sheet_bodies": lambda _: [(b.Name, SimpleNamespace(GetDefinition=lambda: SimpleNamespace(Thickness=t / 1000)), None) for b in there if b.faces is not None],
-                          "flat_pattern": lambda _: {"bodies": [{"body": n, "flat_size_mm": s, "thickness": t, "default_k_factor": k} for n, s in (blanks or {}).items()]}}.items():
+                          "flat_pattern": lambda action, body: blank(action, body, blanks or {}, t, k)}.items():
             monkeypatch.setattr(dfm, name, new)
         monkeypatch.setattr(dfm.g, "face_info", lambda *_: {"point": [0, 0, 0]})
         return dfm.dfm_check(process=process, **kw)
@@ -927,7 +937,8 @@ def test_blank_and_gauge_table_of_every_body(checked, monkeypatch):
     out = checked("sheet_metal", one, one, blanks={"Body1": [100, 60], "Body2": [120, 60]}, k=0.44, **two)
     assert out["ok"] is True and out["blank_mm"] == {"Body1": [100, 60], "Body2": [120, 60]} and "incomplete" not in out
     out = checked("sheet_metal", one, one, blanks={"Body1": [100, 60]}, k=None, **two)
-    assert out["ok"] is False and out["incomplete"] == ["k_factor", "stock", "gauge_table"] and any(x.startswith("Body2: its blank") for x in out["not_checked"])
+    assert out["ok"] is False and out["incomplete"] == ["k_factor", "stock", "gauge_table"] and "Body2: its blank (The part does not flatten (it cuts itself). Check the flanges with list_features)" in out["not_checked"]
+    assert out["blank_mm"] == {"Body1": [100, 60]} and [s["body"] for s in out["sheets"]] == ["Body1", "Body2"]  # the rest is not lost
 
 
 def test_a_corner_that_was_not_read_is_named(checked):

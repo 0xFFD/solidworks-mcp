@@ -313,7 +313,8 @@ BEFORE CALLING A PART DONE
 - create_drawing with the right projection (third angle for ASME, first angle for ISO); check the
   views with screenshot, add a section through holes or pockets, and general notes (material,
   finish, edge breaks, unspecified tolerances).
-- release(dry_run=true) lists what is still in the way. For an assembly release the parts first, then the assembly with components='check'.
+- release(dry_run=true) lists what is still in the way. Fold sheet metal first (flat_pattern(action='fold')): a flat part is not
+  released. For an assembly release the parts first, then the assembly with components='check'.
 - export STEP for suppliers and PDF of the drawing; save everything.
 - Tell the user what an engineer still has to verify.
 """
@@ -413,8 +414,9 @@ ENGINEERING DATA
   dash-number family from rows or from an .xlsx or .csv file (from_file; compare=true first lists the differences) and writes one
   (save_as).
 - add_datum first, then add_geometric_tolerance (composite frames, projected zones), add_datum_target, add_surface_finish: on part faces
-  and on component faces in an assembly, carried into drawings. annotation_views groups them by viewing direction; dimxpert applies a
-  complete scheme from chosen datum faces; action='export_list' writes it as an inspection list.
+  and on component faces in an assembly, carried into drawings. annotation_views groups them in named views by viewing direction; dimxpert
+  applies a complete scheme from chosen datum faces (values={'position': 0.1, ...} in mm), changes single tolerances (set_tolerance) and
+  writes an inspection list (export_list).
 
 OUTPUT
 - save_document: another existing file is only replaced with overwrite=true. close_document: a part that an open assembly or drawing uses
@@ -426,8 +428,9 @@ OUTPUT
   broken_view, breakout_section, add_view (also flat_pattern and exploded), edit_view (move, rescale, configuration, display, centre
   marks, delete), drawing_views (what is on the sheets), sheets, add_note. Views take the next free letter unless label is given; a cut
   that meets no material is refused.
-- drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances), drawing_table (bom with
-  balloons: parts, top_level or indented; revision block; hole table; weldment cut list; in free space unless given a position).
+- drawing_dimension (also hole_callout and ordinate), view_dimensions (arrange, text such as 4X, tolerances; ISO fits are checked and
+  their limits returned), drawing_table (bom with balloons: parts, top_level or indented; revision block; hole table; weldment cut list;
+  in free space unless given a position).
 - release: revision, issue files, checksummed log; no PDM needed. dry_run=true first lists everything in the way; components='check' or
   'pack' for assemblies, 'release' for an assembly with its new and changed parts (ask the user for component_revisions); it issues the
   configuration that the drawing shows, and a dash number under the PartNo of its configuration. One that fails is taken back, so fix the

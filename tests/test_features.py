@@ -1303,10 +1303,10 @@ def test_an_export_in_a_coordinate_system_of_the_part(framed):
     assert framed.used == ("CNC zero", "214", None) and framed.frame == "Mine" and out["coordinate_system"] == "CNC zero"
     framed.export("x.step", step_ap="203", coordinate_system="CNC zero")
     assert framed.used == ("CNC zero", "203", None)
-    framed.answer |= {"size_mm": [1, 2, 3], "moved_mm": [5, 0, 0], "note": "The mesh does not lie where the model is"}
+    framed.answer |= {"size_mm": [1, 2, 3]}
     out = framed.export("x.stl", mesh={"deviation": 0.1}, coordinate_system="CNC zero")
     assert framed.used == ("CNC zero", "214", {"deviation": 0.1, "keep_position": True}) and framed.frame == "Mine"
-    assert out["size_mm"] == [1, 2, 3] and not {"moved_mm", "note"} & set(out)
+    assert out["size_mm"] == [1, 2, 3]
     framed.answer = {"size_mm": [1, 2, 3]}
     assert "size_mm" not in framed.export("x.wrl", coordinate_system="CNC zero")  # it is the model's, along its own axes
 

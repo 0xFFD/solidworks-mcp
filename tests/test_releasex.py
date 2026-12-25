@@ -182,7 +182,8 @@ def test_bought_in_parts_and_shared_numbers(kit):
 
 
 def test_what_is_kept_inside_the_assembly(kit):
-    inside = types.SimpleNamespace(Name2="KIT^top-1", GetModelDoc2=lambda: None, GetPathName=lambda: "C:\\Temp\\KIT^top.sldasm", IsVirtual=True, ReferencedConfiguration="", GetSuppression2=lambda: 2)
+    inside = types.SimpleNamespace(Name2="KIT^top-1", GetModelDoc2=lambda: None, GetPathName=lambda: "C:\\Temp\\KIT^top.sldasm", IsVirtual=True, ReferencedConfiguration="", GetSuppression2=lambda: 2,
+                                   IsHidden=lambda _: False)
     clip = types.SimpleNamespace(**(vars(inside) | {"Name2": "sub-1/clip^sub-1", "GetPathName": lambda: "C:\\Temp\\clip^sub.sldprt"}))
     kit.top.components += [inside, clip]
     out = kit.release("A", ALL, dry_run=True)

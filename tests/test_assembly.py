@@ -521,7 +521,7 @@ class Component:
         self.ExcludeFromBOM, self.envelope = excluded, envelope
         props = props or {}
         manager = lambda cfg: SimpleNamespace(Get6=lambda field, cached: (0, "", props.get((cfg, field), ""), True, False))
-        self.model = SimpleNamespace(GetMaterialPropertyName2=lambda cfg: (material, "db"), Extension=SimpleNamespace(CustomPropertyManager=manager))
+        self.model = SimpleNamespace(GetMaterialPropertyName2=lambda cfg: (material, "db"), ConfigurationManager=SimpleNamespace(ActiveConfiguration=SimpleNamespace(Name="Default")), Extension=SimpleNamespace(CustomPropertyManager=manager))
 
     IsVirtual = False
 
@@ -633,6 +633,15 @@ def test_refused_mate_puts_components_back_where_they_were_assembled(sw, monkeyp
     with pytest.raises(SwError, match="was taken out again"):
         mated(sw, monkeypatch, pulled, [cover], type="concentric")
     assert cover.home[9:12] == pytest.approx([0.003, 0.004, 0.030]) and view.on is exploded
+
+
+def test_the_exploded_view_that_was_shown_comes_back(sw):
+    shown = []
+    asm = SimpleNamespace(IsExploded=lambda: True, GetExplodedViewNames=lambda: ("Exploded View1", "Service"), ShowExploded2=lambda show, name: shown.append((show, name)),
+                          rebuilt=[], Extension=SimpleNamespace(IsExploded=lambda: (True, "Service")))
+    with ta._collapsed(asm):
+        assert shown == [(False, "Service")]
+    assert shown[1:] == [(True, "Service")]
 
 
 def tree():

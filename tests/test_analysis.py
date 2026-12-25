@@ -4,6 +4,7 @@ equilibrium or energy checks of their own. No SolidWorks."""
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -564,6 +565,21 @@ def test_profile_read_from_its_file_and_body():
 # ------------------------------------------------------------------------------------------- joints
 
 SQUARE = [[-30, -20], [30, -20], [30, 20], [-30, 20]]
+
+
+def test_a_member_trimmed_at_its_end_has_its_full_section(monkeypatch):
+    """A post of 60x40x3 tube (564 mm2) whose end face was moved to the beam, 470 mm long: 265 080 mm3. With one wall moved in by
+    1 mm over 200 mm of its length it has some 60 x 200 = 12 000 mm3 more, and that is not its section any more."""
+    monkeypatch.setattr(ta.SW, "cast_all", lambda objs, iface: list(objs))
+    area = shapes.section_properties("rect_tube", [60, 40, 3])["area"]
+
+    def whole(volume, *kinds):
+        return ta._has_full_section(SimpleNamespace(GetFeatures=lambda: [SimpleNamespace(GetTypeName2=lambda k=k: k) for k in kinds],
+                                                    GetMassProperties=lambda density: [0, 0, 0, volume / 1e9]), area, 470)
+
+    post = ("WeldMemberFeat", "WeldCornerFeat")
+    assert whole(265080, *post, "MoveFace") and whole(265080, *post) and whole(0, *post)  # without one the volume does not matter: a mitre
+    assert not whole(277080, *post, "MoveFace") and not whole(265080, *post, "MoveFace", "ICE") and not whole(265080, "ICE")
 
 
 def test_bolt_and_weld_groups():
